@@ -293,7 +293,7 @@ def test_iter_react_emits_slim_typed_events() -> None:
         TurnEnd,
     ]
     assert streamed_events[0] == ThinkingDelta(content_index=0, text="先调用翻倍工具")
-    assert streamed_events[2] == ToolStart(tool="double", arguments='{"n": "21"}', call_id="t1")
+    assert streamed_events[2] == ToolStart(tool="double", arguments='{"n": "21"}', call_id="t1", label="double")
     step = streamed_events[3]
     assert isinstance(step, ToolStep)
     assert step.tool == "double" and step.observation == "42" and step.call_id == "t1" and step.duration_ms >= 0.0
@@ -351,6 +351,7 @@ def test_telemetry_and_app_handle_thinking_delta_and_tool_start(tmp_path: Path) 
     assert frames[1] == {
         "type": "tool_start",
         "tool": "get_current_time",
+        "label": "get_current_time",
         "arguments": "{}",
         "call_id": "tc_1",
     }
@@ -478,6 +479,7 @@ def test_web_chat_sse_stream_endpoint_end_to_end(tmp_path: Path) -> None:
         assert evs[0] == {
             "type": "tool_start",
             "tool": "list_files",
+            "label": "列出文件",
             "arguments": '{"root": "data/memory"}',
             "call_id": "w1",
         }
@@ -722,11 +724,14 @@ class ClockProbePlugin(Plugin):
     try:
         reg = app.tools
         assert not hasattr(app, "build_tools")
-        assert reg.execute("peek_logical_today", '{"topic": "math"}', context={"today": app._today()}) == "math@2026-05-01"
-        assert reg.execute("plain_echo", '{"text": "ok"}', context={"today": app._today()}) == "ok"
+        r1 = reg.execute("peek_logical_today", '{"topic": "math"}', context={"today": app._today()})
+        assert not r1.is_error and r1.content == "math@2026-05-01"
+        r2 = reg.execute("plain_echo", '{"text": "ok"}', context={"today": app._today()})
+        assert not r2.is_error and r2.content == "ok"
 
         current_day = date(2026, 5, 2)
-        assert reg.execute("peek_logical_today", '{"topic": "math"}', context={"today": app._today()}) == "math@2026-05-02"
+        r3 = reg.execute("peek_logical_today", '{"topic": "math"}', context={"today": app._today()})
+        assert not r3.is_error and r3.content == "math@2026-05-02"
     finally:
         app.close()
 
@@ -742,7 +747,8 @@ class ClockProbePlugin(Plugin):
     try:
         real_reg = real_app.tools
         time_res = real_reg.execute("get_current_time", "{}", context={"today": real_app._today()})
-        assert time_res.startswith("2026-11-16 ") and "(Asia/Shanghai)" in time_res
+        assert not time_res.is_error
+        assert time_res.content.startswith("2026-11-16 ") and "(Asia/Shanghai)" in time_res.content
         time_schema = next(s for s in real_reg.schemas() if s.name == "get_current_time")
         assert time_schema.parameters == {}
     finally:

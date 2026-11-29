@@ -237,7 +237,9 @@ def test_assistant_app_custom_data_root_binds_toast_offload_without_env_var(
     )
     try:
         reg = app.tools
-        obs = reg.execute("run_command", '{"command": "cat personal_assistant/assistant/memory.py"}')
+        res = reg.execute("run_command", '{"command": "cat personal_assistant/assistant/memory.py"}')
+        assert res.is_error is False
+        obs = res.content
         match = re.search(r"(data/workspace/tool_outputs/[A-Za-z0-9_.-]+\.txt)", obs)
         assert match is not None, f"未触发 TOAST 落盘：{obs[:200]}"
         rel_path = match.group(1)
@@ -248,17 +250,19 @@ def test_assistant_app_custom_data_root_binds_toast_offload_without_env_var(
         assert not (REPO_ROOT / "data" / "workspace" / "tool_outputs" / filename).exists()
 
         # 同实例的 read_markdown 与 search_markdown 必须能直接读取与检索该落盘文件
-        read_obs = reg.execute(
+        read_res = reg.execute(
             "read_markdown",
             f'{{"path": "{rel_path}", "start_line": 1, "end_line": 15}}',
         )
-        assert "纯 Markdown 记忆" in read_obs
-        assert "文件不存在" not in read_obs
+        assert read_res.is_error is False
+        assert "纯 Markdown 记忆" in read_res.content
+        assert "文件不存在" not in read_res.content
 
-        search_obs = reg.execute(
+        search_res = reg.execute(
             "search_markdown",
             '{"query": "MemoryStore", "root": "data/workspace/tool_outputs"}',
         )
-        assert filename in search_obs
+        assert search_res.is_error is False
+        assert filename in search_res.content
     finally:
         app.close()

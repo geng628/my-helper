@@ -166,7 +166,7 @@ def _render_topic_sections(header_lines: list[str], topics: list[tuple[str, str,
 
 
 # 插件工具：在 data/workspace/study/ 下按专题创建或幂等更新 Markdown 知识卡片并推进间隔复习计划
-@tool(description="仅在用户学习课程/技术概念、整理错题笔记或完成复习自测时调用：在 data/workspace/study/ 下按专题创建或幂等更新 Markdown 知识卡片，并按掌握度自动计算下次间隔复习日期。日常个人偏好、杂事或临时日程切勿调用此工具。", parameters={"topic": "学科或专题短名（如 agent-loop、linear-algebra）", "concept": "具体知识点或错题标题", "summary": "核心推导要点、理解总结或易错点", "grade": "掌握度评级：again（重学）/ hard（吃力）/ good（掌握）/ easy（熟练）"}, param_enums={"grade": ("again", "hard", "good", "easy")}, risk="write")
+@tool(description="仅在用户学习课程/技术概念、整理错题笔记或完成复习自测时调用：在 data/workspace/study/ 下按专题创建或幂等更新 Markdown 知识卡片，并按掌握度自动计算下次间隔复习日期。日常个人偏好、杂事或临时日程切勿调用此工具。", parameters={"topic": "学科或专题短名（如 agent-loop、linear-algebra）", "concept": "具体知识点或错题标题", "summary": "核心推导要点、理解总结或易错点", "grade": "掌握度评级：again（重学）/ hard（吃力）/ good（掌握）/ easy（熟练）"}, param_enums={"grade": ("again", "hard", "good", "easy")}, label="保存学习卡片", risk="write")
 def save_study_card(topic: str, concept: str, summary: str, grade: str, *, data_root: Path | None = None, today: date | str | None = None) -> str:
     slug, topic_title = _slugify_topic(topic)
     if not isinstance(concept, str) or "\x00" in concept or not (norm_concept := " ".join(concept.split())):
@@ -200,7 +200,7 @@ def save_study_card(topic: str, concept: str, summary: str, grade: str, *, data_
 
 
 # 插件工具：查询学习卡片与间隔复习队列（due / all / 指定专题）
-@tool(description="查询 data/workspace/study/ 中的学习卡片与间隔复习队列（传 'due' 查看今日及逾期需复习卡片，传 'all' 查看全局学习概览与统计，或传具体专题名筛选该专题卡片），用于主动出题考评与查漏补缺。", parameters={"scope": "查询范围：'due'（今日及逾期需复习）、'all'（全部概览）或具体专题名称"}, risk="read", parallel=True)
+@tool(description="查询 data/workspace/study/ 中的学习卡片与间隔复习队列（传 'due' 查看今日及逾期需复习卡片，传 'all' 查看全局学习概览与统计，或传具体专题名筛选该专题卡片），用于主动出题考评与查漏补缺。", parameters={"scope": "查询范围：'due'（今日及逾期需复习）、'all'（全部概览）或具体专题名称"}, label="查询复习队列", risk="read", parallel=True)
 def list_due_reviews(scope: str, *, data_root: Path | None = None, today: date | str | None = None) -> str:
     if not isinstance(scope, str) or "\x00" in scope or not (raw_scope := scope.strip()):
         raise ValueError("查询范围 scope 必须是非空字符串。")

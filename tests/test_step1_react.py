@@ -461,7 +461,7 @@ def test_tool_execution_order_and_neutral_message_preservation() -> None:
         events.append(ev)
 
     assert exec_order == ["start:call_a", "exec:127.0.0.1", "step:call_a"]
-    assert ToolStart(tool="ping", arguments='{"host": "127.0.0.1"}', call_id="call_a") in events
+    assert ToolStart(tool="ping", arguments='{"host": "127.0.0.1"}', call_id="call_a", label="ping") in events
     end = next(ev for ev in events if isinstance(ev, TurnEnd))
     assert end.reply == "完成探测"
     assert isinstance(end.messages[-1], AssistantMessage)

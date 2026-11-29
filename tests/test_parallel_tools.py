@@ -12,6 +12,8 @@ import pytest
 
 from personal_assistant.agent import (
     DEFAULT_MAX_PARALLEL_TOOLS,
+    PreparedToolCall,
+    ToolExecutionResult,
     ToolMetadata,
     ToolRegistry,
     ToolStart,
@@ -282,7 +284,7 @@ def test_write_tool_acts_as_serial_barrier_between_parallel_batches() -> None:
     assert set(timeline[w_end + 1 :]) == {"end:r3:v2", "end:r4:v2"}
 
 
-# 验收 4：写前放行 + 同轮并发网络工具后接 save_rule 仍被 untrusted_tool_seen 硬性拦截
+# 验收 4：写前放行 + 同轮并发网络工具后接 save_rule 仍被 before_tool_call 硬性拦截
 def test_network_parallel_tools_before_save_rule_still_blocked(tmp_path: Path) -> None:
     barrier = threading.Barrier(2, timeout=2.0)
 
@@ -384,19 +386,18 @@ def test_parallel_error_isolation_inline_fallback_and_real_tools_concurrency(tmp
     seen_contexts: list[Mapping[str, object] | None] = []
     ctx_lock = threading.Lock()
 
-    # 侦听型注册表：记录并发批 execute 收到的 context 对象类型与只读约束
+    # 侦听型注册表：记录并发批 execute_prepared 收到的 context 对象类型与只读约束
     class _SpyRegistry(ToolRegistry):
-        # 截获 execute 中的 context 引用后委派父类执行
-        def execute(
+        # 截获 execute_prepared 中的 context 引用后委派父类执行
+        def execute_prepared(
             self,
-            name: str,
-            raw_arguments: str,
+            prepared: PreparedToolCall,
             *,
             context: Mapping[str, object] | None = None,
-        ) -> str:
+        ) -> ToolExecutionResult:
             with ctx_lock:
                 seen_contexts.append(context)
-            return super().execute(name, raw_arguments, context=context)
+            return super().execute_prepared(prepared, context=context)
 
     spy_reg = _SpyRegistry(ok_tool)
     shared_ctx: dict[str, object] = {"marker": "ro"}
@@ -601,14 +602,15 @@ def test_concurrent_toast_offload_and_fetch_webpage_never_mutually_delete(tmp_pa
                 barrier_web.wait()
                 return url, "text/html; charset=utf-8", html_bytes
 
-            out = execute_fetch_webpage(
+            res = execute_fetch_webpage(
                 f"https://example.com/page-{idx}",
                 policy,
                 resolve_dns=fake_dns,
                 http_get=fake_get,
             )
+            assert res.is_error is False
             with tight_lock:
-                web_outputs.append(out)
+                web_outputs.append(res.content)
         except BaseException as exc:  # noqa: BLE001
             with tight_lock:
                 web_errors.append(exc)

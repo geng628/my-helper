@@ -16,6 +16,7 @@ from typing import Any, ClassVar, Protocol, runtime_checkable
 from personal_assistant.agent.react import AgentEvent
 from personal_assistant.agent.tools import (
     Tool,
+    ToolExecutionResult,
     ToolMetadata,
     ToolsetProvider,
     bind_tool_context,
@@ -154,7 +155,7 @@ class PluginContext:
     # 插槽 1：向主板登记单个工具（裸 Tool 实例首次解析函数签名，绑定初始上下文并拦截重名）
     def register_tool(
         self,
-        item: Tool | Callable[..., str],
+        item: Tool | Callable[..., str | ToolExecutionResult],
         *,
         metadata: ToolMetadata | None = None,
     ) -> None:
@@ -175,6 +176,8 @@ class PluginContext:
                 risk=resolved_meta.risk,
                 always_on=resolved_meta.always_on,
                 parallel=resolved_meta.parallel,
+                label=raw_tool.label,
+                prepare_arguments=raw_tool.prepare_arguments,
                 context=raw_tool.bound_kwargs,
             )
         init_bindings = {"project_root": self.project_root, **self.bindings}

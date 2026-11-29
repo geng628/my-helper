@@ -17,6 +17,9 @@
    - 严格遵循 **TDD（Red → Green → Refactor）**：先写失败单元测试并运行 `uv run pytest` 确认红灯，再写最小实现跑绿灯。
    - 所有 Python 文件（含 `tests/`）的每个 `class`、`def` 和 `async def`（含嵌套类/函数）上方写一句含中文字符的简洁 `#` 注释；`personal_assistant/`、`plugins/`、`scripts/`、`evals/` 四棵目录树保持 `0` 处 `# type: ignore`。
    - 保持改动小步、清晰并及时 Git 提交（SSH 推送：`GIT_SSH_COMMAND="ssh -o BatchMode=yes" git push`）。
+5. **禁止隐式向后兼容、兼容垫片与孤儿代码（允许彻底重构）**：
+   - **不要把“别破坏旧调用方 / 别改旧测试”当成默认条件**。重构或演进接口时直接单轨重构所有业务调用方与测试，严禁保留兼容垫片、双轨 API（如 `foo` + `foo_result`）、鸭子反射兜底或单次无意义转发壳。
+   - 严禁写入没有真实业务调用方、仅靠单测自嗨的孤儿代码或死字段；严禁用字符串/子串匹配猜错误或状态（必须用结构化字段或明确异常）。
 
 ## 评测与诚实汇报纪律
 
@@ -55,7 +58,7 @@
    - **`.env` 与 `evals/public/` 只读复用**：独立 worktree 可零阻力跑 `uv run pytest` 与 40 题本地离线检索；跑实模 Benchmark 时只读复用主目录 `.env` 与 `evals/public/`（严禁复制提交）；若多条并行 PR 都会影响同一套实模评测指标，合入第 1 个后，后续 PR 必须先 `rebase` 最新 `main` 并补跑合流验收以排查跨 PR 语义交互。
 5. **三层接力 Review（严禁写代码子 Agent 自审）**：
    - **第 1 层（机器硬守卫）**：`uv run pytest -v`（含 `tests/test_architecture.py`）、AST 中文 `#` 注释 0 缺失、GitHub Actions CI、同口径 Benchmark；
-   - **第 2 层（独立只读 Reviewer Agent）**：另开全新上下文的只读 Reviewer 子 Agent 对照 Issue 验收标准与 `git diff main...HEAD` 做对抗式审查（重点查：**范围漂移、跨 PR 语义冲突、重复造轮子、测试放水、安全/KV Cache 不变量破坏**），输出 `Blocker / Nit / Pass`；凡存在 `Blocker` 直接打回对应编码子 Agent 返工重测，修净后才端到用户面前；
+   - **第 2 层（独立只读 Reviewer Agent）**：另开全新上下文的只读 Reviewer 子 Agent 对照 Issue 验收标准与 `git diff main...HEAD` 执行**“减法 Code Review”强制红线**（不只验功能与测试通过，必须逐行审全量 `git diff main...HEAD`，硬性拦截 4 类问题，命中任意一项直接判 `Blocker` 打回重写）：(1) 跨文件/跨层重复实现；(2) 为迁就旧代码/旧测试留下的兼容垫片、双轨 API 与单次转发壳；(3) 无真实业务调用方的孤儿代码或死字段；(4) 魔法字符串/子串猜错或猜状态（同时核查范围漂移、跨 PR 语义冲突、测试放水与安全/KV Cache 不变量破坏）；修净后才端到用户面前；
    - **第 3 层（项目 Owner 终审拍板）**：全部完成后集中汇总每个 PR 的分支/链接、测试与评测结果、Reviewer 结论及失败/遗留项（失败任务如实写明卡点，绝不假装完成），由用户终审架构边界、核心 Diff 与真实评测账本后拍板 Squash Merge。
 
 ## 跨模型交接日志协议（每次改动必做）

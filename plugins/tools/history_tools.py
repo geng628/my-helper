@@ -455,6 +455,7 @@ def execute_search_chat_history(
         "当前有效状态、更新后决策与偏好仍以 data/memory/ 为准。"
     ),
     parameters={"query": "搜索关键词（请使用原对话语言的核心词，如英文对话用英文词、中文对话用中文词）"},
+    label="检索历史对话",
     risk="read",
     parallel=True,
 )

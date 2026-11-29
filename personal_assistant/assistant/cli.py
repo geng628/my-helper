@@ -28,16 +28,26 @@ from personal_assistant.ai import (
 from personal_assistant.assistant.app import AssistantApp, build_app
 from personal_assistant.assistant.commands import ToolsConfig
 from personal_assistant.assistant.common import REPO_ROOT, load_dotenv
+from personal_assistant.assistant.tool_definitions import ToolPresentationCatalog
 
 
-# 打印单步工具执行日志与耗时
-def _print_tool_step(step: ToolStep) -> None:
-    print(f"  [Act] {step.tool}({step.arguments}) ({step.duration_ms:.1f}ms)")
-    print(f"  [Observe] {step.observation}")
+# 打印单步工具执行日志、错误状态与耗时
+def _print_tool_step(
+    step: ToolStep,
+    *,
+    tool_catalog: ToolPresentationCatalog | None = None,
+) -> None:
+    catalog = tool_catalog or ToolPresentationCatalog()
+    rendered = catalog.render_result(step)
+    for line in rendered.splitlines():
+        print(line if line.startswith("  ") else f"  {line}")
 
 
-# 创建终端流式打印器：返回实时事件回调与回合收尾函数
-def _stream_printer() -> tuple[Callable[[AgentEvent], None], Callable[[str], None]]:
+# 创建终端流式打印器：返回实时事件回调与回合收尾函数（支持工具展示目录自定义渲染）
+def _stream_printer(
+    tool_catalog: ToolPresentationCatalog | None = None,
+) -> tuple[Callable[[AgentEvent], None], Callable[[str], None]]:
+    catalog = tool_catalog or ToolPresentationCatalog()
     mode = "idle"
     streamed_text = False
 
@@ -56,13 +66,14 @@ def _stream_printer() -> tuple[Callable[[AgentEvent], None], Callable[[str], Non
                 print()
                 mode = "idle"
             streamed_text = False
-            print(f"  [调用] {ev.tool}({ev.arguments}) ...", flush=True)
+            rendered = catalog.render_call(ev)
+            print(rendered if rendered.startswith("  ") else f"  {rendered}", flush=True)
         elif isinstance(ev, ToolStep):
             if mode != "idle":
                 print()
                 mode = "idle"
             streamed_text = False
-            _print_tool_step(ev)
+            _print_tool_step(ev, tool_catalog=catalog)
         elif isinstance(ev, TextDelta) and ev.text:
             if mode != "text":
                 if mode == "thinking":
@@ -214,7 +225,9 @@ def run_repl(
             if cmd_reply is not None:
                 print(f"助手>\n{cmd_reply}")
                 continue
-            on_event, finish = _stream_printer()
+            on_event, finish = _stream_printer(
+                tool_catalog=getattr(active_app, "tool_catalog", None),
+            )
             try:
                 with _sigint_to_abort(active_app, chat_id) as abort_sig:
                     result = active_app.chat(

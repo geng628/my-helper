@@ -30,6 +30,7 @@ from personal_assistant.assistant.prompts import (
     format_system_prompt,
     format_user_envelope,
 )
+from personal_assistant.assistant.tool_definitions import ToolPresentationCatalog
 
 MAX_HISTORY_MESSAGES = 20
 MAX_ADAPTIVE_HISTORY_MESSAGES = 60
@@ -277,7 +278,7 @@ class TurnContextProjector:
 
 # Layer 3 统一上下文装配器：单一持有会话前缀 TTL 冻结、每日过期归档失效、粘性历史切块与三层动静分离组装
 class ContextAssembler:
-    # 初始化记忆库引用、前缀空闲 TTL、轮内折叠高水位阈值、会话缓存上限与单调时钟
+    # 初始化记忆库引用、前缀空闲 TTL、轮内折叠高水位阈值、会话缓存上限、单调时钟与工具展示目录
     def __init__(
         self,
         memory: MemoryStore,
@@ -286,6 +287,7 @@ class ContextAssembler:
         max_turn_context_chars: int = DEFAULT_FOLD_TRIGGER_CHARS,
         max_sessions: int | None = None,
         clock: Callable[[], float] | None = None,
+        tool_catalog: ToolPresentationCatalog | None = None,
     ) -> None:
         self._memory = memory
         self.prompt_cache_ttl_seconds = require_non_negative_float(
@@ -298,6 +300,7 @@ class ContextAssembler:
             require_positive_int(max_sessions, "max_sessions") if max_sessions is not None else None
         )
         self._clock: Callable[[], float] = clock or time.monotonic
+        self.tool_catalog = tool_catalog
         self._lock = threading.Lock()
         self._session_prompts: dict[str, tuple[str, float]] = {}
         self._history_trim_floors: dict[str, int] = {}
@@ -309,7 +312,16 @@ class ContextAssembler:
 
     # 拼装纯静态/低频系统提示词（不含逐日日期与动态摘要），最大化前缀 KV Cache 复用
     def build_system_prompt(self, registry: ToolRegistry) -> str:
-        return format_system_prompt(self._memory, tool_names=registry.names)
+        snippets = (
+            self.tool_catalog.prompt_snippets(registry.names)
+            if self.tool_catalog is not None
+            else None
+        )
+        return format_system_prompt(
+            self._memory,
+            tool_names=registry.names,
+            tool_snippets=snippets or None,
+        )
 
     # 获取指定会话冻结的系统提示词：热聊期（空闲 < TTL）死锁复用，空闲超时后零代价刷新最新记忆索引
     def get_session_system_prompt(self, chat_id: str, registry: ToolRegistry) -> str:

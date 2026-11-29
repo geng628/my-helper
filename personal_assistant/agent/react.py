@@ -2,13 +2,19 @@
 from __future__ import annotations
 
 from collections import ChainMap
-from collections.abc import Callable, Generator, Iterator, Mapping
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from time import perf_counter
 from types import MappingProxyType
 
-from personal_assistant.agent.tools import ToolRegistry
+from personal_assistant.agent.tools import (
+    AfterToolCallHook,
+    BeforeToolCallHook,
+    PreparedToolCall,
+    ToolExecutionResult,
+    ToolRegistry,
+)
 from personal_assistant.ai.protocol import (
     AbortSignal,
     AssistantMessage,
@@ -28,15 +34,16 @@ ContextTransformer = Callable[[Context], Context]
 DEFAULT_MAX_PARALLEL_TOOLS = 4
 
 
-# 单步工具开始执行事件：在工具运行前向外部观察者与界面通知工具名、参数与调用标识
+# 单步工具开始执行事件：在工具运行前向外部观察者与界面通知工具名、参数、调用标识与展示标签
 @dataclass(frozen=True)
 class ToolStart:
     tool: str
     arguments: str
     call_id: str = ""
+    label: str = ""
 
 
-# 单步工具执行完成事件：携带工具名、参数、观察结果、执行耗时与调用标识
+# 单步工具执行完成事件：携带工具名、参数、观察结果、执行耗时、调用标识、错误状态、展示标签与附加细节
 @dataclass(frozen=True)
 class ToolStep:
     tool: str
@@ -44,6 +51,9 @@ class ToolStep:
     observation: str
     duration_ms: float = 0.0
     call_id: str = ""
+    is_error: bool = False
+    label: str = ""
+    details: Mapping[str, object] | None = None
 
 
 # 回合结束事件：标识一次 ReAct 推理全部完成并返回最终回复、总耗时与完整中立消息轨迹
@@ -92,11 +102,10 @@ def _split_tool_batches(
     tool_calls: tuple[ToolCall, ...],
     tools: ToolRegistry,
 ) -> list[tuple[bool, tuple[ToolCall, ...]]]:
-    is_parallel_fn = getattr(tools, "is_parallel", None)
     batches: list[tuple[bool, tuple[ToolCall, ...]]] = []
     parallel_buf: list[ToolCall] = []
     for call in tool_calls:
-        if callable(is_parallel_fn) and bool(is_parallel_fn(call.name)):
+        if tools.is_parallel(call.name):
             parallel_buf.append(call)
         else:
             if parallel_buf:
@@ -108,36 +117,38 @@ def _split_tool_batches(
     return batches
 
 
-# 执行单条工具调用并测量其独立执行耗时（毫秒）
+# 执行单条已通过预检的工具调用并测量其独立执行耗时（毫秒）
 def _execute_single_tool(
     tools: ToolRegistry,
-    call: ToolCall,
+    prepared: PreparedToolCall,
     context: Mapping[str, object] | None,
-) -> tuple[str, float]:
+) -> tuple[ToolExecutionResult, float]:
     t_tool = perf_counter()
-    observation = tools.execute(call.name, call.arguments, context=context)
+    result = tools.execute_prepared(prepared, context=context)
     duration_ms = round((perf_counter() - t_tool) * 1000, 3)
-    return observation, duration_ms
+    return result, duration_ms
 
 
-# 执行单个工具批次：支持协同取消与排队任务跳过，并发批经有界线程池执行并按发射原序返回结果（取消时返回 None）
+# 执行单个工具批次内的全部可运行调用：支持协同取消与排队任务跳过，并发批经有界线程池执行并按原序返回结果（取消时返回 None）
 def _execute_tool_batch(
     tools: ToolRegistry,
-    batch: tuple[ToolCall, ...],
+    runnable_items: Sequence[PreparedToolCall],
     *,
     is_parallel: bool,
     tool_context: Mapping[str, object] | None,
     max_parallel_tools: int,
     abort_signal: AbortSignal | None = None,
-) -> list[tuple[str, float]] | None:
+) -> list[tuple[ToolExecutionResult, float]] | None:
     if abort_signal is not None and abort_signal.aborted:
         return None
-    if not is_parallel or len(batch) <= 1 or max_parallel_tools <= 1:
-        serial_results: list[tuple[str, float]] = []
-        for call in batch:
+    if not runnable_items:
+        return []
+    if not is_parallel or len(runnable_items) <= 1 or max_parallel_tools <= 1:
+        serial_results: list[tuple[ToolExecutionResult, float]] = []
+        for prepared in runnable_items:
             if abort_signal is not None and abort_signal.aborted:
                 return None
-            serial_results.append(_execute_single_tool(tools, call, tool_context))
+            serial_results.append(_execute_single_tool(tools, prepared, tool_context))
         if abort_signal is not None and abort_signal.aborted:
             return None
         return serial_results
@@ -146,16 +157,16 @@ def _execute_tool_batch(
     readonly_ctx: Mapping[str, object] | None = (
         MappingProxyType(dict(tool_context)) if tool_context is not None else None
     )
-    workers = min(len(batch), max_parallel_tools)
+    workers = min(len(runnable_items), max_parallel_tools)
     pool = ThreadPoolExecutor(max_workers=workers)
-    futures: list[Future[tuple[str, float]]] = []
+    futures: list[Future[tuple[ToolExecutionResult, float]]] = []
     unsub: Callable[[], None] | None = None
 
     # 工作线程入口：在真正调用工具前再次核查取消信号，避免排队任务在取消瞬间抢跑
-    def _run_item(call: ToolCall) -> tuple[str, float]:
+    def _run_item(prepared: PreparedToolCall) -> tuple[ToolExecutionResult, float]:
         if abort_signal is not None and abort_signal.aborted:
-            return "错误：工具调用已取消。", 0.0
-        return _execute_single_tool(tools, call, readonly_ctx)
+            return ToolExecutionResult(content="错误：工具调用已取消。", is_error=True), 0.0
+        return _execute_single_tool(tools, prepared, readonly_ctx)
 
     # 取消所有尚未启动的排队 Future
     def _cancel_queued() -> None:
@@ -164,10 +175,10 @@ def _execute_tool_batch(
 
     aborted = False
     try:
-        futures = [pool.submit(_run_item, call) for call in batch]
+        futures = [pool.submit(_run_item, prepared) for prepared in runnable_items]
         if abort_signal is not None:
             unsub = abort_signal.subscribe(_cancel_queued)
-        results: list[tuple[str, float]] = []
+        results: list[tuple[ToolExecutionResult, float]] = []
         for fut in futures:
             try:
                 results.append(fut.result())
@@ -229,7 +240,7 @@ def _stream_llm_round(
     return done, err
 
 
-# 内部流式 ReAct 循环生成器：在完成入参校验后执行多轮 Reason -> Act & Observe，支持并发批与全节点协同取消
+# 内部流式 ReAct 循环生成器：在完成入参校验后执行多轮 Reason -> 三阶段 Act & Observe，支持并发批与全节点协同取消
 def _iter_react_loop(
     llm: ModelInvoker,
     context: Context,
@@ -239,6 +250,8 @@ def _iter_react_loop(
     tool_context: Mapping[str, object] | None,
     options: StreamOptions | None,
     max_parallel_tools: int,
+    before_tool_call: BeforeToolCallHook | None = None,
+    after_tool_call: AfterToolCallHook | None = None,
 ) -> Iterator[AgentEvent]:
     t_turn = perf_counter()
     abort_signal = options.abort_signal if options is not None else None
@@ -285,44 +298,89 @@ def _iter_react_loop(
             )
             return
 
-        # 2. Act & Observe：按只读并发批与写路障分批执行，主线程按原序发出 ToolStart -> 批量执行 -> 按原序提交 ToolStep 与轨迹
+        # 2. Act & Observe：三阶段分批执行（主线程预检发 ToolStart -> 仅可运行项纯执行 -> 主线程按原序收尾发 ToolStep）
         history.append(assistant_msg)
         for is_parallel, batch in _split_tool_batches(tool_calls, tools):
             if abort_signal is not None and abort_signal.aborted:
                 yield _make_aborted_event(abort_signal, t_turn)
                 return
+
+            # 阶段 1（主线程顺序）：解析标签、发送 ToolStart、执行 prepare_call（含预处理/校验/前置钩子）
+            prepared_entries: list[tuple[ToolCall, str, PreparedToolCall | ToolExecutionResult]] = []
+            runnable_items: list[PreparedToolCall] = []
             for call in batch:
-                yield ToolStart(tool=call.name, arguments=call.arguments, call_id=call.id)
-            results = _execute_tool_batch(
+                if abort_signal is not None and abort_signal.aborted:
+                    yield _make_aborted_event(abort_signal, t_turn)
+                    return
+                label = tools.display_label(call.name)
+                yield ToolStart(tool=call.name, arguments=call.arguments, call_id=call.id, label=label)
+                prepared = tools.prepare_call(
+                    call.name,
+                    call.arguments,
+                    call_id=call.id,
+                    context=effective_tool_ctx,
+                    before_tool_call=before_tool_call,
+                )
+                prepared_entries.append((call, label, prepared))
+                if isinstance(prepared, PreparedToolCall):
+                    runnable_items.append(prepared)
+
+            # 阶段 2（纯执行）：仅将阶段 1 通过的 PreparedToolCall 派发给串行或并发工作线程
+            exec_results = _execute_tool_batch(
                 tools,
-                batch,
+                runnable_items,
                 is_parallel=is_parallel,
                 tool_context=effective_tool_ctx,
                 max_parallel_tools=max_parallel_tools,
                 abort_signal=abort_signal,
             )
-            if results is None or (abort_signal is not None and abort_signal.aborted):
+            if exec_results is None or (abort_signal is not None and abort_signal.aborted):
                 yield _make_aborted_event(abort_signal, t_turn)
                 return
-            for call, (observation, duration_ms) in zip(batch, results, strict=True):
+
+            # 阶段 3（主线程按原序收尾）：合并阶段 1 失败项与阶段 2 执行输出，依次触发 after_tool_call、发 ToolStep 与入轨迹
+            exec_iter = iter(exec_results)
+            want_terminate = False
+            for call, label, prepared in prepared_entries:
+                if isinstance(prepared, PreparedToolCall):
+                    raw_result, duration_ms = next(exec_iter)
+                    final_result, item_terminate = tools.finalize_call(
+                        prepared.context,
+                        raw_result,
+                        after_tool_call=after_tool_call,
+                    )
+                    want_terminate = want_terminate or item_terminate
+                else:
+                    final_result = prepared
+                    duration_ms = 0.0
                 yield ToolStep(
                     tool=call.name,
                     arguments=call.arguments,
-                    observation=observation,
+                    observation=final_result.content,
                     duration_ms=duration_ms,
                     call_id=call.id,
+                    is_error=final_result.is_error,
+                    label=label,
+                    details=final_result.details,
                 )
                 history.append(
                     ToolResultMessage(
                         tool_call_id=call.id,
                         tool_name=call.name,
-                        content=observation,
-                        is_error=observation.startswith("错误："),
+                        content=final_result.content,
+                        is_error=final_result.is_error,
                     )
                 )
+            if want_terminate:
+                yield TurnEnd(
+                    reply=assistant_msg.text.strip(),
+                    total_ms=round((perf_counter() - t_turn) * 1000, 3),
+                    messages=tuple(history),
+                )
+                return
 
 
-# 执行流式通用 ReAct 主循环：入参即时校验，纯中立 Context 驱动，支持并发只读批、写路障与协同取消
+# 执行流式通用 ReAct 主循环：入参即时校验，纯中立 Context 驱动，支持并发只读批、前后置钩子与协同取消
 def iter_react(
     llm: ModelInvoker,
     context: Context,
@@ -332,6 +390,8 @@ def iter_react(
     tool_context: Mapping[str, object] | None = None,
     options: StreamOptions | None = None,
     max_parallel_tools: int = DEFAULT_MAX_PARALLEL_TOOLS,
+    before_tool_call: BeforeToolCallHook | None = None,
+    after_tool_call: AfterToolCallHook | None = None,
 ) -> Iterator[AgentEvent]:
     parallel_limit = _validate_max_parallel_tools(max_parallel_tools)
     return _iter_react_loop(
@@ -342,10 +402,12 @@ def iter_react(
         tool_context=tool_context,
         options=options,
         max_parallel_tools=parallel_limit,
+        before_tool_call=before_tool_call,
+        after_tool_call=after_tool_call,
     )
 
 
-# 执行通用 ReAct 主循环：支持订阅强类型 AgentEvent、上下文转换、StreamOptions 与并发上限；遇取消抛 StreamAbortedError
+# 执行通用 ReAct 主循环：支持订阅强类型 AgentEvent、上下文转换、前后置钩子、StreamOptions 与并发上限；遇取消抛 StreamAbortedError
 def run_react(
     llm: ModelInvoker,
     context: Context,
@@ -356,6 +418,8 @@ def run_react(
     tool_context: Mapping[str, object] | None = None,
     options: StreamOptions | None = None,
     max_parallel_tools: int = DEFAULT_MAX_PARALLEL_TOOLS,
+    before_tool_call: BeforeToolCallHook | None = None,
+    after_tool_call: AfterToolCallHook | None = None,
 ) -> str:
     reply = ""
     event_iter = iter_react(
@@ -366,6 +430,8 @@ def run_react(
         tool_context=tool_context,
         options=options,
         max_parallel_tools=max_parallel_tools,
+        before_tool_call=before_tool_call,
+        after_tool_call=after_tool_call,
     )
     try:
         for event in event_iter:

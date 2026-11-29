@@ -93,7 +93,7 @@ def test_study_plugin_discovery_allowlist_and_schema_isolation(tmp_path: Path) -
         data_root=tmp_path / "data",
         tool_context={"today": date(2026, 11, 26)},
     )
-    assert "不在白名单中" in disabled_reg.execute(
+    disabled_save = disabled_reg.execute(
         "save_study_card",
         json.dumps(
             {
@@ -104,7 +104,9 @@ def test_study_plugin_discovery_allowlist_and_schema_isolation(tmp_path: Path) -
             }
         ),
     )
-    assert "不在白名单中" in disabled_reg.execute("list_due_reviews", '{"scope": "due"}')
+    assert disabled_save.is_error is True and "不在白名单中" in disabled_save.content
+    disabled_due = disabled_reg.execute("list_due_reviews", '{"scope": "due"}')
+    assert disabled_due.is_error is True and "不在白名单中" in disabled_due.content
 
 
 # 测试逻辑日期注入下同一概念演进、幂等更新及掌握度单调性与上限封顶
@@ -140,10 +142,11 @@ def test_study_card_idempotent_update_and_spaced_repetition_progression(tmp_path
                 ensure_ascii=False,
             ),
         )
-        assert "data/workspace/study/transformer-basics.md" in res
-        assert f"复习次数: {exp_reps}" in res
-        assert f"间隔天数: {exp_interval}" in res
-        assert f"下次复习: {exp_due}" in res
+        assert res.is_error is False
+        assert "data/workspace/study/transformer-basics.md" in res.content
+        assert f"复习次数: {exp_reps}" in res.content
+        assert f"间隔天数: {exp_interval}" in res.content
+        assert f"下次复习: {exp_due}" in res.content
 
     card_file = data_root / "workspace" / "study" / "transformer-basics.md"
     assert card_file.is_file()
@@ -374,7 +377,7 @@ def test_security_validation_symlink_escape_and_concurrent_writes(
             "save_study_card",
             json.dumps({"topic": bad_topic, "concept": "概念", "summary": "总结", "grade": "good"}),
         )
-        assert err.startswith("错误：")
+        assert err.is_error is True and err.content.startswith("错误：")
     with pytest.raises(ValueError):
         save_study_card("python", "  ", "总结", "good", data_root=data_root)
     with pytest.raises(ValueError):

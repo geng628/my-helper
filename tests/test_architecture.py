@@ -175,6 +175,8 @@ def test_dependency_funnel_has_no_upward_or_cyclic_imports() -> None:
                 assert dep != "personal_assistant.assistant.cli", (
                     f"业务层反向依赖入口 cli.py：{mod} -> {dep}"
                 )
+    assert "personal_assistant.assistant.tool_definitions" in graph
+    assert "personal_assistant.assistant.cli" not in graph["personal_assistant.assistant.tool_definitions"]
 
     # 顶层 evals/ 绝不允许反向依赖 assistant/cli.py 或残留旧版 personal_assistant.eval
     eval_py_files = _iter_evals_python_files()
@@ -211,11 +213,16 @@ def test_dependency_funnel_has_no_upward_or_cyclic_imports() -> None:
             dfs(node, [node])
 
 
-# 方法 2：类型递进扩展与零 OpenAI 方言渗透守卫——ToolSchema 纯中立，agent/assistant 零厂商序列化符号
+# 方法 2：三层工具递进扩展（ToolSchema -> Tool -> ToolDefinition）与零 OpenAI 方言渗透守卫
 def test_progressive_type_extension_tool_schema_to_tool() -> None:
     from personal_assistant.agent.tools import Tool, ToolRegistry
     from personal_assistant.ai.protocol import ToolCall, ToolSchema
     from personal_assistant.assistant.commands import CommandSpec
+    from personal_assistant.assistant.tool_definitions import (
+        ToolDefinition,
+        ToolExtensionContext,
+        wrap_tool_definition,
+    )
 
     schema = ToolSchema(
         name="ping",
@@ -223,8 +230,8 @@ def test_progressive_type_extension_tool_schema_to_tool() -> None:
         parameters={"host": "目标主机"},
         param_enums={"host": ("localhost",)},
     )
-    assert not hasattr(schema, "handler")
-    assert not hasattr(schema, "to_openai_schema")
+    for forbidden in ("handler", "to_openai_schema", "label", "prepare_arguments", "render_call", "render_result", "prompt_snippet"):
+        assert not hasattr(schema, forbidden)
     assert schema.required_names == ("host",)
 
     tc = ToolCall(id="c1", name="ping", arguments='{"host": "localhost"}')
@@ -237,9 +244,32 @@ def test_progressive_type_extension_tool_schema_to_tool() -> None:
         description="测试工具签名",
         parameters={"host": "目标主机"},
         handler=lambda host: f"pong:{host}",
+        label="探测",
     )
     assert isinstance(exec_tool, ToolSchema)
+    assert exec_tool.display_label == "探测"
+    for layer3_attr in ("render_call", "render_result", "prompt_snippet"):
+        assert not hasattr(exec_tool, layer3_attr)
     assert not hasattr(ToolRegistry, "definitions")
+
+    # Layer 3 ToolDefinition 经 wrap_tool_definition 适配为纯净 Layer 2 Tool，零泄漏 ToolExtensionContext 与 UI 渲染器
+    defn = ToolDefinition(
+        name="ping_ext",
+        label="扩展探测",
+        description="测试扩展工具定义",
+        parameters={"host": "目标主机"},
+        execute=lambda host, *, ctx: f"{host}:{ctx.memory}",
+        prompt_snippet="探测主机可用性。",
+        render_call=lambda name, label, args: f"{label}:{args}",
+    )
+    wrapped_tool = wrap_tool_definition(defn, ctx_factory=lambda: ToolExtensionContext(memory="mem"))
+    assert isinstance(wrapped_tool, Tool)
+    assert isinstance(wrapped_tool, ToolSchema)
+    assert "ctx" not in wrapped_tool.parameters
+    for layer3_attr in ("render_call", "render_result", "prompt_snippet"):
+        assert not hasattr(wrapped_tool, layer3_attr)
+    reg_schemas = ToolRegistry(wrapped_tool).schemas()
+    assert len(reg_schemas) == 1 and type(reg_schemas[0]) is ToolSchema
 
     spec = CommandSpec(
         name="hello",
@@ -252,15 +282,24 @@ def test_progressive_type_extension_tool_schema_to_tool() -> None:
     assert isinstance(cmd_tool, Tool)
     assert isinstance(cmd_tool, ToolSchema)
 
-    # 硬守卫：agent/ 与 assistant/ 彻底零残留旧 OpenAI 方言方法名
-    forbidden_openai_syms = ("to_openai_schema", "to_openai_dict", "extract_tool_calls")
+    # 硬守卫：agent/ 与 assistant/ 彻底零残留旧 OpenAI 方言方法名、旧双轨兼容壳及 react.py 错误前缀启发式
+    forbidden_openai_syms = (
+        "to_openai_schema",
+        "to_openai_dict",
+        "extract_tool_calls",
+        "run_result",
+        "execute_result",
+        "_uses_legacy_execute_override",
+        "_prepare_duck_call",
+    )
     for sub in ("agent", "assistant"):
         for py_file in sorted((PKG_ROOT / sub).rglob("*.py")):
             if "__pycache__" in py_file.parts:
                 continue
             src = py_file.read_text(encoding="utf-8")
             for sym in forbidden_openai_syms:
-                assert sym not in src, f"{py_file.relative_to(REPO_ROOT)} 严禁残留旧 OpenAI 符号 {sym!r}"
+                assert sym not in src, f"{py_file.relative_to(REPO_ROOT)} 严禁残留旧 OpenAI/双轨符号 {sym!r}"
+    assert 'startswith("错误：")' not in (PKG_ROOT / "agent" / "react.py").read_text(encoding="utf-8")
 
 
 # 方法 3：子进程“可独立使用”测试——逐层剥离上层后，Layer 1 (ai) 与 Layer 1+2 (ai+agent) 均可独立运行，且顶层 evals 可独立调用

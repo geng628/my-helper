@@ -417,7 +417,7 @@ class MemoryStore:
         if total == 0:
             return f"文件：{display_path}（空文件，共 0 行）"
         if start_line > total:
-            return f"文件：{display_path} 共 {total} 行，没有第 {start_line} 行。"
+            raise ValueError(f"文件：{display_path} 共 {total} 行，没有第 {start_line} 行；请使用 1 到 {total} 之间的有效行号范围重试。")
         actual_end = min(total, end_line)
         body = "\n".join(f"{n}: {lines[n - 1]}" for n in range(start_line, actual_end + 1))
         return truncate_utf8(

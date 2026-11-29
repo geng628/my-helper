@@ -30,17 +30,20 @@ def test_shell_plugin_loads_via_tools_config_and_executes_allowed_commands(tmp_p
     )
 
     res_ls = execute_safe_command("ls", policy)
-    assert "退出码：0" in res_ls
-    assert "hello.txt" in res_ls
+    assert res_ls.is_error is False
+    assert "退出码：0" in res_ls.content
+    assert "hello.txt" in res_ls.content
 
     res_wc = execute_safe_command("wc -l hello.txt", policy)
-    assert "退出码：0" in res_wc
-    assert "3" in res_wc
+    assert res_wc.is_error is False
+    assert "退出码：0" in res_wc.content
+    assert "3" in res_wc.content
 
     res_head = execute_safe_command("head -n 2 hello.txt", policy)
-    assert "line1" in res_head
-    assert "line2" in res_head
-    assert "line3" not in res_head
+    assert res_head.is_error is False
+    assert "line1" in res_head.content
+    assert "line2" in res_head.content
+    assert "line3" not in res_head.content
 
 
 # 测试拦截白名单外程序、带路径可执行文件以及任何管道/分号/重定向/命令替换语法
@@ -69,9 +72,9 @@ def test_shell_plugin_blocks_disallowed_executables_and_shell_metachars(tmp_path
         "ls\npwd",
     ]
     for cmd in disallowed:
-        out = execute_safe_command(cmd, policy)
-        assert out.startswith("错误："), f"应被拦截但未拦截：{cmd!r} -> {out!r}"
-        assert "找不到可执行程序" not in out
+        res = execute_safe_command(cmd, policy)
+        assert res.is_error is True and res.content.startswith("错误："), f"应被拦截但未拦截：{cmd!r} -> {res!r}"
+        assert "找不到可执行程序" not in res.content
 
 
 # 测试拦截敏感路径（含软链接逃逸与绝对路径）、目录穿越以及 git/find 危险子命令或参数
@@ -108,21 +111,22 @@ def test_shell_plugin_blocks_sensitive_paths_traversal_and_dangerous_flags(tmp_p
         "rg --hidden SECRET .",
     ]
     for cmd in blocked_cases:
-        out = execute_safe_command(cmd, policy)
-        assert out.startswith("错误："), f"应被拦截但未拦截：{cmd!r} -> {out!r}"
-        assert "找不到可执行程序" not in out, f"不能因缺少命令假绿：{cmd!r} -> {out!r}"
-        assert "SECRET=123" not in out
+        res = execute_safe_command(cmd, policy)
+        assert res.is_error is True and res.content.startswith("错误："), f"应被拦截但未拦截：{cmd!r} -> {res!r}"
+        assert "找不到可执行程序" not in res.content, f"不能因缺少命令假绿：{cmd!r} -> {res!r}"
+        assert "SECRET=123" not in res.content
 
     # grep 递归搜索当前目录时自动排除 .env，绝不泄漏密钥但可搜到正常文件
     grep_out = execute_safe_command("grep -r SECRET .", policy)
-    assert "SECRET=123" not in grep_out
+    assert "SECRET=123" not in grep_out.content
     grep_ok = execute_safe_command("grep -r OK .", policy)
-    assert "ok.md" in grep_ok
+    assert grep_ok.is_error is False and "ok.md" in grep_ok.content
 
     # 正常安全的 find 和 cat ok.md 应放行
     ok_find = execute_safe_command("find . -maxdepth 2 -name '*.md'", policy)
-    assert "退出码：0" in ok_find
-    assert "ok.md" in ok_find
+    assert ok_find.is_error is False
+    assert "退出码：0" in ok_find.content
+    assert "ok.md" in ok_find.content
 
 
 # 测试环境变量脱敏（不泄漏 API Key）、输出截断与命令超时保护
@@ -142,18 +146,20 @@ def test_shell_plugin_sanitizes_env_truncates_output_and_handles_timeout(
 
     # 环境变量白名单必须剥离父进程中的 LLM_API_KEY
     env_out = execute_safe_command("env", env_policy)
-    assert "退出码：0" in env_out
-    assert "sk-super-secret-value" not in env_out
+    assert env_out.is_error is False
+    assert "退出码：0" in env_out.content
+    assert "sk-super-secret-value" not in env_out.content
 
     # 超长输出按字节上限安全截断并落盘
     (tmp_path / "big.txt").write_text("A" * 500 + "\n", encoding="utf-8")
     trunc_out = execute_safe_command("cat big.txt", env_policy)
-    assert "输出已截断" in trunc_out
-    assert "data/workspace/tool_outputs/" in trunc_out
+    assert trunc_out.is_error is False
+    assert "输出已截断" in trunc_out.content
+    assert "data/workspace/tool_outputs/" in trunc_out.content
 
     # 超时命令被终止并友好报错
     timeout_out = execute_safe_command("sleep 2", env_policy)
-    assert "超时" in timeout_out
+    assert timeout_out.is_error is True and "超时" in timeout_out.content
 
 
 # 测试 run_command 超长输出走 Head+Tail TOAST 卸载：主输出保留头尾汇总，中间省略内容可按行回查
@@ -172,7 +178,9 @@ def test_shell_plugin_offloads_long_output_with_head_tail_preview(tmp_path: Path
         max_output_bytes=520,
         offload_dir=offload_dir,
     )
-    out = execute_safe_command("cat pytest_out.txt", policy)
+    res_out = execute_safe_command("cat pytest_out.txt", policy)
+    assert res_out.is_error is False
+    out = res_out.content
     assert "退出码：0" in out
     assert "=== test session starts ===" in out
     assert "FAILED tests/test_core.py::test_edge_case" in out
@@ -203,7 +211,7 @@ def test_shell_plugin_offloads_long_output_with_head_tail_preview(tmp_path: Path
     )
     (tmp_path / "tiny.txt").write_text("ok\n", encoding="utf-8")
     tiny_out = execute_safe_command("cat tiny.txt", short_policy)
-    assert tiny_out == "退出码：0\nok"
+    assert tiny_out.is_error is False and tiny_out.content == "退出码：0\nok"
     assert not short_dir.exists()
 
 
@@ -224,7 +232,8 @@ def test_shell_plugin_disabled_when_removed_from_enabled_tools(tmp_path: Path) -
     cfg = ToolsConfig.load(cfg_file, project_root=repo_root)
     registry = cfg.build_registry()
     assert "run_command" not in registry.names
-    assert "不在白名单中" in registry.execute("run_command", '{"command": "ls"}')
+    disabled_res = registry.execute("run_command", '{"command": "ls"}')
+    assert disabled_res.is_error is True and "不在白名单中" in disabled_res.content
 
 
 # 测试在软链接虚拟环境（如 uv .venv）中能定位 .venv/bin/pytest，不因 .resolve() 跳出 venv
@@ -248,21 +257,23 @@ def test_shell_plugin_finds_pytest_inside_symlinked_venv(
     )
     # 缺少真实 tests/ 目录时，除 --version/-V 外任何 pytest 调用都必须被拦截
     no_tests_out = execute_safe_command("pytest", policy)
-    assert no_tests_out.startswith("错误：")
-    assert "找不到可执行程序" not in no_tests_out
+    assert no_tests_out.is_error is True and no_tests_out.content.startswith("错误：")
+    assert "找不到可执行程序" not in no_tests_out.content
 
     (tmp_path / "tests").mkdir()
     with monkeypatch.context() as mp:
         mp.setattr(sys, "executable", str(fake_python))
         out_fake = execute_safe_command("pytest", policy)
-    assert "退出码：0" in out_fake
-    assert "fake-venv-pytest-ok" in out_fake
+    assert out_fake.is_error is False
+    assert "退出码：0" in out_fake.content
+    assert "fake-venv-pytest-ok" in out_fake.content
 
     # 2. 真实当前 .venv 环境下也能直接定位并运行 pytest --version / -V
     for ver_cmd in ("pytest --version", "pytest -V"):
         out_real = execute_safe_command(ver_cmd, policy)
-        assert "退出码：0" in out_real
-        assert "pytest" in out_real.lower()
+        assert out_real.is_error is False
+        assert "退出码：0" in out_real.content
+        assert "pytest" in out_real.content.lower()
 
 
 # 测试 run_command 执行使用 tmp_path 的 pytest 时，TMPDIR 不会指向工作区根目录、不遗留 pytest-of-* 脏目录
@@ -284,7 +295,7 @@ def test_shell_plugin_pytest_tmpdir_does_not_pollute_cwd(tmp_path: Path) -> None
         offload_dir=tmp_path / "workspace" / "tool_outputs",
     )
     out = execute_safe_command("pytest -q tests/test_mini_tmp.py", policy)
-    assert "退出码：0" in out
+    assert out.is_error is False and "退出码：0" in out.content
     leftover = [p.name for p in tmp_path.iterdir() if p.name.startswith("pytest-of-")]
     assert leftover == [], f"pytest 临时目录污染了工作区 cwd：{leftover}"
 
@@ -360,41 +371,46 @@ def test_shell_plugin_blocks_pytest_rce_chain_and_dangerous_flags(tmp_path: Path
     ]
     for cmd in blocked_cmds:
         out = execute_safe_command(cmd, policy)
-        assert out.startswith("错误："), f"应拦截高危 pytest 命令：{cmd!r} -> {out!r}"
-        assert "找不到可执行程序" not in out
+        assert out.is_error is True and out.content.startswith("错误："), f"应拦截高危 pytest 命令：{cmd!r} -> {out!r}"
+        assert "找不到可执行程序" not in out.content
     assert not pwn_marker.exists()
 
     # 无参 pytest 自动注入 --ignore=data、--ignore=workspace 并收敛到 tests/
     bare_out = execute_safe_command("pytest -q", policy)
-    assert "退出码：0" in bare_out
-    assert "1 passed" in bare_out
+    assert bare_out.is_error is False
+    assert "退出码：0" in bare_out.content
+    assert "1 passed" in bare_out.content
     assert not pwn_marker.exists()
 
     # 合法只读参数与 tests/ 内 ::nodeid 路径正常放行
     node_out = execute_safe_command("pytest -q tests/test_ok.py::test_pass", policy)
-    assert "退出码：0" in node_out
-    assert "1 passed" in node_out
+    assert node_out.is_error is False
+    assert "退出码：0" in node_out.content
+    assert "1 passed" in node_out.content
 
     opts_out = execute_safe_command(
         "pytest -vl -k 'test_pass' -s --ff --verbose --quiet --co --no-summary --disable-warnings --tb=short --maxfail=1 --durations=5 tests/",
         policy,
     )
-    assert "退出码：0" in opts_out
+    assert opts_out.is_error is False
+    assert "退出码：0" in opts_out.content
 
     # 缺失 tests/ 或 tests 为软链时，除 --version/-V 外一律拒绝
     no_tests_root = tmp_path / "no_tests"
     no_tests_root.mkdir()
     (no_tests_root / "test_leak.py").write_text("def test_x(): assert True\n", encoding="utf-8")
     no_tests_policy = ShellPolicy(project_root=no_tests_root, cwd=no_tests_root, allowed_executables=("pytest",))
-    assert execute_safe_command("pytest", no_tests_policy).startswith("错误：")
-    assert "退出码：0" in execute_safe_command("pytest --version", no_tests_policy)
+    no_tests_res = execute_safe_command("pytest", no_tests_policy)
+    assert no_tests_res.is_error is True and no_tests_res.content.startswith("错误：")
+    assert "退出码：0" in execute_safe_command("pytest --version", no_tests_policy).content
 
     sym_root = tmp_path / "sym_tests_root"
     sym_root.mkdir()
     (sym_root / "data").mkdir()
     os.symlink(sym_root / "data", sym_root / "tests")
     sym_policy = ShellPolicy(project_root=sym_root, cwd=sym_root, allowed_executables=("pytest",))
-    assert execute_safe_command("pytest -q", sym_policy).startswith("错误：")
+    sym_res = execute_safe_command("pytest -q", sym_policy)
+    assert sym_res.is_error is True and sym_res.content.startswith("错误：")
 
 
 # 测试阻断短选项连写、git 全局选项走私与 pathspec 绕过、grep --include/-R、大小写绕过、rg glob 与正则模式不误伤
@@ -496,42 +512,48 @@ def test_shell_plugin_blocks_attached_short_flags_git_colon_refs_and_env_variant
     ]
     for cmd in blocked_cmds:
         out = execute_safe_command(cmd, policy)
-        assert out.startswith("错误："), f"应拦截绕过命令：{cmd!r} -> {out!r}"
-        assert "找不到可执行程序" not in out, f"不能因缺少命令假绿：{cmd!r} -> {out!r}"
+        assert out.is_error is True and out.content.startswith("错误："), f"应拦截绕过命令：{cmd!r} -> {out!r}"
+        assert "找不到可执行程序" not in out.content, f"不能因缺少命令假绿：{cmd!r} -> {out!r}"
         for secret in ("root_secret", "local_secret", "prod_secret", "json_secret", "dsl_secret", "STATE_SECRET", "SSH_SECRET"):
-            assert secret not in out
+            assert secret not in out.content
 
     # grep 递归检索时排除置后且自动过滤 .env.* 与 .git，安全 --include='*.py' 正常放行
     grep_secret = execute_safe_command("grep -r SECRET .", policy)
-    assert "root_secret" not in grep_secret
-    assert "local_secret" not in grep_secret
-    assert "prod_secret" not in grep_secret
+    assert "root_secret" not in grep_secret.content
+    assert "local_secret" not in grep_secret.content
+    assert "prod_secret" not in grep_secret.content
 
     grep_py = execute_safe_command("grep -r --include='*.py' safe_code .", policy)
-    assert "退出码：0" in grep_py
-    assert "ok.py" in grep_py
+    assert grep_py.is_error is False
+    assert "退出码：0" in grep_py.content
+    assert "ok.py" in grep_py.content
 
     # grep 未用 -e 时第 1 个位置参数是搜索模式而非路径，不应误杀包含 / 或 .. 的正则模式
     grep_pat_slash = execute_safe_command("grep -rn '/api/chat' docs/", policy)
-    assert "退出码：0" in grep_pat_slash
-    assert "guide.md" in grep_pat_slash
+    assert grep_pat_slash.is_error is False
+    assert "退出码：0" in grep_pat_slash.content
+    assert "guide.md" in grep_pat_slash.content
 
     grep_pat_dotdot = execute_safe_command("grep -rn '../AGENTS.md' docs/", policy)
-    assert "退出码：0" in grep_pat_dotdot
-    assert "guide.md" in grep_pat_dotdot
+    assert grep_pat_dotdot.is_error is False
+    assert "退出码：0" in grep_pat_dotdot.content
+    assert "guide.md" in grep_pat_dotdot.content
 
     # .env.example 必须正常可读，grep -e 模式与 git --no-pager 正常放行
     cat_example = execute_safe_command("cat .env.example", policy)
-    assert "退出码：0" in cat_example
-    assert "EXAMPLE_KEY=demo_value" in cat_example
+    assert cat_example.is_error is False
+    assert "退出码：0" in cat_example.content
+    assert "EXAMPLE_KEY=demo_value" in cat_example.content
 
     grep_example = execute_safe_command("grep EXAMPLE_KEY .env.example", policy)
-    assert "退出码：0" in grep_example
-    assert "EXAMPLE_KEY=demo_value" in grep_example
+    assert grep_example.is_error is False
+    assert "退出码：0" in grep_example.content
+    assert "EXAMPLE_KEY=demo_value" in grep_example.content
 
     grep_pattern = execute_safe_command("grep -e .env README.md", policy)
-    assert "退出码：0" in grep_pattern
-    assert "hello .env world" in grep_pattern
+    assert grep_pattern.is_error is False
+    assert "退出码：0" in grep_pattern.content
+    assert "hello .env world" in grep_pattern.content
 
     # 验证 _augment_safe_argv 为 grep 与 rg 在所有用户选项及后置参数后（或 -- 前）追加排除规则
     aug_grep = _augment_safe_argv(["grep", "-r", "--include=*.py", "safe_code", "."], policy)
@@ -551,7 +573,7 @@ def test_shell_plugin_blocks_attached_short_flags_git_colon_refs_and_env_variant
     # 验证 wc --files0-from 与安全路径通配符 tests/*.py 行为
     wc_policy = ShellPolicy(project_root=tmp_path, cwd=tmp_path, allowed_executables=("wc",))
     wc_out = execute_safe_command("wc --files0-from .env", wc_policy)
-    assert wc_out.startswith("错误：") and "找不到可执行程序" not in wc_out
+    assert wc_out.is_error is True and wc_out.content.startswith("错误：") and "找不到可执行程序" not in wc_out.content
 
     # 验证 config/tools.json 的 shell.reject_segments 已同步包含 .git，单轨移除 from_config/config_path，且合法 git 命令放行
     import inspect
@@ -566,9 +588,9 @@ def test_shell_plugin_blocks_attached_short_flags_git_colon_refs_and_env_variant
 
     repo_policy = ShellPolicy.from_dict(raw_tools["shell"], project_root=repo_root)
     no_pager_out = execute_safe_command("git --no-pager status --short", repo_policy)
-    assert "退出码：0" in no_pager_out
+    assert no_pager_out.is_error is False and "退出码：0" in no_pager_out.content
     safe_glob_out = execute_safe_command("git diff HEAD -- '*.py'", repo_policy)
-    assert "退出码：0" in safe_glob_out
+    assert safe_glob_out.is_error is False and "退出码：0" in safe_glob_out.content
 
 
 # 测试 APFS Unicode 折叠（ſ/零宽字符）与内核 Inode 防护、Git 严格只读白名单、HOME 隔离以及进程组限长清理
@@ -645,12 +667,12 @@ def test_shell_plugin_unicode_inode_strict_git_isolated_home_and_killpg(tmp_path
     ]
     for cmd in unicode_and_inode_blocked:
         out = execute_safe_command(cmd, policy)
-        assert out.startswith("错误："), f"应被拦截但放行：{cmd!r} -> {out!r}"
-        assert "MODEL_JSON_SECRET" not in out
-        assert "TMP_MODEL_SECRET" not in out
-        assert "STATE_DB_SECRET" not in out
+        assert out.is_error is True and out.content.startswith("错误："), f"应被拦截但放行：{cmd!r} -> {out!r}"
+        assert "MODEL_JSON_SECRET" not in out.content
+        assert "TMP_MODEL_SECRET" not in out.content
+        assert "STATE_DB_SECRET" not in out.content
     grep_tmp_out = execute_safe_command("grep -r TMP_MODEL_SECRET config", policy)
-    assert "TMP_MODEL_SECRET" not in grep_tmp_out
+    assert "TMP_MODEL_SECRET" not in grep_tmp_out.content
 
     # 2. Git 严格逐子命令白名单：全面封堵 branch 写操作/改名/删分支、log 导出补丁与裸 show <blob>
     git_blocked = [
@@ -698,8 +720,8 @@ def test_shell_plugin_unicode_inode_strict_git_isolated_home_and_killpg(tmp_path
     ]
     for cmd in git_blocked:
         out = execute_safe_command(cmd, policy)
-        assert out.startswith("错误："), f"高危 git 命令应拦截：{cmd!r} -> {out!r}"
-        assert "MODEL_JSON_SECRET" not in out
+        assert out.is_error is True and out.content.startswith("错误："), f"高危 git 命令应拦截：{cmd!r} -> {out!r}"
+        assert "MODEL_JSON_SECRET" not in out.content
 
     # 合法只读 git 命令放行；裸 git show / diff 与空 -- 自动补 --stat，跨目录通配符自动排除敏感路径
     (tmp_path / "config" / "models.json").write_text('{"api_key":"UPDATED_MODEL_JSON_SECRET"}\n', encoding="utf-8")
@@ -719,42 +741,42 @@ def test_shell_plugin_unicode_inode_strict_git_isolated_home_and_killpg(tmp_path
         "git rev-parse --short HEAD",
     ):
         out = execute_safe_command(ok_cmd, policy)
-        assert "退出码：0" in out, f"合法只读 git 命令应放行：{ok_cmd!r} -> {out!r}"
+        assert out.is_error is False and "退出码：0" in out.content, f"合法只读 git 命令应放行：{ok_cmd!r} -> {out!r}"
 
     show_head_out = execute_safe_command("git show HEAD", policy)
-    assert "退出码：0" in show_head_out
-    assert "MODEL_JSON_SECRET" not in show_head_out
+    assert show_head_out.is_error is False and "退出码：0" in show_head_out.content
+    assert "MODEL_JSON_SECRET" not in show_head_out.content
 
     (tmp_path / "HEAD").write_text("dummy\n", encoding="utf-8")
     for safe_diff_cmd in ("git diff", "git diff HEAD --", "git diff -- 'conf*'", "git diff -- '*.txt'"):
         diff_out = execute_safe_command(safe_diff_cmd, policy)
-        assert "退出码：0" in diff_out, f"安全 git diff 不应报错：{safe_diff_cmd!r} -> {diff_out!r}"
+        assert diff_out.is_error is False and "退出码：0" in diff_out.content, f"安全 git diff 不应报错：{safe_diff_cmd!r} -> {diff_out!r}"
         for secret in ("MODEL_JSON_SECRET", "UPDATED_MODEL_JSON_SECRET", "STATE_DB_SECRET", "UPDATED_STATE_DB_SECRET"):
-            assert secret not in diff_out
+            assert secret not in diff_out.content
 
     readme_diff_out = execute_safe_command("git diff HEAD -- README.md", policy)
-    assert "退出码：0" in readme_diff_out
-    assert "+safe readme diff line" in readme_diff_out
-    assert "UPDATED_MODEL_JSON_SECRET" not in readme_diff_out
+    assert readme_diff_out.is_error is False and "退出码：0" in readme_diff_out.content
+    assert "+safe readme diff line" in readme_diff_out.content
+    assert "UPDATED_MODEL_JSON_SECRET" not in readme_diff_out.content
 
     # 3. 隔离 HOME 与 Git 环境变量：不指向 cwd、不触发 .gitconfig 恶意配置
     env_out = execute_safe_command("env", policy)
-    assert "退出码：0" in env_out
-    assert f"HOME={tmp_path}\n" not in env_out
-    assert "GIT_CONFIG_NOSYSTEM=1" in env_out
-    assert f"GIT_CONFIG_GLOBAL={os.devnull}" in env_out
-    assert "GIT_ATTR_NOSYSTEM=1" in env_out
-    assert "GIT_TERMINAL_PROMPT=0" in env_out
+    assert env_out.is_error is False and "退出码：0" in env_out.content
+    assert f"HOME={tmp_path}\n" not in env_out.content
+    assert "GIT_CONFIG_NOSYSTEM=1" in env_out.content
+    assert f"GIT_CONFIG_GLOBAL={os.devnull}" in env_out.content
+    assert "GIT_ATTR_NOSYSTEM=1" in env_out.content
+    assert "GIT_TERMINAL_PROMPT=0" in env_out.content
     assert not poison_marker.exists()
 
     # 4. 非 UTF-8 二进制输出使用 errors='replace' 安全解码不崩溃
     bin_out = execute_safe_command("cat binary.dat", policy)
-    assert "退出码：0" in bin_out
-    assert "ok" in bin_out
+    assert bin_out.is_error is False and "退出码：0" in bin_out.content
+    assert "ok" in bin_out.content
 
     # 5. 流式字节上限与 os.killpg 快速清理（含主进程秒退但孙进程仍持有管道、以及快速超限退出竞态）
     yes_out = execute_safe_command("yes", policy)
-    assert yes_out.startswith("错误：") and ("上限" in yes_out or "超时" in yes_out)
+    assert yes_out.is_error is True and yes_out.content.startswith("错误：") and ("上限" in yes_out.content or "超时" in yes_out.content)
     assert hasattr(shell_mod, "_MAX_CAPTURE_BYTES")
 
     import time
@@ -762,7 +784,7 @@ def test_shell_plugin_unicode_inode_strict_git_isolated_home_and_killpg(tmp_path
     t_spawn = time.monotonic()
     orphan_out = execute_safe_command("sh -c 'sleep 10 >/dev/stdout 2>&1 & echo parent_done'", policy)
     assert time.monotonic() - t_spawn < 1.3
-    assert "parent_done" in orphan_out
+    assert orphan_out.is_error is False and "parent_done" in orphan_out.content
 
     # 6. find -- 后不得绕过 -exec/-delete，禁止 find/ls -L/-H 跟随软链，wc 仅放行只读白名单，rg 大小写不敏感排除
     bypass_policy = ShellPolicy(
@@ -784,15 +806,20 @@ def test_shell_plugin_unicode_inode_strict_git_isolated_home_and_killpg(tmp_path
         "wc --files0=.env",
     ):
         bad_out = execute_safe_command(bad_cmd, bypass_policy)
-        assert bad_out.startswith("错误："), f"应拦截但放行：{bad_cmd!r} -> {bad_out!r}"
-    assert "退出码：0" in execute_safe_command("find -- . -maxdepth 1 -name '*.md'", bypass_policy)
-    assert "退出码：0" in execute_safe_command(r"find . -maxdepth 1 \( -name '*.md' -o -name '*.txt' \)", bypass_policy)
-    assert execute_safe_command("find -- -P -- .", bypass_policy).startswith("错误：")
-    assert execute_safe_command("ls --dereference-command-line-s .", bypass_policy).startswith("错误：")
-    assert "退出码：0" in execute_safe_command("wc -l README.md", bypass_policy)
+        assert bad_out.is_error is True and bad_out.content.startswith("错误："), f"应拦截但放行：{bad_cmd!r} -> {bad_out!r}"
+    find_dd_res = execute_safe_command("find -- . -maxdepth 1 -name '*.md'", bypass_policy)
+    assert find_dd_res.is_error is False and "退出码：0" in find_dd_res.content
+    find_or_res = execute_safe_command(r"find . -maxdepth 1 \( -name '*.md' -o -name '*.txt' \)", bypass_policy)
+    assert find_or_res.is_error is False and "退出码：0" in find_or_res.content
+    find_p_res = execute_safe_command("find -- -P -- .", bypass_policy)
+    assert find_p_res.is_error is True and find_p_res.content.startswith("错误：")
+    ls_deref_res = execute_safe_command("ls --dereference-command-line-s .", bypass_policy)
+    assert ls_deref_res.is_error is True and ls_deref_res.content.startswith("错误：")
+    wc_ok_res = execute_safe_command("wc -l README.md", bypass_policy)
+    assert wc_ok_res.is_error is False and "退出码：0" in wc_ok_res.content
     rg_argv = shell_mod._augment_safe_argv(["rg", "hello", "."], bypass_policy)
     assert any(tok.startswith("--iglob=!") for tok in rg_argv)
 
     fast_overflow = execute_safe_command("sh -c 'head -c 1100000 /dev/zero'", policy)
-    assert fast_overflow.startswith("错误：") and "上限" in fast_overflow
+    assert fast_overflow.is_error is True and fast_overflow.content.startswith("错误：") and "上限" in fast_overflow.content
 
