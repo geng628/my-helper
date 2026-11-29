@@ -92,6 +92,14 @@ def _is_stream_options_incompat(error_text: str) -> bool:
     return any(marker in lowered for marker in _STREAM_OPTIONS_MARKERS)
 
 
+# 判断 HTTP 400 错误文本是否明确包含 prompt_cache_key 不兼容标记（排除上下文超长错误）
+def _is_prompt_cache_key_incompat(error_text: str) -> bool:
+    lowered = error_text.lower()
+    if any(marker in lowered for marker in _CONTEXT_LIMIT_MARKERS):
+        return False
+    return "prompt_cache_key" in lowered
+
+
 # 将中立 ToolSchema 翻译为 OpenAI Chat Completions Function Calling JSON 字典（仅限本翻译器内部使用）
 def _translate_tool_schema(schema: ToolSchema) -> dict[str, object]:
     properties: dict[str, dict[str, object]] = {}
@@ -141,6 +149,7 @@ class OpenAICompletionsProvider:
     post_stream: PostStream = field(default=default_post_stream, kw_only=True)
     _compat_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _stream_usage_unsupported: set[tuple[str, str]] = field(default_factory=set, init=False, repr=False)
+    _prompt_cache_key_unsupported: set[tuple[str, str]] = field(default_factory=set, init=False, repr=False)
 
     # 返回流式解析时需翻译为 ThinkingStart/Delta/End 的 delta 思维链字段名（默认为空，子类可重写）
     def _thinking_delta_fields(self) -> tuple[str, ...]:
@@ -222,6 +231,16 @@ class OpenAICompletionsProvider:
         with self._compat_lock:
             self._stream_usage_unsupported.add((url, model_id))
 
+    # 查询目标端点是否已记录不支持 prompt_cache_key
+    def _supports_prompt_cache_key(self, url: str, model_id: str) -> bool:
+        with self._compat_lock:
+            return (url, model_id) not in self._prompt_cache_key_unsupported
+
+    # 标记目标端点不支持 prompt_cache_key，后续调用直接跳过该字段
+    def _mark_prompt_cache_key_unsupported(self, url: str, model_id: str) -> None:
+        with self._compat_lock:
+            self._prompt_cache_key_unsupported.add((url, model_id))
+
     # 组装 /chat/completions 的请求地址、JSON 载荷与鉴权头
     def _build_request(
         self,
@@ -238,13 +257,26 @@ class OpenAICompletionsProvider:
         }
         if self._supports_stream_usage(url, model.model):
             payload["stream_options"] = {"include_usage": True}
+        retention = (
+            options.cache_retention
+            if (options is not None and options.cache_retention is not None)
+            else model.cache_retention
+        )
+        if (
+            options is not None
+            and options.session_id
+            and options.session_id.strip()
+            and retention != "none"
+            and self._supports_prompt_cache_key(url, model.model)
+        ):
+            payload["prompt_cache_key"] = options.session_id.strip()
         if context.tools:
             payload["tools"] = [_translate_tool_schema(schema) for schema in context.tools]
             payload["tool_choice"] = "auto"
         headers = {"Authorization": f"Bearer {model.api_key}"}
         return url, payload, headers
 
-    # 打开 OpenAI SSE 行流；首包前若明确因 stream_options/include_usage 返回 400 且未取消则降级重试一次
+    # 打开 OpenAI SSE 行流；首包前若明确因 stream_options 或 prompt_cache_key 返回 400 且未取消则逐项降级重试（最多 2 次）
     def _open_stream(
         self,
         url: str,
@@ -255,64 +287,46 @@ class OpenAICompletionsProvider:
         abort_signal: AbortSignal | None = None,
     ) -> Iterator[str]:
         raise_if_aborted(abort_signal)
-        yielded_any = False
-        first_iter: Iterator[str] | None = None
-        try:
-            try:
-                first_iter = self.post_stream(url, payload, headers, abort_signal=abort_signal)
-                for line in first_iter:
-                    raise_if_aborted(abort_signal)
-                    yielded_any = True
-                    yield line
-                return
-            finally:
-                if first_iter is not None:
-                    close_fn = getattr(first_iter, "close", None)
-                    if callable(close_fn):
-                        close_fn()
-        except HTTPError as error:
-            if abort_signal is not None and abort_signal.aborted:
-                try:
-                    error.close()
-                except (OSError, ValueError, AttributeError):
-                    pass
-                raise_if_aborted(abort_signal)
-            formatted_error, error_text = format_http_error(error)
+        current_payload = dict(payload)
+        for attempt in range(3):
             raise_if_aborted(abort_signal)
-            if (
-                error.code != 400
-                or yielded_any
-                or "stream_options" not in payload
-                or not _is_stream_options_incompat(error_text)
-            ):
-                if formatted_error is error:
-                    raise
-                raise formatted_error from error
-            self._mark_stream_usage_unsupported(url, model_id)
-            fallback_payload = {k: v for k, v in payload.items() if k != "stream_options"}
-            second_iter: Iterator[str] | None = None
+            yielded_any = False
+            line_iter: Iterator[str] | None = None
             try:
                 try:
-                    second_iter = self.post_stream(url, fallback_payload, headers, abort_signal=abort_signal)
-                    for line in second_iter:
+                    line_iter = self.post_stream(url, current_payload, headers, abort_signal=abort_signal)
+                    for line in line_iter:
                         raise_if_aborted(abort_signal)
+                        yielded_any = True
                         yield line
+                    return
                 finally:
-                    if second_iter is not None:
-                        close_fn2 = getattr(second_iter, "close", None)
-                        if callable(close_fn2):
-                            close_fn2()
-            except HTTPError as retry_error:
+                    if line_iter is not None:
+                        close_fn = getattr(line_iter, "close", None)
+                        if callable(close_fn):
+                            close_fn()
+            except HTTPError as error:
                 if abort_signal is not None and abort_signal.aborted:
                     try:
-                        retry_error.close()
+                        error.close()
                     except (OSError, ValueError, AttributeError):
                         pass
                     raise_if_aborted(abort_signal)
-                formatted_retry, _ = format_http_error(retry_error)
-                if formatted_retry is retry_error:
-                    raise
-                raise formatted_retry from retry_error
+                formatted_error, error_text = format_http_error(error)
+                raise_if_aborted(abort_signal)
+                drop_keys: set[str] = set()
+                if attempt < 2 and error.code == 400 and not yielded_any:
+                    if "stream_options" in current_payload and _is_stream_options_incompat(error_text):
+                        self._mark_stream_usage_unsupported(url, model_id)
+                        drop_keys.add("stream_options")
+                    if "prompt_cache_key" in current_payload and _is_prompt_cache_key_incompat(error_text):
+                        self._mark_prompt_cache_key_unsupported(url, model_id)
+                        drop_keys.add("prompt_cache_key")
+                if not drop_keys:
+                    if formatted_error is error:
+                        raise
+                    raise formatted_error from error
+                current_payload = {k: v for k, v in current_payload.items() if k not in drop_keys}
 
     # 执行完整 5 步翻译管道：发请求、读 SSE、按块状态机吐出 12 种统一事件，异常收敛为 StreamError
     def stream(

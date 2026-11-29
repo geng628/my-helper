@@ -58,6 +58,17 @@ class TokenUsage:
     prompt_tokens: int = 0
     cached_tokens: int = 0
     completion_tokens: int = 0
+    cache_write_tokens: int = 0
+
+    # 返回本次请求命中的服务端缓存读取 token 数（cached_tokens 的语义别名）
+    @property
+    def cache_read_tokens(self) -> int:
+        return self.cached_tokens
+
+    # 返回本次请求未命中缓存且非缓存写入的常规输入 token 数（下界夹紧为 0）
+    @property
+    def uncached_input_tokens(self) -> int:
+        return max(0, self.prompt_tokens - self.cached_tokens - self.cache_write_tokens)
 
     # 计算本次请求的服务端缓存命中率（无输入 token 时返回 None）
     @property

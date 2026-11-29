@@ -1,4 +1,4 @@
-"""全链路 KV Cache 架构升级单元测试（Issue #95）：失配归因、选项透传、动静分离、空闲 TTL、按块裁剪与非破坏性投影。"""
+"""全链路 KV Cache 架构升级与生产加固单元测试（Issues #95 / #113）：失配归因、选项透传、动静分离、热聊 TTL 保活、三元观测与成本估算、prompt_cache_key 双 400 降级。"""
 from __future__ import annotations
 
 from collections.abc import Iterator
@@ -734,4 +734,578 @@ def test_context_assembler_standalone_and_summary_reminder_isolation(tmp_path: P
     assert isinstance(ctx.messages[2], UserMessage)
     assert ctx.messages[2].content == "[当前日期：2026-11-27（星期五，北京时间）]\n今天追问"
     assert isinstance(assembler.create_turn_projector(), TurnContextProjector)
+
+
+# 验收 11（Issue #113）：热聊期后台沉淀写入新记忆后保持 system_prompt 逐字节不变、清空 history_floor，并在 TTL 到期或 /refresh 后可见新索引，同时静态提示词自带滞后优先声明
+def test_hot_chat_background_consolidation_preserves_system_prompt_and_refreshes_on_ttl_or_refresh(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    from personal_assistant.assistant.cli import _handle_repl_command
+
+    fake_now = [2000.0]
+    current_day = date(2026, 11, 29)
+    cons_payload = json.dumps(
+        {
+            "session_summary": "用户偏好 Rust 且正在做 KV Cache 加固。",
+            "memories": [
+                {
+                    "topic": "preferences",
+                    "title": "个人偏好",
+                    "index_summary": "编程语言与沟通风格偏好",
+                    "operations": [{"op": "add", "text": "偏好使用 Rust 编写底层服务"}],
+                }
+            ],
+        },
+        ensure_ascii=False,
+    )
+    cons_llm = _OptionsRecordingLLM([AssistantMessage.from_text(cons_payload, stop_reason="stop")])
+    chat_llm = _OptionsRecordingLLM([AssistantMessage.from_text(f"回复{i}", stop_reason="stop") for i in range(6)])
+    app = AssistantApp(
+        data_root=tmp_path / "hot_cons_data",
+        llm=chat_llm,
+        consolidator_llm=cons_llm,
+        consolidation_policy=ConsolidationPolicy(max_active_messages=4, keep_recent_messages=2, min_batch_messages=2),
+        today_fn=lambda: current_day,
+        clock=lambda: fake_now[0],
+        prompt_cache_ttl_seconds=300.0,
+        auto_consolidate=True,
+    )
+    try:
+        # 1. 静态系统提示词必须包含 MEMORY.md 滞后与最新事实优先声明，且不含任何动态日期
+        static_sys = format_system_prompt(app.memory, tool_names=app.tools.names)
+        assert "MEMORY.md" in static_sys
+        assert "滞后" in static_sys
+        assert "search_markdown" in static_sys and "read_markdown" in static_sys
+        assert "今天是" not in static_sys
+        assert current_day.isoformat() not in static_sys
+        assert date.today().isoformat() not in static_sys
+
+        # 2. 第 1 轮热聊建立冻结系统提示词，并人为设好切块 floor_id 以便验证沉淀后清空
+        app.chat("第一轮：我平时喜欢用 Rust", chat_id="hot-ttl")
+        sys_turn1 = chat_llm.requests[0].system_prompt
+        assert "data/memory/preferences.md" not in sys_turn1
+        app.context_assembler._history_trim_floors["hot-ttl"] = 42
+
+        # 3. 第 2 轮触发后台沉淀并真正写入 preferences.md 与更新 MEMORY.md
+        fake_now[0] += 30.0
+        r2 = app.chat("第二轮：帮我继续推进架构加固", chat_id="hot-ttl")
+        assert r2["consolidation_scheduled"] is True
+        app.wait_for_consolidation(timeout=5.0)
+        assert "data/memory/preferences.md" in app.memory.read_memory_index()
+        # 后台沉淀回调必须清空 history_floor，但绝不能重置冻结中的 system_prompt
+        assert "hot-ttl" not in app.context_assembler._history_trim_floors
+
+        # 4. 仍在 5 分钟热聊 TTL 窗口内（+60s < 300s）：第 3 轮 system_prompt 必须逐字节一致，零 "system" 级前缀失配
+        fake_now[0] += 60.0
+        app.chat("第三轮：热聊追问", chat_id="hot-ttl")
+        req3 = chat_llm.requests[2]
+        assert req3.system_prompt == sys_turn1
+        assert "data/memory/preferences.md" not in req3.system_prompt
+        session_records = [r for r in app.cache_monitor.records if r.session_key == "hot-ttl"]
+        assert all(r.break_section != "system" for r in session_records)
+
+        # 5. 空闲超过 300s 后（服务端缓存已自然过期）：第 4 轮零代价刷新出最新 MEMORY.md 索引
+        fake_now[0] += 301.0
+        app.chat("第四轮：空闲归来", chat_id="hot-ttl")
+        req4 = chat_llm.requests[3]
+        assert "data/memory/preferences.md" in req4.system_prompt
+        assert req4.system_prompt != sys_turn1
+
+        # 6. 再次热聊期内写入新主题并用 /refresh（调用 reset_session_prompt）显式立即刷新
+        app.memory.remember_user_statement("显式刷新验证事实", message_id=888)
+        fake_now[0] += 10.0
+        app.chat("第五轮：热聊冻结态", chat_id="hot-ttl")
+        assert "data/memory/facts.md" not in chat_llm.requests[4].system_prompt
+        refresh_msg = _handle_repl_command(app, "/refresh", chat_id="hot-ttl")
+        assert refresh_msg is not None and "MEMORY.md" in refresh_msg
+        fake_now[0] += 5.0
+        app.chat("第六轮：/refresh 后立即生效", chat_id="hot-ttl")
+        assert "data/memory/facts.md" in chat_llm.requests[5].system_prompt
+    finally:
+        app.close()
+
+
+# 验收 12（Issue #113）：TokenUsage 三元守恒（cache_read / cache_write / uncached_input）与 Anthropic 缓存写入解析及边界夹紧
+def test_ternary_token_usage_reconciliation_and_anthropic_cache_write_tokens() -> None:
+    from personal_assistant.ai import AnthropicMessagesProvider, ModelProfile
+
+    # 1. TokenUsage 三元属性恒等式与越界下限夹紧
+    u_normal = TokenUsage(prompt_tokens=1000, cached_tokens=600, completion_tokens=50, cache_write_tokens=150)
+    assert u_normal.cache_read_tokens == 600
+    assert u_normal.cache_write_tokens == 150
+    assert u_normal.uncached_input_tokens == 250
+    assert u_normal.cache_read_tokens + u_normal.cache_write_tokens + u_normal.uncached_input_tokens == u_normal.prompt_tokens
+
+    # 默认兼容旧 3 参位置构造：cache_write_tokens 默认为 0
+    u_legacy = TokenUsage(800, 500, 40)
+    assert u_legacy.cache_write_tokens == 0
+    assert u_legacy.cache_read_tokens == 500
+    assert u_legacy.uncached_input_tokens == 300
+
+    # 异常超额输入时 uncached_input_tokens 夹紧为 0（绝不为负）
+    u_overflow = TokenUsage(prompt_tokens=100, cached_tokens=80, completion_tokens=10, cache_write_tokens=50)
+    assert u_overflow.uncached_input_tokens == 0
+
+    anth_model = ModelProfile(
+        name="claude_ternary",
+        api="anthropic-messages",
+        base_url="https://api.anthropic.com",
+        model="claude-sonnet-4-5",
+        api_key="sk-ant-ternary",
+    )
+    ctx = Context(messages=(UserMessage("测试三元计数"),))
+
+    # 2. Anthropic message_start + message_delta（含 null 覆盖防护）完整保留 cache_write_tokens 且严格三元守恒
+    def fake_anth_stream(
+        url: str,
+        payload: dict[str, object],
+        headers: dict[str, str],
+        *,
+        abort_signal=None,
+    ) -> Iterator[str]:
+        del url, payload, headers, abort_signal
+        return iter(
+            [
+                "event: message_start\n",
+                'data: {"type":"message_start","message":{"usage":{"input_tokens":120,"cache_read_input_tokens":600,"cache_creation_input_tokens":280,"output_tokens":5}}}\n',
+                "\n",
+                "event: content_block_start\n",
+                'data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n',
+                "\n",
+                "event: content_block_delta\n",
+                'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"收到"}}\n',
+                "\n",
+                "event: content_block_stop\n",
+                'data: {"type":"content_block_stop","index":0}\n',
+                "\n",
+                "event: message_delta\n",
+                'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":null,"cache_read_input_tokens":null,"cache_creation_input_tokens":null,"output_tokens":42}}\n',
+                "\n",
+                "event: message_stop\n",
+                'data: {"type":"message_stop"}\n',
+                "\n",
+            ]
+        )
+
+    evs = list(AnthropicMessagesProvider(post_stream=fake_anth_stream).stream(anth_model, ctx))
+    done = evs[-1]
+    assert isinstance(done, StreamDone) and done.usage is not None
+    assert done.usage == TokenUsage(
+        prompt_tokens=1000,
+        cached_tokens=600,
+        completion_tokens=42,
+        cache_write_tokens=280,
+    )
+    assert done.usage.cache_read_tokens == 600
+    assert done.usage.cache_write_tokens == 280
+    assert done.usage.uncached_input_tokens == 120
+    assert (
+        done.usage.cache_read_tokens
+        + done.usage.cache_write_tokens
+        + done.usage.uncached_input_tokens
+        == done.usage.prompt_tokens
+    )
+
+    # 3. 边界夹紧：异常负值/全零/仅 message_delta 更新 cache_creation_input_tokens 均保持非负与三元守恒
+    def fake_anth_edge_stream(
+        url: str,
+        payload: dict[str, object],
+        headers: dict[str, str],
+        *,
+        abort_signal=None,
+    ) -> Iterator[str]:
+        del url, payload, headers, abort_signal
+        return iter(
+            [
+                "event: message_start\n",
+                'data: {"type":"message_start","message":{"usage":{"input_tokens":-10,"cache_read_input_tokens":-5,"cache_creation_input_tokens":0}}}\n',
+                "\n",
+                "event: message_delta\n",
+                'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":20,"cache_creation_input_tokens":180,"output_tokens":12}}\n',
+                "\n",
+                "event: message_stop\n",
+                'data: {"type":"message_stop"}\n',
+                "\n",
+            ]
+        )
+
+    edge_evs = list(AnthropicMessagesProvider(post_stream=fake_anth_edge_stream).stream(anth_model, ctx))
+    edge_done = edge_evs[-1]
+    assert isinstance(edge_done, StreamDone) and edge_done.usage is not None
+    assert edge_done.usage == TokenUsage(
+        prompt_tokens=200,
+        cached_tokens=0,
+        completion_tokens=12,
+        cache_write_tokens=180,
+    )
+    assert edge_done.usage.uncached_input_tokens == 20
+    assert (
+        edge_done.usage.cache_read_tokens
+        + edge_done.usage.cache_write_tokens
+        + edge_done.usage.uncached_input_tokens
+        == edge_done.usage.prompt_tokens
+    )
+
+
+# 验收 13（Issue #113）：CacheMonitor 三元有界/无界一致统计（含 cache_write_utilization）与多模型缓存经济学估算
+def test_cache_monitor_ternary_tracking_and_cache_economics_estimation() -> None:
+    from personal_assistant.ai import (
+        DEFAULT_MODEL_PRICING,
+        ModelPricing,
+        estimate_cache_economics,
+        lookup_model_pricing,
+        summarize_records,
+    )
+
+    # 1. CacheMonitor 三元统计：cache_write_tokens / uncached_input_tokens / cache_write_utilization 及有界无界完全一致
+    bounded = CacheMonitor(max_records=3, max_sessions=2)
+    unbounded = CacheMonitor(max_records=50, max_sessions=50)
+
+    # 零缓存写入时 cache_write_utilization 为 None
+    zero_write_mon = CacheMonitor()
+    zero_write_mon.record("z1", "sys\nu1\n", TokenUsage(prompt_tokens=500, cached_tokens=200, completion_tokens=20))
+    z_sum = zero_write_mon.summary()
+    assert z_sum["cache_write_tokens"] == 0
+    assert z_sum["uncached_input_tokens"] == 300
+    assert z_sum["cache_write_utilization"] is None
+
+    events = [
+        ("s1", "sys\nu1\n", TokenUsage(prompt_tokens=1000, cached_tokens=0, completion_tokens=50, cache_write_tokens=800)),
+        ("s2", "sys\nu2\n", TokenUsage(prompt_tokens=600, cached_tokens=0, completion_tokens=30, cache_write_tokens=400)),
+        ("s1", "sys\nu1\na1\nu2\n", TokenUsage(prompt_tokens=1200, cached_tokens=800, completion_tokens=40, cache_write_tokens=100)),
+        ("s3", "sys\nu3\n", None),
+        ("s1", "sys\nu1\na1\nu2\na2\nu3\n", TokenUsage(prompt_tokens=1500, cached_tokens=1200, completion_tokens=60, cache_write_tokens=0)),
+    ]
+    split_idx = 0
+    for idx, (sk, ser, usage) in enumerate(events):
+        if idx == 2:
+            split_idx = bounded.snapshot_index()
+        rb = bounded.record(sk, ser, usage)
+        ru = unbounded.record(sk, ser, usage)
+        assert rb.cache_write_tokens == ru.cache_write_tokens
+        assert rb.uncached_input_tokens == ru.uncached_input_tokens
+
+    assert bounded.summary() == unbounded.summary()
+    assert bounded.summary(since=split_idx) == unbounded.summary(since=split_idx)
+    assert bounded.summary(since=split_idx, session_key="s1") == unbounded.summary(since=split_idx, session_key="s1")
+
+    g = bounded.summary()
+    assert g["prompt_tokens"] == 4300
+    assert g["cached_tokens"] == 2000
+    assert g["cache_write_tokens"] == 1300
+    assert g["uncached_input_tokens"] == 1000
+    assert g["cache_write_utilization"] == round(2000 / 1300, 4)
+
+    # summarize_records 直接汇总校验
+    rec_sum = summarize_records(unbounded.records)
+    assert rec_sum["cache_write_tokens"] == 1300
+    assert rec_sum["uncached_input_tokens"] == 1000
+    assert rec_sum["cache_write_utilization"] == round(2000 / 1300, 4)
+
+    # 2. lookup_model_pricing：精确匹配、大小写无关、最长分隔符前缀匹配与未知模型返回 None（绝不编造价格）
+    assert isinstance(DEFAULT_MODEL_PRICING["claude-sonnet-4-5"], ModelPricing)
+    assert lookup_model_pricing("deepseek-chat") == DEFAULT_MODEL_PRICING["deepseek-chat"]
+    assert lookup_model_pricing("  CLAUDE-SONNET-4-5-20250929 ") == DEFAULT_MODEL_PRICING["claude-sonnet-4-5"]
+    assert lookup_model_pricing("gpt-4o-mini-2024-07-18") == DEFAULT_MODEL_PRICING["gpt-4o-mini"]
+    assert lookup_model_pricing("gpt-4o-2024-08-06") == DEFAULT_MODEL_PRICING["gpt-4o"]
+    assert lookup_model_pricing("gemini-2.5-flash") == DEFAULT_MODEL_PRICING["gemini-2.5-flash"]
+    assert lookup_model_pricing("gemini-2.5-pro") == DEFAULT_MODEL_PRICING["gemini-2.5-pro"]
+    assert lookup_model_pricing("unknown-private-llm") is None
+    assert lookup_model_pricing("gpt-4o2") is None
+    assert lookup_model_pricing("   ") is None
+
+    # 3. estimate_cache_economics：覆盖 DeepSeek / Claude Sonnet / GPT-4o / Gemini 正节省、写多读零负节省、零 Token 与未知模型 None
+    for known in ("deepseek-chat", "claude-sonnet-4-5", "gpt-4o", "gemini-2.5-flash"):
+        econ = estimate_cache_economics(
+            known,
+            prompt_tokens=1_000_000,
+            cached_tokens=800_000,
+            cache_write_tokens=0,
+            completion_tokens=100_000,
+        )
+        assert econ is not None
+        assert econ["cache_savings_usd"] > 0.0
+        assert econ["actual_input_cost_usd"] < econ["baseline_input_cost_usd"]
+        assert econ["total_cost_usd"] == round(econ["actual_input_cost_usd"] + econ["output_cost_usd"], 6)
+        assert econ["effective_cost_per_1k_tokens"] > 0.0
+
+    # DeepSeek 精确数值核对：800k 命中($0.07/1M) + 200k 未命中($0.27/1M) = 0.056 + 0.054 = 0.110；基线 = 0.270；净省 0.160
+    ds_econ = estimate_cache_economics(
+        "deepseek-chat",
+        prompt_tokens=1_000_000,
+        cached_tokens=800_000,
+        cache_write_tokens=0,
+        completion_tokens=0,
+    )
+    assert ds_econ == {
+        "baseline_input_cost_usd": 0.27,
+        "actual_input_cost_usd": 0.11,
+        "output_cost_usd": 0.0,
+        "total_cost_usd": 0.11,
+        "cache_savings_usd": 0.16,
+        "effective_cost_per_1k_tokens": 0.00011,
+    }
+
+    # Claude Sonnet 写重读零（cache_write $3.75/1M > baseline $3.00/1M）：缓存净节省必须为负值（暴露缓存写放大亏损）
+    claude_write_heavy = estimate_cache_economics(
+        "claude-sonnet-4-5",
+        prompt_tokens=1_000_000,
+        cached_tokens=0,
+        cache_write_tokens=1_000_000,
+        completion_tokens=0,
+    )
+    assert claude_write_heavy is not None
+    assert claude_write_heavy["baseline_input_cost_usd"] == 3.0
+    assert claude_write_heavy["actual_input_cost_usd"] == 3.75
+    assert claude_write_heavy["cache_savings_usd"] == -0.75
+
+    # 零 Token 绝不除零
+    zero_econ = estimate_cache_economics("gpt-4o", prompt_tokens=0, cached_tokens=0, completion_tokens=0)
+    assert zero_econ is not None
+    assert zero_econ["total_cost_usd"] == 0.0
+    assert zero_econ["effective_cost_per_1k_tokens"] == 0.0
+
+    # 未知模型严格返回 None，绝不编造价格
+    assert estimate_cache_economics("my-custom-vllm", prompt_tokens=1000, cached_tokens=500) is None
+
+
+# 验收 14（Issue #113）：OpenAI prompt_cache_key 发送/抑制规则、按 (url, model) 缓存的 400 自动降级、非兼容性 400/取消不误降级，以及与 stream_options 双 400 联合降级
+def test_openai_prompt_cache_key_sending_suppression_and_dual_400_fallback() -> None:
+    import io
+    from urllib.error import HTTPError
+
+    from personal_assistant.ai import (
+        AbortController,
+        ModelProfile,
+        OpenAICompletionsProvider,
+        OpenAIReasoningProvider,
+        StreamError,
+    )
+
+    # 构造带指定 HTTP 状态码与错误响应体的 HTTPError
+    def make_http_400(url: str, body: str) -> HTTPError:
+        return HTTPError(url, 400, "Bad Request", {}, io.BytesIO(body.encode("utf-8")))
+
+    # 生成标准单句 OpenAI SSE 成功流
+    def ok_sse(reply_text: str = "ok") -> Iterator[str]:
+        yield f'data: {{"choices":[{{"delta":{{"role":"assistant","content":"{reply_text}"}}}}]}}\n'
+        yield 'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n'
+        yield "data: [DONE]\n"
+
+    ctx = Context(messages=(UserMessage("测试路由键"),))
+    model_short = ModelProfile(
+        name="oai_short",
+        api="openai-completions",
+        base_url="https://api.example.com/v1",
+        model="gpt-4o",
+        api_key="sk-test",
+        cache_retention="short",
+    )
+    model_none = ModelProfile(
+        name="oai_none",
+        api="openai-completions",
+        base_url="https://api.example.com/v1",
+        model="gpt-4o",
+        api_key="sk-test",
+        cache_retention="none",
+    )
+
+    # 1. 发送与抑制规则：非空 session_id 且 retention != "none" 时发送去首尾空白的 prompt_cache_key；否则省略
+    seen_payloads: list[dict[str, object]] = []
+
+    # 记录请求载荷并返回成功 SSE
+    def capture_ok(url: str, payload: dict[str, object], headers: dict[str, str], *, abort_signal=None) -> Iterator[str]:
+        del url, headers, abort_signal
+        seen_payloads.append(dict(payload))
+        return ok_sse()
+
+    provider = OpenAICompletionsProvider(post_stream=capture_ok)
+    list(provider.stream(model_short, ctx, StreamOptions(session_id="  sess-001  ")))
+    list(provider.stream(model_short, ctx, StreamOptions(session_id="sess-002", cache_retention="none")))
+    list(provider.stream(model_none, ctx, StreamOptions(session_id="sess-003")))
+    list(provider.stream(model_none, ctx, StreamOptions(session_id="sess-004", cache_retention="long")))
+    list(provider.stream(model_short, ctx, StreamOptions(session_id="   ")))
+    list(provider.stream(model_short, ctx, None))
+
+    assert seen_payloads[0].get("prompt_cache_key") == "sess-001"
+    assert "prompt_cache_key" not in seen_payloads[1]
+    assert "prompt_cache_key" not in seen_payloads[2]
+    assert seen_payloads[3].get("prompt_cache_key") == "sess-004"
+    assert "prompt_cache_key" not in seen_payloads[4]
+    assert "prompt_cache_key" not in seen_payloads[5]
+
+    # OpenAIReasoningProvider 继承同样透传 prompt_cache_key
+    r_seen: list[dict[str, object]] = []
+
+    # 记录推理翻译器请求载荷
+    def capture_reasoning(
+        url: str,
+        payload: dict[str, object],
+        headers: dict[str, str],
+        *,
+        abort_signal=None,
+    ) -> Iterator[str]:
+        del url, headers, abort_signal
+        r_seen.append(dict(payload))
+        return ok_sse("r-ok")
+
+    r_model = ModelProfile(
+        name="r1",
+        api="openai-reasoning",
+        base_url="https://api.deepseek.com/v1",
+        model="deepseek-reasoner",
+        api_key="sk-test",
+    )
+    list(OpenAIReasoningProvider(post_stream=capture_reasoning).stream(r_model, ctx, StreamOptions(session_id="r-sess")))
+    assert r_seen[0].get("prompt_cache_key") == "r-sess"
+
+    # 2. 首包前 HTTP 400 明确拒绝 prompt_cache_key：自动降级重试成功，并按 (url, model) 记忆跳过后续请求，不影响其他模型
+    pck_calls: list[dict[str, object]] = []
+
+    # 模拟对 gpt-4o 拒绝 prompt_cache_key 但接受降级后请求，且另一模型仍支持
+    def pck_400_stream(url: str, payload: dict[str, object], headers: dict[str, str], *, abort_signal=None) -> Iterator[str]:
+        del headers, abort_signal
+        pck_calls.append(dict(payload))
+        if payload.get("model") == "gpt-4o" and "prompt_cache_key" in payload:
+            raise make_http_400(url, '{"error":{"message":"Unknown parameter: prompt_cache_key"}}')
+        return ok_sse("fallback-ok")
+
+    pck_provider = OpenAICompletionsProvider(post_stream=pck_400_stream)
+    evs1 = list(pck_provider.stream(model_short, ctx, StreamOptions(session_id="s-a")))
+    assert isinstance(evs1[-1], StreamDone) and evs1[-1].message.text == "fallback-ok"
+    assert len(pck_calls) == 2
+    assert "prompt_cache_key" in pck_calls[0] and "prompt_cache_key" not in pck_calls[1]
+
+    # 同一 (url, model) 第二次请求应直接省略 prompt_cache_key（零额外 400 往返）
+    evs2 = list(pck_provider.stream(model_short, ctx, StreamOptions(session_id="s-b")))
+    assert isinstance(evs2[-1], StreamDone)
+    assert len(pck_calls) == 3 and "prompt_cache_key" not in pck_calls[2]
+
+    # 不同 model 仍正常发送 prompt_cache_key（缓存严格按 (url, model) 隔离）
+    other_model = ModelProfile(
+        name="oai_other",
+        api="openai-completions",
+        base_url="https://api.example.com/v1",
+        model="gpt-4o-mini",
+        api_key="sk-test",
+    )
+    evs3 = list(pck_provider.stream(other_model, ctx, StreamOptions(session_id="s-c")))
+    assert isinstance(evs3[-1], StreamDone)
+    assert len(pck_calls) == 4 and pck_calls[3].get("prompt_cache_key") == "s-c"
+
+    # 3. 上下文超长 400（即便文本顺带提及 prompt_cache_key）与已中止 abort_signal 绝不误降级重试
+    ctx_400_count = [0]
+
+    # 模拟上下文超长 400 错误
+    def ctx_limit_400(url: str, payload: dict[str, object], headers: dict[str, str], *, abort_signal=None) -> Iterator[str]:
+        del payload, headers, abort_signal
+        ctx_400_count[0] += 1
+        raise make_http_400(url, '{"error":{"message":"maximum context length exceeded while checking prompt_cache_key"}}')
+
+    ctx_provider = OpenAICompletionsProvider(post_stream=ctx_limit_400)
+    err_evs = list(ctx_provider.stream(model_short, ctx, StreamOptions(session_id="s-ctx")))
+    assert isinstance(err_evs[-1], StreamError) and err_evs[-1].reason == "error"
+    assert ctx_400_count[0] == 1
+    assert ctx_provider._supports_prompt_cache_key("https://api.example.com/v1/chat/completions", "gpt-4o") is True
+
+    # abort_signal 在 400 抛出时已触发中止：不重试、正确关闭错误流并返回 reason="aborted"
+    abort_calls = [0]
+    abort_ctrl = AbortController()
+    closed_flag = [False]
+
+    # 模拟抛出 400 前已触发取消信号，并验证 HTTPError.close 被调用
+    def abort_during_400(url: str, payload: dict[str, object], headers: dict[str, str], *, abort_signal=None) -> Iterator[str]:
+        del payload, headers, abort_signal
+        abort_calls[0] += 1
+        abort_ctrl.abort("user-stop")
+        err = make_http_400(url, '{"error":{"message":"Unknown parameter: prompt_cache_key"}}')
+        orig_close = err.close
+
+        # 包装 close 以便断言错误响应句柄已确定性释放
+        def tracked_close() -> None:
+            closed_flag[0] = True
+            orig_close()
+
+        err.close = tracked_close  # type: ignore[method-assign]
+        raise err
+
+    abort_provider = OpenAICompletionsProvider(post_stream=abort_during_400)
+    aborted_evs = list(
+        abort_provider.stream(model_short, ctx, StreamOptions(session_id="s-ab", abort_signal=abort_ctrl.signal))
+    )
+    assert isinstance(aborted_evs[-1], StreamError) and aborted_evs[-1].reason == "aborted"
+    assert abort_calls[0] == 1
+    assert closed_flag[0] is True
+
+    # 4. 与 stream_options 400 联合双降级：先拒 stream_options，再拒 prompt_cache_key，第 3 次成功且两者均被缓存跳过
+    dual_calls: list[dict[str, object]] = []
+
+    # 模拟严格兼容层依次拒绝 stream_options 与 prompt_cache_key
+    def dual_400_stream(url: str, payload: dict[str, object], headers: dict[str, str], *, abort_signal=None) -> Iterator[str]:
+        del headers, abort_signal
+        dual_calls.append(dict(payload))
+        if "stream_options" in payload:
+            raise make_http_400(url, '{"error":{"message":"Unrecognized request argument: stream_options"}}')
+        if "prompt_cache_key" in payload:
+            raise make_http_400(url, '{"error":{"message":"Unsupported field: prompt_cache_key"}}')
+        return ok_sse("dual-ok")
+
+    dual_provider = OpenAICompletionsProvider(post_stream=dual_400_stream)
+    dual_evs1 = list(dual_provider.stream(model_short, ctx, StreamOptions(session_id="s-dual")))
+    assert isinstance(dual_evs1[-1], StreamDone) and dual_evs1[-1].message.text == "dual-ok"
+    assert len(dual_calls) == 3
+    assert "stream_options" in dual_calls[0] and "prompt_cache_key" in dual_calls[0]
+    assert "stream_options" not in dual_calls[1] and "prompt_cache_key" in dual_calls[1]
+    assert "stream_options" not in dual_calls[2] and "prompt_cache_key" not in dual_calls[2]
+
+    # 后续调用同一 (url, model) 直接一次成功，两个字段均不再发送
+    dual_evs2 = list(dual_provider.stream(model_short, ctx, StreamOptions(session_id="s-dual-2")))
+    assert isinstance(dual_evs2[-1], StreamDone) and dual_evs2[-1].message.text == "dual-ok"
+    assert len(dual_calls) == 4
+    assert "stream_options" not in dual_calls[3] and "prompt_cache_key" not in dual_calls[3]
+
+    # 同时拒绝两个字段的单次 400 应在 1 次重试内同时剥离并成功
+    both_calls: list[dict[str, object]] = []
+
+    # 模拟单次 400 同时报错 stream_options 与 prompt_cache_key
+    def both_400_stream(url: str, payload: dict[str, object], headers: dict[str, str], *, abort_signal=None) -> Iterator[str]:
+        del headers, abort_signal
+        both_calls.append(dict(payload))
+        if "stream_options" in payload or "prompt_cache_key" in payload:
+            raise make_http_400(
+                url,
+                '{"error":{"message":"Unknown parameters: stream_options, prompt_cache_key"}}',
+            )
+        return ok_sse("both-ok")
+
+    both_provider = OpenAICompletionsProvider(post_stream=both_400_stream)
+    both_evs = list(both_provider.stream(model_short, ctx, StreamOptions(session_id="s-both")))
+    assert isinstance(both_evs[-1], StreamDone) and both_evs[-1].message.text == "both-ok"
+    assert len(both_calls) == 2
+    assert "stream_options" not in both_calls[1] and "prompt_cache_key" not in both_calls[1]
+
+    # 首包已吐出后再抛出 400（yielded_any=True）：绝不降级重试，直接收敛为 StreamError
+    post_chunk_calls = [0]
+
+    # 模拟吐出首行 SSE 后再抛出含 prompt_cache_key 字样的 400 错误
+    def post_first_chunk_400(
+        url: str,
+        payload: dict[str, object],
+        headers: dict[str, str],
+        *,
+        abort_signal=None,
+    ) -> Iterator[str]:
+        del payload, headers, abort_signal
+        post_chunk_calls[0] += 1
+        yield 'data: {"choices":[{"delta":{"role":"assistant","content":"前半句"}}]}\n'
+        raise make_http_400(url, '{"error":{"message":"Unknown parameter: prompt_cache_key"}}')
+
+    post_provider = OpenAICompletionsProvider(post_stream=post_first_chunk_400)
+    post_evs = list(post_provider.stream(model_short, ctx, StreamOptions(session_id="s-post")))
+    assert isinstance(post_evs[-1], StreamError) and post_evs[-1].reason == "error"
+    assert post_chunk_calls[0] == 1
+    assert post_provider._supports_prompt_cache_key("https://api.example.com/v1/chat/completions", "gpt-4o") is True
+
 

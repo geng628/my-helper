@@ -280,15 +280,17 @@ class AnthropicMessagesProvider:
         def snapshot() -> AssistantMessage:
             return AssistantMessage(blocks=tuple(blocks))
 
-        # 汇总当前已收集到的 Anthropic TokenUsage
+        # 汇总当前已收集到的 Anthropic TokenUsage（严格保持缓存读/写与未命中输入三元守恒）
         def build_usage() -> TokenUsage | None:
             if not saw_usage:
                 return None
             total_prompt = input_tokens + cache_read + cache_creation
-            bounded_cache = min(cache_read, total_prompt) if total_prompt > 0 else cache_read
+            bounded_cache = min(cache_read, total_prompt)
+            bounded_creation = min(cache_creation, max(0, total_prompt - bounded_cache))
             return TokenUsage(
                 prompt_tokens=total_prompt,
                 cached_tokens=bounded_cache,
+                cache_write_tokens=bounded_creation,
                 completion_tokens=output_tokens,
             )
 

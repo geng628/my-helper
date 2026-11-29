@@ -460,7 +460,12 @@ def test_anthropic_messages_provider_request_sse_caching_thinking_and_errors() -
         TextBlock(text="正在查询"),
         ToolCall(id="toolu_1", name="search_docs", arguments='{"q": "pi"}'),
     )
-    assert done.usage == TokenUsage(prompt_tokens=550, cached_tokens=400, completion_tokens=45)
+    assert done.usage == TokenUsage(
+        prompt_tokens=550,
+        cached_tokens=400,
+        completion_tokens=45,
+        cache_write_tokens=50,
+    )
 
     # 3. cache_retention="none" 不打任何 cache_control；原生 error 事件转 StreamError
     none_captured: dict[str, object] = {}
@@ -743,7 +748,12 @@ def test_provider_wire_protocol_edge_cases_and_stream_options_override() -> None
                 assert blk["text"] != ""
     anth_done = anth_evs[-1]
     assert isinstance(anth_done, StreamDone)
-    assert anth_done.usage == TokenUsage(prompt_tokens=470, cached_tokens=300, completion_tokens=18)
+    assert anth_done.usage == TokenUsage(
+        prompt_tokens=470,
+        cached_tokens=300,
+        completion_tokens=18,
+        cache_write_tokens=50,
+    )
 
     # 3. format_http_error 空响应体时仍必须脱敏 error.url 中的 ?key=... 及 JSON 引号形式头密钥
     raw_err = HTTPError(

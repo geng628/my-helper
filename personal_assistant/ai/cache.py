@@ -173,6 +173,133 @@ def _common_prefix_len(prev: str, curr: str) -> int:
     return min(len(prev), len(curr))
 
 
+# 单模型每百万 Token 的公开基准定价表（美元/1M tokens，区分普通输入、缓存读、缓存写与输出）
+@dataclass(frozen=True)
+class ModelPricing:
+    input_per_1m: float
+    cache_read_per_1m: float
+    cache_write_per_1m: float
+    output_per_1m: float
+
+
+DEFAULT_MODEL_PRICING: dict[str, ModelPricing] = {
+    "deepseek-chat": ModelPricing(
+        input_per_1m=0.27,
+        cache_read_per_1m=0.07,
+        cache_write_per_1m=0.27,
+        output_per_1m=1.10,
+    ),
+    "deepseek-reasoner": ModelPricing(
+        input_per_1m=0.55,
+        cache_read_per_1m=0.14,
+        cache_write_per_1m=0.55,
+        output_per_1m=2.19,
+    ),
+    "claude-sonnet-4-5": ModelPricing(
+        input_per_1m=3.0,
+        cache_read_per_1m=0.3,
+        cache_write_per_1m=3.75,
+        output_per_1m=15.0,
+    ),
+    "claude-3-5-sonnet": ModelPricing(
+        input_per_1m=3.0,
+        cache_read_per_1m=0.3,
+        cache_write_per_1m=3.75,
+        output_per_1m=15.0,
+    ),
+    "claude-haiku-4-5": ModelPricing(
+        input_per_1m=1.0,
+        cache_read_per_1m=0.1,
+        cache_write_per_1m=1.25,
+        output_per_1m=5.0,
+    ),
+    "gpt-4o": ModelPricing(
+        input_per_1m=2.5,
+        cache_read_per_1m=1.25,
+        cache_write_per_1m=2.5,
+        output_per_1m=10.0,
+    ),
+    "gpt-4o-mini": ModelPricing(
+        input_per_1m=0.15,
+        cache_read_per_1m=0.075,
+        cache_write_per_1m=0.15,
+        output_per_1m=0.6,
+    ),
+    "gemini-2.5-flash": ModelPricing(
+        input_per_1m=0.3,
+        cache_read_per_1m=0.075,
+        cache_write_per_1m=0.3,
+        output_per_1m=2.5,
+    ),
+    "gemini-2.5-pro": ModelPricing(
+        input_per_1m=1.25,
+        cache_read_per_1m=0.3125,
+        cache_write_per_1m=1.25,
+        output_per_1m=10.0,
+    ),
+}
+
+
+# 按小写精确匹配或最长分隔符前缀匹配查询模型定价（未知模型返回 None，绝不编造价格）
+def lookup_model_pricing(model: str) -> ModelPricing | None:
+    normalized = model.strip().lower()
+    if not normalized:
+        return None
+    exact = DEFAULT_MODEL_PRICING.get(normalized)
+    if exact is not None:
+        return exact
+    best_key = ""
+    best_pricing: ModelPricing | None = None
+    for key, pricing in DEFAULT_MODEL_PRICING.items():
+        if (
+            normalized.startswith(key)
+            and len(key) > len(best_key)
+            and normalized[len(key)] in {"-", ".", "_", ":", "@"}
+        ):
+            best_key = key
+            best_pricing = pricing
+    return best_pricing
+
+
+# 按三元输入拆分（普通输入 / 缓存读 / 缓存写）与输出估算真实成本、基线成本、缓存净节省额与有效千 Token 单价
+def estimate_cache_economics(
+    model: str,
+    *,
+    prompt_tokens: int,
+    cached_tokens: int,
+    cache_write_tokens: int = 0,
+    completion_tokens: int = 0,
+) -> dict[str, float] | None:
+    pricing = lookup_model_pricing(model)
+    if pricing is None:
+        return None
+    safe_prompt = max(0, int(prompt_tokens))
+    safe_cached = min(max(0, int(cached_tokens)), safe_prompt)
+    safe_write = min(max(0, int(cache_write_tokens)), max(0, safe_prompt - safe_cached))
+    safe_uncached = max(0, safe_prompt - safe_cached - safe_write)
+    safe_completion = max(0, int(completion_tokens))
+
+    baseline_input = (safe_prompt * pricing.input_per_1m) / 1_000_000.0
+    actual_input = (
+        safe_uncached * pricing.input_per_1m
+        + safe_cached * pricing.cache_read_per_1m
+        + safe_write * pricing.cache_write_per_1m
+    ) / 1_000_000.0
+    output_cost = (safe_completion * pricing.output_per_1m) / 1_000_000.0
+    total_cost = actual_input + output_cost
+    cache_savings = baseline_input - actual_input
+    total_tokens = safe_prompt + safe_completion
+    effective_per_1k = (total_cost / total_tokens * 1000.0) if total_tokens > 0 else 0.0
+    return {
+        "baseline_input_cost_usd": round(baseline_input, 6) + 0.0,
+        "actual_input_cost_usd": round(actual_input, 6) + 0.0,
+        "output_cost_usd": round(output_cost, 6) + 0.0,
+        "total_cost_usd": round(total_cost, 6) + 0.0,
+        "cache_savings_usd": round(cache_savings, 6) + 0.0,
+        "effective_cost_per_1k_tokens": round(effective_per_1k, 6) + 0.0,
+    }
+
+
 # 单次模型调用的缓存观测记录（含本地前缀复用率、失配归因、上下文构成与可选服务端 TokenUsage）
 @dataclass(frozen=True)
 class CallCacheRecord:
@@ -183,6 +310,8 @@ class CallCacheRecord:
     usage: TokenUsage | None = None
     break_section: str | None = None
     composition: dict[str, int] | None = None
+    cache_write_tokens: int = 0
+    uncached_input_tokens: int = 0
 
 
 # 校验有界容量参数为正整数（排除布尔值）
@@ -198,6 +327,8 @@ def _build_summary(
     llm_calls: int,
     prompt_tokens: int,
     cached_tokens: int,
+    cache_write_tokens: int,
+    uncached_input_tokens: int,
     completion_tokens: int,
     warm_calls: int,
     prefix_rate_sum: Fraction,
@@ -206,13 +337,17 @@ def _build_summary(
     last_composition: dict[str, int] | None,
 ) -> dict[str, object]:
     server_rate = round(cached_tokens / prompt_tokens, 4) if prompt_tokens > 0 else None
+    write_utilization = round(cached_tokens / cache_write_tokens, 4) if cache_write_tokens > 0 else None
     mean_prefix = round(float(prefix_rate_sum / warm_calls), 4) if warm_calls > 0 else None
     return {
         "llm_calls": llm_calls,
         "prompt_tokens": prompt_tokens,
         "cached_tokens": cached_tokens,
+        "cache_write_tokens": cache_write_tokens,
+        "uncached_input_tokens": uncached_input_tokens,
         "completion_tokens": completion_tokens,
         "server_cache_hit_rate": server_rate,
+        "cache_write_utilization": write_utilization,
         "warm_calls": warm_calls,
         "mean_prefix_reuse_rate": mean_prefix,
         "prefix_breaks": prefix_breaks,
@@ -221,10 +356,18 @@ def _build_summary(
     }
 
 
-# 汇总一组调用记录的服务端缓存命中率、本地平均前缀复用率、失配次数与最新上下文构成
+# 汇总一组调用记录的服务端缓存命中率、三元写入复用率、本地平均前缀复用率、失配次数与最新上下文构成
 def summarize_records(records: list[CallCacheRecord]) -> dict[str, object]:
     prompt_tokens = sum(r.usage.prompt_tokens for r in records if r.usage is not None)
     cached_tokens = sum(r.usage.cached_tokens for r in records if r.usage is not None)
+    cache_write_tokens = sum(
+        r.usage.cache_write_tokens if r.usage is not None else r.cache_write_tokens
+        for r in records
+    )
+    uncached_input_tokens = sum(
+        r.usage.uncached_input_tokens if r.usage is not None else r.uncached_input_tokens
+        for r in records
+    )
     completion_tokens = sum(r.usage.completion_tokens for r in records if r.usage is not None)
     warm_rates = [r.prefix_reuse_rate for r in records if r.prefix_reuse_rate is not None]
     prefix_breaks = sum(1 for r in records if _is_prefix_break(r.break_section))
@@ -234,6 +377,8 @@ def summarize_records(records: list[CallCacheRecord]) -> dict[str, object]:
         llm_calls=len(records),
         prompt_tokens=prompt_tokens,
         cached_tokens=cached_tokens,
+        cache_write_tokens=cache_write_tokens,
+        uncached_input_tokens=uncached_input_tokens,
         completion_tokens=completion_tokens,
         warm_calls=len(warm_rates),
         prefix_rate_sum=sum((Fraction(r) for r in warm_rates), Fraction(0)),
@@ -284,6 +429,8 @@ class CacheMonitor:
         self._total_recorded = 0
         self._total_prompt_tokens = 0
         self._total_cached_tokens = 0
+        self._total_cache_write_tokens = 0
+        self._total_uncached_input_tokens = 0
         self._total_completion_tokens = 0
         self._total_warm_calls = 0
         self._total_prefix_rate_sum = Fraction(0)
@@ -338,6 +485,8 @@ class CacheMonitor:
                     self._last_segments[session_key] = segments
 
             record_comp = dict(composition) if composition is not None else None
+            cache_write = usage.cache_write_tokens if usage is not None else 0
+            uncached_input = usage.uncached_input_tokens if usage is not None else 0
             entry = CallCacheRecord(
                 session_key=session_key,
                 prefix_chars=prefix_len,
@@ -346,12 +495,16 @@ class CacheMonitor:
                 usage=usage,
                 break_section=break_section,
                 composition=record_comp,
+                cache_write_tokens=cache_write,
+                uncached_input_tokens=uncached_input,
             )
             self._records.append(entry)
             self._total_recorded += 1
             if usage is not None:
                 self._total_prompt_tokens += usage.prompt_tokens
                 self._total_cached_tokens += usage.cached_tokens
+                self._total_cache_write_tokens += cache_write
+                self._total_uncached_input_tokens += uncached_input
                 self._total_completion_tokens += usage.completion_tokens
             if reuse_rate is not None:
                 self._total_warm_calls += 1
@@ -375,6 +528,8 @@ class CacheMonitor:
                     llm_calls=self._total_recorded,
                     prompt_tokens=self._total_prompt_tokens,
                     cached_tokens=self._total_cached_tokens,
+                    cache_write_tokens=self._total_cache_write_tokens,
+                    uncached_input_tokens=self._total_uncached_input_tokens,
                     completion_tokens=self._total_completion_tokens,
                     warm_calls=self._total_warm_calls,
                     prefix_rate_sum=self._total_prefix_rate_sum,

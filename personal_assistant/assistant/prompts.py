@@ -25,6 +25,11 @@ SYSTEM_PROMPT = (
     "当用户更新偏好或项目事实时直接确认即可，无需用 write_file 写入工作区，也无需让用户手动修改 data/memory/，后台会自动整理沉淀。"
 )
 
+_MEMORY_INDEX_FRESHNESS_NOTE = (
+    "系统提示中冻结的 MEMORY.md 目录索引可能滞后于本会话最新更新；"
+    "若事实冲突，以最新用户/助手对话轮次及 search_markdown/read_markdown 工具结果为准。"
+)
+
 
 # 组装纯静态/低频系统提示词（指令、白名单工具、规则与记忆索引），不含逐日变化日期以守护跨天 KV Cache
 def format_system_prompt(
@@ -32,7 +37,7 @@ def format_system_prompt(
     *,
     tool_names: list[str] | None = None,
 ) -> str:
-    parts = [SYSTEM_PROMPT]
+    parts = [f"{SYSTEM_PROMPT}\n{_MEMORY_INDEX_FRESHNESS_NOTE}"]
     if tool_names is not None:
         tool_list = "、".join(tool_names) or "（无）"
         parts.append(f"【可用白名单工具】\n{tool_list}")
