@@ -3,9 +3,8 @@ from __future__ import annotations
 
 import functools
 import inspect
-from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass, field
-from pathlib import Path
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from typing import Any
 
 from personal_assistant.agent.react import ToolStart, ToolStep
@@ -17,13 +16,10 @@ from personal_assistant.agent.tools import (
 )
 
 
-# Layer 3 工具扩展上下文：向业务层工具执行函数按需注入记忆库与工作目录等依赖，绝不泄漏进 Layer 2 Tool
+# Layer 3 工具扩展上下文：向业务层工具执行函数按需注入记忆库依赖，绝不泄漏进 Layer 2 Tool
 @dataclass(frozen=True)
 class ToolExtensionContext:
     memory: Any = None
-    data_root: Path | None = None
-    project_root: Path | None = None
-    extra: Mapping[str, object] = field(default_factory=dict)
 
 
 # Layer 3 业务工具完整定义：在纯净 ToolSchema 之外承载中文展示标签、提示片段与终端渲染钩子
@@ -63,24 +59,6 @@ def wrap_tool_definition(
         and "ctx" not in definition.parameters
     )
 
-    if definition.required is not None:
-        resolved_required: Iterable[str] | None = tuple(definition.required)
-    elif sig is None:
-        resolved_required = tuple(definition.parameters)
-    else:
-        optional_kinds = (
-            inspect.Parameter.POSITIONAL_ONLY,
-            inspect.Parameter.POSITIONAL_OR_KEYWORD,
-            inspect.Parameter.KEYWORD_ONLY,
-        )
-        resolved_required = tuple(
-            k
-            for k in definition.parameters
-            if (param := sig.parameters.get(k)) is None
-            or param.kind not in optional_kinds
-            or param.default is inspect.Parameter.empty
-        )
-
     # 包装执行底层 ToolDefinition.execute，并在其声明接收 ctx 时注入 ToolExtensionContext
     @functools.wraps(execute_fn)
     def _wrapped(**kwargs: object) -> str | ToolExecutionResult:
@@ -89,12 +67,9 @@ def wrap_tool_definition(
             return execute_fn(ctx=resolved_ctx, **kwargs)
         return execute_fn(**kwargs)
 
-    if sig is not None:
-        if accepts_ctx:
-            visible_params = [param for name, param in sig.parameters.items() if name != "ctx"]
-            _wrapped.__signature__ = sig.replace(parameters=visible_params)
-        else:
-            _wrapped.__signature__ = sig
+    if sig is not None and accepts_ctx:
+        visible_params = [param for name, param in sig.parameters.items() if name != "ctx"]
+        _wrapped.__signature__ = sig.replace(parameters=visible_params)
 
     return build_tool(
         _wrapped,
@@ -102,7 +77,7 @@ def wrap_tool_definition(
         description=definition.description,
         parameters=dict(definition.parameters),
         param_enums=dict(definition.param_enums) if definition.param_enums is not None else None,
-        required=resolved_required,
+        required=definition.required,
         risk=definition.risk,
         always_on=definition.always_on,
         parallel=definition.parallel,
@@ -118,10 +93,6 @@ class ToolPresentationCatalog:
         self._definitions: dict[str, ToolDefinition] = {
             defn.name: defn for defn in definitions
         }
-
-    # 按工具名查询对应的 ToolDefinition（未收录时返回 None）
-    def get(self, name: str) -> ToolDefinition | None:
-        return self._definitions.get(name)
 
     # 返回工具的展示标签（优先取目录定义，其次取调用方回退标签，最后回退为工具名）
     def label_for(self, name: str, fallback: str = "") -> str:

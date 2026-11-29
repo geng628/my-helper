@@ -37,12 +37,8 @@ def _print_tool_step(
     *,
     tool_catalog: ToolPresentationCatalog | None = None,
 ) -> None:
-    if tool_catalog is not None:
-        rendered = tool_catalog.render_result(step)
-    else:
-        label = step.label or step.tool
-        prefix = "[失败] " if step.is_error else ""
-        rendered = f"{prefix}[Act] {label}({step.arguments}) ({step.duration_ms:.1f}ms)\n[Observe] {step.observation}"
+    catalog = tool_catalog or ToolPresentationCatalog()
+    rendered = catalog.render_result(step)
     for line in rendered.splitlines():
         print(line if line.startswith("  ") else f"  {line}")
 
@@ -51,6 +47,7 @@ def _print_tool_step(
 def _stream_printer(
     tool_catalog: ToolPresentationCatalog | None = None,
 ) -> tuple[Callable[[AgentEvent], None], Callable[[str], None]]:
+    catalog = tool_catalog or ToolPresentationCatalog()
     mode = "idle"
     streamed_text = False
 
@@ -69,18 +66,14 @@ def _stream_printer(
                 print()
                 mode = "idle"
             streamed_text = False
-            if tool_catalog is not None:
-                rendered = tool_catalog.render_call(ev)
-            else:
-                label = ev.label or ev.tool
-                rendered = f"[调用] {label}({ev.arguments}) ..."
+            rendered = catalog.render_call(ev)
             print(rendered if rendered.startswith("  ") else f"  {rendered}", flush=True)
         elif isinstance(ev, ToolStep):
             if mode != "idle":
                 print()
                 mode = "idle"
             streamed_text = False
-            _print_tool_step(ev, tool_catalog=tool_catalog)
+            _print_tool_step(ev, tool_catalog=catalog)
         elif isinstance(ev, TextDelta) and ev.text:
             if mode != "text":
                 if mode == "thinking":

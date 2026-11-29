@@ -258,11 +258,11 @@ def test_progressive_type_extension_tool_schema_to_tool() -> None:
         label="扩展探测",
         description="测试扩展工具定义",
         parameters={"host": "目标主机"},
-        execute=lambda host, *, ctx: f"{host}:{ctx.project_root}",
+        execute=lambda host, *, ctx: f"{host}:{ctx.memory}",
         prompt_snippet="探测主机可用性。",
         render_call=lambda name, label, args: f"{label}:{args}",
     )
-    wrapped_tool = wrap_tool_definition(defn, ctx_factory=lambda: ToolExtensionContext(project_root=REPO_ROOT))
+    wrapped_tool = wrap_tool_definition(defn, ctx_factory=lambda: ToolExtensionContext(memory="mem"))
     assert isinstance(wrapped_tool, Tool)
     assert isinstance(wrapped_tool, ToolSchema)
     assert "ctx" not in wrapped_tool.parameters

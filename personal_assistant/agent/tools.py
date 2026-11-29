@@ -60,57 +60,6 @@ AfterToolCallHook = Callable[[ToolCallContext, ToolExecutionResult], AfterToolCa
 _ToolFn = TypeVar("_ToolFn", bound=Callable[..., "str | ToolExecutionResult"])
 
 
-# 执行前置钩子并统一捕获异常或拦截裁决（放行返回 None，失败/拦截返回 ToolExecutionResult）
-def _apply_before_tool_call(
-    call_ctx: ToolCallContext,
-    before_tool_call: BeforeToolCallHook | None,
-) -> ToolExecutionResult | None:
-    if before_tool_call is None:
-        return None
-    try:
-        decision = before_tool_call(call_ctx)
-    except Exception as err_hook:
-        return ToolExecutionResult(
-            content=f"错误：前置钩子异常（{type(err_hook).__name__}: {err_hook}）。",
-            is_error=True,
-        )
-    if decision is not None and decision.block:
-        reason = decision.reason.strip() or f"工具 {call_ctx.tool_name} 已被拦截。"
-        return ToolExecutionResult(
-            content=reason if reason.startswith("错误：") else f"错误：{reason}",
-            is_error=True,
-        )
-    return None
-
-
-# 执行后置钩子并按字段非 None 覆盖合并结果，返回 (最终结果, 是否提前结束回合)
-def _apply_after_tool_call(
-    call_ctx: ToolCallContext,
-    result: ToolExecutionResult,
-    after_tool_call: AfterToolCallHook | None,
-) -> tuple[ToolExecutionResult, bool]:
-    if after_tool_call is None:
-        return result, False
-    try:
-        override = after_tool_call(call_ctx, result)
-    except Exception as error:
-        return (
-            ToolExecutionResult(
-                content=f"错误：后置钩子异常（{type(error).__name__}: {error}）。",
-                is_error=True,
-            ),
-            False,
-        )
-    if override is None:
-        return result, False
-    merged = ToolExecutionResult(
-        content=override.content if override.content is not None else result.content,
-        is_error=override.is_error if override.is_error is not None else result.is_error,
-        details=override.details if override.details is not None else result.details,
-    )
-    return merged, bool(override.terminate)
-
-
 # 按工具接受键白名单与非空约束过滤上下文参数，绝不覆盖模型声明参数
 def _filter_context_kwargs(
     parameters: Mapping[str, str],
@@ -468,9 +417,20 @@ class ToolRegistry:
             metadata=item.metadata,
             runtime_context=context,
         )
-        blocked_result = _apply_before_tool_call(call_ctx, before_tool_call)
-        if blocked_result is not None:
-            return blocked_result
+        if before_tool_call is not None:
+            try:
+                decision = before_tool_call(call_ctx)
+            except Exception as err_hook:
+                return ToolExecutionResult(
+                    content=f"错误：前置钩子异常（{type(err_hook).__name__}: {err_hook}）。",
+                    is_error=True,
+                )
+            if decision is not None and decision.block:
+                reason = decision.reason.strip() or f"工具 {name} 已被拦截。"
+                return ToolExecutionResult(
+                    content=reason if reason.startswith("错误：") else f"错误：{reason}",
+                    is_error=True,
+                )
 
         return PreparedToolCall(
             call_id=call_id,
@@ -502,7 +462,26 @@ class ToolRegistry:
         *,
         after_tool_call: AfterToolCallHook | None = None,
     ) -> tuple[ToolExecutionResult, bool]:
-        return _apply_after_tool_call(call_ctx, result, after_tool_call)
+        if after_tool_call is None:
+            return result, False
+        try:
+            override = after_tool_call(call_ctx, result)
+        except Exception as error:
+            return (
+                ToolExecutionResult(
+                    content=f"错误：后置钩子异常（{type(error).__name__}: {error}）。",
+                    is_error=True,
+                ),
+                False,
+            )
+        if override is None:
+            return result, False
+        merged = ToolExecutionResult(
+            content=override.content if override.content is not None else result.content,
+            is_error=override.is_error if override.is_error is not None else result.is_error,
+            details=override.details if override.details is not None else result.details,
+        )
+        return merged, bool(override.terminate)
 
     # 运行完整 5 步工具流水线并直接返回结构化 ToolExecutionResult
     def execute(

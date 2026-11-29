@@ -507,6 +507,8 @@ def test_builtin_tools_defaults_and_runtime_keyword_overrides(tmp_path: Path) ->
     assert "121: 第 121 行内容" not in default_slice.content
     with pytest.raises(ValueError, match="必须是整数"):
         read_tool.run(path="data/memory/long.md", start_line=True, end_line=False)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="共 150 行"):
+        memory.read_markdown("data/memory/long.md", 151, 200)
 
     search_tool = tools_by_name["search_markdown"]
     assert "未在 data/memory 下找到" in search_tool.run_with_context(

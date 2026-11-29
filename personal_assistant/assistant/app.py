@@ -365,7 +365,8 @@ class AssistantApp:
             else self.tools_config.build_llm(cfg_dir, model_name=model_name, models_cfg=models_cfg)
         )
         self._llm_lock = threading.RLock()
-        self._tool_catalog = ToolPresentationCatalog(MemoryToolsetProvider(self.memory).definitions())
+        self._memory_provider = MemoryToolsetProvider(self.memory)
+        self._tool_catalog = ToolPresentationCatalog(self._memory_provider.definitions())
         self.context_assembler = ContextAssembler(
             self.memory,
             prompt_cache_ttl_seconds=validated_ttl,
@@ -550,7 +551,7 @@ class AssistantApp:
     # 在应用启动时一次性构建受白名单管控的常驻工具注册表（跨轮复用，动态上下文走执行期 tool_context）
     def _build_base_registry(self) -> ToolRegistry:
         return self.tools_config.build_registry(
-            providers=[MemoryToolsetProvider(self.memory)],
+            providers=[self._memory_provider],
             data_root=self.data_root,
             tool_context={"history_db_path": self.state.db_path},
         )

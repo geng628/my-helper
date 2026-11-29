@@ -14,18 +14,14 @@ from personal_assistant.assistant.tool_definitions import (
 )
 
 
-# 预处理 read_markdown 参数：剥离空白并将数字（含整数形式浮点）行号规范化为字符串
+# 预处理 read_markdown 参数：剥离空白并将整数形式浮点行号规范化为字符串
 def _prepare_read_markdown_args(raw: Mapping[str, object]) -> Mapping[str, object]:
     cleaned = dict(raw)
     for key in ("path", "start_line", "end_line"):
         if key not in cleaned or cleaned[key] is None:
             continue
         val = cleaned[key]
-        if isinstance(val, bool):
-            continue
-        if isinstance(val, int):
-            cleaned[key] = str(val)
-        elif isinstance(val, float) and val.is_integer():
+        if isinstance(val, float) and val.is_integer():
             cleaned[key] = str(int(val))
         elif isinstance(val, str):
             stripped = val.strip()
@@ -41,8 +37,7 @@ class MemoryToolsetProvider(ToolsetProvider):
         self.memory = memory
 
     # 产出 6 个内核工具的完整 Layer 3 ToolDefinition 声明（含展示标签、参数预处理与静态指引）
-    def definitions(self, context: Mapping[str, object] | None = None) -> list[ToolDefinition]:
-        del context
+    def definitions(self) -> list[ToolDefinition]:
 
         # 适配 list_files 工具：按目录与 glob 列出允许读取的文件路径
         def list_files(
@@ -63,7 +58,7 @@ class MemoryToolsetProvider(ToolsetProvider):
         ) -> str:
             return ctx.memory.search_markdown(query, root=root, today=parse_iso_date(today))
 
-        # 适配 read_markdown 工具：校验整数行号并在越界时返回包含总行数提示的结构化错误结果
+        # 适配 read_markdown 工具：校验整数行号并在越界或参数异常时返回结构化错误结果
         def read_markdown(
             path: str,
             start_line: str = "1",
@@ -78,15 +73,9 @@ class MemoryToolsetProvider(ToolsetProvider):
             except (ValueError, TypeError) as error:
                 raise ValueError("start_line 和 end_line 必须是整数。") from error
             try:
-                output = ctx.memory.read_markdown(path, start, end)
+                return ctx.memory.read_markdown(path, start, end)
             except ValueError as error:
                 return ToolExecutionResult(content=f"错误：{error}", is_error=True)
-            if isinstance(output, str) and "没有第 " in output and "共 " in output:
-                return ToolExecutionResult(
-                    content=f"错误：{output} 请使用 1 到文件总行数之间的有效行号范围重试。",
-                    is_error=True,
-                )
-            return output
 
         # 适配 write_file 工具：写入工作区并返回相对路径提示
         def write_file(
@@ -197,12 +186,9 @@ class MemoryToolsetProvider(ToolsetProvider):
 
     # 按统一契约将全部 ToolDefinition 包装为纯净 Layer 2 Tool 值对象列表
     def build_tools(self, context: Mapping[str, object] | None = None) -> list[Tool]:
-        ext_ctx = ToolExtensionContext(
-            memory=self.memory,
-            data_root=getattr(self.memory, "data_root", None),
-            extra=dict(context) if context else {},
-        )
+        del context
+        ext_ctx = ToolExtensionContext(memory=self.memory)
         return [
             wrap_tool_definition(defn, ctx_factory=lambda: ext_ctx)
-            for defn in self.definitions(context)
+            for defn in self.definitions()
         ]

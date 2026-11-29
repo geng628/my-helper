@@ -10,6 +10,8 @@ from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from urllib.error import HTTPError
 
+import pytest
+
 from personal_assistant.agent import (
     AfterToolCallOverride,
     BeforeToolCallDecision,
@@ -131,7 +133,7 @@ def test_three_layer_progressive_isolation_and_wrap_tool_definition(tmp_path: Pa
     def _ext_exec(query: str, limit: str = "10", *, ctx: ToolExtensionContext) -> ToolExecutionResult:
         seen_contexts.append(ctx)
         return ToolExecutionResult(
-            content=f"root={ctx.data_root};q={query};limit={limit}",
+            content=f"mem={ctx.memory};q={query};limit={limit}",
             is_error=False,
             details={"limit": limit},
         )
@@ -149,7 +151,7 @@ def test_three_layer_progressive_isolation_and_wrap_tool_definition(tmp_path: Pa
         render_call=lambda tool_name, label, args: f"[自定义调用] {label}<{tool_name}> {args}",
         render_result=lambda step: f"[自定义结果:{step.is_error}] {step.observation}",
     )
-    ext_ctx = ToolExtensionContext(data_root=tmp_path, project_root=tmp_path, extra={"tag": "v1"})
+    ext_ctx = ToolExtensionContext(memory=f"mem@{tmp_path}")
     wrapped = wrap_tool_definition(defn, ctx_factory=lambda: ext_ctx)
     assert isinstance(wrapped, Tool)
     assert wrapped.display_label == "扩展检索"
@@ -162,7 +164,7 @@ def test_three_layer_progressive_isolation_and_wrap_tool_definition(tmp_path: Pa
     reg2 = ToolRegistry(wrapped)
     res = reg2.execute("ext_lookup", '{"query": "  hello  "}')
     assert not res.is_error
-    assert res.content == f"root={tmp_path};q=hello;limit=10"
+    assert res.content == f"mem=mem@{tmp_path};q=hello;limit=10"
     assert res.details == {"limit": "10"}
     assert seen_contexts == [ext_ctx]
 
@@ -727,6 +729,9 @@ def test_two_layer_tool_error_hints_and_unknown_exception_passthrough(tmp_path: 
         json.dumps({"path": "  data/workspace/two_lines.md  ", "start_line": 1.0, "end_line": 2}),
     )
     assert ok_norm.is_error is False and "1: 第一行" in ok_norm.content
+
+    with pytest.raises(ValueError, match="共 2 行"):
+        mem.read_markdown("data/workspace/two_lines.md", 10, 20)
 
     oob_read = registry.execute(
         "read_markdown",
