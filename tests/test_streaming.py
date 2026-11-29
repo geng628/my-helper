@@ -293,7 +293,7 @@ def test_iter_react_emits_slim_typed_events() -> None:
         TurnEnd,
     ]
     assert streamed_events[0] == ThinkingDelta(content_index=0, text="先调用翻倍工具")
-    assert streamed_events[2] == ToolStart(tool="double", arguments='{"n": "21"}', call_id="t1")
+    assert streamed_events[2] == ToolStart(tool="double", arguments='{"n": "21"}', call_id="t1", label="double")
     step = streamed_events[3]
     assert isinstance(step, ToolStep)
     assert step.tool == "double" and step.observation == "42" and step.call_id == "t1" and step.duration_ms >= 0.0
@@ -351,6 +351,7 @@ def test_telemetry_and_app_handle_thinking_delta_and_tool_start(tmp_path: Path) 
     assert frames[1] == {
         "type": "tool_start",
         "tool": "get_current_time",
+        "label": "get_current_time",
         "arguments": "{}",
         "call_id": "tc_1",
     }
@@ -478,6 +479,7 @@ def test_web_chat_sse_stream_endpoint_end_to_end(tmp_path: Path) -> None:
         assert evs[0] == {
             "type": "tool_start",
             "tool": "list_files",
+            "label": "列出文件",
             "arguments": '{"root": "data/memory"}',
             "call_id": "w1",
         }

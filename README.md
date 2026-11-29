@@ -14,8 +14,8 @@
      - **第一层·统一前台与通讯录**（[personal_assistant/ai/registry.py](personal_assistant/ai/registry.py)）：仅依赖 `protocol.py` 零感知具体翻译器，提供 `stream()` / `stream_simple()` / `complete()` 统一入口、线程安全可隔离拷贝的 `ApiProviderRegistry` 通讯录、`ModelClient` / `NoopModelClient` 与直通工厂 `from_model_profile()` / `from_env()`。
      - **第三层·原生协议翻译器**（[personal_assistant/ai/providers/](personal_assistant/ai/providers/)）：共享标准库可中断连接/重试/脱敏/错误收口与通用 SSE 底座 `http.py`（依赖 `protocol.py`，支持 `AbortSignal` 毫秒级打断 TTFB/SSE 套接字与退避睡眠），内置四大原生翻译器——`openai_completions.py`（`openai-completions`，覆盖 OpenAI / DeepSeek Chat / 通义千问 / Kimi / GLM / Ollama 并兼容 `prompt_cache_hit_tokens`）、`openai_reasoning.py`（`openai-reasoning`，覆盖 DeepSeek Reasoner / R1 等 `reasoning_content` 推理方言，支持轮内续传与跨轮剥离）、`anthropic_messages.py`（`anthropic-messages`，支持 Prompt Caching 断点、严格三元守恒 `cache_write_tokens` 解析与带签名 Extended Thinking）、`google_genai.py`（`google-generative-ai`，支持 `systemInstruction`/`functionDeclarations`/`thinkingConfig`）；接入任意全新模型厂商或私有协议只需编写 **1 个 `ApiProvider` 翻译器 + 注册到通讯录（或 Slot 4 插件）+ 在 `models.dsl` 配 `api`**，上层零改动。
      - **中立 KV Cache 观测**（[personal_assistant/ai/cache.py](personal_assistant/ai/cache.py)）：基于中立 `Context` 序列化（`serialize_context` / `context_composition`）与 `TrackingModelClient` 统计服务端真实命中率、三元输入拆分（`cache_read_tokens` / `cache_write_tokens` / `uncached_input_tokens` 与写入复用比 `cache_write_utilization`）、本地前缀复用率、失配段归因（`cold_start` / `append` / `tools` / `system` / `message[i]:role`）与上下文各段字符构成，跨协议热切换时统计连续无断层。
-   - **Layer 2 `personal_assistant/agent/`**：仅依赖 `ai/`，彻底清除 OpenAI 字典渗透（无 `to_openai_schema` / `to_openai_dict` / `extract_tool_calls`）；包含中立 `Context` 驱动的单层 ReAct 循环、纯值对象递进扩展（`ToolSchema → Tool` + `bind_tool_context`，`ToolRegistry.schemas()` 仅导出中立签名）与零业务字段 `PluginContext` 统一插件主板（Slot 4 直接复刻 Layer 1 `ApiProvider` 协议）。
-   - **Layer 3 `personal_assistant/assistant/`**：个人与学习助手业务层（零内部依赖底座 `common.py`/`text_search.py`/`files_policy.py`、Markdown 记忆与内置 `LinearRetriever` 兜底、SQLite 对话历史、外层回合预算、后台压缩沉淀与 CLI/Web 接入），全程面向中立 `Context` / `Message` / `ModelInvoker` 编排。
+   - **Layer 2 `personal_assistant/agent/`**：仅依赖 `ai/`，彻底清除 OpenAI 字典渗透（无 `to_openai_schema` / `to_openai_dict` / `extract_tool_calls`）；包含中立 `Context` 驱动的单层 ReAct 循环（支持三阶段分批并发与 `before_tool_call` / `after_tool_call` 钩子）、纯值对象递进扩展（`ToolSchema → Tool(label/prepare_arguments)` + `ToolExecutionResult` + `PreparedToolCall` + `bind_tool_context`，5 步垂直工具流水线与真结构化 `is_error`，`ToolRegistry.schemas()` 仅导出中立签名）与零业务字段 `PluginContext` 统一插件主板（Slot 4 直接复刻 Layer 1 `ApiProvider` 协议）。
+   - **Layer 3 `personal_assistant/assistant/`**：个人与学习助手业务层（零内部依赖底座 `common.py`/`text_search.py`/`files_policy.py`、Layer 3 工具扩展定义与展示目录 `tool_definitions.py`、`ToolDefinition → wrap_tool_definition → Tool` 闭包注入 `ToolExtensionContext`、Markdown 记忆与内置 `LinearRetriever` 兜底、SQLite 对话历史、外层回合预算、后台压缩沉淀与 CLI/Web 接入），全程面向中立 `Context` / `Message` / `ModelInvoker` 编排。
    - 顶层评测包 `evals/` 与 `plugins/`、`tests/` 平级；[tests/test_architecture.py](tests/test_architecture.py) 通过 AST 依赖图（含 `ai/` 内部三层解耦边界）、业务字面量与零 OpenAI 方言符号扫描、子进程 `sys.modules` 隔离测试与四棵目录树（`personal_assistant/`、`plugins/`、`scripts/`、`evals/`）零 `# type: ignore` 静态硬守卫锁死架构纯度。
 2. **极简单层 ReAct 内核 + 并行只读工具 + 外层安全预算**：
    - 面向个人伴读与学习辅导场景，[personal_assistant/agent/react.py](personal_assistant/agent/react.py) 保持为极简单层 `while True` 循环（`iter_react()` / `run_react()`），仅以 `done.reason != "toolUse" or not assistant_msg.tool_calls` 作为自然终止信号，遇 `StreamError` 透传退出（`run_react()` 对取消抛 `StreamAbortedError`、其余抛 `RuntimeError`），并支持单步 `convert_to_llm: ContextTransformer` 非破坏性上下文投影、执行期 `tool_context` 注入、`StreamOptions`（含 `abort_signal` 全链路协同取消与 `ChainMap` 只读透传至慢 I/O 工具）全链路透传，以及基于 `ToolMetadata.parallel`（默认 `False` 安全串行）的**同轮只读工具分批并发 + 写/执行工具串行路障 + 按模型发射原序提交**（默认上限 `max_parallel_tools=4`，守护 KV Cache 前缀确定性）。
@@ -60,7 +60,7 @@
 # 1. 安装虚拟环境（仅含开发测试依赖 pytest）
 uv sync
 
-# 2. 运行确定性单元测试与架构/安全/跨协议守卫（236 passed，自动隔离宿主机 .env 与模型配置，零 API 调用）
+# 2. 运行确定性单元测试与架构/安全/跨协议守卫（242 passed，自动隔离宿主机 .env 与模型配置，零 API 调用）
 uv run pytest -v
 
 # 3. 运行离线检索基准（支持 --fail-under 门禁）
@@ -193,8 +193,8 @@ my_helper_v2/
 │   │   └── cache.py                   #   中立 Context 有界 KV Cache 观测（CacheMonitor/TrackingModelClient）
 │   ├── agent/                         # Layer 2：tools.py / react.py / plugins.py（零 OpenAI 方言渗透）
 │   └── assistant/                     # Layer 3：common.py / text_search.py / files_policy.py / prompts.py /
-│                                      #          context.py / memory.py / builtin_tools.py / memory_lifecycle.py /
-│                                      #          db.py / consolidator.py / commands.py / app.py / cli.py
+│                                      #          tool_definitions.py / context.py / memory.py / builtin_tools.py /
+│                                      #          memory_lifecycle.py / db.py / consolidator.py / commands.py / app.py / cli.py
 ├── scripts/
 │   ├── demo.py                        # 零配置离线 ReAct 演示脚本
 │   ├── web_chat.py                    # 本地 HTTP/SSE 服务

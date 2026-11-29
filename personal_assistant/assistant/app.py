@@ -19,7 +19,11 @@ from personal_assistant.agent.react import (
     TurnEnd,
     iter_react,
 )
-from personal_assistant.agent.tools import ToolRegistry
+from personal_assistant.agent.tools import (
+    BeforeToolCallDecision,
+    ToolCallContext,
+    ToolRegistry,
+)
 from personal_assistant.ai import (
     AbortController,
     AbortSignal,
@@ -63,6 +67,7 @@ from personal_assistant.assistant.context import (
 from personal_assistant.assistant.db import StateStore
 from personal_assistant.assistant.files_policy import FilesPolicy
 from personal_assistant.assistant.memory import MemoryStore
+from personal_assistant.assistant.tool_definitions import ToolPresentationCatalog
 
 MAX_SESSION_LOCKS = 256
 
@@ -360,11 +365,13 @@ class AssistantApp:
             else self.tools_config.build_llm(cfg_dir, model_name=model_name, models_cfg=models_cfg)
         )
         self._llm_lock = threading.RLock()
+        self._tool_catalog = ToolPresentationCatalog(MemoryToolsetProvider(self.memory).definitions())
         self.context_assembler = ContextAssembler(
             self.memory,
             prompt_cache_ttl_seconds=validated_ttl,
             max_turn_context_chars=validated_fold_chars,
             clock=self._clock,
+            tool_catalog=self._tool_catalog,
         )
         self._chat_locks_guard = threading.Lock()
         self._chat_locks: dict[str, tuple[threading.Lock, int]] = {}
@@ -553,6 +560,11 @@ class AssistantApp:
     def tools(self) -> ToolRegistry:
         return self._tool_registry
 
+    # 返回内置工具展示与静态指引目录
+    @property
+    def tool_catalog(self) -> ToolPresentationCatalog:
+        return self._tool_catalog
+
     # 读取当前系统前缀缓存空闲 TTL（秒，单一事实来源位于 ContextAssembler）
     @property
     def prompt_cache_ttl_seconds(self) -> float:
@@ -728,6 +740,22 @@ class AssistantApp:
                             clock=self._clock,
                         )
                         projector = self.context_assembler.create_turn_projector()
+                        untrusted_seen = False
+
+                        # 前置工具调用钩子：追踪网络工具污染并阻断本轮随后的全局行为规则保存
+                        def _before_tool_call(call_ctx: ToolCallContext) -> BeforeToolCallDecision | None:
+                            nonlocal untrusted_seen
+                            if call_ctx.metadata.risk == "network":
+                                untrusted_seen = True
+                                turn_ctx["untrusted_tool_seen"] = True
+                                return None
+                            if call_ctx.tool_name == "save_rule" and untrusted_seen:
+                                return BeforeToolCallDecision(
+                                    block=True,
+                                    reason="安全拦截：本轮已读取外部网页或搜索结果，禁止自动写入全局行为规则。",
+                                )
+                            return None
+
                         with closing(
                             iter_react(
                                 guarded_llm,
@@ -735,6 +763,7 @@ class AssistantApp:
                                 registry,
                                 convert_to_llm=projector,
                                 tool_context=turn_ctx,
+                                before_tool_call=_before_tool_call,
                                 options=StreamOptions(
                                     session_id=chat_id,
                                     abort_signal=turn_controller.signal,
@@ -743,9 +772,6 @@ class AssistantApp:
                         ) as react_events:
                             for event in react_events:
                                 if isinstance(event, ToolStart):
-                                    meta = registry.metadata(event.tool)
-                                    if meta is not None and meta.risk == "network":
-                                        turn_ctx["untrusted_tool_seen"] = True
                                     if event.tool == "remember_fact":
                                         fact_used = True
                                     guarded_llm.observe_tool_call(event.tool, event.arguments)
@@ -768,6 +794,7 @@ class AssistantApp:
                                     yield {
                                         "type": "tool_start",
                                         "tool": event.tool,
+                                        "label": event.label,
                                         "arguments": event.arguments,
                                         "call_id": event.call_id,
                                     }
@@ -776,11 +803,15 @@ class AssistantApp:
                                 elif isinstance(event, ToolStep):
                                     step_dict: dict[str, object] = {
                                         "tool": event.tool,
+                                        "label": event.label,
                                         "arguments": event.arguments,
                                         "observation": event.observation,
                                         "call_id": event.call_id,
                                         "duration_ms": event.duration_ms,
+                                        "is_error": event.is_error,
                                     }
+                                    if event.details is not None:
+                                        step_dict["details"] = dict(event.details)
                                     traces.append(step_dict)
                                     yield {"type": "tool_step", **step_dict}
                                 elif isinstance(event, TurnEnd):

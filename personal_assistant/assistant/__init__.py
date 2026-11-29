@@ -26,11 +26,15 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "TurnContextProjector": ("personal_assistant.assistant.context", "TurnContextProjector"),
     "is_line_expired": ("personal_assistant.assistant.memory_lifecycle", "is_line_expired"),
     "SYSTEM_PROMPT": ("personal_assistant.assistant.prompts", "SYSTEM_PROMPT"),
+    "ToolDefinition": ("personal_assistant.assistant.tool_definitions", "ToolDefinition"),
+    "ToolExtensionContext": ("personal_assistant.assistant.tool_definitions", "ToolExtensionContext"),
+    "ToolPresentationCatalog": ("personal_assistant.assistant.tool_definitions", "ToolPresentationCatalog"),
     "format_compaction_summary": ("personal_assistant.assistant.prompts", "format_compaction_summary"),
     "format_system_prompt": ("personal_assistant.assistant.prompts", "format_system_prompt"),
     "format_user_envelope": ("personal_assistant.assistant.prompts", "format_user_envelope"),
     "select_chunked_history": ("personal_assistant.assistant.context", "select_chunked_history"),
     "tokenize_text": ("personal_assistant.assistant.text_search", "tokenize_text"),
+    "wrap_tool_definition": ("personal_assistant.assistant.tool_definitions", "wrap_tool_definition"),
 }
 
 __all__ = sorted(_EXPORT_MAP)

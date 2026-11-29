@@ -6,6 +6,7 @@ import json
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
+from typing import TypeVar
 
 from personal_assistant.ai.protocol import ToolSchema
 
@@ -16,6 +17,98 @@ class ToolMetadata:
     risk: str = "read"
     always_on: bool = False
     parallel: bool = False
+
+
+# 工具执行结构化结果：承载模型可读正文、显式错误标志及供 UI/观测消费的附加细节
+@dataclass(frozen=True)
+class ToolExecutionResult:
+    content: str
+    is_error: bool = False
+    details: Mapping[str, object] | None = None
+
+
+# 工具调用统一上下文：贯通准备期与收尾期钩子的不可变只读契约
+@dataclass(frozen=True)
+class ToolCallContext:
+    call_id: str
+    tool_name: str
+    label: str
+    arguments: Mapping[str, str]
+    metadata: ToolMetadata
+    runtime_context: Mapping[str, object] | None = None
+
+
+# 前置钩子裁决：决定是否拦截本次工具调用并给出拦截原因
+@dataclass(frozen=True)
+class BeforeToolCallDecision:
+    block: bool = False
+    reason: str = ""
+
+
+# 后置钩子覆盖项：按字段非 None 覆盖工具执行结果，并可显式请求提前结束当前推理回合
+@dataclass(frozen=True)
+class AfterToolCallOverride:
+    content: str | None = None
+    is_error: bool | None = None
+    details: Mapping[str, object] | None = None
+    terminate: bool = False
+
+
+ArgumentPreparer = Callable[[Mapping[str, object]], Mapping[str, object]]
+BeforeToolCallHook = Callable[[ToolCallContext], BeforeToolCallDecision | None]
+AfterToolCallHook = Callable[[ToolCallContext, ToolExecutionResult], AfterToolCallOverride | None]
+_ToolFn = TypeVar("_ToolFn", bound=Callable[..., "str | ToolExecutionResult"])
+
+
+# 执行前置钩子并统一捕获异常或拦截裁决（放行返回 None，失败/拦截返回 ToolExecutionResult）
+def _apply_before_tool_call(
+    call_ctx: ToolCallContext,
+    before_tool_call: BeforeToolCallHook | None,
+) -> ToolExecutionResult | None:
+    if before_tool_call is None:
+        return None
+    try:
+        decision = before_tool_call(call_ctx)
+    except Exception as err_hook:
+        return ToolExecutionResult(
+            content=f"错误：前置钩子异常（{type(err_hook).__name__}: {err_hook}）。",
+            is_error=True,
+        )
+    if decision is not None and decision.block:
+        reason = decision.reason.strip() or f"工具 {call_ctx.tool_name} 已被拦截。"
+        return ToolExecutionResult(
+            content=reason if reason.startswith("错误：") else f"错误：{reason}",
+            is_error=True,
+        )
+    return None
+
+
+# 执行后置钩子并按字段非 None 覆盖合并结果，返回 (最终结果, 是否提前结束回合)
+def _apply_after_tool_call(
+    call_ctx: ToolCallContext,
+    result: ToolExecutionResult,
+    after_tool_call: AfterToolCallHook | None,
+) -> tuple[ToolExecutionResult, bool]:
+    if after_tool_call is None:
+        return result, False
+    try:
+        override = after_tool_call(call_ctx, result)
+    except Exception as error:
+        return (
+            ToolExecutionResult(
+                content=f"错误：后置钩子异常（{type(error).__name__}: {error}）。",
+                is_error=True,
+            ),
+            False,
+        )
+    if override is None:
+        return result, False
+    merged = ToolExecutionResult(
+        content=override.content if override.content is not None else result.content,
+        is_error=override.is_error if override.is_error is not None else result.is_error,
+        details=override.details if override.details is not None else result.details,
+    )
+    return merged, bool(override.terminate)
 
 
 # 按工具接受键白名单与非空约束过滤上下文参数，绝不覆盖模型声明参数
@@ -35,37 +128,64 @@ def _filter_context_kwargs(
     }
 
 
-# 内层子协议 1：纯值对象可执行工具（继承底层 ToolSchema，唯一执行入口收敛于 run_with_context）
+# 内层子协议 1：纯值对象可执行工具（继承底层 ToolSchema，唯一执行入口收敛于 run_result）
 @dataclass(frozen=True)
 class Tool(ToolSchema):
-    handler: Callable[..., str] | None = None
+    handler: Callable[..., str | ToolExecutionResult] | None = None
     metadata: ToolMetadata = field(default_factory=ToolMetadata, kw_only=True, repr=False, compare=False)
     bound_kwargs: Mapping[str, object] = field(default_factory=dict, kw_only=True, repr=False, compare=False)
     accepted_context_keys: frozenset[str] | None = field(
         default=frozenset(), kw_only=True, repr=False, compare=False
     )
+    label: str = field(default="", kw_only=True, repr=False, compare=False)
+    prepare_arguments: ArgumentPreparer | None = field(default=None, kw_only=True, repr=False, compare=False)
 
-    # 携带执行期上下文运行工具：合并预绑定上下文、执行期动态上下文与模型入参后调用 handler
-    def run_with_context(
+    # 返回工具展示标签（未显式配置 label 时回退为工具名 name）
+    @property
+    def display_label(self) -> str:
+        return self.label or self.name
+
+    # 携带执行期上下文运行工具并返回结构化 ToolExecutionResult（兼容纯文本与结构化返回）
+    def run_result(
         self,
         values: Mapping[str, str],
         context: Mapping[str, object] | None = None,
-    ) -> str:
+    ) -> ToolExecutionResult:
         if self.handler is None:
             raise NotImplementedError(f"工具 {self.name} 未绑定可执行 handler。")
         call_kwargs = dict(self.bound_kwargs)
         call_kwargs.update(_filter_context_kwargs(self.parameters, self.accepted_context_keys, context))
         call_kwargs.update(values)
-        return str(self.handler(**call_kwargs))
+        raw = self.handler(**call_kwargs)
+        if isinstance(raw, ToolExecutionResult):
+            return raw
+        return ToolExecutionResult(content=str(raw), is_error=False)
 
-    # 无额外运行时上下文时直接委派给唯一执行入口 run_with_context
+    # 携带执行期上下文运行工具：委派给 run_result 并返回正文文本，保持向后兼容
+    def run_with_context(
+        self,
+        values: Mapping[str, str],
+        context: Mapping[str, object] | None = None,
+    ) -> str:
+        return self.run_result(values, context).content
+
+    # 无额外运行时上下文时直接委派给 run_with_context
     def run(self, **values: str) -> str:
         return self.run_with_context(values, None)
 
 
+# 已完成预处理、参数校验与前置钩子检查的可执行工具调用包
+@dataclass(frozen=True)
+class PreparedToolCall:
+    call_id: str
+    tool: Tool
+    arguments: dict[str, str]
+    context: ToolCallContext
+
+
 # 统一工具构建器：仅在构造期解析一次函数签名，推断必填参数与可接受上下文键并构造纯净 Tool 实例
 def build_tool(
-    fn: Callable[..., str],
+    fn: Callable[..., str | ToolExecutionResult],
     *,
     description: str,
     parameters: dict[str, str] | None = None,
@@ -75,6 +195,8 @@ def build_tool(
     risk: str = "read",
     always_on: bool = False,
     parallel: bool = False,
+    label: str = "",
+    prepare_arguments: ArgumentPreparer | None = None,
     accept_context: bool = True,
     context: Mapping[str, object] | None = None,
 ) -> Tool:
@@ -131,6 +253,8 @@ def build_tool(
         metadata=ToolMetadata(risk=risk, always_on=always_on, parallel=bool(parallel)),
         bound_kwargs=bound_context,
         accepted_context_keys=accepted_keys,
+        label=label,
+        prepare_arguments=prepare_arguments,
     )
 
 
@@ -178,9 +302,11 @@ def tool(
     risk: str = "read",
     always_on: bool = False,
     parallel: bool = False,
-) -> Callable[[Callable[..., str]], Callable[..., str]]:
+    label: str = "",
+    prepare_arguments: ArgumentPreparer | None = None,
+) -> Callable[[_ToolFn], _ToolFn]:
     # 为被装饰函数构造 Tool 实例并挂载到 __agent_tool__
-    def decorator(fn: Callable[..., str]) -> Callable[..., str]:
+    def decorator(fn: _ToolFn) -> _ToolFn:
         spec = build_tool(
             fn,
             description=description,
@@ -191,6 +317,8 @@ def tool(
             risk=risk,
             always_on=always_on,
             parallel=parallel,
+            label=label,
+            prepare_arguments=prepare_arguments,
         )
         setattr(fn, "__agent_tool__", spec)
         return fn
@@ -218,7 +346,7 @@ class ToolRegistry:
     # 初始化统一工具表并按可选 allowed_names 白名单（含 always_on）激活工具
     def __init__(
         self,
-        *tools: Tool | Callable[..., str],
+        *tools: Tool | Callable[..., str | ToolExecutionResult],
         allowed_names: Iterable[str] | None = None,
     ) -> None:
         self._all_tools: dict[str, Tool] = {}
@@ -232,7 +360,7 @@ class ToolRegistry:
     # 将单个 Tool 实例或 @tool 函数注册入表，按白名单与 always_on 一次性决定是否激活
     def register(
         self,
-        item: Tool | Callable[..., str],
+        item: Tool | Callable[..., str | ToolExecutionResult],
         *,
         metadata: ToolMetadata | None = None,
     ) -> None:
@@ -263,6 +391,11 @@ class ToolRegistry:
         item = self._all_tools.get(name)
         return item.metadata if item is not None else None
 
+    # 返回已注册工具的展示标签（未注册工具回退为原始工具名）
+    def display_label(self, name: str) -> str:
+        item = self._all_tools.get(name)
+        return item.display_label if item is not None else name
+
     # 判断指定已激活工具是否声明允许同轮并发只读执行（未激活或未知工具默认按串行安全处理）
     def is_parallel(self, name: str) -> bool:
         item = self._tools.get(name)
@@ -290,7 +423,124 @@ class ToolRegistry:
             for item in self._tools.values()
         )
 
-    # 按名称并携带可选执行期上下文运行已激活工具；参数或执行错误统一转为文本回传模型自愈
+    # 流水线第 1~3 步：查找激活工具、解析 JSON、参数预处理、参数校验与前置钩子检查
+    def prepare_call(
+        self,
+        name: str,
+        raw_arguments: str,
+        *,
+        call_id: str = "",
+        context: Mapping[str, object] | None = None,
+        before_tool_call: BeforeToolCallHook | None = None,
+    ) -> PreparedToolCall | ToolExecutionResult:
+        item = self._tools.get(name)
+        if item is None:
+            available = "、".join(self._tools) or "（无）"
+            return ToolExecutionResult(
+                content=f"错误：未知工具或不在白名单中：{name}。可用工具：{available}",
+                is_error=True,
+            )
+
+        try:
+            parsed = json.loads(raw_arguments or "{}")
+        except (json.JSONDecodeError, TypeError) as error:
+            return ToolExecutionResult(
+                content=f"错误：参数 JSON 解析失败（{error}）。",
+                is_error=True,
+            )
+
+        # 第 1 步：参数预处理（将模型别名或便捷入参归一化为标准参数映射）
+        if isinstance(parsed, dict) and item.prepare_arguments is not None:
+            try:
+                prepared_mapping = item.prepare_arguments(parsed)
+                if not isinstance(prepared_mapping, Mapping):
+                    raise TypeError("prepare_arguments 必须返回 Mapping 对象")
+                parsed = dict(prepared_mapping)
+            except Exception as error:
+                return ToolExecutionResult(
+                    content=f"错误：参数预处理失败（{error}）。",
+                    is_error=True,
+                )
+
+        # 第 2 步：白名单键、必填项、非空字符串与 enum 取值校验
+        values, err = self._validate_values(item, parsed)
+        if err:
+            return ToolExecutionResult(content=f"错误：{err}", is_error=True)
+
+        # 第 3 步：构建只读 ToolCallContext 并执行前置拦截钩子
+        call_ctx = ToolCallContext(
+            call_id=call_id,
+            tool_name=item.name,
+            label=item.display_label,
+            arguments=dict(values),
+            metadata=item.metadata,
+            runtime_context=context,
+        )
+        blocked_result = _apply_before_tool_call(call_ctx, before_tool_call)
+        if blocked_result is not None:
+            return blocked_result
+
+        return PreparedToolCall(
+            call_id=call_id,
+            tool=item,
+            arguments=values,
+            context=call_ctx,
+        )
+
+    # 流水线第 4 步：执行已准备好的工具调用，统一捕获运行期异常并转换为结构化错误结果
+    def execute_prepared(
+        self,
+        prepared: PreparedToolCall,
+        *,
+        context: Mapping[str, object] | None = None,
+    ) -> ToolExecutionResult:
+        try:
+            return prepared.tool.run_result(prepared.arguments, context)
+        except Exception as error:
+            return ToolExecutionResult(
+                content=f"错误：工具执行异常（{type(error).__name__}: {error}）。",
+                is_error=True,
+            )
+
+    # 流水线第 5 步：执行后置钩子并按字段非 None 覆盖合并结果，返回 (最终结果, 是否提前结束回合)
+    def finalize_call(
+        self,
+        call_ctx: ToolCallContext,
+        result: ToolExecutionResult,
+        *,
+        after_tool_call: AfterToolCallHook | None = None,
+    ) -> tuple[ToolExecutionResult, bool]:
+        return _apply_after_tool_call(call_ctx, result, after_tool_call)
+
+    # 运行完整 5 步工具流水线并直接返回结构化 ToolExecutionResult
+    def execute_result(
+        self,
+        name: str,
+        raw_arguments: str,
+        *,
+        call_id: str = "",
+        context: Mapping[str, object] | None = None,
+        before_tool_call: BeforeToolCallHook | None = None,
+        after_tool_call: AfterToolCallHook | None = None,
+    ) -> ToolExecutionResult:
+        prepared = self.prepare_call(
+            name,
+            raw_arguments,
+            call_id=call_id,
+            context=context,
+            before_tool_call=before_tool_call,
+        )
+        if not isinstance(prepared, PreparedToolCall):
+            return prepared
+        raw_result = self.execute_prepared(prepared, context=context)
+        final_result, _ = self.finalize_call(
+            prepared.context,
+            raw_result,
+            after_tool_call=after_tool_call,
+        )
+        return final_result
+
+    # 按名称并携带可选执行期上下文运行已激活工具；参数、钩子或执行错误统一转为文本回传模型自愈
     def execute(
         self,
         name: str,
@@ -298,24 +548,7 @@ class ToolRegistry:
         *,
         context: Mapping[str, object] | None = None,
     ) -> str:
-        item = self._tools.get(name)
-        if item is None:
-            available = "、".join(self._tools) or "（无）"
-            return f"错误：未知工具或不在白名单中：{name}。可用工具：{available}"
-
-        try:
-            parsed = json.loads(raw_arguments or "{}")
-        except (json.JSONDecodeError, TypeError) as error:
-            return f"错误：参数 JSON 解析失败（{error}）。"
-
-        values, error = self._validate_values(item, parsed)
-        if error:
-            return f"错误：{error}"
-
-        try:
-            return str(item.run_with_context(values, context))
-        except Exception as error:
-            return f"错误：工具执行异常（{type(error).__name__}: {error}）。"
+        return self.execute_result(name, raw_arguments, context=context).content
 
     # 校验模型传入的 JSON 参数键名、非空字符串类型、必填约束及可选 enum 取值范围
     @staticmethod

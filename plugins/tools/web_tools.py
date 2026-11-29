@@ -21,7 +21,7 @@ from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, quote, unquote, urljoin, urlparse, urlsplit
 
-from personal_assistant.agent.tools import tool
+from personal_assistant.agent.tools import ToolExecutionResult, tool
 from personal_assistant.ai.protocol import AbortSignal, StreamAbortedError
 from personal_assistant.assistant.common import DEFAULT_SOFT_WRAP_CHARS, truncate_or_offload, truncate_utf8
 
@@ -471,22 +471,22 @@ def _default_http_post_json(
     return json.loads(raw_bytes[:max_bytes].decode("utf-8", errors="replace"))
 
 
-# 抓取公开网页并提取标题与纯文本正文（含 SSRF 校验、DNS Pinning、协同取消、类型过滤与 TOAST 卸载）
-def execute_fetch_webpage(
+# 抓取公开网页并提取标题与纯文本正文，返回结构化 ToolExecutionResult（取消、SSRF、HTTP 与类型错误标为 is_error）
+def _execute_fetch_webpage_result(
     url: str,
     policy: WebPolicy,
     *,
     resolve_dns: DnsResolver = socket.getaddrinfo,
     http_get: HttpGetFn | None = None,
     abort_signal: AbortSignal | None = None,
-) -> str:
+) -> ToolExecutionResult:
     if abort_signal is not None and abort_signal.aborted:
-        return "错误：网页抓取已取消。"
+        return ToolExecutionResult(content="错误：网页抓取已取消。", is_error=True)
     if http_get is not None:
         try:
             safe_url = validate_public_url(url, resolve_dns=resolve_dns, allow_fake_ip=policy.allow_fake_ip)
         except ValueError as error:
-            return f"错误：{error}"
+            return ToolExecutionResult(content=f"错误：{error}", is_error=True)
         getter = http_get
     else:
         safe_url = (url or "").strip()
@@ -507,21 +507,29 @@ def execute_fetch_webpage(
             policy.max_download_bytes,
         )
     except StreamAbortedError:
-        return "错误：网页抓取已取消。"
+        return ToolExecutionResult(content="错误：网页抓取已取消。", is_error=True)
     except HTTPError as error:
         if abort_signal is not None and abort_signal.aborted:
-            return "错误：网页抓取已取消。"
-        return f"错误：网页请求失败（HTTP {error.code} {error.reason}）。"
+            return ToolExecutionResult(content="错误：网页抓取已取消。", is_error=True)
+        return ToolExecutionResult(
+            content=f"错误：网页请求失败（HTTP {error.code} {error.reason}）。",
+            is_error=True,
+            details={"status": error.code, "url": safe_url},
+        )
     except (URLError, http.client.HTTPException, TimeoutError, OSError, ValueError) as error:
         if abort_signal is not None and abort_signal.aborted:
-            return "错误：网页抓取已取消。"
-        return f"错误：网页抓取失败（{error}）。"
+            return ToolExecutionResult(content="错误：网页抓取已取消。", is_error=True)
+        return ToolExecutionResult(content=f"错误：网页抓取失败（{error}）。", is_error=True)
     if abort_signal is not None and abort_signal.aborted:
-        return "错误：网页抓取已取消。"
+        return ToolExecutionResult(content="错误：网页抓取已取消。", is_error=True)
 
     mime = content_type.split(";", 1)[0].strip().lower()
     if mime and not mime.startswith(ALLOWED_CONTENT_PREFIXES):
-        return f"错误：不支持抓取该内容类型（{mime}），仅支持网页与纯文本/JSON。"
+        return ToolExecutionResult(
+            content=f"错误：不支持抓取该内容类型（{mime}），仅支持网页与纯文本/JSON。",
+            is_error=True,
+            details={"mime": mime, "url": final_url},
+        )
 
     download_truncated = len(raw_bytes) > policy.max_download_bytes
     raw_bytes = raw_bytes[: policy.max_download_bytes]
@@ -541,9 +549,32 @@ def execute_fetch_webpage(
         content = f"网页：{final_url}\n{trunc_note}\n{text.strip()}"
 
     wrap_chars = min(DEFAULT_SOFT_WRAP_CHARS, max(32, policy.max_output_bytes // 6))
-    return truncate_or_offload(
+    formatted = truncate_or_offload(
         content, policy.max_output_bytes, tag="webpage", mode="head", offload_dir=policy.offload_dir, soft_wrap_chars=wrap_chars
     )
+    return ToolExecutionResult(
+        content=formatted,
+        is_error=False,
+        details={"url": final_url, "mime": mime},
+    )
+
+
+# 抓取公开网页并提取标题与纯文本正文（含 SSRF 校验、DNS Pinning、协同取消、类型过滤与 TOAST 卸载）
+def execute_fetch_webpage(
+    url: str,
+    policy: WebPolicy,
+    *,
+    resolve_dns: DnsResolver = socket.getaddrinfo,
+    http_get: HttpGetFn | None = None,
+    abort_signal: AbortSignal | None = None,
+) -> str:
+    return _execute_fetch_webpage_result(
+        url,
+        policy,
+        resolve_dns=resolve_dns,
+        http_get=http_get,
+        abort_signal=abort_signal,
+    ).content
 
 
 # 解包 DuckDuckGo 跳转链接中的真实目标 URL（提取 uddg 参数）
@@ -615,20 +646,20 @@ def _extract_json_items(records: object, snippet_key: str, limit: int) -> list[d
     ]
 
 
-# 执行联网搜索：优先 Tavily，次选 Brave，默认免 Key 走 DuckDuckGo 与 Bing RSS（支持即时协同取消）
-def execute_web_search(
+# 执行联网搜索并返回结构化 ToolExecutionResult（取消、空关键词、HTTP 与网络解析异常标为 is_error）
+def _execute_web_search_result(
     query: str,
     policy: WebPolicy,
     *,
     http_get: HttpGetFn | None = None,
     http_post_json: HttpPostJsonFn | None = None,
     abort_signal: AbortSignal | None = None,
-) -> str:
+) -> ToolExecutionResult:
     if abort_signal is not None and abort_signal.aborted:
-        return "错误：联网搜索已取消。"
+        return ToolExecutionResult(content="错误：联网搜索已取消。", is_error=True)
     clean_query = " ".join((query or "").split())
     if not clean_query:
-        return "错误：搜索关键词不能为空。"
+        return ToolExecutionResult(content="错误：搜索关键词不能为空。", is_error=True)
 
     getter = http_get or (
         lambda u, h, t, m: _default_http_get(
@@ -659,7 +690,11 @@ def execute_web_search(
             )
             _raise_if_web_aborted(abort_signal)
             items = _extract_json_items(data.get("results"), "content", policy.max_results)
-            return _format_search_results(clean_query, "tavily", items, policy.max_output_bytes)
+            return ToolExecutionResult(
+                content=_format_search_results(clean_query, "tavily", items, policy.max_output_bytes),
+                is_error=False,
+                details={"provider": "tavily", "count": len(items)},
+            )
 
         if brave_key:
             url = f"https://api.search.brave.com/res/v1/web/search?q={quote(clean_query)}&count={policy.max_results}"
@@ -669,7 +704,11 @@ def execute_web_search(
             _raise_if_web_aborted(abort_signal)
             data = json.loads(raw.decode("utf-8", errors="replace"))
             items = _extract_json_items((data.get("web") or {}).get("results"), "description", policy.max_results)
-            return _format_search_results(clean_query, "brave", items, policy.max_output_bytes)
+            return ToolExecutionResult(
+                content=_format_search_results(clean_query, "brave", items, policy.max_output_bytes),
+                is_error=False,
+                details={"provider": "brave", "count": len(items)},
+            )
 
         try:
             ddg_url = f"https://html.duckduckgo.com/html/?q={quote(clean_query)}"
@@ -677,7 +716,11 @@ def execute_web_search(
             _raise_if_web_aborted(abort_signal)
             ddg_items = parse_duckduckgo_html(ddg_raw.decode("utf-8", errors="replace"), limit=policy.max_results)
             if ddg_items:
-                return _format_search_results(clean_query, "duckduckgo", ddg_items, policy.max_output_bytes)
+                return ToolExecutionResult(
+                    content=_format_search_results(clean_query, "duckduckgo", ddg_items, policy.max_output_bytes),
+                    is_error=False,
+                    details={"provider": "duckduckgo", "count": len(ddg_items)},
+                )
         except StreamAbortedError:
             raise
         except (HTTPError, URLError, http.client.HTTPException, TimeoutError, OSError, ValueError):
@@ -688,17 +731,43 @@ def execute_web_search(
         _, _, raw = getter(rss_url, {}, policy.timeout, policy.max_download_bytes)
         _raise_if_web_aborted(abort_signal)
         items = parse_bing_rss(raw.decode("utf-8", errors="replace"), limit=policy.max_results)
-        return _format_search_results(clean_query, "bing_rss", items, policy.max_output_bytes)
+        return ToolExecutionResult(
+            content=_format_search_results(clean_query, "bing_rss", items, policy.max_output_bytes),
+            is_error=False,
+            details={"provider": "bing_rss", "count": len(items)},
+        )
     except StreamAbortedError:
-        return "错误：联网搜索已取消。"
+        return ToolExecutionResult(content="错误：联网搜索已取消。", is_error=True)
     except HTTPError as error:
         if abort_signal is not None and abort_signal.aborted:
-            return "错误：联网搜索已取消。"
-        return f"错误：联网搜索请求失败（HTTP {error.code} {error.reason}）。"
+            return ToolExecutionResult(content="错误：联网搜索已取消。", is_error=True)
+        return ToolExecutionResult(
+            content=f"错误：联网搜索请求失败（HTTP {error.code} {error.reason}）。",
+            is_error=True,
+            details={"status": error.code},
+        )
     except (URLError, http.client.HTTPException, TimeoutError, OSError, ET.ParseError, json.JSONDecodeError, ValueError) as error:
         if abort_signal is not None and abort_signal.aborted:
-            return "错误：联网搜索已取消。"
-        return f"错误：联网搜索失败（{error}）。"
+            return ToolExecutionResult(content="错误：联网搜索已取消。", is_error=True)
+        return ToolExecutionResult(content=f"错误：联网搜索失败（{error}）。", is_error=True)
+
+
+# 执行联网搜索：优先 Tavily，次选 Brave，默认免 Key 走 DuckDuckGo 与 Bing RSS（支持即时协同取消）
+def execute_web_search(
+    query: str,
+    policy: WebPolicy,
+    *,
+    http_get: HttpGetFn | None = None,
+    http_post_json: HttpPostJsonFn | None = None,
+    abort_signal: AbortSignal | None = None,
+) -> str:
+    return _execute_web_search_result(
+        query,
+        policy,
+        http_get=http_get,
+        http_post_json=http_post_json,
+        abort_signal=abort_signal,
+    ).content
 
 
 # 插件工具入口：联网搜索实时信息或最新资料，返回标题、链接与摘要
@@ -706,6 +775,7 @@ def execute_web_search(
     name="web_search",
     description="联网搜索实时信息、最新技术文档或公开网页，返回排名前几条的标题、链接与摘要。",
     parameters={"query": "搜索关键词，例如 'Python 3.14 新特性'"},
+    label="联网搜索",
     risk="network",
     parallel=True,
 )
@@ -714,8 +784,8 @@ def web_search(
     *,
     web_config: Mapping[str, object] | None = None,
     abort_signal: AbortSignal | None = None,
-) -> str:
-    return execute_web_search(query, WebPolicy.from_dict(web_config), abort_signal=abort_signal)
+) -> ToolExecutionResult:
+    return _execute_web_search_result(query, WebPolicy.from_dict(web_config), abort_signal=abort_signal)
 
 
 # 插件工具入口：抓取指定公开网页并提取标题与纯文本正文（超长自动落盘分页）
@@ -726,6 +796,7 @@ def web_search(
         "超长正文会自动保存至 data/workspace/tool_outputs/ 供 read_markdown 分页续读。"
     ),
     parameters={"url": "完整的公开 http/https 网址"},
+    label="抓取网页",
     risk="network",
     parallel=True,
 )
@@ -735,8 +806,8 @@ def fetch_webpage(
     offload_dir: Path | None = None,
     web_config: Mapping[str, object] | None = None,
     abort_signal: AbortSignal | None = None,
-) -> str:
-    return execute_fetch_webpage(
+) -> ToolExecutionResult:
+    return _execute_fetch_webpage_result(
         url,
         WebPolicy.from_dict(web_config, offload_dir=offload_dir),
         abort_signal=abort_signal,

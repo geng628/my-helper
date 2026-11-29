@@ -18,6 +18,7 @@ from personal_assistant.agent.plugins import (
 )
 from personal_assistant.agent.tools import (
     Tool,
+    ToolExecutionResult,
     ToolRegistry,
     ToolsetProvider,
     build_tool,
@@ -89,16 +90,16 @@ class CommandSpec:
             final.append(resolved[match.group(1)] if match else part)
         return tuple(final)
 
-    # 以 shell=False 和精简环境变量白名单安全执行命令，返回退出码与截断输出
-    def run(self, **values: str) -> str:
+    # 以 shell=False 和精简环境变量白名单安全执行命令，返回结构化 ToolExecutionResult（非零退出码标为 is_error）
+    def _run_result(self, **values: str) -> ToolExecutionResult:
         try:
             argv = self.build_argv(values)
         except ValueError as error:
-            return f"错误：{error}"
+            return ToolExecutionResult(content=f"错误：{error}", is_error=True)
 
         executable = shutil.which(argv[0]) if not Path(argv[0]).is_absolute() else argv[0]
         if not executable:
-            return f"错误：找不到可执行程序 {argv[0]}。"
+            return ToolExecutionResult(content=f"错误：找不到可执行程序 {argv[0]}。", is_error=True)
 
         env = {
             "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
@@ -119,9 +120,9 @@ class CommandSpec:
                 env=env,
             )
         except subprocess.TimeoutExpired:
-            return f"错误：命令执行超时（>{self.timeout:g}s）。"
+            return ToolExecutionResult(content=f"错误：命令执行超时（>{self.timeout:g}s）。", is_error=True)
         except OSError as error:
-            return f"错误：命令启动失败（{error}）。"
+            return ToolExecutionResult(content=f"错误：命令启动失败（{error}）。", is_error=True)
 
         clean_out = (done.stdout or "").strip()
         clean_err = (done.stderr or "").strip()
@@ -131,15 +132,25 @@ class CommandSpec:
         if clean_err:
             sections.append(f"stderr:\n{clean_err}")
         if not sections:
-            return f"退出码：{done.returncode}"
-        body = truncate_or_offload(
-            "\n".join(sections),
-            self.max_output_bytes,
-            tag=f"cmd-{self.name}",
-            mode="head_tail",
-            offload_dir=self.offload_dir,
+            content = f"退出码：{done.returncode}"
+        else:
+            body = truncate_or_offload(
+                "\n".join(sections),
+                self.max_output_bytes,
+                tag=f"cmd-{self.name}",
+                mode="head_tail",
+                offload_dir=self.offload_dir,
+            )
+            content = f"退出码：{done.returncode}\n{body}"
+        return ToolExecutionResult(
+            content=content,
+            is_error=(done.returncode != 0),
+            details={"returncode": done.returncode},
         )
-        return f"退出码：{done.returncode}\n{body}"
+
+    # 以 shell=False 和精简环境变量白名单安全执行命令，返回退出码与截断输出（向后兼容纯字符串入口）
+    def run(self, **values: str) -> str:
+        return self._run_result(**values).content
 
     # 统一通过 build_tool 将当前命令规格包装成纯净 Tool 值对象（隔离执行期上下文，支持绑定专属 offload_dir）
     def to_tool(self, *, offload_dir: Path | None = None) -> Tool:
@@ -152,12 +163,13 @@ class CommandSpec:
         param_enums = {name: spec.enum for name, spec in bound_spec.params.items() if spec.enum}
         cmd_preview = " ".join(bound_spec.argv)
         return build_tool(
-            bound_spec.run,
+            bound_spec._run_result,
             name=bound_spec.tool_name,
             description=f"执行固定白名单命令 `{cmd_preview}`。{bound_spec.description}",
             parameters=param_desc,
             param_enums=param_enums or None,
             risk="exec",
+            label=f"命令:{bound_spec.name}",
             accept_context=False,
         )
 

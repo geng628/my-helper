@@ -22,7 +22,15 @@ from personal_assistant.agent.react import (
     run_react,
 )
 from personal_assistant.agent.tools import (
+    AfterToolCallHook,
+    AfterToolCallOverride,
+    ArgumentPreparer,
+    BeforeToolCallDecision,
+    BeforeToolCallHook,
+    PreparedToolCall,
     Tool,
+    ToolCallContext,
+    ToolExecutionResult,
     ToolMetadata,
     ToolRegistry,
     ToolsetProvider,
@@ -34,7 +42,12 @@ from personal_assistant.agent.tools import (
 )
 
 __all__ = [
+    "AfterToolCallHook",
+    "AfterToolCallOverride",
     "AgentEvent",
+    "ArgumentPreparer",
+    "BeforeToolCallDecision",
+    "BeforeToolCallHook",
     "ConfigCompilerProtocol",
     "ContextTransformer",
     "DEFAULT_MAX_PARALLEL_TOOLS",
@@ -43,11 +56,14 @@ __all__ = [
     "Plugin",
     "PluginContext",
     "PluginManager",
+    "PreparedToolCall",
     "RetrieverFactory",
     "RetrieverProtocol",
     "RuntimeEvent",
     "TaskEvent",
     "Tool",
+    "ToolCallContext",
+    "ToolExecutionResult",
     "ToolMetadata",
     "ToolRegistry",
     "ToolStart",

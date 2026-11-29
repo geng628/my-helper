@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO
 
-from personal_assistant.agent.tools import tool
+from personal_assistant.agent.tools import ToolExecutionResult, tool
 from personal_assistant.ai.protocol import AbortSignal
 from personal_assistant.assistant.common import truncate_or_offload
 from personal_assistant.assistant.files_policy import (
@@ -757,15 +757,19 @@ def _run_subprocess_limited(
             _kill_process_group(proc)
 
 
-# 在安全策略护栏内执行单条受控命令（shell=False、隔离 HOME、进程组限长、协同取消与输出卸载）
-def execute_safe_command(
+# 在安全策略护栏内执行单条受控命令，返回结构化 ToolExecutionResult（非法策略、超时、溢出与非零退出均标为 is_error）
+def _execute_safe_command_result(
     command: str,
     policy: ShellPolicy,
     *,
     abort_signal: AbortSignal | None = None,
-) -> str:
+) -> ToolExecutionResult:
     if abort_signal is not None and abort_signal.aborted:
-        return "错误：命令执行已取消。"
+        return ToolExecutionResult(
+            content="错误：命令执行已取消。",
+            is_error=True,
+            details={"command": command},
+        )
     try:
         argv = _parse_single_command(command)
         if "/" in argv[0] or "\\" in argv[0]:
@@ -774,12 +778,20 @@ def execute_safe_command(
             raise ValueError(f"命令 {argv[0]} 不在白名单内；允许程序：{', '.join(policy.allowed_executables)}")
         final_argv = _augment_safe_argv(argv, policy)
     except ValueError as error:
-        return f"错误：{error}"
+        return ToolExecutionResult(
+            content=f"错误：{error}",
+            is_error=True,
+            details={"command": command},
+        )
 
     safe_path = f"{Path(sys.executable).absolute().parent}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
     executable = shutil.which(final_argv[0], path=safe_path)
     if not executable:
-        return f"错误：找不到可执行程序 {final_argv[0]}。"
+        return ToolExecutionResult(
+            content=f"错误：找不到可执行程序 {final_argv[0]}。",
+            is_error=True,
+            details={"command": command},
+        )
 
     with tempfile.TemporaryDirectory(prefix="my_helper_home_") as isolated_home:
         try:
@@ -792,14 +804,37 @@ def execute_safe_command(
                 abort_signal=abort_signal,
             )
         except OSError as error:
-            return f"错误：命令启动失败（{error}）。"
+            return ToolExecutionResult(
+                content=f"错误：命令启动失败（{error}）。",
+                is_error=True,
+                details={"command": command},
+            )
 
     if run_err is not None:
-        return run_err
-    return _format_command_output(
+        return ToolExecutionResult(
+            content=run_err,
+            is_error=True,
+            details={"returncode": returncode, "command": command},
+        )
+    content = _format_command_output(
         returncode, stdout_text, stderr_text,
         max_output_bytes=policy.max_output_bytes, tag=f"shell-{final_argv[0]}", offload_dir=policy.offload_dir,
     )
+    return ToolExecutionResult(
+        content=content,
+        is_error=(returncode != 0),
+        details={"returncode": returncode, "command": command},
+    )
+
+
+# 在安全策略护栏内执行单条受控命令（shell=False、隔离 HOME、进程组限长、协同取消与输出卸载）
+def execute_safe_command(
+    command: str,
+    policy: ShellPolicy,
+    *,
+    abort_signal: AbortSignal | None = None,
+) -> str:
+    return _execute_safe_command_result(command, policy, abort_signal=abort_signal).content
 
 
 # 插件工具入口：受 config/tools.json 的 shell 段白名单管控执行单条只读/受控命令
@@ -811,6 +846,7 @@ def execute_safe_command(
         "超长输出保留头尾预览并自动保存至 data/workspace/tool_outputs/ 供分页读取。"
     ),
     parameters={"command": "要执行的单条命令字符串，例如 'ls -la' 或 'git log -n 5 --oneline'"},
+    label="执行受控命令",
     risk="exec",
 )
 def run_command(
@@ -820,10 +856,10 @@ def run_command(
     offload_dir: Path | None = None,
     shell_config: Mapping[str, object] | None = None,
     abort_signal: AbortSignal | None = None,
-) -> str:
+) -> ToolExecutionResult:
     policy = ShellPolicy.from_dict(
         shell_config,
         project_root=project_root or REPO_ROOT,
         offload_dir=offload_dir,
     )
-    return execute_safe_command(command, policy, abort_signal=abort_signal)
+    return _execute_safe_command_result(command, policy, abort_signal=abort_signal)
