@@ -1,4 +1,4 @@
-"""全链路 KV Cache 架构升级单元测试（Issue #95）：失配归因、选项透传、动静分离、空闲 TTL、按块裁剪与非破坏性投影。"""
+"""全链路 KV Cache 架构升级与生产加固单元测试（Issues #95 / #113）：失配归因、选项透传、动静分离、热聊 TTL 保活与三元观测。"""
 from __future__ import annotations
 
 from collections.abc import Iterator
@@ -734,4 +734,268 @@ def test_context_assembler_standalone_and_summary_reminder_isolation(tmp_path: P
     assert isinstance(ctx.messages[2], UserMessage)
     assert ctx.messages[2].content == "[当前日期：2026-11-27（星期五，北京时间）]\n今天追问"
     assert isinstance(assembler.create_turn_projector(), TurnContextProjector)
+
+
+# 验收 11（Issue #113）：热聊期后台沉淀写入新记忆后保持 system_prompt 逐字节不变、清空 history_floor，并在 TTL 到期或 /refresh 后可见新索引，同时静态提示词自带滞后优先声明
+def test_hot_chat_background_consolidation_preserves_system_prompt_and_refreshes_on_ttl_or_refresh(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    from personal_assistant.assistant.cli import _handle_repl_command
+
+    fake_now = [2000.0]
+    current_day = date(2026, 11, 29)
+    cons_payload = json.dumps(
+        {
+            "session_summary": "用户偏好 Rust 且正在做 KV Cache 加固。",
+            "memories": [
+                {
+                    "topic": "preferences",
+                    "title": "个人偏好",
+                    "index_summary": "编程语言与沟通风格偏好",
+                    "operations": [{"op": "add", "text": "偏好使用 Rust 编写底层服务"}],
+                }
+            ],
+        },
+        ensure_ascii=False,
+    )
+    cons_llm = _OptionsRecordingLLM([AssistantMessage.from_text(cons_payload, stop_reason="stop")])
+    chat_llm = _OptionsRecordingLLM([AssistantMessage.from_text(f"回复{i}", stop_reason="stop") for i in range(6)])
+    app = AssistantApp(
+        data_root=tmp_path / "hot_cons_data",
+        llm=chat_llm,
+        consolidator_llm=cons_llm,
+        consolidation_policy=ConsolidationPolicy(max_active_messages=4, keep_recent_messages=2, min_batch_messages=2),
+        today_fn=lambda: current_day,
+        clock=lambda: fake_now[0],
+        prompt_cache_ttl_seconds=300.0,
+        auto_consolidate=True,
+    )
+    try:
+        # 1. 静态系统提示词必须包含 MEMORY.md 滞后与最新事实优先声明，且不含任何动态日期
+        static_sys = format_system_prompt(app.memory, tool_names=app.tools.names)
+        assert "MEMORY.md" in static_sys
+        assert "滞后" in static_sys
+        assert "search_markdown" in static_sys and "read_markdown" in static_sys
+        assert "今天是" not in static_sys
+        assert current_day.isoformat() not in static_sys
+        assert date.today().isoformat() not in static_sys
+
+        # 2. 第 1 轮热聊建立冻结系统提示词，并人为设好切块 floor_id 以便验证沉淀后清空
+        app.chat("第一轮：我平时喜欢用 Rust", chat_id="hot-ttl")
+        sys_turn1 = chat_llm.requests[0].system_prompt
+        assert "data/memory/preferences.md" not in sys_turn1
+        app.context_assembler._history_trim_floors["hot-ttl"] = 42
+
+        # 3. 第 2 轮触发后台沉淀并真正写入 preferences.md 与更新 MEMORY.md
+        fake_now[0] += 30.0
+        r2 = app.chat("第二轮：帮我继续推进架构加固", chat_id="hot-ttl")
+        assert r2["consolidation_scheduled"] is True
+        app.wait_for_consolidation(timeout=5.0)
+        assert "data/memory/preferences.md" in app.memory.read_memory_index()
+        # 后台沉淀回调必须清空 history_floor，但绝不能重置冻结中的 system_prompt
+        assert "hot-ttl" not in app.context_assembler._history_trim_floors
+
+        # 4. 仍在 5 分钟热聊 TTL 窗口内（+60s < 300s）：第 3 轮 system_prompt 必须逐字节一致，零 "system" 级前缀失配
+        fake_now[0] += 60.0
+        app.chat("第三轮：热聊追问", chat_id="hot-ttl")
+        req3 = chat_llm.requests[2]
+        assert req3.system_prompt == sys_turn1
+        assert "data/memory/preferences.md" not in req3.system_prompt
+        session_records = [r for r in app.cache_monitor.records if r.session_key == "hot-ttl"]
+        assert all(r.break_section != "system" for r in session_records)
+
+        # 5. 空闲超过 300s 后（服务端缓存已自然过期）：第 4 轮零代价刷新出最新 MEMORY.md 索引
+        fake_now[0] += 301.0
+        app.chat("第四轮：空闲归来", chat_id="hot-ttl")
+        req4 = chat_llm.requests[3]
+        assert "data/memory/preferences.md" in req4.system_prompt
+        assert req4.system_prompt != sys_turn1
+
+        # 6. 再次热聊期内写入新主题并用 /refresh（调用 reset_session_prompt）显式立即刷新
+        app.memory.remember_user_statement("显式刷新验证事实", message_id=888)
+        fake_now[0] += 10.0
+        app.chat("第五轮：热聊冻结态", chat_id="hot-ttl")
+        assert "data/memory/facts.md" not in chat_llm.requests[4].system_prompt
+        refresh_msg = _handle_repl_command(app, "/refresh", chat_id="hot-ttl")
+        assert refresh_msg is not None and "MEMORY.md" in refresh_msg
+        fake_now[0] += 5.0
+        app.chat("第六轮：/refresh 后立即生效", chat_id="hot-ttl")
+        assert "data/memory/facts.md" in chat_llm.requests[5].system_prompt
+    finally:
+        app.close()
+
+
+# 验收 12（Issue #113）：TokenUsage 三元守恒（cache_read / cache_write / uncached_input）与 Anthropic 缓存写入解析及边界夹紧
+def test_ternary_token_usage_reconciliation_and_anthropic_cache_write_tokens() -> None:
+    from personal_assistant.ai import AnthropicMessagesProvider, ModelProfile
+
+    # 1. TokenUsage 三元属性恒等式与越界下限夹紧
+    u_normal = TokenUsage(prompt_tokens=1000, cached_tokens=600, completion_tokens=50, cache_write_tokens=150)
+    assert u_normal.cache_read_tokens == 600
+    assert u_normal.cache_write_tokens == 150
+    assert u_normal.uncached_input_tokens == 250
+    assert u_normal.cache_read_tokens + u_normal.cache_write_tokens + u_normal.uncached_input_tokens == u_normal.prompt_tokens
+
+    # 默认兼容旧 3 参位置构造：cache_write_tokens 默认为 0
+    u_legacy = TokenUsage(800, 500, 40)
+    assert u_legacy.cache_write_tokens == 0
+    assert u_legacy.cache_read_tokens == 500
+    assert u_legacy.uncached_input_tokens == 300
+
+    # 异常超额输入时 uncached_input_tokens 夹紧为 0（绝不为负）
+    u_overflow = TokenUsage(prompt_tokens=100, cached_tokens=80, completion_tokens=10, cache_write_tokens=50)
+    assert u_overflow.uncached_input_tokens == 0
+
+    anth_model = ModelProfile(
+        name="claude_ternary",
+        api="anthropic-messages",
+        base_url="https://api.anthropic.com",
+        model="claude-sonnet-4-5",
+        api_key="sk-ant-ternary",
+    )
+    ctx = Context(messages=(UserMessage("测试三元计数"),))
+
+    # 2. Anthropic message_start + message_delta（含 null 覆盖防护）完整保留 cache_write_tokens 且严格三元守恒
+    def fake_anth_stream(
+        url: str,
+        payload: dict[str, object],
+        headers: dict[str, str],
+        *,
+        abort_signal=None,
+    ) -> Iterator[str]:
+        del url, payload, headers, abort_signal
+        return iter(
+            [
+                "event: message_start\n",
+                'data: {"type":"message_start","message":{"usage":{"input_tokens":120,"cache_read_input_tokens":600,"cache_creation_input_tokens":280,"output_tokens":5}}}\n',
+                "\n",
+                "event: content_block_start\n",
+                'data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n',
+                "\n",
+                "event: content_block_delta\n",
+                'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"收到"}}\n',
+                "\n",
+                "event: content_block_stop\n",
+                'data: {"type":"content_block_stop","index":0}\n',
+                "\n",
+                "event: message_delta\n",
+                'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":null,"cache_read_input_tokens":null,"cache_creation_input_tokens":null,"output_tokens":42}}\n',
+                "\n",
+                "event: message_stop\n",
+                'data: {"type":"message_stop"}\n',
+                "\n",
+            ]
+        )
+
+    evs = list(AnthropicMessagesProvider(post_stream=fake_anth_stream).stream(anth_model, ctx))
+    done = evs[-1]
+    assert isinstance(done, StreamDone) and done.usage is not None
+    assert done.usage == TokenUsage(
+        prompt_tokens=1000,
+        cached_tokens=600,
+        completion_tokens=42,
+        cache_write_tokens=280,
+    )
+    assert done.usage.cache_read_tokens == 600
+    assert done.usage.cache_write_tokens == 280
+    assert done.usage.uncached_input_tokens == 120
+    assert (
+        done.usage.cache_read_tokens
+        + done.usage.cache_write_tokens
+        + done.usage.uncached_input_tokens
+        == done.usage.prompt_tokens
+    )
+
+    # 3. 边界夹紧：异常负值/全零/仅 message_delta 更新 cache_creation_input_tokens 均保持非负与三元守恒
+    def fake_anth_edge_stream(
+        url: str,
+        payload: dict[str, object],
+        headers: dict[str, str],
+        *,
+        abort_signal=None,
+    ) -> Iterator[str]:
+        del url, payload, headers, abort_signal
+        return iter(
+            [
+                "event: message_start\n",
+                'data: {"type":"message_start","message":{"usage":{"input_tokens":-10,"cache_read_input_tokens":-5,"cache_creation_input_tokens":0}}}\n',
+                "\n",
+                "event: message_delta\n",
+                'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":20,"cache_creation_input_tokens":180,"output_tokens":12}}\n',
+                "\n",
+                "event: message_stop\n",
+                'data: {"type":"message_stop"}\n',
+                "\n",
+            ]
+        )
+
+    edge_evs = list(AnthropicMessagesProvider(post_stream=fake_anth_edge_stream).stream(anth_model, ctx))
+    edge_done = edge_evs[-1]
+    assert isinstance(edge_done, StreamDone) and edge_done.usage is not None
+    assert edge_done.usage == TokenUsage(
+        prompt_tokens=200,
+        cached_tokens=0,
+        completion_tokens=12,
+        cache_write_tokens=180,
+    )
+    assert edge_done.usage.uncached_input_tokens == 20
+    assert (
+        edge_done.usage.cache_read_tokens
+        + edge_done.usage.cache_write_tokens
+        + edge_done.usage.uncached_input_tokens
+        == edge_done.usage.prompt_tokens
+    )
+
+
+# 验收 13（Issue #113）：CacheMonitor 三元有界/无界一致统计与 cache_write_utilization 写入复用比
+def test_cache_monitor_ternary_tracking_and_write_utilization() -> None:
+    from personal_assistant.ai import summarize_records
+
+    # CacheMonitor 三元统计：cache_write_tokens / uncached_input_tokens / cache_write_utilization 及有界无界完全一致
+    bounded = CacheMonitor(max_records=3, max_sessions=2)
+    unbounded = CacheMonitor(max_records=50, max_sessions=50)
+
+    # 零缓存写入时 cache_write_utilization 为 None
+    zero_write_mon = CacheMonitor()
+    zero_write_mon.record("z1", "sys\nu1\n", TokenUsage(prompt_tokens=500, cached_tokens=200, completion_tokens=20))
+    z_sum = zero_write_mon.summary()
+    assert z_sum["cache_write_tokens"] == 0
+    assert z_sum["uncached_input_tokens"] == 300
+    assert z_sum["cache_write_utilization"] is None
+
+    events = [
+        ("s1", "sys\nu1\n", TokenUsage(prompt_tokens=1000, cached_tokens=0, completion_tokens=50, cache_write_tokens=800)),
+        ("s2", "sys\nu2\n", TokenUsage(prompt_tokens=600, cached_tokens=0, completion_tokens=30, cache_write_tokens=400)),
+        ("s1", "sys\nu1\na1\nu2\n", TokenUsage(prompt_tokens=1200, cached_tokens=800, completion_tokens=40, cache_write_tokens=100)),
+        ("s3", "sys\nu3\n", None),
+        ("s1", "sys\nu1\na1\nu2\na2\nu3\n", TokenUsage(prompt_tokens=1500, cached_tokens=1200, completion_tokens=60, cache_write_tokens=0)),
+    ]
+    split_idx = 0
+    for idx, (sk, ser, usage) in enumerate(events):
+        if idx == 2:
+            split_idx = bounded.snapshot_index()
+        rb = bounded.record(sk, ser, usage)
+        ru = unbounded.record(sk, ser, usage)
+        assert rb.cache_write_tokens == ru.cache_write_tokens
+        assert rb.uncached_input_tokens == ru.uncached_input_tokens
+
+    assert bounded.summary() == unbounded.summary()
+    assert bounded.summary(since=split_idx) == unbounded.summary(since=split_idx)
+    assert bounded.summary(since=split_idx, session_key="s1") == unbounded.summary(since=split_idx, session_key="s1")
+
+    g = bounded.summary()
+    assert g["prompt_tokens"] == 4300
+    assert g["cached_tokens"] == 2000
+    assert g["cache_write_tokens"] == 1300
+    assert g["uncached_input_tokens"] == 1000
+    assert g["cache_write_utilization"] == round(2000 / 1300, 4)
+
+    # summarize_records 直接汇总校验
+    rec_sum = summarize_records(unbounded.records)
+    assert rec_sum["cache_write_tokens"] == 1300
+    assert rec_sum["uncached_input_tokens"] == 1000
+    assert rec_sum["cache_write_utilization"] == round(2000 / 1300, 4)
+
 

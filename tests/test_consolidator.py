@@ -270,12 +270,16 @@ def test_assistant_app_auto_background_consolidation_and_context_shrinking(tmp_p
         assert "data/memory/preferences.md" in app.memory.read_memory_index()
         assert app.status()["consolidation"]["last_result"]["compacted_messages"] == 4  # type: ignore[index]
 
-        # 第 4 轮验证上下文已缩减：system 更新了索引且不混入摘要，摘要落在 messages 头部 + 仅保留第3轮 2 条原话 + 本轮提问
+        # 第 4 轮验证上下文已缩减：热聊窗口内 system_prompt 保持逐字节冻结（保护 KV Cache）且不混入摘要，
+        # 摘要落在 messages 头部 + 仅保留第3轮 2 条原话 + 本轮提问；显式 reset_session_prompt 后可见最新索引
         r4 = app.chat("第4轮：现在还记得吗？", chat_id="auto-1")
         assert r4["reply"] == "答4"
         turn4_ctx = chat_llm.requests[3]
-        assert "data/memory/preferences.md" in turn4_ctx.system_prompt
+        assert turn4_ctx.system_prompt == chat_llm.requests[2].system_prompt
+        assert "data/memory/preferences.md" not in turn4_ctx.system_prompt
         assert "【本会话已压缩前情摘要】" not in turn4_ctx.system_prompt
+        app.reset_session_prompt("auto-1")
+        assert "data/memory/preferences.md" in app.get_session_system_prompt("auto-1", app.tools)
         contents = [
             m.content if isinstance(m, UserMessage) else (m.text if isinstance(m, AssistantMessage) else m.content)
             for m in turn4_ctx.messages

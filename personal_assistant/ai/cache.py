@@ -183,6 +183,8 @@ class CallCacheRecord:
     usage: TokenUsage | None = None
     break_section: str | None = None
     composition: dict[str, int] | None = None
+    cache_write_tokens: int = 0
+    uncached_input_tokens: int = 0
 
 
 # 校验有界容量参数为正整数（排除布尔值）
@@ -198,6 +200,8 @@ def _build_summary(
     llm_calls: int,
     prompt_tokens: int,
     cached_tokens: int,
+    cache_write_tokens: int,
+    uncached_input_tokens: int,
     completion_tokens: int,
     warm_calls: int,
     prefix_rate_sum: Fraction,
@@ -206,13 +210,17 @@ def _build_summary(
     last_composition: dict[str, int] | None,
 ) -> dict[str, object]:
     server_rate = round(cached_tokens / prompt_tokens, 4) if prompt_tokens > 0 else None
+    write_utilization = round(cached_tokens / cache_write_tokens, 4) if cache_write_tokens > 0 else None
     mean_prefix = round(float(prefix_rate_sum / warm_calls), 4) if warm_calls > 0 else None
     return {
         "llm_calls": llm_calls,
         "prompt_tokens": prompt_tokens,
         "cached_tokens": cached_tokens,
+        "cache_write_tokens": cache_write_tokens,
+        "uncached_input_tokens": uncached_input_tokens,
         "completion_tokens": completion_tokens,
         "server_cache_hit_rate": server_rate,
+        "cache_write_utilization": write_utilization,
         "warm_calls": warm_calls,
         "mean_prefix_reuse_rate": mean_prefix,
         "prefix_breaks": prefix_breaks,
@@ -221,10 +229,18 @@ def _build_summary(
     }
 
 
-# 汇总一组调用记录的服务端缓存命中率、本地平均前缀复用率、失配次数与最新上下文构成
+# 汇总一组调用记录的服务端缓存命中率、三元写入复用率、本地平均前缀复用率、失配次数与最新上下文构成
 def summarize_records(records: list[CallCacheRecord]) -> dict[str, object]:
     prompt_tokens = sum(r.usage.prompt_tokens for r in records if r.usage is not None)
     cached_tokens = sum(r.usage.cached_tokens for r in records if r.usage is not None)
+    cache_write_tokens = sum(
+        r.usage.cache_write_tokens if r.usage is not None else r.cache_write_tokens
+        for r in records
+    )
+    uncached_input_tokens = sum(
+        r.usage.uncached_input_tokens if r.usage is not None else r.uncached_input_tokens
+        for r in records
+    )
     completion_tokens = sum(r.usage.completion_tokens for r in records if r.usage is not None)
     warm_rates = [r.prefix_reuse_rate for r in records if r.prefix_reuse_rate is not None]
     prefix_breaks = sum(1 for r in records if _is_prefix_break(r.break_section))
@@ -234,6 +250,8 @@ def summarize_records(records: list[CallCacheRecord]) -> dict[str, object]:
         llm_calls=len(records),
         prompt_tokens=prompt_tokens,
         cached_tokens=cached_tokens,
+        cache_write_tokens=cache_write_tokens,
+        uncached_input_tokens=uncached_input_tokens,
         completion_tokens=completion_tokens,
         warm_calls=len(warm_rates),
         prefix_rate_sum=sum((Fraction(r) for r in warm_rates), Fraction(0)),
@@ -284,6 +302,8 @@ class CacheMonitor:
         self._total_recorded = 0
         self._total_prompt_tokens = 0
         self._total_cached_tokens = 0
+        self._total_cache_write_tokens = 0
+        self._total_uncached_input_tokens = 0
         self._total_completion_tokens = 0
         self._total_warm_calls = 0
         self._total_prefix_rate_sum = Fraction(0)
@@ -338,6 +358,8 @@ class CacheMonitor:
                     self._last_segments[session_key] = segments
 
             record_comp = dict(composition) if composition is not None else None
+            cache_write = usage.cache_write_tokens if usage is not None else 0
+            uncached_input = usage.uncached_input_tokens if usage is not None else 0
             entry = CallCacheRecord(
                 session_key=session_key,
                 prefix_chars=prefix_len,
@@ -346,12 +368,16 @@ class CacheMonitor:
                 usage=usage,
                 break_section=break_section,
                 composition=record_comp,
+                cache_write_tokens=cache_write,
+                uncached_input_tokens=uncached_input,
             )
             self._records.append(entry)
             self._total_recorded += 1
             if usage is not None:
                 self._total_prompt_tokens += usage.prompt_tokens
                 self._total_cached_tokens += usage.cached_tokens
+                self._total_cache_write_tokens += cache_write
+                self._total_uncached_input_tokens += uncached_input
                 self._total_completion_tokens += usage.completion_tokens
             if reuse_rate is not None:
                 self._total_warm_calls += 1
@@ -375,6 +401,8 @@ class CacheMonitor:
                     llm_calls=self._total_recorded,
                     prompt_tokens=self._total_prompt_tokens,
                     cached_tokens=self._total_cached_tokens,
+                    cache_write_tokens=self._total_cache_write_tokens,
+                    uncached_input_tokens=self._total_uncached_input_tokens,
                     completion_tokens=self._total_completion_tokens,
                     warm_calls=self._total_warm_calls,
                     prefix_rate_sum=self._total_prefix_rate_sum,

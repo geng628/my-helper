@@ -806,10 +806,8 @@ class AssistantApp:
                             scheduled = (
                                 self.background_consolidator.maybe_schedule(
                                     chat_id,
-                                    on_complete=lambda res: (
-                                        self.reset_session_prompt(res.chat_id)
-                                        if res.saved_files
-                                        else self.context_assembler.clear_history_floor(res.chat_id)
+                                    on_complete=lambda res: self.context_assembler.clear_history_floor(
+                                        res.chat_id
                                     ),
                                 )
                                 if self.auto_consolidate

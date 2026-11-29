@@ -13,7 +13,7 @@
      - **第二层·事件与契约协议层**（`protocol.py`，零内部依赖）：厂商中立的 `Context` / `Message`（`UserMessage`、`AssistantMessage`、`ToolResultMessage`）/ `ToolSchema` / `ToolCall`、12 种规范流式事件（`StreamStart`、`TextStart/Delta/End`、`ThinkingStart/Delta/End`、`ToolCallStart/Delta/End`、`StreamDone`、`StreamError`）、`ThinkingLevel` + `clamp_thinking_level`、`CacheRetention`、`ModelProfile`（单一路由键 `api`，拒绝废弃 `provider`）、`ModelsConfig.roles`、翻译器宪法 `ApiProvider` 与前台句柄协议 `ModelInvoker`；
      - **第一层·统一前台与通讯录**（`registry.py`，仅依 `protocol.py`）：`stream()` / `stream_simple()` / `complete()`、`ApiProviderRegistry`（支持 `copy()`/`snapshot()`/`restore()`）、`ModelClient`（线程局部 `last_usage`）/ `NoopModelClient` 与 `from_model_profile()` / `from_env()`；
      - **第三层·原生协议翻译器**（`providers/`）：共享 `http.py`（重试、429 `Retry-After`、密钥脱敏、通用 `iter_sse_events`）+ 四大原生翻译器 `openai_completions.py`（`openai-completions`）、`openai_reasoning.py`（`openai-reasoning`，DeepSeek Reasoner / R1 推理方言）、`anthropic_messages.py`（`anthropic-messages`）、`google_genai.py`（`google-generative-ai`），导入期自动注册；接入全新模型厂商只需 1 个 `ApiProvider` 翻译器 + 注册 + `models.dsl` 的 `api` 字段；
-     - **中立 KV Cache 观测**（`cache.py`）：基于中立 `serialize_context` 与 `TrackingModelClient` 按会话统计本地前缀复用率与服务端缓存命中率，跨厂商热切换统计连续且遇 `StreamError` 不污染指标。
+     - **中立 KV Cache 观测**（`cache.py`）：基于中立 `serialize_context` 与 `TrackingModelClient` 按会话统计本地前缀复用率、服务端缓存命中率与三元输入账本（`cache_read_tokens` / `cache_write_tokens` / `uncached_input_tokens` 及写入复用比 `cache_write_utilization`），跨厂商热切换统计连续且遇 `StreamError` 不污染指标。
    - `personal_assistant/agent/`（Layer 2）：仅依赖 `ai/`，彻底清除 OpenAI 字典渗透（无 `to_openai_schema`/`to_openai_dict`/`extract_tool_calls`）；包含中立 `Context` 驱动的单层 ReAct 循环（`iter_react` / `run_react`，`done.reason != "toolUse" or not assistant_msg.tool_calls` 自然结束、遇 `StreamError` 透传退出，支持单步 `convert_to_llm: ContextTransformer`）、纯值对象工具递进类型（`Tool(ToolSchema)` + `bind_tool_context`，`ToolRegistry.schemas()` 仅导出中立签名）与零业务字段 `PluginContext` 五大插件主板插槽（`Plugin(ABC)`），零业务路径、插件名或配置段硬编码；
    - `personal_assistant/assistant/`（Layer 3）：Markdown 记忆与内置零索引 `LinearRetriever` 兜底（`memory.py` / `memory_lifecycle.py` / `builtin_tools.py`）、零内部依赖底座（`common.py` / `text_search.py` / `files_policy.py`）、上下文与 KV Cache 装配引擎（`context.py` / `prompts.py`）、SQLite 会话存储（`db.py`）、外层回合预算与统一编排（`app.py`，暴露常驻 `app.tools` 与 `app.context_assembler` 并支撑 `evals/` 统一 `AssistantApp(auto_consolidate=False)` 装配）、后台沉淀（`consolidator.py`）及终端入口（`cli.py`）；
    - 顶层 `evals/` 与 `plugins/`、`tests/` 平级，双向隔离守卫、`ai/` 内部三层解耦守卫、上层零 OpenAI 方言符号守卫及 `personal_assistant/`、`plugins/`、`scripts/`、`evals/` 四棵目录树零 `# type: ignore` 静态硬守卫由 [../tests/test_architecture.py](../tests/test_architecture.py) 强制执行。
@@ -28,7 +28,7 @@
    - 文件层：零内部依赖的 `files_policy.py` 执行 `NFKC + casefold()` + 零宽格式符剥离 + `protected_inodes(data_root)` 敏感目标 `(st_dev, st_ino)` Inode 校验（统一覆盖读写、`list_files` 与检索遍历），写权限严格收敛于 `data/workspace/`；
    - Shell 层：`shell=False`、隔离空 `HOME`、`find` 独立只读表达式白名单（不因 `--` 绕过且禁 `-L`/`-H`）、`ls`/`wc`/`rg` 边界加固、语法级逐子命令只读 `git` 白名单、`pytest` 强制限定 `tests/` 与 `--ignore=data`、1 MB 流式管道上限与 `os.killpg` 进程组强杀；
    - 网络与防注入层：直连 `http.client` + `socket.create_connection((pinned_ip, port))` + TLS SNI/证书校验防 DNS Rebinding（支持非 ASCII URL/IDNA 编码与每次阻塞读前刷新 socket 剩余截止超时，天然不读环境代理）、`allow_fake_ip` 默认关闭、同轮触发 `risk="network"` 工具后硬性锁死 `save_rule`；
-   - 单测与静态守卫层：[../tests/conftest.py](../tests/conftest.py) 全局 `autouse` fixture 默认隔离宿主机 `.env`、`LLM_*` 环境变量、`config/models.*` 与 `default_registry()`（当前确定性单测 `233 passed`，四棵非测试目录树 `# type: ignore` 均为 `0`）。
+   - 单测与静态守卫层：[../tests/conftest.py](../tests/conftest.py) 全局 `autouse` fixture 默认隔离宿主机 `.env`、`LLM_*` 环境变量、`config/models.*` 与 `default_registry()`（当前确定性单测 `236 passed`，四棵非测试目录树 `# type: ignore` 均为 `0`）。
 
 ---
 
@@ -255,7 +255,7 @@
   - 实模评测口径：本次仅优化单轮多只读工具并发调度并严格保持与串行一致的 `ToolResultMessage` 发射顺序，未改动任何提示词、检索或记忆语义，沿用 `9a9d000` / `1b421d2` 实模基线。
 - **已知边界与下一步**：默认单批并发上限 `max_parallel_tools=4`（可通过 `iter_react`/`run_react` 覆盖或设 `1` 退回单线程）；两项高杠杆借鉴改造（KV Cache 架构 + 只读并发调度）至此均已闭环。
 
-### [2026-11-28] 全链路协同取消（`AbortController`/`AbortSignal` 贯通 L1→L2→L3→CLI/Web）（Issue `#99`，本次提交）
+### [2026-11-28] 全链路协同取消（`AbortController`/`AbortSignal` 贯通 L1→L2→L3→CLI/Web）（Issue `#99`，Commit `8b19d97`）
 - **背景与目标**：补齐 `protocol.py` 中已声明的 `ErrorReason = Literal["error", "aborted"]` 与前端 `AbortController` 对应的全栈后端取消能力，解决长思考 TTFB 等待、SSE 流读取、`429/5xx` 重试退避与慢工具阻塞期间后端线程死占 `_chat_turn_lock(chat_id)` 和子进程无法瞬时终止的问题；全程采用纯单轨契约（零双轨兼容壳、零 `inspect.signature` 反射补丁）。
 - **核心改动**：
   - **Layer 1（[../personal_assistant/ai/protocol.py](../personal_assistant/ai/protocol.py)、[../personal_assistant/ai/registry.py](../personal_assistant/ai/registry.py)、[../personal_assistant/ai/providers/http.py](../personal_assistant/ai/providers/http.py) 及四大翻译器）**：新增只读观察端 `AbortSignal`、触发端 `AbortController` 与 `StreamAbortedError(RuntimeError)`，`StreamOptions` 新增 `abort_signal`；`providers/http.py` 按 Pi ch04 `providers/ → protocol.py` 单轨依赖 `protocol.py`，统一收口 `open_http_request()`（自定义 `_AbortableHTTPHandler`/`_AbortableHTTPSHandler` 保留代理并建连后跟踪 socket，取消时 `shutdown(SHUT_RDWR)` 毫秒级打断阻塞）、可中断退避 `abort_signal.wait(delay)`、单轨 `PostStream(url, payload, headers, *, abort_signal=None)` 协议与统一 `build_stream_error()` 收口；四大原生翻译器在请求前、每帧 SSE 与发 `StreamDone` 前校验取消态，统一产出 `StreamError(reason="aborted")` 且不污染 `CacheMonitor`。
@@ -267,6 +267,22 @@
   - 离线检索（`fts5_bm25`）：保持 `38/40 (95.0%)`，负例干净度 `100%`；`scripts/demo.py` 通过；四树 `# type: ignore` 为 `0`，AST 中文 `#` 注释缺失为 `0`，文档相对链接断链为 `0`；
   - 实模评测口径：本次为运行时协同取消架构改造，未改动正常完成路径的提示词、检索或记忆语义，沿用 `9a9d000` / `1b421d2` 实模基线。
 - **已知边界与下一步**：客户端若仅物理断开 SSE TCP 连接且上游未吐新帧，需配合 `/api/chat/abort`（前端「停止」与「新会话」已自动触发）方可在静默思考期毫秒级唤醒；后续如继续演进，可考虑 Pi 风格 Append-only 树状会话（`/undo`/`/fork`）或多模态 `ImageBlock`。
+
+### [2026-11-29] 全链路 KV Cache 生产加固：热聊沉淀保活与三元写入观测（Issue `#113`，本次提交）
+- **背景与目标**：在 Issue `#95` 动静分离与 5 分钟空闲 TTL 的基础上，消除生产热聊中的两处 KV Cache 损耗与观测盲区：(1) 后台沉淀写入新记忆后 `on_complete` 仍调用 `reset_session_prompt()` 主动击穿热聊 `system_prompt` 前缀；(2) 缺少缓存写入（`cache_write_tokens`）与未命中输入（`uncached_input_tokens`）三元守恒核算及写入复用比（`cache_write_utilization`）观测。
+- **核心改动**：
+  - **Layer 1 三元观测（[../personal_assistant/ai/protocol.py](../personal_assistant/ai/protocol.py)、[../personal_assistant/ai/cache.py](../personal_assistant/ai/cache.py)、[../personal_assistant/ai/providers/anthropic_messages.py](../personal_assistant/ai/providers/anthropic_messages.py)）**：
+    - `TokenUsage` 追加 `cache_write_tokens: int = 0` 及只读属性 `cache_read_tokens` / `uncached_input_tokens`，`AnthropicMessagesProvider.build_usage()` 严格夹紧 `bounded_cache` 与 `bounded_creation`（跨 `message_start` / `message_delta` 保持三元求和恒等于 `prompt_tokens`）；
+    - `CallCacheRecord`、`summarize_records()` 与 `CacheMonitor` 补齐 `cache_write_tokens`、`uncached_input_tokens` 与写入复用比 `cache_write_utilization`（有界/无界与 `since=` 切片完全一致）。
+  - **Layer 3 热聊沉淀保活与静态滞后声明（[../personal_assistant/assistant/prompts.py](../personal_assistant/assistant/prompts.py)、[../personal_assistant/assistant/app.py](../personal_assistant/assistant/app.py)）**：
+    - `prompts.py` 保持 `SYSTEM_PROMPT` 不动，在 `format_system_prompt()` 无条件拼接纯静态 `_MEMORY_INDEX_FRESHNESS_NOTE`（明确说明冻结 `MEMORY.md` 索引可能滞后、事实冲突以最新对话与 `search_markdown`/`read_markdown` 为准，零动态日期）；
+    - `app.py` 后台沉淀 `on_complete` 不再调用 `reset_session_prompt()`，仅调用 `context_assembler.clear_history_floor(res.chat_id)`，使热聊 `system_prompt` 逐字节保活至 5 分钟空闲 TTL 自然到期或用户显式 `/refresh`（`maybe_archive_expired` 真实归档仍按需失效）。
+  - **测试与文档（[../tests/test_kv_cache_architecture.py](../tests/test_kv_cache_architecture.py)、[../tests/test_providers.py](../tests/test_providers.py)、[../tests/test_consolidator.py](../tests/test_consolidator.py)、[../README.md](../README.md)、[mvp-design.md](mvp-design.md)）**：新增 3 项确定性零波动测试覆盖热聊沉淀保活/TTL/显式 `/refresh`、三元 `TokenUsage` 与 Anthropic 夹紧、`CacheMonitor` 三元有界一致性与写入复用比；同步更新 3 处旧断言（2 处 Anthropic `cache_write_tokens=50` 与 1 处沉淀后热聊保活断言）及三份主文档。
+- **验证与同口径对比（`8b19d97` → 本次提交）**：
+  - 单元测试：`233 passed → 236 passed`（100% 通过）；
+  - 离线检索（`fts5_bm25`）：保持 `38/40 (95.0%)`（Recall `0.9483`，MRR `0.9483`，负例干净度 `100%`）；`scripts/demo.py` 通过；四树 `# type: ignore` 为 `0`，AST 中文 `#` 注释缺失为 `0`，文档相对链接断链为 `0`；
+  - 实模评测口径：本次聚焦热聊前缀保活与三元缓存写入观测，未发起新的实模 API 跑分，沿用 `9a9d000` / `1b421d2` 实模基线。
+- **已知边界与下一步**：热聊期内后台沉淀新增的记忆主题索引将在 5 分钟空闲 TTL 到期或显式执行 `/refresh` 后注入 `system_prompt`，期间模型可按静态提示词指引通过最新对话上下文与 `search_markdown`/`read_markdown` 读取最新事实。
 
 ---
 
