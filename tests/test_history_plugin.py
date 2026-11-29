@@ -106,8 +106,9 @@ def test_history_plugin_discovery_allowlist_and_readonly_schema(tmp_path: Path) 
                 "SELECT name FROM sqlite_master WHERE type IN ('table', 'trigger')"
             ).fetchall()
         }
-    obs = registry.execute("search_chat_history", '{"query": "Christopher Schwarz"}')
-    assert "Christopher Schwarz" in obs
+    res = registry.execute("search_chat_history", '{"query": "Christopher Schwarz"}')
+    assert res.is_error is False
+    assert "Christopher Schwarz" in res.content
     with sqlite3.connect(db_path) as check_conn:
         tables_after = {
             row[0]
@@ -129,7 +130,8 @@ def test_history_plugin_discovery_allowlist_and_readonly_schema(tmp_path: Path) 
         data_root=tmp_path / "data",
         tool_context={"history_db_path": db_path},
     )
-    assert "不在白名单中" in disabled_reg.execute("search_chat_history", '{"query": "Schwarz"}')
+    disabled_res = disabled_reg.execute("search_chat_history", '{"query": "Schwarz"}')
+    assert disabled_res.is_error is True and "不在白名单中" in disabled_res.content
 
 
 # 测试中英双语 FTS5 召回、跨轮 prev_tokens、相邻上下文窗口、会话过滤、去重与 before_msg_id 快照隔离
@@ -482,10 +484,8 @@ def test_history_truncation_and_retrieval_config_forwarding(tmp_path: Path) -> N
         tool_context={"history_db_path": db_path},
     )
     # 2 个查询词只命中 1 个词（覆盖率 0.5 < 0.99），严格透传配置下应拦截并返回空
-    assert (
-        strict_reg.execute("search_chat_history", '{"query": "UniqueTriggerQuery NonExistentWord"}')
-        == "未找到匹配的历史对话记录。"
-    )
+    strict_res = strict_reg.execute("search_chat_history", '{"query": "UniqueTriggerQuery NonExistentWord"}')
+    assert strict_res.is_error is False and strict_res.content == "未找到匹配的历史对话记录。"
 
 
 # 测试单主题会话下 FTS5 BM25 IDF <= 0 时，高覆盖命中不被误杀且无关干扰词仍严格拦截
@@ -731,9 +731,10 @@ def test_history_plugin_isolated_without_fts5_retriever(
             "history_db_path": db_path,
         },
     )
-    obs = registry.execute("search_chat_history", '{"query": "东京机房 Atlas 9092"}')
-    assert "9092" in obs
-    assert "东京机房 Atlas 监听端口是 9092" in obs
+    res = registry.execute("search_chat_history", '{"query": "东京机房 Atlas 9092"}')
+    assert res.is_error is False
+    assert "9092" in res.content
+    assert "东京机房 Atlas 监听端口是 9092" in res.content
 
     # 2. 验证 HistorySearchConfig 共享阈值校验，且已彻底删除 _HistoryThresholdConfig 鸭子协议
     import plugins.tools.history_tools as history_mod

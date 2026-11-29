@@ -758,7 +758,7 @@ def _run_subprocess_limited(
 
 
 # 在安全策略护栏内执行单条受控命令，返回结构化 ToolExecutionResult（非法策略、超时、溢出与非零退出均标为 is_error）
-def _execute_safe_command_result(
+def execute_safe_command(
     command: str,
     policy: ShellPolicy,
     *,
@@ -827,16 +827,6 @@ def _execute_safe_command_result(
     )
 
 
-# 在安全策略护栏内执行单条受控命令（shell=False、隔离 HOME、进程组限长、协同取消与输出卸载）
-def execute_safe_command(
-    command: str,
-    policy: ShellPolicy,
-    *,
-    abort_signal: AbortSignal | None = None,
-) -> str:
-    return _execute_safe_command_result(command, policy, abort_signal=abort_signal).content
-
-
 # 插件工具入口：受 config/tools.json 的 shell 段白名单管控执行单条只读/受控命令
 @tool(
     name="run_command",
@@ -862,4 +852,4 @@ def run_command(
         project_root=project_root or REPO_ROOT,
         offload_dir=offload_dir,
     )
-    return _execute_safe_command_result(command, policy, abort_signal=abort_signal)
+    return execute_safe_command(command, policy, abort_signal=abort_signal)

@@ -614,7 +614,7 @@ def test_shell_and_web_tools_honor_abort_signal_and_clean_up(
     pre_ctrl.abort("预取消")
     policy = shell_tools.ShellPolicy(project_root=tmp_path, cwd=tmp_path)
     out = shell_tools.execute_safe_command("pwd", policy, abort_signal=pre_ctrl.signal)
-    assert out.startswith("错误：") and "取消" in out
+    assert out.is_error is True and "取消" in out.content
 
     # 5d) web_tools：阻塞抓页套接字被取消信号 <1s 打断
     web_connected = threading.Event()
@@ -647,7 +647,7 @@ def test_shell_and_web_tools_honor_abort_signal_and_clean_up(
         t_web.join(timeout=1.0)
         web_thread.join(timeout=2.0)
     assert (time.monotonic() - t0) < 1.0
-    assert web_out.startswith("错误：") and "取消" in web_out
+    assert web_out.is_error is True and "取消" in web_out.content
 
     # 5e) web_search 在 DDG 请求期间被取消时，绝不能吞掉取消去回退查 Bing RSS
     monkeypatch.delenv("TAVILY_API_KEY", raising=False)
@@ -669,7 +669,7 @@ def test_shell_and_web_tools_honor_abort_signal_and_clean_up(
         abort_signal=search_ctrl.signal,
     )
     assert len(search_urls) == 1 and "duckduckgo" in search_urls[0]
-    assert search_out.startswith("错误：") and "取消" in search_out
+    assert search_out.is_error is True and "取消" in search_out.content
 
 
 # 测试 6：Layer 3 AssistantApp.abort_turn 回滚 facts、零写 SQLite、清遥测、即释会话锁、护栏优先取消与 CLI 容错

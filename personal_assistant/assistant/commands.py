@@ -91,7 +91,7 @@ class CommandSpec:
         return tuple(final)
 
     # 以 shell=False 和精简环境变量白名单安全执行命令，返回结构化 ToolExecutionResult（非零退出码标为 is_error）
-    def _run_result(self, **values: str) -> ToolExecutionResult:
+    def run(self, **values: str) -> ToolExecutionResult:
         try:
             argv = self.build_argv(values)
         except ValueError as error:
@@ -148,10 +148,6 @@ class CommandSpec:
             details={"returncode": done.returncode},
         )
 
-    # 以 shell=False 和精简环境变量白名单安全执行命令，返回退出码与截断输出（向后兼容纯字符串入口）
-    def run(self, **values: str) -> str:
-        return self._run_result(**values).content
-
     # 统一通过 build_tool 将当前命令规格包装成纯净 Tool 值对象（隔离执行期上下文，支持绑定专属 offload_dir）
     def to_tool(self, *, offload_dir: Path | None = None) -> Tool:
         bound_spec = (
@@ -163,7 +159,7 @@ class CommandSpec:
         param_enums = {name: spec.enum for name, spec in bound_spec.params.items() if spec.enum}
         cmd_preview = " ".join(bound_spec.argv)
         return build_tool(
-            bound_spec._run_result,
+            bound_spec.run,
             name=bound_spec.tool_name,
             description=f"执行固定白名单命令 `{cmd_preview}`。{bound_spec.description}",
             parameters=param_desc,

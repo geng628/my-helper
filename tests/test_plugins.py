@@ -151,10 +151,14 @@ class ShoutPlugin(Plugin):
     registry = cfg.build_registry()
 
     assert registry.names == ["shout", "reverse_text"]
-    assert "未知工具" in registry.execute("ghost_tool", "{}")
-    assert registry.execute("reverse_text", '{"text": "abc"}') == "cba"
-    assert registry.execute("shout", '{"text": "hello"}') == "HELLO"
-    assert "不在白名单中" in registry.execute("disabled_plugin", "{}")
+    r_ghost = registry.execute("ghost_tool", "{}")
+    assert r_ghost.is_error is True and "未知工具" in r_ghost.content
+    r_rev = registry.execute("reverse_text", '{"text": "abc"}')
+    assert r_rev.is_error is False and r_rev.content == "cba"
+    r_shout = registry.execute("shout", '{"text": "hello"}')
+    assert r_shout.is_error is False and r_shout.content == "HELLO"
+    r_dis = registry.execute("disabled_plugin", "{}")
+    assert r_dis.is_error is True and "不在白名单中" in r_dis.content
 
 
 # 测试 PluginManager.from_entries 拒绝越界路径并拦截跨文件重名工具
@@ -596,10 +600,10 @@ class CounterObserverPlugin(Plugin):
     reg2 = cfg.build_registry(data_root=tmp_path / "data", tool_context={"before_msg_id": 25})
     assert mod.TOOL_INIT_CALLS == 1
     assert mod.OBSERVER_INIT_CALLS == 1
-    assert reg1.execute("peek_turn_ctx", '{"tag": "t1"}') == "t1:10:none"
-    assert reg2.execute("peek_turn_ctx", '{"tag": "t2"}') == "t2:25:none"
-    assert reg1.execute("peek_explicit_tool", "{}") == "explicit:10"
-    assert reg2.execute("peek_explicit_tool", "{}") == "explicit:25"
+    assert reg1.execute("peek_turn_ctx", '{"tag": "t1"}').content == "t1:10:none"
+    assert reg2.execute("peek_turn_ctx", '{"tag": "t2"}').content == "t2:25:none"
+    assert reg1.execute("peek_explicit_tool", "{}").content == "explicit:10"
+    assert reg2.execute("peek_explicit_tool", "{}").content == "explicit:25"
     meta = reg2.metadata("peek_explicit_tool")
     assert meta is not None and meta.always_on is True
 
@@ -728,8 +732,8 @@ class MixedToolPlugin(Plugin):
     assert type(iso_a) is Tool
     meta = reg.metadata("isolated_tool")
     assert meta is not None and meta.always_on is True
-    assert reg.execute("isolated_tool", '{"text": "ok"}') == "isolated:ok"
-    assert reg.execute("probe_bindings", '{"tag": "t1"}') == "t1:data_turn_a:tools.json:9:31"
+    assert reg.execute("isolated_tool", '{"text": "ok"}').content == "isolated:ok"
+    assert reg.execute("probe_bindings", '{"tag": "t1"}').content == "t1:data_turn_a:tools.json:9:31"
 
     reg2 = ToolRegistry(allowed_names=["probe_bindings"])
     manager.register_into(
@@ -739,7 +743,7 @@ class MixedToolPlugin(Plugin):
             "before_msg_id": 45,
         },
     )
-    assert reg2.execute("probe_bindings", '{"tag": "t2"}') == "t2:data_turn_b:tools.json:9:45"
+    assert reg2.execute("probe_bindings", '{"tag": "t2"}').content == "t2:data_turn_b:tools.json:9:45"
 
 
 # 测试 register_tools_from_module 公开方法与裸 Tool 实例零猴子补丁签名推断及重绑
@@ -797,13 +801,13 @@ class BareToolPlugin(Plugin):
     )
     reg = ToolRegistry(allowed_names=["bare_probe", "prefix_word"])
     manager.register_into(reg)
-    assert reg.execute("bare_probe", '{"query": "hello"}') == "hello:fast:7"
-    assert reg.execute("prefix_word", '{"word": "ok"}') == "init:ok"
+    assert reg.execute("bare_probe", '{"query": "hello"}').content == "hello:fast:7"
+    assert reg.execute("prefix_word", '{"word": "ok"}').content == "init:ok"
 
     reg_override = ToolRegistry(allowed_names=["bare_probe", "prefix_word"])
     manager.register_into(reg_override, context={"custom_mod_config": {"limit": 15}, "prefix": "override"})
-    assert reg_override.execute("bare_probe", '{"query": "hi", "mode": "deep"}') == "hi:deep:15"
-    assert reg_override.execute("prefix_word", '{"word": "ok"}') == "override:ok"
+    assert reg_override.execute("bare_probe", '{"query": "hi", "mode": "deep"}').content == "hi:deep:15"
+    assert reg_override.execute("prefix_word", '{"word": "ok"}').content == "override:ok"
 
 
 # 测试 register_tools_from_module 严格拦截项目外软链/非 .py 文件及同文件重名工具（允许同一对象别名去重）

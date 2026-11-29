@@ -42,9 +42,10 @@ def test_registry_allowlist_filters_schemas_and_blocks_calls() -> None:
 
     assert registry.names == ["read_note"]
     assert [s.name for s in registry.schemas()] == ["read_note"]
-    assert registry.execute("read_note", '{"path": "a.md"}') == "content:a.md"
+    read_res = registry.execute("read_note", '{"path": "a.md"}')
+    assert not read_res.is_error and read_res.content == "content:a.md"
     blocked = registry.execute("delete_all", "{}")
-    assert "不在白名单中" in blocked
+    assert blocked.is_error is True and "不在白名单中" in blocked.content
 
 
 # 测试加载项目真实 config/tools.json 与统一工具注册表
@@ -85,9 +86,11 @@ def test_load_real_project_tools_config() -> None:
         "cmd_git_status",
         "cmd_disk_usage",
     ]
-    assert "不在白名单中" in registry.execute("unlisted_tool", "{}")
+    unlisted_res = registry.execute("unlisted_tool", "{}")
+    assert unlisted_res.is_error is True and "不在白名单中" in unlisted_res.content
     # Plugin tools not in enabled_tools stay blocked by the allowlist
-    assert "不在白名单中" in registry.execute("add_numbers", '{"a": "1", "b": "2"}')
+    add_res = registry.execute("add_numbers", '{"a": "1", "b": "2"}')
+    assert add_res.is_error is True and "不在白名单中" in add_res.content
 
 
 # 测试固定命令配置非法占位符、越界路径与超时校验
@@ -169,7 +172,9 @@ def test_command_runner_sanitizes_env_validates_params_and_truncates(
     first_schema = registry.schemas()[0]
     assert first_schema.param_enums == {"mode": ("fast", "safe")}
 
-    truncated = registry.execute("cmd_long_out", "{}")
+    truncated_res = registry.execute("cmd_long_out", "{}")
+    assert not truncated_res.is_error
+    truncated = truncated_res.content
     assert "输出已截断" in truncated
     assert "data/workspace/tool_outputs/" in truncated
     offloaded_files = list((tmp_path / "data" / "workspace" / "tool_outputs").glob("*.txt"))
@@ -178,14 +183,15 @@ def test_command_runner_sanitizes_env_validates_params_and_truncates(
 
     # Injection / out-of-enum value rejected cleanly
     bad = registry.execute("cmd_show_mode", '{"mode": "fast; rm -rf /"}')
-    assert "错误" in bad
-    assert "fast, safe" in bad
+    assert bad.is_error is True and "错误" in bad.content
+    assert "fast, safe" in bad.content
 
     # Valid call executes without leaking LLM_API_KEY
     ok = registry.execute("cmd_show_mode", '{"mode": "safe"}')
-    assert "退出码：0" in ok
-    assert "safe MISSING" in ok
-    assert "super-secret-key" not in ok
+    assert not ok.is_error
+    assert "退出码：0" in ok.content
+    assert "safe MISSING" in ok.content
+    assert "super-secret-key" not in ok.content
 
 
 # 测试固定命令超时处理与 ReAct 循环集成执行
@@ -225,11 +231,11 @@ def test_command_runner_handles_timeout_and_react_integration(tmp_path: Path) ->
     registry = cfg.build_registry()
 
     timeout_msg = registry.execute("cmd_slow", "{}")
-    assert "超时" in timeout_msg
+    assert timeout_msg.is_error is True and "超时" in timeout_msg.content
 
     # Pattern check blocks spaces/shell characters
     bad_target = registry.execute("cmd_greet", '{"target": "world && id"}')
-    assert "参数格式不符合要求" in bad_target
+    assert bad_target.is_error is True and "参数格式不符合要求" in bad_target.content
 
     llm = ScriptedLLM(
         [
@@ -262,12 +268,12 @@ def test_tool_registry_accepts_numeric_arguments_and_rejects_booleans() -> None:
         )
     )
     ok = registry.execute("slice_lines", '{"path": "a.md", "start_line": 1, "end_line": 40}')
-    assert ok == "a.md:1-40"
+    assert not ok.is_error and ok.content == "a.md:1-40"
 
     bad_bool = registry.execute("slice_lines", '{"path": "a.md", "start_line": true, "end_line": 40}')
-    assert "错误" in bad_bool
+    assert bad_bool.is_error is True and "错误" in bad_bool.content
     bad_empty = registry.execute("slice_lines", '{"path": "a.md", "start_line": " ", "end_line": 40}')
-    assert "错误" in bad_empty
+    assert bad_empty.is_error is True and "错误" in bad_empty.content
 
 
 # 测试固定白名单命令超长输出接入 Head+Tail TOAST 卸载（同时合并 stdout 与 stderr）
@@ -301,7 +307,9 @@ def test_command_spec_offloads_long_stdout_and_stderr_with_head_tail(
         encoding="utf-8",
     )
     registry = ToolsConfig.load(cfg_file, project_root=tmp_path).build_registry()
-    out = registry.execute("cmd_verbose_job", "{}")
+    out_res = registry.execute("cmd_verbose_job", "{}")
+    assert not out_res.is_error
+    out = out_res.content
     assert "退出码：0" in out
     assert "HEAD_BANNER_START" in out
     assert "FINAL_STDERR_LINE" in out
@@ -361,7 +369,8 @@ def test_unified_tool_registry_converges_builtin_plugin_and_command_subclasses(
         assert type(extract_tool(always_ping)) is Tool
         registry.register(always_ping)
         assert "always_ping" in registry.names
-        assert registry.execute("always_ping", "{}") == "pong"
+        ping_res = registry.execute("always_ping", "{}")
+        assert not ping_res.is_error and ping_res.content == "pong"
     finally:
         app.close()
 
@@ -399,7 +408,7 @@ def test_tool_schema_required_export_and_positional_compat() -> None:
 
     # 4. 4 位置参数构造 Tool("name", "desc", {"p": "d"}, fn) 保持完全兼容
     pos_tool = Tool("echo", "回显", {"p": "参数"}, lambda p: f"ok:{p}")
-    assert pos_tool.run(p="hi") == "ok:hi"
+    assert pos_tool.run(p="hi").content == "ok:hi"
     assert pos_tool.required_names == ("p",)
 
 
@@ -492,26 +501,26 @@ def test_tool_registry_execute_optional_params_and_validation() -> None:
     )
 
     # 省略可选参数与传 null 均自动使用 Python 默认值
-    assert registry.execute("query_items", '{"query": "rust"}') == "q=rust|root=default_dir|mode=fast|limit=5"
+    assert registry.execute("query_items", '{"query": "rust"}').content == "q=rust|root=default_dir|mode=fast|limit=5"
     assert (
-        registry.execute("query_items", '{"query": "rust", "root": null, "mode": null}')
+        registry.execute("query_items", '{"query": "rust", "root": null, "mode": null}').content
         == "q=rust|root=default_dir|mode=fast|limit=5"
     )
     # 传入可选参数（含数字自动转字符串）可正常覆盖默认值
     assert (
-        registry.execute("query_items", '{"query": "rust", "root": "docs", "mode": "deep", "limit": 20}')
+        registry.execute("query_items", '{"query": "rust", "root": "docs", "mode": "deep", "limit": 20}').content
         == "q=rust|root=docs|mode=deep|limit=20"
     )
 
     # 未知参数、缺必填参数、必填传 null、可选传空白/布尔/非法枚举、非 JSON 对象及无参传值仍准确报错
-    assert "需要参数" in registry.execute("query_items", '{"query": "rust", "unknown": "x"}')
-    assert "需要参数" in registry.execute("query_items", '{"root": "docs"}')
-    assert "必须是非空字符串" in registry.execute("query_items", '{"query": null}')
-    assert "必须是非空字符串" in registry.execute("query_items", '{"query": "rust", "root": "  "}')
-    assert "必须是非空字符串" in registry.execute("query_items", '{"query": "rust", "limit": true}')
-    assert "只能取：fast, deep" in registry.execute("query_items", '{"query": "rust", "mode": "bad"}')
-    assert "必须是 JSON 对象" in registry.execute("query_items", '["rust"]')
-    assert "不接受参数" in registry.execute("ping", '{"x": "1"}')
+    assert "需要参数" in registry.execute("query_items", '{"query": "rust", "unknown": "x"}').content
+    assert "需要参数" in registry.execute("query_items", '{"root": "docs"}').content
+    assert "必须是非空字符串" in registry.execute("query_items", '{"query": null}').content
+    assert "必须是非空字符串" in registry.execute("query_items", '{"query": "rust", "root": "  "}').content
+    assert "必须是非空字符串" in registry.execute("query_items", '{"query": "rust", "limit": true}').content
+    assert "只能取：fast, deep" in registry.execute("query_items", '{"query": "rust", "mode": "bad"}').content
+    assert "必须是 JSON 对象" in registry.execute("query_items", '["rust"]').content
+    assert "不接受参数" in registry.execute("ping", '{"x": "1"}').content
 
 
 # 测试执行期 context 动态注入、bind_tool_context 纯函数重绑与 accept_context=False 上下文隔离保护
@@ -555,19 +564,19 @@ def test_tool_registry_execute_runtime_context_and_subclass_isolation() -> None:
         '{"query": "hello"}',
         context={"turn_id": 42, "ignored": "bad", "query": "HIJACK", "env": None},
     )
-    assert res1 == "q=hello|env=prod|turn=42"
+    assert not res1.is_error and res1.content == "q=hello|env=prod|turn=42"
 
     # 2. 不传 context 时回落初始 bound_kwargs（前次执行未污染工具状态）
-    assert reg.execute("ctx_fn", '{"query": "again"}') == "q=again|env=prod|turn=0"
+    assert reg.execute("ctx_fn", '{"query": "again"}').content == "q=again|env=prod|turn=0"
 
     # 3. **kwargs 工具接收除 parameters 外所有非 None 上下文键，绝不覆盖 query
     assert (
-        reg.execute("kwargs_fn", '{"query": "ok"}', context={"turn_id": 7, "query": "HIJACK", "skip": None})
+        reg.execute("kwargs_fn", '{"query": "ok"}', context={"turn_id": 7, "query": "HIJACK", "skip": None}).content
         == "q=ok|keys=['turn_id']|turn=7"
     )
 
     # 4. accept_context=False 工具绝不混入 context
-    assert reg.execute("strict_sub", '{"text": "safe"}', context={"turn_id": 9, "extra": "bad"}) == "sub:safe"
+    assert reg.execute("strict_sub", '{"text": "safe"}', context={"turn_id": 9, "extra": "bad"}).content == "sub:safe"
 
     # 5. bind_tool_context 纯函数返回新实例且不篡改原实例
     rebound = bind_tool_context(
@@ -585,4 +594,4 @@ def test_tool_registry_execute_runtime_context_and_subclass_isolation() -> None:
     assert rebound_sub is not t_sub
     assert type(rebound_sub) is Tool
     assert rebound_sub.bound_kwargs == {}
-    assert rebound_sub.run_with_context({"text": "clean"}, {"turn_id": 99}) == "sub:clean"
+    assert rebound_sub.run_with_context({"text": "clean"}, {"turn_id": 99}).content == "sub:clean"

@@ -246,8 +246,8 @@ def test_system_owned_leak_prevention_gitignore_and_tool_sandboxes(tmp_path: Pat
     reg = tcfg.build_registry()
     res_dsl = reg.execute("run_command", '{"command": "cat config/models.dsl"}')
     res_json = reg.execute("run_command", '{"command": "cat config/models.json"}')
-    assert "敏感" in res_dsl or "拒绝" in res_dsl or "禁止" in res_dsl
-    assert "敏感" in res_json or "拒绝" in res_json or "禁止" in res_json
+    assert res_dsl.is_error is True and ("敏感" in res_dsl.content or "拒绝" in res_dsl.content or "禁止" in res_dsl.content)
+    assert res_json.is_error is True and ("敏感" in res_json.content or "拒绝" in res_json.content or "禁止" in res_json.content)
 
 
 # 测试极简一行预设语法（含 anthropic/gemini/reasoner/中英文别名/免密钥 ollama）与自动生成配置

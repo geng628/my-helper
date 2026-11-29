@@ -708,7 +708,6 @@ class AssistantApp:
                             "user_text": clean_text,
                             "before_msg_id": before_msg_id,
                             "turn_tag": turn_tag,
-                            "untrusted_tool_seen": False,
                             "today": turn_day,
                             "history_db_path": self.state.db_path,
                         }
@@ -747,7 +746,6 @@ class AssistantApp:
                             nonlocal untrusted_seen
                             if call_ctx.metadata.risk == "network":
                                 untrusted_seen = True
-                                turn_ctx["untrusted_tool_seen"] = True
                                 return None
                             if call_ctx.tool_name == "save_rule" and untrusted_seen:
                                 return BeforeToolCallDecision(

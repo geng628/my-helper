@@ -111,15 +111,12 @@ class MemoryToolsetProvider(ToolsetProvider):
             target = ctx.memory.remember_user_statement(user_text, turn_tag=turn_tag)
             return f"已记录用户原话到 {target}"
 
-        # 适配 save_rule 工具：阻断已接触外部不可信网络工具的污染轮，其余直接落盘到 data/memory/rules/
+        # 适配 save_rule 工具：将用户要求遵守的行为规则落盘到 data/memory/rules/（防污染由 before_tool_call 统一拦截）
         def save_rule(
             statement: str,
             *,
-            untrusted_tool_seen: bool = False,
             ctx: ToolExtensionContext,
         ) -> str:
-            if untrusted_tool_seen:
-                raise PermissionError("安全拦截：本轮已读取外部网页或搜索结果，禁止自动写入全局行为规则。")
             path = ctx.memory.save_rule(statement, source="agent")
             return f"已保存行为规则：data/memory/rules/{path.name}"
 

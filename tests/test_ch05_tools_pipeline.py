@@ -47,8 +47,8 @@ from personal_assistant.assistant.context import ContextAssembler
 from personal_assistant.assistant.memory import MemoryStore
 from personal_assistant.assistant.prompts import format_system_prompt
 from plugins.tools.custom_tools import add_numbers
-from plugins.tools.shell_tools import ShellPolicy, _execute_safe_command_result
-from plugins.tools.web_tools import WebPolicy, _execute_fetch_webpage_result, _execute_web_search_result
+from plugins.tools.shell_tools import ShellPolicy, execute_safe_command
+from plugins.tools.web_tools import WebPolicy, execute_fetch_webpage, execute_web_search
 
 
 # 确定性脚本化模型桩：按轮次产出预设流式事件并记录收到的中立 Context
@@ -160,7 +160,7 @@ def test_three_layer_progressive_isolation_and_wrap_tool_definition(tmp_path: Pa
         assert not hasattr(wrapped, layer3_only)
 
     reg2 = ToolRegistry(wrapped)
-    res = reg2.execute_result("ext_lookup", '{"query": "  hello  "}')
+    res = reg2.execute("ext_lookup", '{"query": "  hello  "}')
     assert not res.is_error
     assert res.content == f"root={tmp_path};q=hello;limit=10"
     assert res.details == {"limit": "10"}
@@ -179,7 +179,7 @@ def test_three_layer_progressive_isolation_and_wrap_tool_definition(tmp_path: Pa
             execute=_no_ctx_exec,
         )
     )
-    assert ToolRegistry(wrapped_no_ctx).execute_result("plain_def", '{"x": "1"}').content == "noctx:1"
+    assert ToolRegistry(wrapped_no_ctx).execute("plain_def", '{"x": "1"}').content == "noctx:1"
 
 
 # 验证 5 步垂直流水线及全量错误路径统一收口为 ToolResultMessage(is_error=True) 且不崩溃 ReAct 循环
@@ -221,15 +221,15 @@ def test_vertical_pipeline_unifies_all_errors_into_tool_result_without_crashing_
     registry = ToolRegistry(echo_mode, prep_fail_tool, exec_fail_tool)
 
     # 1) 覆盖单条流水线全部失败场景
-    assert registry.execute_result("missing_tool", "{}").is_error is True
-    assert registry.execute_result("echo_mode", "{bad json").is_error is True
-    prep_res = registry.execute_result("prep_fail", '{"x": "1"}')
+    assert registry.execute("missing_tool", "{}").is_error is True
+    assert registry.execute("echo_mode", "{bad json").is_error is True
+    prep_res = registry.execute("prep_fail", '{"x": "1"}')
     assert prep_res.is_error is True and "参数预处理失败" in prep_res.content
-    assert registry.execute_result("echo_mode", '{"mode": "invalid", "text": "a"}').is_error is True
-    assert registry.execute_result("echo_mode", '{"mode": "fast"}').is_error is True
+    assert registry.execute("echo_mode", '{"mode": "invalid", "text": "a"}').is_error is True
+    assert registry.execute("echo_mode", '{"mode": "fast"}').is_error is True
 
     # before_tool_call 拦截与抛异常
-    blk = registry.execute_result(
+    blk = registry.execute(
         "echo_mode",
         '{"mode": "fast", "text": "hi"}',
         before_tool_call=lambda ctx: BeforeToolCallDecision(block=True, reason="禁止高频回显"),
@@ -240,7 +240,7 @@ def test_vertical_pipeline_unifies_all_errors_into_tool_result_without_crashing_
     def _crash_before(ctx: ToolCallContext) -> BeforeToolCallDecision | None:
         raise RuntimeError("before hook crashed")
 
-    blk_err = registry.execute_result(
+    blk_err = registry.execute(
         "echo_mode",
         '{"mode": "fast", "text": "hi"}',
         before_tool_call=_crash_before,
@@ -248,11 +248,11 @@ def test_vertical_pipeline_unifies_all_errors_into_tool_result_without_crashing_
     assert blk_err.is_error is True and "前置钩子异常" in blk_err.content
 
     # execute 抛异常
-    exec_err = registry.execute_result("exec_fail", '{"x": "1"}')
+    exec_err = registry.execute("exec_fail", '{"x": "1"}')
     assert exec_err.is_error is True and "ValueError: exec boom" in exec_err.content
 
     # after_tool_call 覆盖与抛异常
-    overridden = registry.execute_result(
+    overridden = registry.execute(
         "echo_mode",
         '{"mode": "fast", "text": "hi"}',
         after_tool_call=lambda ctx, res: AfterToolCallOverride(
@@ -267,7 +267,7 @@ def test_vertical_pipeline_unifies_all_errors_into_tool_result_without_crashing_
     def _crash_after(ctx: ToolCallContext, res: ToolExecutionResult) -> AfterToolCallOverride | None:
         raise RuntimeError("after hook crashed")
 
-    after_err = registry.execute_result(
+    after_err = registry.execute(
         "echo_mode",
         '{"mode": "fast", "text": "hi"}',
         after_tool_call=_crash_after,
@@ -348,29 +348,29 @@ def test_structured_is_error_eliminates_prefix_heuristic_and_sets_plugin_details
 
     # run_command：白名单拒绝与非零退出码均显式 is_error=True 且附带结构化 details
     policy = ShellPolicy(project_root=tmp_path, cwd=tmp_path)
-    denied = _execute_safe_command_result("rm -rf /", policy)
+    denied = execute_safe_command("rm -rf /", policy)
     assert denied.is_error is True and denied.details == {"command": "rm -rf /"}
 
-    nonzero = _execute_safe_command_result("ls __definitely_missing_file__", policy)
+    nonzero = execute_safe_command("ls __definitely_missing_file__", policy)
     assert nonzero.is_error is True
     assert isinstance(nonzero.details, Mapping)
     assert nonzero.details["command"] == "ls __definitely_missing_file__"
     assert isinstance(nonzero.details["returncode"], int) and nonzero.details["returncode"] != 0
 
-    ok_cmd = _execute_safe_command_result("pwd", policy)
+    ok_cmd = execute_safe_command("pwd", policy)
     assert ok_cmd.is_error is False
     assert ok_cmd.details == {"returncode": 0, "command": "pwd"}
 
     # web_search：空词 / HTTP 异常标 is_error=True，成功附带 provider/count details
     web_policy = WebPolicy()
-    empty_search = _execute_web_search_result("   ", web_policy)
+    empty_search = execute_web_search("   ", web_policy)
     assert empty_search.is_error is True
 
     # 模拟总是抛 HTTP 503 的抓取桩
     def _http_503(url: str, headers: dict[str, str], timeout: float, max_bytes: int) -> tuple[str, str, bytes]:
         raise HTTPError(url, 503, "Service Unavailable", {}, io.BytesIO(b"busy"))
 
-    http_err_search = _execute_web_search_result("python", web_policy, http_get=_http_503)
+    http_err_search = execute_web_search("python", web_policy, http_get=_http_503)
     assert http_err_search.is_error is True
     assert http_err_search.details == {"status": 503}
 
@@ -379,19 +379,19 @@ def test_structured_is_error_eliminates_prefix_heuristic_and_sets_plugin_details
         html = '<a class="result__a" href="https://example.com/a">Title A</a><span class="result__snippet">Snippet</span>'
         return url, "text/html; charset=utf-8", html.encode("utf-8")
 
-    ok_search = _execute_web_search_result("python", web_policy, http_get=_ddg_ok)
+    ok_search = execute_web_search("python", web_policy, http_get=_ddg_ok)
     assert ok_search.is_error is False
     assert ok_search.details == {"provider": "duckduckgo", "count": 1}
 
     # fetch_webpage：SSRF 拒绝与 HTTP 错误标 is_error=True，成功附带 url/mime details
-    ssrf_res = _execute_fetch_webpage_result(
+    ssrf_res = execute_fetch_webpage(
         "http://127.0.0.1/secret",
         web_policy,
         http_get=_ddg_ok,
     )
     assert ssrf_res.is_error is True
 
-    http_err_fetch = _execute_fetch_webpage_result(
+    http_err_fetch = execute_fetch_webpage(
         "https://example.com/page",
         web_policy,
         resolve_dns=lambda host, port: [(2, 1, 6, "", ("93.184.216.34", port))],
@@ -404,7 +404,7 @@ def test_structured_is_error_eliminates_prefix_heuristic_and_sets_plugin_details
     def _page_ok(url: str, headers: dict[str, str], timeout: float, max_bytes: int) -> tuple[str, str, bytes]:
         return url, "text/html; charset=utf-8", b"<html><title>Hi</title><body><p>Hello</p></body></html>"
 
-    ok_fetch = _execute_fetch_webpage_result(
+    ok_fetch = execute_fetch_webpage(
         "https://example.com/page",
         web_policy,
         resolve_dns=lambda host, port: [(2, 1, 6, "", ("93.184.216.34", port))],
@@ -421,7 +421,7 @@ def test_structured_is_error_eliminates_prefix_heuristic_and_sets_plugin_details
         params={},
         cwd=tmp_path,
     )
-    assert bad_spec._run_result().is_error is True
+    assert bad_spec.run().is_error is True
 
     ls_spec = CommandSpec(
         name="check_file",
@@ -430,7 +430,7 @@ def test_structured_is_error_eliminates_prefix_heuristic_and_sets_plugin_details
         params={"target": ParamSpec("目标")},
         cwd=tmp_path,
     )
-    cmd_fail = ls_spec._run_result(target="__missing__")
+    cmd_fail = ls_spec.run(target="__missing__")
     assert cmd_fail.is_error is True and cmd_fail.details is not None and cmd_fail.details["returncode"] != 0
 
 
@@ -716,19 +716,19 @@ def test_two_layer_tool_error_hints_and_unknown_exception_passthrough(tmp_path: 
     registry.register_provider(MemoryToolsetProvider(mem))
 
     # 1) add_numbers 传入非法整数给出精确提示且 is_error=True
-    bad_add = registry.execute_result("add_numbers", '{"a": "abc", "b": "2"}')
+    bad_add = registry.execute("add_numbers", '{"a": "abc", "b": "2"}')
     assert bad_add.is_error is True
     assert "参数 a 和 b 必须是合法整数" in bad_add.content
     assert "a='abc'" in bad_add.content
 
     # 2) read_markdown 参数预处理归一化整数/浮点/空白，越界行号返回含总行数提示的结构化错误
-    ok_norm = registry.execute_result(
+    ok_norm = registry.execute(
         "read_markdown",
         json.dumps({"path": "  data/workspace/two_lines.md  ", "start_line": 1.0, "end_line": 2}),
     )
     assert ok_norm.is_error is False and "1: 第一行" in ok_norm.content
 
-    oob_read = registry.execute_result(
+    oob_read = registry.execute(
         "read_markdown",
         '{"path": "data/workspace/two_lines.md", "start_line": 10, "end_line": 20}',
     )
@@ -737,7 +737,7 @@ def test_two_layer_tool_error_hints_and_unknown_exception_passthrough(tmp_path: 
     assert "有效行号范围重试" in oob_read.content
 
     # 3) 未知未捕获异常由流水线第 4 步兜底透传为 is_error=True，不崩溃
-    unknown_err = registry.execute_result("unhandled_boom", '{"v": "k"}')
+    unknown_err = registry.execute("unhandled_boom", '{"v": "k"}')
     assert unknown_err.is_error is True
     assert "KeyError" in unknown_err.content
     assert run_react(

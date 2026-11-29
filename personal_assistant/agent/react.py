@@ -1,7 +1,6 @@
 """Layer 2 通用 ReAct 核心循环（对标 pi-agent-core）：中立 Context 驱动、只读并发、写路障与协同取消。"""
 from __future__ import annotations
 
-import json
 from collections import ChainMap
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
@@ -13,13 +12,8 @@ from personal_assistant.agent.tools import (
     AfterToolCallHook,
     BeforeToolCallHook,
     PreparedToolCall,
-    Tool,
-    ToolCallContext,
     ToolExecutionResult,
-    ToolMetadata,
     ToolRegistry,
-    _apply_after_tool_call,
-    _apply_before_tool_call,
 )
 from personal_assistant.ai.protocol import (
     AbortSignal,
@@ -108,11 +102,10 @@ def _split_tool_batches(
     tool_calls: tuple[ToolCall, ...],
     tools: ToolRegistry,
 ) -> list[tuple[bool, tuple[ToolCall, ...]]]:
-    is_parallel_fn = getattr(tools, "is_parallel", None)
     batches: list[tuple[bool, tuple[ToolCall, ...]]] = []
     parallel_buf: list[ToolCall] = []
     for call in tool_calls:
-        if callable(is_parallel_fn) and bool(is_parallel_fn(call.name)):
+        if tools.is_parallel(call.name):
             parallel_buf.append(call)
         else:
             if parallel_buf:
@@ -124,65 +117,14 @@ def _split_tool_batches(
     return batches
 
 
-# 检测是否为覆写了 execute 但未覆写 execute_prepared 的 ToolRegistry 子类（向后兼容旧桩测试）
-def _uses_legacy_execute_override(tools: ToolRegistry) -> bool:
-    return (
-        isinstance(tools, ToolRegistry)
-        and type(tools).execute is not ToolRegistry.execute
-        and type(tools).execute_prepared is ToolRegistry.execute_prepared
-    )
-
-
-# 为缺少 prepare_call 的鸭子类型注册表构造最小预处理结果并执行前置钩子
-def _prepare_duck_call(
-    call: ToolCall,
-    *,
-    label: str,
-    context: Mapping[str, object] | None,
-    before_tool_call: BeforeToolCallHook | None,
-) -> PreparedToolCall | ToolExecutionResult:
-    parsed_args: dict[str, str] = {}
-    try:
-        raw_obj = json.loads(call.arguments or "{}")
-        if isinstance(raw_obj, dict):
-            parsed_args = {str(k): str(v) for k, v in raw_obj.items() if v is not None}
-    except (json.JSONDecodeError, TypeError):
-        parsed_args = {}
-    call_ctx = ToolCallContext(
-        call_id=call.id,
-        tool_name=call.name,
-        label=label,
-        arguments=dict(parsed_args),
-        metadata=ToolMetadata(),
-        runtime_context=context,
-    )
-    blocked = _apply_before_tool_call(call_ctx, before_tool_call)
-    if blocked is not None:
-        return blocked
-    return PreparedToolCall(
-        call_id=call.id,
-        tool=Tool(name=call.name, description="", parameters={}),
-        arguments=parsed_args,
-        context=call_ctx,
-    )
-
-
 # 执行单条已通过预检的工具调用并测量其独立执行耗时（毫秒）
 def _execute_single_tool(
     tools: ToolRegistry,
-    call: ToolCall,
     prepared: PreparedToolCall,
     context: Mapping[str, object] | None,
-    *,
-    use_legacy_execute: bool = False,
 ) -> tuple[ToolExecutionResult, float]:
     t_tool = perf_counter()
-    execute_prepared_fn = getattr(tools, "execute_prepared", None)
-    if not use_legacy_execute and callable(execute_prepared_fn):
-        result = execute_prepared_fn(prepared, context=context)
-    else:
-        obs = tools.execute(call.name, call.arguments, context=context)
-        result = ToolExecutionResult(content=str(obs), is_error=False)
+    result = tools.execute_prepared(prepared, context=context)
     duration_ms = round((perf_counter() - t_tool) * 1000, 3)
     return result, duration_ms
 
@@ -190,13 +132,12 @@ def _execute_single_tool(
 # 执行单个工具批次内的全部可运行调用：支持协同取消与排队任务跳过，并发批经有界线程池执行并按原序返回结果（取消时返回 None）
 def _execute_tool_batch(
     tools: ToolRegistry,
-    runnable_items: Sequence[tuple[ToolCall, PreparedToolCall]],
+    runnable_items: Sequence[PreparedToolCall],
     *,
     is_parallel: bool,
     tool_context: Mapping[str, object] | None,
     max_parallel_tools: int,
     abort_signal: AbortSignal | None = None,
-    use_legacy_execute: bool = False,
 ) -> list[tuple[ToolExecutionResult, float]] | None:
     if abort_signal is not None and abort_signal.aborted:
         return None
@@ -204,18 +145,10 @@ def _execute_tool_batch(
         return []
     if not is_parallel or len(runnable_items) <= 1 or max_parallel_tools <= 1:
         serial_results: list[tuple[ToolExecutionResult, float]] = []
-        for call, prepared in runnable_items:
+        for prepared in runnable_items:
             if abort_signal is not None and abort_signal.aborted:
                 return None
-            serial_results.append(
-                _execute_single_tool(
-                    tools,
-                    call,
-                    prepared,
-                    tool_context,
-                    use_legacy_execute=use_legacy_execute,
-                )
-            )
+            serial_results.append(_execute_single_tool(tools, prepared, tool_context))
         if abort_signal is not None and abort_signal.aborted:
             return None
         return serial_results
@@ -230,16 +163,10 @@ def _execute_tool_batch(
     unsub: Callable[[], None] | None = None
 
     # 工作线程入口：在真正调用工具前再次核查取消信号，避免排队任务在取消瞬间抢跑
-    def _run_item(call: ToolCall, prepared: PreparedToolCall) -> tuple[ToolExecutionResult, float]:
+    def _run_item(prepared: PreparedToolCall) -> tuple[ToolExecutionResult, float]:
         if abort_signal is not None and abort_signal.aborted:
             return ToolExecutionResult(content="错误：工具调用已取消。", is_error=True), 0.0
-        return _execute_single_tool(
-            tools,
-            call,
-            prepared,
-            readonly_ctx,
-            use_legacy_execute=use_legacy_execute,
-        )
+        return _execute_single_tool(tools, prepared, readonly_ctx)
 
     # 取消所有尚未启动的排队 Future
     def _cancel_queued() -> None:
@@ -248,7 +175,7 @@ def _execute_tool_batch(
 
     aborted = False
     try:
-        futures = [pool.submit(_run_item, call, prepared) for call, prepared in runnable_items]
+        futures = [pool.submit(_run_item, prepared) for prepared in runnable_items]
         if abort_signal is not None:
             unsub = abort_signal.subscribe(_cancel_queued)
         results: list[tuple[ToolExecutionResult, float]] = []
@@ -331,10 +258,6 @@ def _iter_react_loop(
     effective_tool_ctx = _with_abort_context(tool_context, abort_signal)
     history: list[Message] = list(context.messages)
     active_tools = tuple(context.tools) if context.tools else tools.schemas()
-    label_fn = getattr(tools, "display_label", None)
-    prepare_fn = getattr(tools, "prepare_call", None)
-    finalize_fn = getattr(tools, "finalize_call", None)
-    use_legacy_execute = _uses_legacy_execute_override(tools)
 
     while True:
         if abort_signal is not None and abort_signal.aborted:
@@ -384,31 +307,23 @@ def _iter_react_loop(
 
             # 阶段 1（主线程顺序）：解析标签、发送 ToolStart、执行 prepare_call（含预处理/校验/前置钩子）
             prepared_entries: list[tuple[ToolCall, str, PreparedToolCall | ToolExecutionResult]] = []
-            runnable_items: list[tuple[ToolCall, PreparedToolCall]] = []
+            runnable_items: list[PreparedToolCall] = []
             for call in batch:
                 if abort_signal is not None and abort_signal.aborted:
                     yield _make_aborted_event(abort_signal, t_turn)
                     return
-                label = label_fn(call.name) if callable(label_fn) else call.name
+                label = tools.display_label(call.name)
                 yield ToolStart(tool=call.name, arguments=call.arguments, call_id=call.id, label=label)
-                if callable(prepare_fn):
-                    prepared = prepare_fn(
-                        call.name,
-                        call.arguments,
-                        call_id=call.id,
-                        context=effective_tool_ctx,
-                        before_tool_call=before_tool_call,
-                    )
-                else:
-                    prepared = _prepare_duck_call(
-                        call,
-                        label=label,
-                        context=effective_tool_ctx,
-                        before_tool_call=before_tool_call,
-                    )
+                prepared = tools.prepare_call(
+                    call.name,
+                    call.arguments,
+                    call_id=call.id,
+                    context=effective_tool_ctx,
+                    before_tool_call=before_tool_call,
+                )
                 prepared_entries.append((call, label, prepared))
                 if isinstance(prepared, PreparedToolCall):
-                    runnable_items.append((call, prepared))
+                    runnable_items.append(prepared)
 
             # 阶段 2（纯执行）：仅将阶段 1 通过的 PreparedToolCall 派发给串行或并发工作线程
             exec_results = _execute_tool_batch(
@@ -418,7 +333,6 @@ def _iter_react_loop(
                 tool_context=effective_tool_ctx,
                 max_parallel_tools=max_parallel_tools,
                 abort_signal=abort_signal,
-                use_legacy_execute=use_legacy_execute,
             )
             if exec_results is None or (abort_signal is not None and abort_signal.aborted):
                 yield _make_aborted_event(abort_signal, t_turn)
@@ -430,18 +344,11 @@ def _iter_react_loop(
             for call, label, prepared in prepared_entries:
                 if isinstance(prepared, PreparedToolCall):
                     raw_result, duration_ms = next(exec_iter)
-                    if callable(finalize_fn):
-                        final_result, item_terminate = finalize_fn(
-                            prepared.context,
-                            raw_result,
-                            after_tool_call=after_tool_call,
-                        )
-                    else:
-                        final_result, item_terminate = _apply_after_tool_call(
-                            prepared.context,
-                            raw_result,
-                            after_tool_call,
-                        )
+                    final_result, item_terminate = tools.finalize_call(
+                        prepared.context,
+                        raw_result,
+                        after_tool_call=after_tool_call,
+                    )
                     want_terminate = want_terminate or item_terminate
                 else:
                     final_result = prepared

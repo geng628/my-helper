@@ -282,15 +282,23 @@ def test_progressive_type_extension_tool_schema_to_tool() -> None:
     assert isinstance(cmd_tool, Tool)
     assert isinstance(cmd_tool, ToolSchema)
 
-    # 硬守卫：agent/ 与 assistant/ 彻底零残留旧 OpenAI 方言方法名，react.py 零错误前缀启发式
-    forbidden_openai_syms = ("to_openai_schema", "to_openai_dict", "extract_tool_calls")
+    # 硬守卫：agent/ 与 assistant/ 彻底零残留旧 OpenAI 方言方法名、旧双轨兼容壳及 react.py 错误前缀启发式
+    forbidden_openai_syms = (
+        "to_openai_schema",
+        "to_openai_dict",
+        "extract_tool_calls",
+        "run_result",
+        "execute_result",
+        "_uses_legacy_execute_override",
+        "_prepare_duck_call",
+    )
     for sub in ("agent", "assistant"):
         for py_file in sorted((PKG_ROOT / sub).rglob("*.py")):
             if "__pycache__" in py_file.parts:
                 continue
             src = py_file.read_text(encoding="utf-8")
             for sym in forbidden_openai_syms:
-                assert sym not in src, f"{py_file.relative_to(REPO_ROOT)} 严禁残留旧 OpenAI 符号 {sym!r}"
+                assert sym not in src, f"{py_file.relative_to(REPO_ROOT)} 严禁残留旧 OpenAI/双轨符号 {sym!r}"
     assert 'startswith("错误：")' not in (PKG_ROOT / "agent" / "react.py").read_text(encoding="utf-8")
 
 

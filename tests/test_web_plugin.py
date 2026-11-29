@@ -145,7 +145,7 @@ def test_fetch_webpage_parses_html_enforces_limits_and_blocks_binary(tmp_path: P
 
     # 1. HTML 正常抓取与输出截断
     long_html = "<html><head><title>示例</title></head><body><p>" + ("正文内容" * 80) + "</p></body></html>"
-    out_html = execute_fetch_webpage(
+    res_html = execute_fetch_webpage(
         "https://example.com/article",
         policy,
         resolve_dns=public_dns,
@@ -155,20 +155,23 @@ def test_fetch_webpage_parses_html_enforces_limits_and_blocks_binary(tmp_path: P
             long_html.encode("utf-8"),
         ),
     )
+    assert res_html.is_error is False
+    out_html = res_html.content
     assert "标题：示例" in out_html
     assert "正文内容" in out_html
     assert "输出已截断" in out_html
     assert "data/workspace/tool_outputs/" in out_html
 
     # 2. 二进制文件（如 PDF/图片）应明确拒绝
-    out_bin = execute_fetch_webpage(
+    res_bin = execute_fetch_webpage(
         "https://example.com/file.pdf",
         policy,
         resolve_dns=public_dns,
         http_get=lambda url, headers, timeout, max_bytes: (url, "application/pdf", b"%PDF-1.7"),
     )
-    assert out_bin.startswith("错误：")
-    assert "不支持" in out_bin
+    assert res_bin.is_error is True
+    assert res_bin.content.startswith("错误：")
+    assert "不支持" in res_bin.content
 
     # 3. 尝试抓取本机回环地址应直接拦截（绝不发网络请求）
     called = {"flag": False}
@@ -178,12 +181,13 @@ def test_fetch_webpage_parses_html_enforces_limits_and_blocks_binary(tmp_path: P
         called["flag"] = True
         return ("", "text/plain", b"")
 
-    out_ssrf = execute_fetch_webpage(
+    res_ssrf = execute_fetch_webpage(
         "http://127.0.0.1:8765/api/status",
         policy,
         http_get=should_not_run,
     )
-    assert out_ssrf.startswith("错误：")
+    assert res_ssrf.is_error is True
+    assert res_ssrf.content.startswith("错误：")
     assert called["flag"] is False
 
 
@@ -212,7 +216,7 @@ def test_fetch_webpage_toast_offload_download_cap_notice_and_json_pretty(tmp_pat
     paragraphs = [f"<p>第 {i:02d} 段：分布式存储与一致性协议的详细工程说明。</p>" for i in range(1, 35)]
     paragraphs[29] = "<p>第 30 段：隐藏在文章尾部的核心基准指标 TOAST_ARTICLE_MARKER_881。</p>"
     article_html = f"<html><head><title>长文测试</title></head><body>{''.join(paragraphs)}</body></html>"
-    out = execute_fetch_webpage(
+    res_out = execute_fetch_webpage(
         "https://example.com/long-post",
         policy,
         resolve_dns=public_dns,
@@ -222,6 +226,8 @@ def test_fetch_webpage_toast_offload_download_cap_notice_and_json_pretty(tmp_pat
             article_html.encode("utf-8"),
         ),
     )
+    assert res_out.is_error is False
+    out = res_out.content
     assert "标题：长文测试" in out
     assert "输出已截断" in out
     assert "TOAST_ARTICLE_MARKER_881" not in out
@@ -238,25 +244,28 @@ def test_fetch_webpage_toast_offload_download_cap_notice_and_json_pretty(tmp_pat
     # 2. 原始响应超过 max_download_bytes 时必须显式提示源码已截断（不再静默截半）
     small_cap_policy = WebPolicy(timeout=5.0, max_download_bytes=120, max_output_bytes=4096, offload_dir=offload_dir)
     oversized_html = ("<html><body><p>" + ("超长源码" * 60) + "</p></body></html>").encode("utf-8")
-    out_dl_cap = execute_fetch_webpage(
+    res_dl_cap = execute_fetch_webpage(
         "https://example.com/huge",
         small_cap_policy,
         resolve_dns=public_dns,
         http_get=lambda url, headers, timeout, max_bytes: (url, "text/html; charset=utf-8", oversized_html),
     )
-    assert "下载上限" in out_dl_cap
+    assert res_dl_cap.is_error is False
+    assert "下载上限" in res_dl_cap.content
 
     # 3. 压缩单行 JSON 响应自动缩进换行，便于按行阅读与分页
     minified_json = json.dumps(
         {"items": [{"id": idx, "name": f"entry_{idx}", "detail": "x" * 20} for idx in range(25)]},
         separators=(",", ":"),
     ).encode("utf-8")
-    out_json = execute_fetch_webpage(
+    res_json = execute_fetch_webpage(
         "https://api.example.com/data",
         policy,
         resolve_dns=public_dns,
         http_get=lambda url, headers, timeout, max_bytes: (url, "application/json", minified_json),
     )
+    assert res_json.is_error is False
+    out_json = res_json.content
     assert "输出已截断" in out_json
     json_path_match = re.search(r"(data/workspace/tool_outputs/[A-Za-z0-9._-]+\.txt)", out_json)
     assert json_path_match is not None
@@ -307,16 +316,17 @@ def test_web_search_supports_duckduckgo_bing_tavily_and_brave(monkeypatch) -> No
     monkeypatch.delenv("BRAVE_API_KEY", raising=False)
 
     # 默认免 Key 模式优先走 DuckDuckGo HTML
-    out_ddg = execute_web_search(
+    res_ddg = execute_web_search(
         "Python 3.14",
         policy,
         http_get=lambda url, headers, timeout, max_bytes: (url, "text/html", ddg_html.encode("utf-8")),
     )
-    assert "What's new in Python 3.14" in out_ddg
-    assert "https://docs.python.org/3/whatsnew/3.14.html" in out_ddg
+    assert res_ddg.is_error is False
+    assert "What's new in Python 3.14" in res_ddg.content
+    assert "https://docs.python.org/3/whatsnew/3.14.html" in res_ddg.content
 
     # DuckDuckGo 返回空结果时自动降级到 Bing RSS
-    out_fallback = execute_web_search(
+    res_fallback = execute_web_search(
         "Python 3.12",
         policy,
         http_get=lambda url, headers, timeout, max_bytes: (
@@ -325,12 +335,13 @@ def test_web_search_supports_duckduckgo_bing_tavily_and_brave(monkeypatch) -> No
             else (url, "application/xml", rss_xml.encode("utf-8"))
         ),
     )
-    assert "Python 官方文档" in out_fallback
-    assert "https://docs.python.org/3/" in out_fallback
+    assert res_fallback.is_error is False
+    assert "Python 官方文档" in res_fallback.content
+    assert "https://docs.python.org/3/" in res_fallback.content
 
     # 配置 TAVILY_API_KEY 时自动走 Tavily JSON API
     monkeypatch.setenv("TAVILY_API_KEY", "tvly-test")
-    out_tavily = execute_web_search(
+    res_tavily = execute_web_search(
         "ReAct agent",
         policy,
         http_post_json=lambda url, payload, headers, timeout: {
@@ -339,13 +350,14 @@ def test_web_search_supports_duckduckgo_bing_tavily_and_brave(monkeypatch) -> No
             ]
         },
     )
-    assert "ReAct Paper" in out_tavily
-    assert "arxiv.org" in out_tavily
+    assert res_tavily.is_error is False
+    assert "ReAct Paper" in res_tavily.content
+    assert "arxiv.org" in res_tavily.content
 
     # 配置 BRAVE_API_KEY（无 Tavily）时走 Brave JSON API
     monkeypatch.delenv("TAVILY_API_KEY", raising=False)
     monkeypatch.setenv("BRAVE_API_KEY", "brave-test")
-    out_brave = execute_web_search(
+    res_brave = execute_web_search(
         "SQLite WAL",
         policy,
         http_get=lambda url, headers, timeout, max_bytes: (
@@ -362,11 +374,13 @@ def test_web_search_supports_duckduckgo_bing_tavily_and_brave(monkeypatch) -> No
             ).encode("utf-8"),
         ),
     )
-    assert "WAL Mode" in out_brave
-    assert "sqlite.org/wal.html" in out_brave
+    assert res_brave.is_error is False
+    assert "WAL Mode" in res_brave.content
+    assert "sqlite.org/wal.html" in res_brave.content
 
     # 空查询报错
-    assert execute_web_search("   ", policy).startswith("错误：")
+    empty_search = execute_web_search("   ", policy)
+    assert empty_search.is_error is True and empty_search.content.startswith("错误：")
 
 
 # 测试 SSRF 纵深防护：IPv6 内嵌私网拦截、DNS Pinning 防 Rebinding、禁系统代理、跨域重定向剥离鉴权头、墙钟超时与编码校验

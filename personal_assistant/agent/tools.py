@@ -128,7 +128,7 @@ def _filter_context_kwargs(
     }
 
 
-# 内层子协议 1：纯值对象可执行工具（继承底层 ToolSchema，唯一执行入口收敛于 run_result）
+# 内层子协议 1：纯值对象可执行工具（继承底层 ToolSchema，唯一执行入口收敛于 run_with_context）
 @dataclass(frozen=True)
 class Tool(ToolSchema):
     handler: Callable[..., str | ToolExecutionResult] | None = None
@@ -146,7 +146,7 @@ class Tool(ToolSchema):
         return self.label or self.name
 
     # 携带执行期上下文运行工具并返回结构化 ToolExecutionResult（兼容纯文本与结构化返回）
-    def run_result(
+    def run_with_context(
         self,
         values: Mapping[str, str],
         context: Mapping[str, object] | None = None,
@@ -161,16 +161,8 @@ class Tool(ToolSchema):
             return raw
         return ToolExecutionResult(content=str(raw), is_error=False)
 
-    # 携带执行期上下文运行工具：委派给 run_result 并返回正文文本，保持向后兼容
-    def run_with_context(
-        self,
-        values: Mapping[str, str],
-        context: Mapping[str, object] | None = None,
-    ) -> str:
-        return self.run_result(values, context).content
-
-    # 无额外运行时上下文时直接委派给 run_with_context
-    def run(self, **values: str) -> str:
+    # 无额外运行时上下文时直接委派给唯一执行入口 run_with_context
+    def run(self, **values: str) -> ToolExecutionResult:
         return self.run_with_context(values, None)
 
 
@@ -495,7 +487,7 @@ class ToolRegistry:
         context: Mapping[str, object] | None = None,
     ) -> ToolExecutionResult:
         try:
-            return prepared.tool.run_result(prepared.arguments, context)
+            return prepared.tool.run_with_context(prepared.arguments, context)
         except Exception as error:
             return ToolExecutionResult(
                 content=f"错误：工具执行异常（{type(error).__name__}: {error}）。",
@@ -513,7 +505,7 @@ class ToolRegistry:
         return _apply_after_tool_call(call_ctx, result, after_tool_call)
 
     # 运行完整 5 步工具流水线并直接返回结构化 ToolExecutionResult
-    def execute_result(
+    def execute(
         self,
         name: str,
         raw_arguments: str,
@@ -539,16 +531,6 @@ class ToolRegistry:
             after_tool_call=after_tool_call,
         )
         return final_result
-
-    # 按名称并携带可选执行期上下文运行已激活工具；参数、钩子或执行错误统一转为文本回传模型自愈
-    def execute(
-        self,
-        name: str,
-        raw_arguments: str,
-        *,
-        context: Mapping[str, object] | None = None,
-    ) -> str:
-        return self.execute_result(name, raw_arguments, context=context).content
 
     # 校验模型传入的 JSON 参数键名、非空字符串类型、必填约束及可选 enum 取值范围
     @staticmethod

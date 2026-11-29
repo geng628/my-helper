@@ -472,7 +472,7 @@ def _default_http_post_json(
 
 
 # 抓取公开网页并提取标题与纯文本正文，返回结构化 ToolExecutionResult（取消、SSRF、HTTP 与类型错误标为 is_error）
-def _execute_fetch_webpage_result(
+def execute_fetch_webpage(
     url: str,
     policy: WebPolicy,
     *,
@@ -559,24 +559,6 @@ def _execute_fetch_webpage_result(
     )
 
 
-# 抓取公开网页并提取标题与纯文本正文（含 SSRF 校验、DNS Pinning、协同取消、类型过滤与 TOAST 卸载）
-def execute_fetch_webpage(
-    url: str,
-    policy: WebPolicy,
-    *,
-    resolve_dns: DnsResolver = socket.getaddrinfo,
-    http_get: HttpGetFn | None = None,
-    abort_signal: AbortSignal | None = None,
-) -> str:
-    return _execute_fetch_webpage_result(
-        url,
-        policy,
-        resolve_dns=resolve_dns,
-        http_get=http_get,
-        abort_signal=abort_signal,
-    ).content
-
-
 # 解包 DuckDuckGo 跳转链接中的真实目标 URL（提取 uddg 参数）
 def _unwrap_ddg_url(raw_href: str) -> str:
     href = unescape(raw_href.strip())
@@ -647,7 +629,7 @@ def _extract_json_items(records: object, snippet_key: str, limit: int) -> list[d
 
 
 # 执行联网搜索并返回结构化 ToolExecutionResult（取消、空关键词、HTTP 与网络解析异常标为 is_error）
-def _execute_web_search_result(
+def execute_web_search(
     query: str,
     policy: WebPolicy,
     *,
@@ -752,24 +734,6 @@ def _execute_web_search_result(
         return ToolExecutionResult(content=f"错误：联网搜索失败（{error}）。", is_error=True)
 
 
-# 执行联网搜索：优先 Tavily，次选 Brave，默认免 Key 走 DuckDuckGo 与 Bing RSS（支持即时协同取消）
-def execute_web_search(
-    query: str,
-    policy: WebPolicy,
-    *,
-    http_get: HttpGetFn | None = None,
-    http_post_json: HttpPostJsonFn | None = None,
-    abort_signal: AbortSignal | None = None,
-) -> str:
-    return _execute_web_search_result(
-        query,
-        policy,
-        http_get=http_get,
-        http_post_json=http_post_json,
-        abort_signal=abort_signal,
-    ).content
-
-
 # 插件工具入口：联网搜索实时信息或最新资料，返回标题、链接与摘要
 @tool(
     name="web_search",
@@ -785,7 +749,7 @@ def web_search(
     web_config: Mapping[str, object] | None = None,
     abort_signal: AbortSignal | None = None,
 ) -> ToolExecutionResult:
-    return _execute_web_search_result(query, WebPolicy.from_dict(web_config), abort_signal=abort_signal)
+    return execute_web_search(query, WebPolicy.from_dict(web_config), abort_signal=abort_signal)
 
 
 # 插件工具入口：抓取指定公开网页并提取标题与纯文本正文（超长自动落盘分页）
@@ -807,7 +771,7 @@ def fetch_webpage(
     web_config: Mapping[str, object] | None = None,
     abort_signal: AbortSignal | None = None,
 ) -> ToolExecutionResult:
-    return _execute_fetch_webpage_result(
+    return execute_fetch_webpage(
         url,
         WebPolicy.from_dict(web_config, offload_dir=offload_dir),
         abort_signal=abort_signal,
