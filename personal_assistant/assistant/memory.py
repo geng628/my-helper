@@ -13,7 +13,7 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 
 from personal_assistant.agent.plugins import RetrieverProtocol
-from personal_assistant.assistant.common import atomic_write_text, now_shanghai, today_shanghai, truncate_utf8
+from personal_assistant.assistant.common import atomic_write_text, format_read_markdown_page, now_shanghai, today_shanghai
 from personal_assistant.assistant.files_policy import FilesPolicy, is_sensitive_segment
 from personal_assistant.assistant.memory_lifecycle import (
     apply_topic_operations, archive_expired_topics, is_line_expired as _is_line_expired,
@@ -418,11 +418,9 @@ class MemoryStore:
             return f"文件：{display_path}（空文件，共 0 行）"
         if start_line > total:
             raise ValueError(f"文件：{display_path} 共 {total} 行，没有第 {start_line} 行；请使用 1 到 {total} 之间的有效行号范围重试。")
-        actual_end = min(total, end_line)
-        body = "\n".join(f"{n}: {lines[n - 1]}" for n in range(start_line, actual_end + 1))
-        return truncate_utf8(
-            f"文件：{display_path}（共 {total} 行，显示第 {start_line}-{actual_end} 行）\n{body}",
-            self.policy.max_read_bytes,
+        return format_read_markdown_page(
+            lines, display_path=display_path, start_line=start_line,
+            end_line=end_line, max_bytes=self.policy.max_read_bytes,
         )
 
     # 在 data/workspace 中创建或覆盖文本文件，覆盖已有文件前自动备份至 .backups/

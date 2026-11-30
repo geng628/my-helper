@@ -301,6 +301,18 @@
   - 实模评测口径：本次聚焦工具体系分层、流水线可观测性与结构化错误处理，未发起新的实模 API 跑分，沿用 `9a9d000` / `1b421d2` 实模基线。
 - **已知边界与下一步**：当前仅有 6 个内置工具进入 `app.tool_catalog`（`plugins/tools/*.py` 继续经 `@tool(label=...)` 向 Layer 2 提供展示标签并在 `ToolStart`/`ToolStep` 透传）；后续若需插件工具提供静态 `prompt_snippet` 或自定义终端 `render_call`/`render_result`，可按 `ToolDefinition` 契约平滑扩展。
 
+### [2026-11-30] TOAST 双重行数/字节上限与 `read_markdown` 按行字节截断续读提示（Issue `#117`，本次提交）
+- **背景与目标**：(1) [../personal_assistant/assistant/common.py](../personal_assistant/assistant/common.py) 的 `truncate_or_offload()` 原先仅限制 `max_bytes`（8KB），面对大量短行时仍可一次性透传上千行撑爆视野；(2) [../personal_assistant/assistant/memory.py](../personal_assistant/assistant/memory.py) 的 `read_markdown()` 虽受 `FilesPolicy.max_lines`（400）与 `max_read_bytes`（65536）双重保护，但触发字节截断时仅在末尾用 `truncate_utf8()` 硬切，导致页眉仍虚报完整请求行号且缺少精准的下一行续读提示。
+- **核心改动**：
+  - **TOAST 双重预算（`common.py`）**：新增 `DEFAULT_MAX_PREVIEW_LINES = 200`，为 `truncate_or_offload()` 增设 `max_lines` 正整数上限（行数与字节先触者胜）；`_take_head_lines` / `_take_tail_lines` 统一受行数与字节双重约束，`head_tail` 在 `max_lines < 2` 时平稳退化为 `head` 预览，磁盘 `OSError` 回退分支同步受 `max_lines` + `max_bytes` 约束。
+  - **`read_markdown` 按行字节分页（`common.py` + `memory.py`）**：在 `common.py` 新增复用 `_take_head_lines` / `_slice_utf8_prefix` 的 `format_read_markdown_page()`，由 `MemoryStore.read_markdown()` 直接委托并移除未使用的 `truncate_utf8` 导入，使 `memory.py` 保持在 `<= 600` 行预算内；超 `max_read_bytes` 时按整行边界截断并刷新页眉真实范围（`显示第 start-shown_end 行`）及下一行 `read_markdown(...)` 续读指针；首行单行超限时按 UTF-8 安全前缀切片并在存在后续行时给出续读指针。
+  - **测试与文档（[../tests/test_toast_offload.py](../tests/test_toast_offload.py)、[../tests/test_step3_memory.py](../tests/test_step3_memory.py)、[mvp-design.md](mvp-design.md)）**：新增 `max_lines` 参数校验、短行洪水 `head` / `head_tail` / `max_lines=1` / `OSError` 兜底及 `read_markdown` 多页整行接力 + 单行超限安全切片 TDD 测试；独立只读“减法 Code Review”输出 `VERDICT: APPROVE`（零 Blocker）。
+- **验证与同口径对比（`7931527` → 本次提交）**：
+  - 单元测试：`242 passed → 244 passed`（100% 通过，含 [../tests/test_architecture.py](../tests/test_architecture.py) 与 `memory.py <= 600` 行守卫）；
+  - 离线检索（`fts5_bm25`）：保持 `38/40 (95.0%)`（Recall `0.9483`，MRR `0.9483`，负例干净度 `100%`）；`scripts/demo.py --show-messages` 通过；AST 五树中文 `#` 注释缺失为 `0`；四树 `# type: ignore` 为 `0`；4 份 Markdown 相对链接断链为 `0`；
+  - 实模评测口径：本次仅收紧工具截断边界与续读提示，未发起新的实模 API 跑分，沿用 `9a9d000` / `1b421d2` 实模基线。
+- **已知边界与下一步**：极端人为配置 `max_read_bytes` 小于单条页眉本身长度时，前缀兜底提示仍能安全返回且不越界崩溃；后续可继续按需推进 TUI 或模型路由优化。
+
 ---
 
 ## 六、后续迭代追加记录模板
