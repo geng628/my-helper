@@ -25,6 +25,12 @@ def test_truncate_or_offload_passthrough_and_validation(tmp_path: Path) -> None:
         truncate_or_offload("abc", max_bytes=0, offload_dir=offload_dir)
     with pytest.raises(ValueError, match="max_bytes"):
         truncate_or_offload("abc", max_bytes=True, offload_dir=offload_dir)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="max_lines"):
+        truncate_or_offload("abc", max_bytes=100, max_lines=0, offload_dir=offload_dir)
+    with pytest.raises(ValueError, match="max_lines"):
+        truncate_or_offload("abc", max_bytes=100, max_lines=-1, offload_dir=offload_dir)
+    with pytest.raises(ValueError, match="max_lines"):
+        truncate_or_offload("abc", max_bytes=100, max_lines=True, offload_dir=offload_dir)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="mode"):
         truncate_or_offload("abc" * 100, max_bytes=10, mode="invalid", offload_dir=offload_dir)
 
@@ -266,3 +272,80 @@ def test_assistant_app_custom_data_root_binds_toast_offload_without_env_var(
         assert filename in search_res.content
     finally:
         app.close()
+
+
+# 测试行数与字节双重上限（先触者胜）：满屏短行触发 max_lines 卸载，以及 max_lines=1 与 OSError 兜底
+def test_truncate_or_offload_max_lines_dual_limit_and_fallback(tmp_path: Path) -> None:
+    offload_dir = tmp_path / "workspace" / "tool_outputs"
+    lines = [f"item-{i:03d}" for i in range(1, 301)]
+    short_flood = "\n".join(lines)
+    assert len(short_flood.encode("utf-8")) < 8192
+
+    # 1. head 模式：虽未超过 max_bytes=8192，但超过 max_lines=20 必须触发卸载与预览裁剪
+    out_head = truncate_or_offload(
+        short_flood,
+        max_bytes=8192,
+        max_lines=20,
+        tag="short-flood",
+        mode="head",
+        offload_dir=offload_dir,
+    )
+    assert "输出已截断" in out_head
+    assert "第 1-20 行预览" in out_head
+    assert "item-001" in out_head and "item-020" in out_head
+    assert "item-021" not in out_head
+    path_match = re.search(r"(data/workspace/tool_outputs/[A-Za-z0-9._-]+\.txt)", out_head)
+    next_match = re.search(r"start_line=(\d+)", out_head)
+    assert path_match is not None and next_match is not None
+    assert int(next_match.group(1)) == 21
+    memory = MemoryStore(tmp_path)
+    rest = memory.read_markdown(path_match.group(1), start_line=21, end_line=300)
+    assert "21: item-021" in rest and "300: item-300" in rest
+
+    # 2. head_tail 模式：均分预算保留首尾各 10 行，准确报告省略区间并可回读
+    out_ht = truncate_or_offload(
+        short_flood,
+        max_bytes=8192,
+        max_lines=20,
+        tag="short-flood",
+        mode="head_tail",
+        offload_dir=offload_dir,
+    )
+    assert "中间省略第 11-290 行，共省略 280 行" in out_ht
+    assert "item-001" in out_ht and "item-010" in out_ht
+    assert "item-291" in out_ht and "item-300" in out_ht
+    assert "item-011" not in out_ht and "item-290" not in out_ht
+    ht_path = re.search(r"(data/workspace/tool_outputs/[A-Za-z0-9._-]+\.txt)", out_ht)
+    assert ht_path is not None
+    omitted = memory.read_markdown(ht_path.group(1), start_line=11, end_line=290)
+    assert "11: item-011" in omitted and "290: item-290" in omitted
+
+    # 3. head_tail 在 max_lines=1 时平稳退化为 head 预览（绝不同时输出首尾两行）
+    out_one = truncate_or_offload(
+        short_flood,
+        max_bytes=8192,
+        max_lines=1,
+        tag="short-flood",
+        mode="head_tail",
+        offload_dir=offload_dir,
+    )
+    assert "item-001" in out_one
+    assert "item-300" not in out_one
+    assert "第 1-1 行预览" in out_one
+
+    # 4. 仅由 max_lines 触发截断但磁盘落盘遇到 OSError 时，绝不能把全部 300 行透传回来
+    blocker = tmp_path / "blocker_file"
+    blocker.write_text("x", encoding="utf-8")
+    fallback = truncate_or_offload(
+        short_flood,
+        max_bytes=8192,
+        max_lines=15,
+        tag="short-flood",
+        mode="head",
+        offload_dir=blocker,
+    )
+    assert "输出已截断" in fallback
+    assert "data/workspace/tool_outputs/" not in fallback
+    assert "item-015" in fallback
+    assert "item-016" not in fallback
+    assert len(fallback.splitlines()) <= 16

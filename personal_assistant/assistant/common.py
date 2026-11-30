@@ -17,6 +17,7 @@ SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 _CN_WEEKDAYS = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
 OFFLOAD_SUBDIR = "tool_outputs"
 DEFAULT_MAX_OFFLOAD_BYTES = 1024 * 1024
+DEFAULT_MAX_PREVIEW_LINES = 200
 DEFAULT_SOFT_WRAP_CHARS = 1000
 DEFAULT_OFFLOAD_MAX_FILES = 20
 DEFAULT_OFFLOAD_TTL_SECONDS = 24 * 3600
@@ -243,11 +244,13 @@ def _slice_utf8_suffix(text: str, max_bytes: int) -> str:
     return raw[-max_bytes:].decode("utf-8", errors="ignore")
 
 
-# 在字节预算内从头部贪心选取尽可能多的完整行，返回选取行数
-def _take_head_lines(lines: list[str], budget: int) -> int:
+# 在字节与行数双重预算内从头部贪心选取尽可能多的完整行，返回选取行数
+def _take_head_lines(lines: list[str], budget: int, max_lines: int) -> int:
     used = 0
     count = 0
     for line in lines:
+        if count >= max_lines:
+            break
         size = len(line.encode("utf-8")) + (1 if count > 0 else 0)
         if used + size > budget:
             break
@@ -256,11 +259,13 @@ def _take_head_lines(lines: list[str], budget: int) -> int:
     return count
 
 
-# 在字节预算内从尾部贪心选取尽可能多的完整行（不越过 min_index），返回选取行数
-def _take_tail_lines(lines: list[str], budget: int, min_index: int = 0) -> int:
+# 在字节与行数双重预算内从尾部贪心选取尽可能多的完整行（不越过 min_index），返回选取行数
+def _take_tail_lines(lines: list[str], budget: int, max_lines: int, min_index: int = 0) -> int:
     used = 0
     count = 0
     for idx in range(len(lines) - 1, min_index - 1, -1):
+        if count >= max_lines:
+            break
         size = len(lines[idx].encode("utf-8")) + (1 if count > 0 else 0)
         if used + size > budget:
             break
@@ -291,11 +296,12 @@ def _format_offload_notice(
 def _render_head_preview(
     lines: list[str],
     max_bytes: int,
+    max_lines: int,
     display_path: str,
     display_root: str,
 ) -> str:
     total = len(lines)
-    head_count = _take_head_lines(lines, max_bytes)
+    head_count = _take_head_lines(lines, max_bytes, max_lines)
     if head_count == 0:
         preview = _slice_utf8_prefix(lines[0], max_bytes)
         notice = _format_offload_notice(
@@ -325,14 +331,19 @@ def _render_head_preview(
 def _render_head_tail_preview(
     lines: list[str],
     max_bytes: int,
+    max_lines: int,
     display_path: str,
     display_root: str,
 ) -> str:
+    if max_lines < 2:
+        return _render_head_preview(lines, max_bytes, max_lines, display_path, display_root)
     total = len(lines)
     head_budget = max_bytes // 2
     tail_budget = max_bytes - head_budget
-    head_count = _take_head_lines(lines, head_budget)
-    tail_count = _take_tail_lines(lines, tail_budget, min_index=head_count)
+    head_line_budget = max_lines // 2
+    tail_line_budget = max_lines - head_line_budget
+    head_count = _take_head_lines(lines, head_budget, head_line_budget)
+    tail_count = _take_tail_lines(lines, tail_budget, tail_line_budget, min_index=head_count)
 
     # 若首尾恰好贴合（仅因拼接换行多出 1 字节触发卸载），退让 1 行以保证存在明确的省略区间
     if head_count + tail_count >= total:
@@ -341,7 +352,7 @@ def _render_head_tail_preview(
         elif tail_count > 1:
             tail_count -= 1
         else:
-            return _render_head_preview(lines, max_bytes, display_path, display_root)
+            return _render_head_preview(lines, max_bytes, max_lines, display_path, display_root)
 
     if head_count >= 1 and tail_count >= 1:
         omit_start = head_count + 1
@@ -378,11 +389,12 @@ def _render_head_tail_preview(
     return f"{head_block}\n\n{notice}\n\n{tail_block}"
 
 
-# 极简 TOAST 输出卸载原语：未超限直接透传，超限时原子落盘并返回带行号指针的预览文本
+# 极简 TOAST 输出卸载原语：未超行数与字节双重上限直接透传，先触者胜触发原子落盘与带行号指针预览
 def truncate_or_offload(
     text: str,
     max_bytes: int,
     *,
+    max_lines: int = DEFAULT_MAX_PREVIEW_LINES,
     tag: str = "output",
     mode: str = "head",
     offload_dir: Path | None = None,
@@ -393,13 +405,15 @@ def truncate_or_offload(
     ttl_seconds: float = DEFAULT_OFFLOAD_TTL_SECONDS,
 ) -> str:
     max_bytes = require_positive_int(max_bytes, "max_bytes")
+    max_lines = require_positive_int(max_lines, "max_lines")
     if mode not in {"head", "head_tail"}:
         raise ValueError("mode 只能是 head 或 head_tail。")
-    if len(text.encode("utf-8")) <= max_bytes:
+    if len(text.encode("utf-8")) <= max_bytes and len(text.splitlines()) <= max_lines:
         return text
 
     prepared = _cap_offload_text(_soft_wrap_lines(text, soft_wrap_chars), max_offload_bytes)
-    if len(prepared.encode("utf-8")) <= max_bytes:
+    lines = prepared.splitlines() or [""]
+    if len(prepared.encode("utf-8")) <= max_bytes and len(lines) <= max_lines:
         return prepared
 
     target_dir = offload_dir.resolve() if offload_dir is not None else default_offload_dir()
@@ -412,11 +426,54 @@ def truncate_or_offload(
             ttl_seconds=ttl_seconds,
         )
     except OSError:
+        head_count = _take_head_lines(lines, max_bytes, max_lines)
+        if head_count > 0:
+            return "\n".join(lines[:head_count]) + "\n…（输出已截断）"
         return truncate_utf8(text, max_bytes)
 
     clean_root = display_root.rstrip("/") or f"data/workspace/{OFFLOAD_SUBDIR}"
     display_path = f"{clean_root}/{filename}"
-    lines = prepared.splitlines() or [""]
     if mode == "head_tail":
-        return _render_head_tail_preview(lines, max_bytes, display_path, clean_root)
-    return _render_head_preview(lines, max_bytes, display_path, clean_root)
+        return _render_head_tail_preview(lines, max_bytes, max_lines, display_path, clean_root)
+    return _render_head_preview(lines, max_bytes, max_lines, display_path, clean_root)
+
+
+# 按行号与单次读取字节上限分页渲染文件内容，触发字节截断时更新真实页眉区间并附带续读指针
+def format_read_markdown_page(
+    lines: list[str],
+    *,
+    display_path: str,
+    start_line: int,
+    end_line: int,
+    max_bytes: int,
+) -> str:
+    total = len(lines)
+    actual_end = min(total, end_line)
+    numbered = [f"{n}: {lines[n - 1]}" for n in range(start_line, actual_end + 1)]
+    full_header = f"文件：{display_path}（共 {total} 行，显示第 {start_line}-{actual_end} 行）"
+    full_output = f"{full_header}\n" + "\n".join(numbered)
+    if len(full_output.encode("utf-8")) <= max_bytes:
+        return full_output
+
+    body_budget = max(0, max_bytes - len(full_header.encode("utf-8")) - 1)
+    count = _take_head_lines(numbered, body_budget, len(numbered))
+    if count > 0:
+        shown_end = start_line + count - 1
+        header = f"文件：{display_path}（共 {total} 行，显示第 {start_line}-{shown_end} 行）"
+        body = "\n".join(numbered[:count])
+        notice = (
+            f"…（输出已截断：单次读取达到 {max_bytes} 字节上限，已显示第 {start_line}-{shown_end} 行；"
+            f'可用 read_markdown(path="{display_path}", start_line={shown_end + 1}, end_line={actual_end}) 续读）'
+        )
+        return f"{header}\n{body}\n{notice}"
+
+    header = f"文件：{display_path}（共 {total} 行，第 {start_line} 行单行超过单次 {max_bytes} 字节上限，仅显示前缀）"
+    prefix = _slice_utf8_prefix(numbered[0], body_budget)
+    if start_line < actual_end:
+        notice = (
+            f"…（输出已截断：第 {start_line} 行单行超过 {max_bytes} 字节上限，仅显示安全前缀；"
+            f'可用 read_markdown(path="{display_path}", start_line={start_line + 1}, end_line={actual_end}) 读取后续行）'
+        )
+    else:
+        notice = f"…（输出已截断：第 {start_line} 行单行超过 {max_bytes} 字节上限，仅显示安全前缀）"
+    return f"{header}\n{prefix}\n{notice}" if prefix else f"{header}\n{notice}"

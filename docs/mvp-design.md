@@ -202,7 +202,7 @@ Layer 1 内部按 Pi ch04 拆分为严格解耦的三层加缓存观测模块（
 ### 3.3 Layer 3：个人与学习助手业务层（`personal_assistant/assistant/`）
 
 1. **零内部依赖底座（`common.py`、`text_search.py`、`files_policy.py`）**：
-   - `common.py` 沉淀全仓共享的基础工具：`now_shanghai` / `today_shanghai` / `parse_iso_date`、`require_positive_int`、`atomic_write_text`、`format_date_with_weekday`、`load_dotenv` 与 `truncate_or_offload()`（超长工具输出按 1 MB 上限落盘至 `data/workspace/tool_outputs/` 并返回带行号的 `head` / `head_tail` 预览），供 `assistant/` 与 `plugins/tools/study_tools.py` 等外围插件统一复用；
+   - `common.py` 沉淀全仓共享的基础工具：`now_shanghai` / `today_shanghai` / `parse_iso_date`、`require_positive_int`、`atomic_write_text`、`format_date_with_weekday`、`load_dotenv`、`truncate_or_offload()`（行数与字节双重上限先触者胜，默认最多 200 行预览，超长工具输出按 1 MB 上限落盘至 `data/workspace/tool_outputs/` 并返回带行号的 `head` / `head_tail` 预览；`OSError` 回退亦同步受双重上限约束）与 `format_read_markdown_page()`（按整行边界落实 `max_read_bytes` 单次读取上限、校正页眉显示范围并附带下一行续读指针，单行超限时按 UTF-8 安全前缀切片），供 `assistant/` 与 `plugins/tools/study_tools.py` 等外围插件统一复用；
    - `text_search.py` 提供中英双语分词 `tokenize_text` 及统一检索阈值校验 `validate_retrieval_thresholds` / `parse_retrieval_thresholds`，由 `fts5_retriever.py` 与 `history_tools.py` 正交共享，消除插件间横向导入与重复解析逻辑；
    - `files_policy.py` 保持零内部依赖，提供 `normalize_segment`（剥离 Unicode `Cf` 格式控制符 + `NFKC` + `casefold()`）、`is_sensitive_segment`、`FilesPolicy.protected_inodes(data_root)` 轻量受保护文件 `(st_dev, st_ino)` Inode 采集与 `FilesPolicy` 读写路径白名单，供 `MemoryStore`（含 `list_files` 与检索遍历）与 `shell_tools.py` 共享同一套路径防线。
 2. **Markdown 记忆生命周期、内置兜底检索与内置工具（`memory.py`、`builtin_tools.py`、`memory_lifecycle.py`）**：
