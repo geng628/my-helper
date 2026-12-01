@@ -24,8 +24,9 @@ from personal_assistant.ai import (
 )
 from personal_assistant.assistant.app import AssistantApp
 from personal_assistant.assistant.commands import ToolsConfig
-from personal_assistant.assistant.common import today_shanghai
-from personal_assistant.assistant.consolidator import ConsolidationPolicy, _parse_json_object
+from personal_assistant.assistant.common import parse_json_object, today_shanghai
+from personal_assistant.assistant.compactor import CompactionPolicy
+from personal_assistant.assistant.consolidator import ConsolidationPolicy
 from evals.common import current_git_commit, parse_optional_date, resolve_eval_tools_config
 
 ProgressCallback = Callable[[int, int, dict[str, object]], None]
@@ -130,10 +131,27 @@ def _build_policy(raw: object) -> ConsolidationPolicy:
     if not isinstance(raw, dict):
         return ConsolidationPolicy()
     return ConsolidationPolicy(
-        max_active_messages=int(raw.get("max_active_messages", 16)),
-        max_active_chars=int(raw.get("max_active_chars", 8000)),
-        keep_recent_messages=int(raw.get("keep_recent_messages", 6)),
+        max_unconsolidated_messages=int(raw.get("max_unconsolidated_messages", 16)),
+        max_unconsolidated_chars=int(raw.get("max_unconsolidated_chars", 8000)),
+        idle_seconds=float(raw.get("idle_seconds", 300.0)),
+        min_idle_messages=int(raw.get("min_idle_messages", 2)),
+        keep_recent_messages=int(raw.get("keep_recent_messages", 2)),
         min_batch_messages=int(raw.get("min_batch_messages", 4)),
+        max_batch_messages=int(raw.get("max_batch_messages", 24)),
+    )
+
+
+# 根据场景配置构造 CompactionPolicy
+def _build_compaction_policy(raw: object) -> CompactionPolicy:
+    if not isinstance(raw, dict):
+        return CompactionPolicy()
+    return CompactionPolicy(
+        max_active_messages=int(raw.get("max_active_messages", 40)),
+        max_active_chars=int(raw.get("max_active_chars", 20_000)),
+        keep_recent_messages=int(raw.get("keep_recent_messages", 12)),
+        min_batch_messages=int(raw.get("min_batch_messages", 8)),
+        max_batch_messages=int(raw.get("max_batch_messages", 40)),
+        retry_budget=int(raw.get("retry_budget", 2)),
     )
 
 
@@ -169,7 +187,7 @@ def judge_answer(
         )
         raw_content = msg.text
         try:
-            parsed = _parse_json_object(raw_content)
+            parsed = parse_json_object(raw_content)
             correct = bool(parsed.get("correct"))
             reason = str(parsed.get("reason") or "").strip() or "LLM judge verdict"
             return {"mode": "llm_judge", "correct": correct, "reason": reason}
@@ -395,6 +413,26 @@ def _execute_steps(
                     "result": c_res.to_dict() if c_res else None,
                 }
             )
+        elif action == "compact":
+            orig_comp_llm = app.compactor.llm
+            app.compactor.llm = app.cache_monitor.wrap(
+                orig_comp_llm, session_key=f"compact-{chat_id}"
+            )
+            try:
+                cmp_res = app.compactor.compact_once(chat_id)
+            finally:
+                app.compactor.llm = orig_comp_llm
+            app.context_assembler.clear_history_floor(chat_id)
+            if cmp_res is None:
+                reasons.append(f"step#{idx} compact 未触发（请检查消息数与 compaction_policy 阈值）")
+            step_logs.append(
+                {
+                    "step": idx,
+                    "action": "compact",
+                    "chat_id": chat_id,
+                    "result": cmp_res.to_dict() if cmp_res else None,
+                }
+            )
         elif action == "wait_consolidation":
             app.wait_for_consolidation(timeout=30.0)
             step_logs.append({"step": idx, "action": "wait_consolidation"})
@@ -463,6 +501,7 @@ def _run_eval_session(
     judge_llm: ModelInvoker | None = None,
 ) -> tuple[list[dict[str, object]], list[str], list[CallCacheRecord], dict[str, object], str | None]:
     policy = _build_policy(spec.get("policy"))
+    compaction_policy = _build_compaction_policy(spec.get("compaction_policy"))
     clock_day: list[date | None] = [parse_optional_date(spec.get("today"))]
 
     # 返回当前评测沙箱的逻辑日期（未指定时回退北京时间当日）
@@ -485,8 +524,11 @@ def _run_eval_session(
             tools_config=tools_config,
             llm=llm,
             consolidator_llm=consolidator_llm,
+            compactor_llm=consolidator_llm,
             consolidation_policy=policy,
+            compaction_policy=compaction_policy,
             auto_consolidate=False,
+            auto_compact=False,
             today_fn=current_today,
         )
         if base_data_dir is None:

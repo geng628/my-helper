@@ -523,6 +523,7 @@ class MemoryStore:
         *,
         today: date | None = None,
         applied_texts: list[str] | None = None,
+        source_raw_ids: Iterable[int] = (),
     ) -> str | None:
         with self._write_lock:
             return apply_topic_operations(
@@ -537,6 +538,7 @@ class MemoryStore:
                 archive_dir=self.archive_dir,
                 today=today,
                 applied_texts=applied_texts,
+                source_raw_ids=source_raw_ids,
             )
 
     # 扫描活跃主题记忆文件，将 (until: YYYY-MM-DD) 已过期的条目原子归档至 data/memory/archive/YYYY-MM.md

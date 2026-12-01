@@ -168,7 +168,7 @@ def test_dependency_funnel_has_no_upward_or_cyclic_imports() -> None:
         elif mod == "personal_assistant.assistant.context":
             for dep in deps:
                 assert not any(
-                    bad in dep for bad in (".app", ".db", ".consolidator", ".commands", ".cli")
+                    bad in dep for bad in (".app", ".db", ".consolidator", ".compactor", ".commands", ".cli")
                 ), f"context.py 横向/反向依赖违规：{mod} -> {dep}"
         elif mod.startswith("personal_assistant.assistant.") and mod != "personal_assistant.assistant.cli":
             for dep in deps:
@@ -177,6 +177,12 @@ def test_dependency_funnel_has_no_upward_or_cyclic_imports() -> None:
                 )
     assert "personal_assistant.assistant.tool_definitions" in graph
     assert "personal_assistant.assistant.cli" not in graph["personal_assistant.assistant.tool_definitions"]
+    assert "personal_assistant.assistant.consolidator" in graph
+    assert "personal_assistant.assistant.compactor" in graph
+    assert "personal_assistant.assistant.compactor" not in graph["personal_assistant.assistant.consolidator"]
+    assert "personal_assistant.assistant.consolidator" not in graph["personal_assistant.assistant.compactor"]
+    assert "personal_assistant.assistant.memory" not in graph["personal_assistant.assistant.compactor"]
+    assert "personal_assistant.assistant.memory_lifecycle" not in graph["personal_assistant.assistant.compactor"]
 
     # 顶层 evals/ 绝不允许反向依赖 assistant/cli.py 或残留旧版 personal_assistant.eval
     eval_py_files = _iter_evals_python_files()
@@ -605,7 +611,7 @@ def test_zero_type_ignore_in_package_and_purified_plugin_context() -> None:
         "observers",
     }
 
-    # 验证 assistant/__init__.py 按需延迟导出：导入 text_search 时绝不急切拖入 app / context / db / consolidator
+    # 验证 assistant/__init__.py 按需延迟导出：导入 text_search 时绝不急切拖入 app / context / db / consolidator / compactor
     lazy_code = (
         "import json, sys\n"
         "import personal_assistant.assistant.text_search\n"
@@ -613,7 +619,8 @@ def test_zero_type_ignore_in_package_and_purified_plugin_context() -> None:
         "'personal_assistant.assistant.app', "
         "'personal_assistant.assistant.context', "
         "'personal_assistant.assistant.db', "
-        "'personal_assistant.assistant.consolidator'}]\n"
+        "'personal_assistant.assistant.consolidator', "
+        "'personal_assistant.assistant.compactor'}]\n"
         "print(json.dumps(eager))\n"
     )
     res_lazy = subprocess.run(

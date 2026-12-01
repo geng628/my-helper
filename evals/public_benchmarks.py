@@ -180,7 +180,7 @@ def convert_longmemeval_item(item: dict[str, object]) -> dict[str, object]:
         "question_type": qtype,
         "description": f"LongMemEval ({category}): {question[:80]}",
         "policy": {
-            "max_active_messages": 1,
+            "max_unconsolidated_messages": 1,
             "keep_recent_messages": 0,
             "min_batch_messages": 1,
         },
@@ -360,7 +360,7 @@ def convert_locomo_for_memory(
         eval_day = (last_day or date(2023, 6, 1)).isoformat()
         group_id = f"locomo-{sample_id}"
         shared_policy: dict[str, object] = {
-            "max_active_messages": 1,
+            "max_unconsolidated_messages": 1,
             "keep_recent_messages": 0,
             "min_batch_messages": 1,
         }

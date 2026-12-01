@@ -212,12 +212,16 @@ def _build_summary(
     server_rate = round(cached_tokens / prompt_tokens, 4) if prompt_tokens > 0 else None
     write_utilization = round(cached_tokens / cache_write_tokens, 4) if cache_write_tokens > 0 else None
     mean_prefix = round(float(prefix_rate_sum / warm_calls), 4) if warm_calls > 0 else None
+    uncached_per_call = (
+        round((uncached_input_tokens + cache_write_tokens) / llm_calls, 1) if llm_calls > 0 else None
+    )
     return {
         "llm_calls": llm_calls,
         "prompt_tokens": prompt_tokens,
         "cached_tokens": cached_tokens,
         "cache_write_tokens": cache_write_tokens,
         "uncached_input_tokens": uncached_input_tokens,
+        "uncached_tokens_per_call": uncached_per_call,
         "completion_tokens": completion_tokens,
         "server_cache_hit_rate": server_rate,
         "cache_write_utilization": write_utilization,

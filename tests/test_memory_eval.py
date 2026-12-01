@@ -70,7 +70,7 @@ def test_evaluate_memory_runs_lifecycle_scenario_and_checks_assertions() -> None
         {
             "id": "sc-conflict-and-expiry",
             "description": "验证冲突替换与临时事实过期归档",
-            "policy": {"max_active_messages": 4, "keep_recent_messages": 0, "min_batch_messages": 2},
+            "policy": {"max_unconsolidated_messages": 4, "keep_recent_messages": 0, "min_batch_messages": 2},
             "seed_memories": [
                 {
                     "topic": "projects",
@@ -121,7 +121,6 @@ def test_evaluate_memory_runs_lifecycle_scenario_and_checks_assertions() -> None
                 AssistantMessage.from_text(
                     json.dumps(
                         {
-                            "session_summary": "北极星端口改为 9092。",
                             "memories": [
                                 {
                                     "topic": "projects",
@@ -236,7 +235,7 @@ def test_evaluate_memory_supports_seed_history_today_categories_and_llm_judge() 
             "id": "lme-sample-1",
             "category": "knowledge-update",
             "description": "使用历史对话注入、历史日期时钟与 LLM Judge 评测公开题",
-            "policy": {"max_active_messages": 2, "keep_recent_messages": 0, "min_batch_messages": 2},
+            "policy": {"max_unconsolidated_messages": 2, "keep_recent_messages": 0, "min_batch_messages": 2},
             "steps": [
                 {
                     "action": "seed_history",
@@ -282,7 +281,6 @@ def test_evaluate_memory_supports_seed_history_today_categories_and_llm_judge() 
                 AssistantMessage.from_text(
                     json.dumps(
                         {
-                            "session_summary": "User updated 5K personal best to 25:50.",
                             "memories": [
                                 {
                                     "topic": "fitness",
@@ -431,7 +429,6 @@ def test_evaluate_memory_shared_group_consolidates_once_and_isolates_each_qa(tmp
                 return AssistantMessage.from_text(
                     json.dumps(
                         {
-                            "session_summary": "用户养了一只叫 Max 的金毛。",
                             "memories": [
                                 {
                                     "topic": "pets",
@@ -482,7 +479,7 @@ def test_evaluate_memory_shared_group_consolidates_once_and_isolates_each_qa(tmp
         },
         {"action": "consolidate", "chat_id": "conv-s1", "today": "2023-05-01"},
     ]
-    shared_policy = {"max_active_messages": 1, "keep_recent_messages": 0, "min_batch_messages": 1}
+    shared_policy = {"max_unconsolidated_messages": 1, "keep_recent_messages": 0, "min_batch_messages": 1}
     shared_setup = {
         "record_type": "shared_setup",
         "shared_group": "conv-shared",
@@ -770,7 +767,7 @@ def test_evaluate_memory_concurrent_workers_preserves_order_isolation_and_cli_ar
         {"action": "seed_history", "chat_id": "conv-s1", "messages": [{"role": "user", "content": "Alice adopted Max."}, {"role": "assistant", "content": "Nice."}]},
         {"action": "consolidate", "chat_id": "conv-s1", "today": "2023-05-01"},
     ]
-    shared_conc_policy = {"max_active_messages": 1, "keep_recent_messages": 0, "min_batch_messages": 1}
+    shared_conc_policy = {"max_unconsolidated_messages": 1, "keep_recent_messages": 0, "min_batch_messages": 1}
     shared_conc_setup = {
         "record_type": "shared_setup",
         "shared_group": "conv-shared-conc",
@@ -804,7 +801,7 @@ def test_evaluate_memory_concurrent_workers_preserves_order_isolation_and_cli_ar
             with setup_lock:
                 consolidate_calls += 1
             setup_ready.set()
-            body = json.dumps({"session_summary": "Max.", "memories": [{"topic": "pets", "title": "宠物", "index_summary": "宠物", "operations": [{"op": "add", "text": "Alice adopted Max."}]}]}, ensure_ascii=False)
+            body = json.dumps({"memories": [{"topic": "pets", "title": "宠物", "index_summary": "宠物", "operations": [{"op": "add", "text": "Alice adopted Max."}]}]}, ensure_ascii=False)
             return _mock_choice_resp(body, 400, 0, 40)
         last_user = next(str(m.get("content") or "") for m in reversed(msgs) if m.get("role") == "user")
         if not any(m.get("role") == "tool" for m in msgs):
@@ -970,7 +967,6 @@ def test_evaluate_memory_isolates_scenario_and_shared_setup_exceptions() -> None
                 return AssistantMessage.from_text(
                     json.dumps(
                         {
-                            "session_summary": "ok",
                             "memories": [
                                 {
                                     "topic": "facts",
@@ -1011,13 +1007,13 @@ def test_evaluate_memory_isolates_scenario_and_shared_setup_exceptions() -> None
             "shared_setup": {
                 "record_type": "shared_setup",
                 "shared_group": "bad-grp",
-                "policy": {"max_active_messages": 1, "keep_recent_messages": 0, "min_batch_messages": 1},
+                "policy": {"max_unconsolidated_messages": 1, "keep_recent_messages": 0, "min_batch_messages": 1},
                 "steps": [
                     {"action": "seed_history", "chat_id": "b1", "messages": [{"role": "user", "content": "FAIL_SETUP"}, {"role": "assistant", "content": "ack"}]},
                     {"action": "consolidate", "chat_id": "b1", "today": "2026-11-20"},
                 ],
             },
-            "policy": {"max_active_messages": 1, "keep_recent_messages": 0, "min_batch_messages": 1},
+            "policy": {"max_unconsolidated_messages": 1, "keep_recent_messages": 0, "min_batch_messages": 1},
             "steps": [
                 {"action": "ask", "chat_id": "b2", "message": "should skip", "must_include": ["ok-reply"]},
             ],
@@ -1029,13 +1025,13 @@ def test_evaluate_memory_isolates_scenario_and_shared_setup_exceptions() -> None
             "shared_setup": {
                 "record_type": "shared_setup",
                 "shared_group": "good-grp",
-                "policy": {"max_active_messages": 1, "keep_recent_messages": 0, "min_batch_messages": 1},
+                "policy": {"max_unconsolidated_messages": 1, "keep_recent_messages": 0, "min_batch_messages": 1},
                 "steps": [
                     {"action": "seed_history", "chat_id": "g1", "messages": [{"role": "user", "content": "GOOD_SETUP"}, {"role": "assistant", "content": "ack"}]},
                     {"action": "consolidate", "chat_id": "g1", "today": "2026-11-20"},
                 ],
             },
-            "policy": {"max_active_messages": 1, "keep_recent_messages": 0, "min_batch_messages": 1},
+            "policy": {"max_unconsolidated_messages": 1, "keep_recent_messages": 0, "min_batch_messages": 1},
             "steps": [
                 {"action": "ask", "chat_id": "g2", "message": "ask good", "must_include": ["ok-reply"]},
             ],
@@ -1195,7 +1191,6 @@ def test_memory_eval_uses_dual_model_consolidator_and_cli_loads_tools_config_onc
             return AssistantMessage.from_text(
                 json.dumps(
                     {
-                        "session_summary": "星云服务监听端口 7788。",
                         "memories": [
                             {
                                 "topic": "projects",
@@ -1223,7 +1218,7 @@ def test_memory_eval_uses_dual_model_consolidator_and_cli_loads_tools_config_onc
         {
             "id": "dual-consolidator-check",
             "category": "extraction",
-            "policy": {"max_active_messages": 2, "keep_recent_messages": 0, "min_batch_messages": 2},
+            "policy": {"max_unconsolidated_messages": 2, "keep_recent_messages": 0, "min_batch_messages": 2},
             "steps": [
                 {
                     "action": "seed_history",

@@ -404,11 +404,11 @@ def test_assistant_app_stream_chat_and_observer_fault_isolation(tmp_path: Path) 
 
     # 区分主对话与后台沉淀调用返回预设中立回复
     def dynamic_reply(self: ScriptedStreamLLM, ctx: Context) -> AssistantMessage:
-        if "session_summary" in ctx.system_prompt:
+        if "后台记忆整理器" in ctx.system_prompt:
             usage = TokenUsage(prompt_tokens=90, cached_tokens=30, completion_tokens=20)
             self.last_usage = usage
             return AssistantMessage.from_text(
-                json.dumps({"session_summary": "已聊问候", "memories": []}, ensure_ascii=False),
+                json.dumps({"memories": []}, ensure_ascii=False),
                 stop_reason="stop",
                 usage=usage,
             )
@@ -418,7 +418,7 @@ def test_assistant_app_stream_chat_and_observer_fault_isolation(tmp_path: Path) 
 
     rec, broken = RecordingObserver(), BrokenObserver()
     assert isinstance(rec, ObserverProtocol) and isinstance(broken, ObserverProtocol)
-    policy = ConsolidationPolicy(max_active_messages=2, max_active_chars=10000, keep_recent_messages=0, min_batch_messages=2)
+    policy = ConsolidationPolicy(max_unconsolidated_messages=2, max_unconsolidated_chars=10000, keep_recent_messages=0, min_batch_messages=2)
     app = AssistantApp(data_root=tmp_path / "data", llm=ScriptedStreamLLM(dynamic_reply), consolidation_policy=policy, observers=[broken, rec])
     try:
         frames = list(app.stream_chat("你好", chat_id="c1"))

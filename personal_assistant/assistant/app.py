@@ -54,6 +54,11 @@ from personal_assistant.assistant.common import (
     require_positive_int,
     today_shanghai,
 )
+from personal_assistant.assistant.compactor import (
+    BackgroundCompactor,
+    CompactionPolicy,
+    SessionCompactor,
+)
 from personal_assistant.assistant.consolidator import (
     BackgroundConsolidator,
     ConsolidationPolicy,
@@ -274,7 +279,7 @@ class _GuardedTurnLLM:
 
 # 统一编排层：供终端 CLI 与本地 HTTP 接口共同调用
 class AssistantApp:
-    # 装配数据目录、工具白名单配置、Markdown 记忆库、SQLite 历史、大模型与后台沉淀器
+    # 装配数据目录、工具白名单配置、Markdown 记忆库、SQLite 历史、大模型与双后台（沉淀写路径 + 压缩读路径）调度器
     def __init__(
         self,
         data_root: Path | str,
@@ -288,6 +293,9 @@ class AssistantApp:
         consolidation_policy: ConsolidationPolicy | None = None,
         consolidator_llm: ModelInvoker | None = None,
         auto_consolidate: bool = True,
+        compaction_policy: CompactionPolicy | None = None,
+        compactor_llm: ModelInvoker | None = None,
+        auto_compact: bool = True,
         today_fn: Callable[[], date] | None = None,
         model_name: str | None = None,
         consolidator_model: str | None = None,
@@ -314,6 +322,7 @@ class AssistantApp:
         )
         self._clock: Callable[[], float] = clock or time.monotonic
         self.auto_consolidate = bool(auto_consolidate)
+        self.auto_compact = bool(auto_compact)
         self.data_root = Path(data_root).resolve()
         self.data_root.mkdir(parents=True, exist_ok=True)
         self._today_fn = today_fn
@@ -355,7 +364,11 @@ class AssistantApp:
         cfg_dir = self.config_path.parent if self.config_path is not None else None
         clean_cons_model = (consolidator_model or "").strip() or None
         need_models_cfg = cfg_dir is not None and (
-            llm is None or (consolidator_llm is None and clean_cons_model is not None)
+            llm is None
+            or (
+                clean_cons_model is not None
+                and (consolidator_llm is None or compactor_llm is None)
+            )
         )
         models_cfg = self.tools_config.load_models_config(cfg_dir) if need_models_cfg else None
 
@@ -384,17 +397,21 @@ class AssistantApp:
         )
         self._consolidator_model = clean_cons_model
         self._custom_consolidator_llm = consolidator_llm is not None
-        if consolidator_llm is not None:
-            resolved_consolidator_llm = consolidator_llm
-        elif llm is not None and clean_cons_model is None:
-            resolved_consolidator_llm = self.llm
-        else:
-            resolved_consolidator_llm = self.tools_config.build_consolidator_llm(
+        self._custom_compactor_llm = compactor_llm is not None
+        default_bg_llm = (
+            self.llm
+            if (llm is not None and clean_cons_model is None)
+            else self.tools_config.build_consolidator_llm(
                 cfg_dir,
                 fallback_llm=self.llm,
                 model_name=clean_cons_model,
                 models_cfg=models_cfg,
             )
+        )
+        resolved_consolidator_llm = (
+            consolidator_llm if consolidator_llm is not None else default_bg_llm
+        )
+        resolved_compactor_llm = compactor_llm if compactor_llm is not None else default_bg_llm
         self.consolidator = MemoryConsolidator(
             self.state,
             self.memory,
@@ -405,6 +422,17 @@ class AssistantApp:
         self.background_consolidator = BackgroundConsolidator(
             self.consolidator,
             on_event=self._emit_event,
+            clock=self._clock,
+        )
+        self.compactor = SessionCompactor(
+            self.state,
+            resolved_compactor_llm,
+            policy=compaction_policy,
+        )
+        self.background_compactor = BackgroundCompactor(
+            self.compactor,
+            on_event=self._emit_event,
+            clock=self._clock,
         )
         self._tool_registry = self._build_base_registry()
 
@@ -464,9 +492,9 @@ class AssistantApp:
                 model_name=model_name,
                 models_cfg=resolved_cfg,
             )
-            new_cons_llm = (
-                self.consolidator.llm
-                if self._custom_consolidator_llm
+            resolved_bg_llm = (
+                None
+                if (self._custom_consolidator_llm and self._custom_compactor_llm)
                 else self.tools_config.build_consolidator_llm(
                     cfg_dir,
                     fallback_llm=new_llm,
@@ -476,8 +504,10 @@ class AssistantApp:
             )
             self._consolidator_model = next_cons_model
             self.llm = new_llm
-            if not self._custom_consolidator_llm:
-                self.consolidator.llm = new_cons_llm
+            if not self._custom_consolidator_llm and resolved_bg_llm is not None:
+                self.consolidator.llm = resolved_bg_llm
+            if not self._custom_compactor_llm and resolved_bg_llm is not None:
+                self.compactor.llm = resolved_bg_llm
 
     # 零代码自动生成 models.dsl 与 models.json（0600 权限）并立即热生效，返回脱敏摘要
     def configure_model(
@@ -513,6 +543,30 @@ class AssistantApp:
     def wait_for_consolidation(self, timeout: float = 15.0) -> None:
         self.background_consolidator.wait(timeout=timeout)
 
+    # 等待所有在途后台上下文压缩任务完成（供退出收尾或测试调用）
+    def wait_for_compaction(self, timeout: float = 15.0) -> None:
+        self.background_compactor.wait(timeout=timeout)
+
+    # 强制调度目标会话（或所有已知会话）的未沉淀消息并阻塞等待完成
+    def flush_consolidation(
+        self,
+        chat_id: str | None = None,
+        *,
+        timeout: float = 15.0,
+    ) -> list[str]:
+        return self.background_consolidator.flush(chat_id, timeout=timeout)
+
+    # 扫描并调度所有空闲时长达到 idle_seconds 的会话执行记忆沉淀并等待完成
+    def flush_idle_consolidations(self, *, timeout: float = 15.0) -> list[str]:
+        triggered = self.background_consolidator.schedule_idle()
+        if triggered:
+            self.background_consolidator.wait(timeout=timeout)
+        return triggered
+
+    # 返回指定会话的双游标独立运行诊断指标（压缩游标、沉淀游标、重叠率与降级状态）
+    def cursor_diagnostics(self, chat_id: str) -> dict[str, object]:
+        return self.state.cursor_diagnostics(chat_id)
+
     # 主动向指定会话正在执行的前台回合发送协同取消信号；存在在途回合并首次触发取消时返回 True
     def abort_turn(self, chat_id: str, *, reason: str = "用户已取消当前请求") -> bool:
         with self._abort_lock:
@@ -521,7 +575,7 @@ class AssistantApp:
             return False
         return controller.abort(reason)
 
-    # 先中止所有在途前台回合、等待后台沉淀收尾，再按所有权关闭已加载插件生命周期，最后关闭底层状态存储资源
+    # 先中止所有在途前台回合、等待双后台线程收尾，再按所有权关闭已加载插件生命周期，最后关闭底层状态存储资源
     def close(self) -> None:
         with self._abort_lock:
             controllers = list(self._active_aborts.values())
@@ -529,6 +583,7 @@ class AssistantApp:
             controller.abort("服务正在关闭")
         try:
             self.background_consolidator.wait(timeout=15.0)
+            self.background_compactor.wait(timeout=15.0)
             if self._owns_tools_config:
                 self.tools_config.plugin_manager.terminate_all()
         finally:
@@ -598,9 +653,11 @@ class AssistantApp:
     def get_session_system_prompt(self, chat_id: str, registry: ToolRegistry) -> str:
         return self.context_assembler.get_session_system_prompt(chat_id, registry)
 
-    # 主动重置指定会话（或全部会话）冻结的系统提示词与历史切块边界
+    # 主动重置指定会话（或全部会话）冻结的系统提示词与历史切块边界，并清除指定会话的压缩降级锁定
     def reset_session_prompt(self, chat_id: str | None = None) -> None:
         self.context_assembler.reset_session(chat_id)
+        if chat_id is not None:
+            self.state.reset_compaction_degraded(chat_id)
 
     # 为指定 chat_id 获取有界会话级互斥锁，确保同会话并发请求严格串行并在空闲或中断时安全清理引用计数
     @contextmanager
@@ -701,7 +758,9 @@ class AssistantApp:
                         turn_day, turn_created_at = self._turn_clock_stamp()
                         self.context_assembler.maybe_archive_expired(turn_day)
                         compaction, active_all = self.state.get_context_snapshot(chat_id)
-                        history = self.context_assembler.select_history(chat_id, active_all)
+                        history, elision_notice = self.context_assembler.select_history(
+                            chat_id, active_all
+                        )
                         before_msg_id = self.state.max_message_id() + 1
 
                         registry = self._tool_registry
@@ -721,6 +780,7 @@ class AssistantApp:
                             user_text=clean_text,
                             registry=registry,
                             today=turn_day,
+                            elision_notice=elision_notice,
                         )
 
                         traces: list[dict[str, object]] = []
@@ -833,14 +893,20 @@ class AssistantApp:
                             turn_persisted = True
                             if fact_used:
                                 self.memory.finalize_turn_fact(turn_tag, message_id=user_msg_id)
+                            self.background_consolidator.touch_session(chat_id)
                             scheduled = (
-                                self.background_consolidator.maybe_schedule(
+                                self.background_consolidator.maybe_schedule(chat_id)
+                                if self.auto_consolidate
+                                else False
+                            )
+                            compact_scheduled = (
+                                self.background_compactor.maybe_schedule(
                                     chat_id,
                                     on_complete=lambda res: self.context_assembler.clear_history_floor(
                                         res.chat_id
                                     ),
                                 )
-                                if self.auto_consolidate
+                                if self.auto_compact
                                 else False
                             )
                             done_payload = {
@@ -852,6 +918,7 @@ class AssistantApp:
                                 "tool_calls": traces,
                                 "cache": self.cache_monitor.summary(since=start_idx, session_key=chat_id),
                                 "consolidation_scheduled": scheduled,
+                                "compaction_scheduled": compact_scheduled,
                             }
                             if guarded_llm.breach is not None:
                                 done_payload["budget_exceeded"] = guarded_llm.breach.reason
@@ -933,6 +1000,10 @@ class AssistantApp:
             "telemetry": self._collect_telemetry(),
             "cache": self.cache_monitor.summary(),
             "consolidation": self.background_consolidator.status(),
+            "compaction": {
+                **self.background_compactor.status(),
+                **self.state.degraded_session_stats(),
+            },
         }
 
 
@@ -946,6 +1017,9 @@ def build_app(
     model_name: str | None = None,
     consolidator_model: str | None = None,
     auto_consolidate: bool = True,
+    compaction_policy: CompactionPolicy | None = None,
+    compactor_llm: ModelInvoker | None = None,
+    auto_compact: bool = True,
 ) -> AssistantApp:
     data_dir = (data_root or Path(os.getenv("MY_HELPER_DATA", "data"))).resolve()
     cfg_dir = (config_root or Path(os.getenv("MY_HELPER_CONFIG", "config"))).resolve()
@@ -963,4 +1037,7 @@ def build_app(
         model_name=model_name,
         consolidator_model=consolidator_model,
         auto_consolidate=auto_consolidate,
+        compaction_policy=compaction_policy,
+        compactor_llm=compactor_llm,
+        auto_compact=auto_compact,
     )

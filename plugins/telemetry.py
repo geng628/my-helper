@@ -155,6 +155,36 @@ class _CumulativeStats(_TurnMetrics):
         }
 
 
+# 共享后台任务累计统计器：统一用于全局 background 汇总与 by_kind 分类型账本
+@dataclass
+class _BackgroundStats(_TurnMetrics):
+    runs: int = 0
+    failures: int = 0
+    total_duration_ms: float = 0.0
+    last_error: str | None = None
+
+    # 显式累加单次后台任务耗时、TokenUsage 与可选错误信息
+    def add_task(self, dur: float, usage: TokenUsage | None, error: str | None) -> None:
+        self.runs += 1
+        if error is not None:
+            self.failures += 1
+        self.total_duration_ms = round(self.total_duration_ms + dur, 3)
+        self.last_error = error
+        self.add_usage(usage)
+
+    # 导出后台任务累计统计字段字典
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "runs": self.runs,
+            "failures": self.failures,
+            "total_duration_ms": self.total_duration_ms,
+            "prompt_tokens": self.prompt_tokens,
+            "cached_tokens": self.cached_tokens,
+            "completion_tokens": self.completion_tokens,
+            "last_error": self.last_error,
+        }
+
+
 # 内层可观测器实现（符合 ObserverProtocol）：线程安全收集回合耗时与后台任务账本
 class TelemetryObserver:
     name = OBSERVER_NAME
@@ -165,10 +195,8 @@ class TelemetryObserver:
         self._lock = threading.Lock()
         self._turn_seq = 0
         self._task_seq = 0
-        self._bg_runs = 0
-        self._bg_failures = 0
-        self._bg_dur = 0.0
-        self._bg_tokens = _TurnMetrics()
+        self._bg_totals = _BackgroundStats()
+        self._bg_by_kind: dict[str, _BackgroundStats] = {}
         self._bg_last: TaskRecord | None = None
         self._in_flight: dict[str, _InFlightTurn] = {}
         self._sessions: dict[str, _CumulativeStats] = {}
@@ -236,12 +264,12 @@ class TelemetryObserver:
                     error=event.error,
                     details=dict(event.details),
                 )
-                self._bg_runs += 1
-                if event.error is not None:
-                    self._bg_failures += 1
-                self._bg_dur = round(self._bg_dur + dur, 3)
+                self._bg_totals.add_task(dur, usage, event.error)
+                kind_stats = _touch_bounded(
+                    self._bg_by_kind, event.kind, _BackgroundStats, self.config.max_sessions
+                )
+                kind_stats.add_task(dur, usage, event.error)
                 self._bg_last = t_rec
-                self._bg_tokens.add_usage(usage)
 
     # 导出紧凑只读快照，供 AssistantApp.chat / /status / 前端展示
     def snapshot(self, *, session_key: str | None = None) -> dict[str, object]:
@@ -257,15 +285,12 @@ class TelemetryObserver:
                 "totals": self._totals.to_dict(),
                 "last_turn": last.to_dict() if last is not None else None,
                 "background": {
-                    "runs": self._bg_runs,
-                    "failures": self._bg_failures,
-                    "total_duration_ms": self._bg_dur,
+                    **self._bg_totals.to_dict(),
                     "last_duration_ms": self._bg_last.duration_ms if self._bg_last is not None else None,
-                    "prompt_tokens": self._bg_tokens.prompt_tokens,
-                    "cached_tokens": self._bg_tokens.cached_tokens,
-                    "completion_tokens": self._bg_tokens.completion_tokens,
-                    "last_error": self._bg_last.error if self._bg_last is not None else None,
                     "last_task": asdict(self._bg_last) if self._bg_last is not None else None,
+                    "by_kind": {
+                        kind: stats.to_dict() for kind, stats in self._bg_by_kind.items()
+                    },
                 },
             }
             if session_key is not None:

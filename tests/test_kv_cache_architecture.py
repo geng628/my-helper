@@ -323,8 +323,9 @@ def test_chunked_history_eliminates_per_turn_head_slide_cache_miss(tmp_path: Pat
         data_root=tmp_path / "long_data",
         llm=llm,
         clock=lambda: fake_now[0],
-        consolidation_policy=ConsolidationPolicy(max_active_messages=500, keep_recent_messages=6, min_batch_messages=4),
+        consolidation_policy=ConsolidationPolicy(max_unconsolidated_messages=500, keep_recent_messages=6, min_batch_messages=4),
         auto_consolidate=False,
+        auto_compact=False,
     )
     try:
         for i in range(40):
@@ -555,28 +556,31 @@ def test_concurrent_midnight_archive_ttl_zero_and_empty_consolidation_callback(t
     finally:
         app_ttl0.close()
 
-    # 后台沉淀未修改任何记忆文件（saved_files=()）时：保留热 system_prompt，同时清空历史切块 floor_id
-    cons_llm = _OptionsRecordingLLM(
-        [AssistantMessage.from_text(json.dumps({"session_summary": "仅更新摘要", "memories": []}), stop_reason="stop")]
+    # 后台上下文压缩完成后：保留热 system_prompt，同时清空历史切块 floor_id
+    from personal_assistant.assistant.compactor import CompactionPolicy
+
+    comp_llm = _OptionsRecordingLLM(
+        [AssistantMessage.from_text(json.dumps({"session_summary": "仅更新摘要"}), stop_reason="stop")]
     )
     chat_llm = _OptionsRecordingLLM([AssistantMessage.from_text(f"ok-{i}", stop_reason="stop") for i in range(4)])
-    app_cons = AssistantApp(
-        data_root=tmp_path / "cons_preserve_data",
+    app_comp = AssistantApp(
+        data_root=tmp_path / "comp_preserve_data",
         llm=chat_llm,
-        consolidator_llm=cons_llm,
-        consolidation_policy=ConsolidationPolicy(max_active_messages=4, keep_recent_messages=2, min_batch_messages=2),
-        auto_consolidate=True,
+        compactor_llm=comp_llm,
+        compaction_policy=CompactionPolicy(max_active_messages=4, keep_recent_messages=2, min_batch_messages=2),
+        auto_consolidate=False,
+        auto_compact=True,
     )
     try:
-        app_cons.chat("第1句", chat_id="keep-sys")
-        app_cons.context_assembler._history_trim_floors["keep-sys"] = 99
-        frozen_before = app_cons.context_assembler._session_prompts["keep-sys"][0]
-        app_cons.chat("第2句", chat_id="keep-sys")
-        app_cons.wait_for_consolidation(timeout=5.0)
-        assert app_cons.context_assembler._session_prompts["keep-sys"][0] == frozen_before
-        assert "keep-sys" not in app_cons.context_assembler._history_trim_floors
+        app_comp.chat("第1句", chat_id="keep-sys")
+        app_comp.context_assembler._history_trim_floors["keep-sys"] = 99
+        frozen_before = app_comp.context_assembler._session_prompts["keep-sys"][0]
+        app_comp.chat("第2句", chat_id="keep-sys")
+        app_comp.wait_for_compaction(timeout=5.0)
+        assert app_comp.context_assembler._session_prompts["keep-sys"][0] == frozen_before
+        assert "keep-sys" not in app_comp.context_assembler._history_trim_floors
     finally:
-        app_cons.close()
+        app_comp.close()
 
 
 # 回归测试 9（Reviewer CacheMonitor Nits）：有界/无界一致、system 增删/列表缩短定位、空白 session_id 回退与字典隔离
@@ -736,7 +740,7 @@ def test_context_assembler_standalone_and_summary_reminder_isolation(tmp_path: P
     assert isinstance(assembler.create_turn_projector(), TurnContextProjector)
 
 
-# 验收 11（Issue #113）：热聊期后台沉淀写入新记忆后保持 system_prompt 逐字节不变、清空 history_floor，并在 TTL 到期或 /refresh 后可见新索引，同时静态提示词自带滞后优先声明
+# 验收 11（Issue #113）：热聊期后台沉淀写入新记忆后保持 system_prompt 与 history_floor 逐字节不变，并在 TTL 到期或 /refresh 后可见新索引，同时静态提示词自带滞后优先声明
 def test_hot_chat_background_consolidation_preserves_system_prompt_and_refreshes_on_ttl_or_refresh(
     tmp_path: Path,
 ) -> None:
@@ -748,7 +752,6 @@ def test_hot_chat_background_consolidation_preserves_system_prompt_and_refreshes
     current_day = date(2026, 11, 29)
     cons_payload = json.dumps(
         {
-            "session_summary": "用户偏好 Rust 且正在做 KV Cache 加固。",
             "memories": [
                 {
                     "topic": "preferences",
@@ -766,11 +769,12 @@ def test_hot_chat_background_consolidation_preserves_system_prompt_and_refreshes
         data_root=tmp_path / "hot_cons_data",
         llm=chat_llm,
         consolidator_llm=cons_llm,
-        consolidation_policy=ConsolidationPolicy(max_active_messages=4, keep_recent_messages=2, min_batch_messages=2),
+        consolidation_policy=ConsolidationPolicy(max_unconsolidated_messages=4, keep_recent_messages=2, min_batch_messages=2),
         today_fn=lambda: current_day,
         clock=lambda: fake_now[0],
         prompt_cache_ttl_seconds=300.0,
         auto_consolidate=True,
+        auto_compact=False,
     )
     try:
         # 1. 静态系统提示词必须包含 MEMORY.md 滞后与最新事实优先声明，且不含任何动态日期
@@ -782,7 +786,7 @@ def test_hot_chat_background_consolidation_preserves_system_prompt_and_refreshes
         assert current_day.isoformat() not in static_sys
         assert date.today().isoformat() not in static_sys
 
-        # 2. 第 1 轮热聊建立冻结系统提示词，并人为设好切块 floor_id 以便验证沉淀后清空
+        # 2. 第 1 轮热聊建立冻结系统提示词，并人为设好切块 floor_id 验证写路径绝不扰动热聊读窗口
         app.chat("第一轮：我平时喜欢用 Rust", chat_id="hot-ttl")
         sys_turn1 = chat_llm.requests[0].system_prompt
         assert "data/memory/preferences.md" not in sys_turn1
@@ -794,8 +798,8 @@ def test_hot_chat_background_consolidation_preserves_system_prompt_and_refreshes
         assert r2["consolidation_scheduled"] is True
         app.wait_for_consolidation(timeout=5.0)
         assert "data/memory/preferences.md" in app.memory.read_memory_index()
-        # 后台沉淀回调必须清空 history_floor，但绝不能重置冻结中的 system_prompt
-        assert "hot-ttl" not in app.context_assembler._history_trim_floors
+        # 后台写路径与读路径完全解耦：绝不重置冻结中的 system_prompt 或清掉 history_floor
+        assert app.context_assembler._history_trim_floors["hot-ttl"] == 42
 
         # 4. 仍在 5 分钟热聊 TTL 窗口内（+60s < 300s）：第 3 轮 system_prompt 必须逐字节一致，零 "system" 级前缀失配
         fake_now[0] += 60.0

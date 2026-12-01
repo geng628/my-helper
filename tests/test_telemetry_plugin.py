@@ -163,7 +163,7 @@ def test_telemetry_stage_latency_session_isolation_and_bounded_window() -> None:
             kind="consolidation",
             duration_ms=88.0,
             usage=TokenUsage(prompt_tokens=90, cached_tokens=30, completion_tokens=15),
-            details={"compacted_messages": 4},
+            details={"consolidated_messages": 4},
         ),
     )
     obs.on_event(
@@ -245,11 +245,11 @@ def test_telemetry_stage_latency_session_isolation_and_bounded_window() -> None:
 def test_assistant_app_end_to_end_telemetry_and_consolidation(tmp_path: Path) -> None:
     # 区分主对话工具调用、工具后总结及后台记忆沉淀响应
     def dynamic_reply(self: ScriptedStreamLLM, ctx: Context) -> AssistantMessage:
-        if "session_summary" in ctx.system_prompt:
+        if "后台记忆整理器" in ctx.system_prompt:
             usage = TokenUsage(prompt_tokens=90, cached_tokens=30, completion_tokens=20)
             self.last_usage = usage
             return AssistantMessage.from_text(
-                json.dumps({"session_summary": "已查询当前时间", "memories": []}, ensure_ascii=False),
+                json.dumps({"memories": []}, ensure_ascii=False),
                 stop_reason="stop",
                 usage=usage,
             )
@@ -266,8 +266,8 @@ def test_assistant_app_end_to_end_telemetry_and_consolidation(tmp_path: Path) ->
         )
 
     policy = ConsolidationPolicy(
-        max_active_messages=2,
-        max_active_chars=10000,
+        max_unconsolidated_messages=2,
+        max_unconsolidated_chars=10000,
         keep_recent_messages=0,
         min_batch_messages=2,
     )
@@ -294,7 +294,8 @@ def test_assistant_app_end_to_end_telemetry_and_consolidation(tmp_path: Path) ->
         assert bg["failures"] == 0
         assert bg["last_duration_ms"] >= 0.0
         assert bg["prompt_tokens"] > 0
-        assert bg["last_task"]["details"]["compacted_messages"] == 2
+        assert bg["last_task"]["details"]["consolidated_messages"] == 2
+        assert bg["by_kind"]["consolidation"]["runs"] == 1
     finally:
         app.close()
 
