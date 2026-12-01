@@ -83,9 +83,9 @@ def test_memory_upsert_replace_remove_and_reserved_topics(tmp_path: Path) -> Non
     assert saved == "data/memory/projects.md"
     content1 = (memory.memory_dir / "projects.md").read_text(encoding="utf-8")
     lines1 = content1.splitlines()
-    assert "- [2026-11-19] 极光后端端口定为 9091。" in lines1
-    assert "- [2026-11-19] 极光日志采用标准库 logging。" in lines1
-    assert "- [2026-11-19] (until: 2026-11-26) 2026-11-25 下午三点评审极光架构。" in lines1
+    assert "- [2026-11-19] [v1] 极光后端端口定为 9091。" in lines1
+    assert "- [2026-11-19] [v1] 极光日志采用标准库 logging。" in lines1
+    assert "- [2026-11-19] [v1] (until: 2026-11-26) 2026-11-25 下午三点评审极光架构。" in lines1
     assert "早就结束的旧任务" not in content1
 
     # 文件只有 2 条记录时即发生端口冲突：replace 必须原地替换旧行，不留 9091
@@ -204,7 +204,6 @@ def test_consolidator_reads_existing_topics_resolves_conflicts_and_sets_expiry(t
             [
                 json.dumps(
                     {
-                        "session_summary": "极光后端端口已改为 9092，2026-11-25 下午三点架构评审。",
                         "memories": [
                             {
                                 "topic": "projects",
@@ -229,7 +228,7 @@ def test_consolidator_reads_existing_topics_resolves_conflicts_and_sets_expiry(t
                 )
             ]
         )
-        policy = ConsolidationPolicy(max_active_messages=6, keep_recent_messages=2, min_batch_messages=4)
+        policy = ConsolidationPolicy(max_unconsolidated_messages=6, keep_recent_messages=2, min_batch_messages=4)
         consolidator = MemoryConsolidator(state, memory, llm, policy=policy)
         result = consolidator.consolidate_once("life-1", today=date(2026, 11, 20))
         assert result is not None
@@ -243,8 +242,8 @@ def test_consolidator_reads_existing_topics_resolves_conflicts_and_sets_expiry(t
 
         projects_text = (memory.memory_dir / "projects.md").read_text(encoding="utf-8")
         assert "9091" not in projects_text
-        assert "极光后端端口改为 9092。" in projects_text
-        assert "(until: 2026-11-26) 2026-11-25 下午三点极光架构评审会。" in projects_text
+        assert "[v2] (supersedes: projects.md@v1) (src: raw#1-4) 极光后端端口改为 9092。" in projects_text
+        assert "[v1] (until: 2026-11-26) (src: raw#1-4) 2026-11-25 下午三点极光架构评审会。" in projects_text
     finally:
         state.close()
 
@@ -297,7 +296,6 @@ def test_consolidator_cleans_up_raw_remember_fact_ghost_without_losing_unrelated
             [
                 json.dumps(
                     {
-                        "session_summary": "用户明天下午两点有版本发布演练会。",
                         "memories": [
                             {
                                 "topic": "facts",
@@ -317,7 +315,7 @@ def test_consolidator_cleans_up_raw_remember_fact_ghost_without_losing_unrelated
                 )
             ]
         )
-        policy = ConsolidationPolicy(max_active_messages=6, keep_recent_messages=2, min_batch_messages=4)
+        policy = ConsolidationPolicy(max_unconsolidated_messages=6, keep_recent_messages=2, min_batch_messages=4)
         consolidator = MemoryConsolidator(state, memory, llm, policy=policy)
         consolidator.consolidate_once("ghost-1", today=date(2026, 11, 19))
 
@@ -377,10 +375,9 @@ def test_replace_and_remove_soft_retire_with_superseded_chain_and_fts5_traceabil
     archive_file = memory.memory_dir / "archive" / "2023-10.md"
     assert archive_file.is_file()
     archive_text_1 = archive_file.read_text(encoding="utf-8")
-    assert "[superseded 2023-10-24 | from: work.md]" in archive_text_1
+    assert "[superseded 2023-10-24 | from: work.md@v1]" in archive_text_1
     assert "带领 37 名工程师" in archive_text_1
-    assert "-> superseded_by:" in archive_text_1
-    assert "带领 52 名工程师" in archive_text_1
+    assert "-> superseded_by: work.md@v2" in archive_text_1
 
     # MEMORY.md 登记一次 archive 入口指针，且再次软退休时字节级不变（不破坏 KV Cache）
     index_after_replace = memory.memory_file.read_text(encoding="utf-8")
@@ -407,8 +404,7 @@ def test_replace_and_remove_soft_retire_with_superseded_chain_and_fts5_traceabil
     )
     fts_archive_hits = memory.search_hits("37", root="data/memory/archive", today=day2)
     assert len(fts_archive_hits) == 1
-    assert "superseded_by:" in fts_archive_hits[0].snippet
-    assert "52 名工程师" in fts_archive_hits[0].snippet
+    assert "superseded_by: work.md@v2" in fts_archive_hits[0].snippet
 
     linear_memory = MemoryStore(tmp_path / "data", create_dirs=False, retriever=None)
     assert linear_memory.search_hits("37", root="data/memory", today=day2) == []
@@ -496,9 +492,9 @@ def test_merge_operation_enriches_existing_line_without_losing_old_facts_or_reti
         today=day2,
     )
     proj_text = (memory.memory_dir / "projects.md").read_text(encoding="utf-8")
-    assert "- [2023-05-21] (until: 2023-05-27) 极光后端端口定为 9091；日志采用标准库 logging；周六前提交压测报告。" in proj_text
-    assert "- [2023-05-21] (until: 2023-05-29) 2023-05-28 举行架构评审；参会人员包括架构组。" in proj_text
-    assert "- [2023-05-24] 极光数据库采用 SQLite。" in proj_text
+    assert "- [2023-05-21] [v3] (until: 2023-05-27) 极光后端端口定为 9091；日志采用标准库 logging；周六前提交压测报告。" in proj_text
+    assert "- [2023-05-21] [v2] (until: 2023-05-29) 2023-05-28 举行架构评审；参会人员包括架构组。" in proj_text
+    assert "- [2023-05-24] [v1] 极光数据库采用 SQLite。" in proj_text
     assert not (memory.memory_dir / "archive").exists()
 
 
@@ -647,8 +643,8 @@ def test_merge_multi_merge_idempotency_and_edge_cases(tmp_path: Path) -> None:
         today=day2,
     )
     events_lines = events_path.read_text(encoding="utf-8").splitlines()
-    assert "- [2023-05-21 14:30] (until: 2023-05-27) 参加技术分享；地点在 3 楼。" in events_lines
-    assert "- [2023-05-24] (until: 2023-05-27) 临时备忘；补充细节。" in events_lines
+    assert "- [2023-05-21] [v2] (until: 2023-05-27) 参加技术分享；地点在 3 楼。" in events_lines
+    assert "- [2023-05-24] [v2] (until: 2023-05-27) 临时备忘；补充细节。" in events_lines
 
     # 4. 多条命中时只丰富首条 matched_indices[0]，以及已过期 until < ref_day 时跳过 merge
     memory.apply_memory_operations(
@@ -669,8 +665,8 @@ def test_merge_multi_merge_idempotency_and_edge_cases(tmp_path: Path) -> None:
         today=day2,
     )
     training_text = (memory.memory_dir / "training.md").read_text(encoding="utf-8")
-    assert "- [2023-05-21] 晨跑训练 5 公里；配速 5 分 30 秒。" in training_text
-    assert "- [2023-05-21] 力量训练 30 分钟。" in training_text
+    assert "- [2023-05-21] [v2] 晨跑训练 5 公里；配速 5 分 30 秒。" in training_text
+    assert "- [2023-05-21] [v1] 力量训练 30 分钟。" in training_text
 
     assert (
         memory.apply_memory_operations(

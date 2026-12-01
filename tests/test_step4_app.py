@@ -864,7 +864,7 @@ def test_assistant_app_budget_guardrails_adaptive_window_untrusted_and_lifecycle
     app_hist = AssistantApp(
         data_root=tmp_path / "hist_data",
         llm=history_probe_llm,
-        consolidation_policy=ConsolidationPolicy(max_active_messages=100, keep_recent_messages=6, min_batch_messages=4),
+        consolidation_policy=ConsolidationPolicy(max_unconsolidated_messages=100, keep_recent_messages=6, min_batch_messages=4),
     )
     try:
         for i in range(13):
@@ -1272,7 +1272,7 @@ class ProbeLifecyclePlugin(Plugin):
                     AssistantMessage.from_text("ok2", stop_reason="stop"),
                 ]
             ),
-            consolidation_policy=ConsolidationPolicy(max_active_messages=2, keep_recent_messages=0, min_batch_messages=2),
+            consolidation_policy=ConsolidationPolicy(max_unconsolidated_messages=2, keep_recent_messages=0, min_batch_messages=2),
             auto_consolidate=False,
         )
         try:

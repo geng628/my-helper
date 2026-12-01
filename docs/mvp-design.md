@@ -40,8 +40,9 @@ flowchart TD
         Ctx --> Prompts["提示词模板与 system-reminder 信源隔离 (assistant/prompts.py)"]
         Ctx --> Mem["Markdown 记忆、安全策略与内置工具 (files_policy / text_search / memory / builtin_tools / memory_lifecycle)"]
         App --> Mem
-        App --> State["SQLite 成对状态存储 StateStore (assistant/db.py)"]
-        App --> Cons["后台沉淀与指数退避压缩 (assistant/consolidator.py)"]
+        App --> State["SQLite 双独立游标状态存储 StateStore (assistant/db.py)"]
+        App --> Cons["后台记忆沉淀写路径 (assistant/consolidator.py)"]
+        App --> Comp["后台会话压缩读路径 (assistant/compactor.py)"]
         App --> Cfg["总配置与多协议模型装配 ToolsConfig (assistant/commands.py)"]
     end
 
@@ -75,6 +76,7 @@ flowchart TD
     Cfg --> Board
     Cfg --> Facade
     Cons --> Proto
+    Comp --> Proto
     Loop --> Proto
     Loop --> Reg
     Reg --> Proto
@@ -121,8 +123,9 @@ my_helper_v2/
 │   │   └── cache.py                   #   中立 Context 有界 KV Cache 观测
 │   ├── agent/                         # Layer 2：tools.py / react.py / plugins.py
 │   └── assistant/                     # Layer 3：common.py / text_search.py / files_policy.py / prompts.py /
-│                                      #          tool_definitions.py / context.py / memory.py / builtin_tools.py /
-│                                      #          memory_lifecycle.py / db.py / consolidator.py / commands.py / app.py / cli.py
+│                                      #          tool_definitions.py / bg_runner.py / context.py / memory.py /
+│                                      #          builtin_tools.py / memory_lifecycle.py / db.py / consolidator.py /
+│                                      #          compactor.py / commands.py / app.py / cli.py
 ├── scripts/
 │   ├── demo.py                        # 离线演示与单句实测脚本
 │   ├── web_chat.py                    # 零依赖本地 HTTP/SSE 服务（ThreadingHTTPServer）
@@ -152,7 +155,7 @@ data/
 │   ├── tool_outputs/                  # TOAST 超长工具输出按行落盘目录（上限 1 MB，保留最近 20 个 / 24h TTL）
 │   └── study/                         # 结构化 Markdown 学习知识卡片（<slug>.md）
 └── state/
-    └── chat_history.sqlite3           # 对话历史（messages）与滚动压缩游标（session_compactions）
+    └── chat_history.sqlite3           # 对话历史（messages）、压缩读游标（session_compactions）与沉淀写游标（session_consolidations）
 ```
 
 ---
@@ -180,7 +183,7 @@ Layer 1 内部按 Pi ch04 拆分为严格解耦的三层加缓存观测模块（
    - **`GoogleGenAIProvider`（`providers/google_genai.py`，`api="google-generative-ai"`）**：原生对接 `:streamGenerateContent?alt=sse`（支持 `/v1beta`/`/v1`/`/v1alpha` 与 `models/` 归一化、`x-goog-api-key` 鉴权头），双向翻译 `systemInstruction`、`contents`（`role="model"` + `parts` + `functionCall` + `functionResponse`）、`functionDeclarations`（零参数工具省略空 `OBJECT.properties` 防 HTTP 400）与 `thinkingConfig`（`includeThoughts` + `thinkingBudget`）。
    - **单点扩展机制**：`personal_assistant/ai/__init__.py` 导入时自动调用 `register_builtin_providers(default_registry())` 注册上述四大原生翻译器（即使不加载 `plugins/`，Layer 1 也可开箱驱动 OpenAI / DeepSeek Chat / DeepSeek Reasoner / Anthropic / Gemini）；新增任意第 5 套私有或第三方协议只需实现 `ApiProvider.stream()` 并注册到 `ApiProviderRegistry` / Slot 4 `PluginContext.register_provider()`，再在 `models.dsl` 中配置 `api` 字段即可全链路生效。
 4. **有界 KV 缓存观测与失配归因（[../personal_assistant/ai/cache.py](../personal_assistant/ai/cache.py)）**：
-   - `serialize_context(context)` 与 `context_composition(context)` 将厂商中立的 `Context` 拆解为带段标签的规范行与各段字符构成（`tools / system / user / assistant / tool_results`）；`CacheMonitor(max_records=2000, max_sessions=256)` 维护线程安全的有界滑动窗口、MRU 会话前缀表、单调游标 `snapshot_index()` 与 $O(1)$ 全局累计账本（严格保持有界/无界与 `since=` 切片一致），记录三元输入拆解（`cached_tokens` / `cache_write_tokens` / `uncached_input_tokens` 及写入复用比 `cache_write_utilization`）、自动定位每次调用的 `break_section`（`cold_start` / `append` / `tools` / `system` / `message[i]:role`）并统计非预期断档次数 `prefix_breaks`；`TrackingModelClient`（实现 `ModelInvoker`）优先遵循 `StreamOptions.session_id` 路由会话，在 `StreamDone` 时记录指标，遇 `StreamError` 不污染统计。
+   - `serialize_context(context)` 与 `context_composition(context)` 将厂商中立的 `Context` 拆解为带段标签的规范行与各段字符构成（`tools / system / user / assistant / tool_results`）；`CacheMonitor(max_records=2000, max_sessions=256)` 维护线程安全的有界滑动窗口、MRU 会话前缀表、单调游标 `snapshot_index()` 与 $O(1)$ 全局累计账本（严格保持有界/无界与 `since=` 切片一致），记录三元输入拆解（`cached_tokens` / `cache_write_tokens` / `uncached_input_tokens`、写入复用比 `cache_write_utilization` 与单次调用未命中输入增量 `uncached_tokens_per_call`）、自动定位每次调用的 `break_section`（`cold_start` / `append` / `tools` / `system` / `message[i]:role`）并统计非预期断档次数 `prefix_breaks`；`TrackingModelClient`（实现 `ModelInvoker`）优先遵循 `StreamOptions.session_id` 路由会话，在 `StreamDone` 时记录指标，遇 `StreamError` 不污染统计。
 
 ---
 
@@ -207,19 +210,20 @@ Layer 1 内部按 Pi ch04 拆分为严格解耦的三层加缓存观测模块（
    - `files_policy.py` 保持零内部依赖，提供 `normalize_segment`（剥离 Unicode `Cf` 格式控制符 + `NFKC` + `casefold()`）、`is_sensitive_segment`、`FilesPolicy.protected_inodes(data_root)` 轻量受保护文件 `(st_dev, st_ino)` Inode 采集与 `FilesPolicy` 读写路径白名单，供 `MemoryStore`（含 `list_files` 与检索遍历）与 `shell_tools.py` 共享同一套路径防线。
 2. **Markdown 记忆生命周期、内置兜底检索与内置工具（`memory.py`、`builtin_tools.py`、`memory_lifecycle.py`）**：
    - `MemoryStore` 内置零索引 `LinearRetriever`（实现 `RetrieverProtocol`）作为未挂载外部检索插件时的默认兜底；使用可重入写锁 `_write_lock` 保护磁盘写入与 `audit.jsonl`；`remember_user_statement` 在流式轮内先写入 `(turn#<tag>)` 暂存标记，回合落库成功后经 `finalize_turn_fact` 升级为 `(msg#<id>)`，中断或 `StreamError` 时回滚清理；
-   - `apply_topic_operations`、`read_topic_snapshots`、`archive_expired_topics` 与 `prune_raw_facts_for_batch` 通过单点 `_is_inflight_turn_line` 原生隔离未提交 `(turn#...)` 暂存行，支持 `add`、`merge`、`replace`、`remove` 四类操作，被替换或移除的旧条目附带 `-> superseded_by: ...` 软退休至 `data/memory/archive/YYYY-MM.md`（默认热检索隔离归档目录），每日首次对话自动归档过期 `(until: YYYY-MM-DD)` 条目；
+   - `apply_topic_operations`、`read_topic_snapshots`、`archive_expired_topics` 与 `prune_raw_facts_for_batch` 通过单点 `_is_inflight_turn_line` 原生隔离未提交 `(turn#...)` 暂存行，统一以 `MemoryEnvelope` 格式落盘（`- [YYYY-MM-DD] [vN] (until: ...) (supersedes: slug.md@vM) (src: raw#1-3,5-6) 正文`，提供 `format_raw_id_span` / `parse_raw_id_span` 与兼容旧无 `[vN]` 行的 `parse_memory_bullet`），支持 `add`、`merge`、`replace`、`remove` 四类操作，被替换或移除的旧条目附带 `from: slug.md@vM -> superseded_by: slug.md@vN` 软退休至 `data/memory/archive/YYYY-MM.md`（活跃主题文件零旧值残留，默认热检索隔离归档目录），每日首次对话自动归档过期 `(until: YYYY-MM-DD)` 条目；
    - 新增 Layer 3 工具扩展定义与展示目录 [../personal_assistant/assistant/tool_definitions.py](../personal_assistant/assistant/tool_definitions.py)（绝不反向导入 `cli.py`）：定义 `ToolExtensionContext`、`ToolDefinition`（承载中文 `label`、`prompt_snippet`、`render_call` / `render_result`）、`wrap_tool_definition`（单次解析签名并以闭包按需注入 `ctx`，绝不向 Layer 2 `Tool` 泄漏扩展上下文或 UI 渲染器）与 `ToolPresentationCatalog`（按名确定性排序输出静态 `prompt_snippets`、渲染调用行与 `[失败] ` 错误结果）；
    - `MemoryToolsetProvider`（`builtin_tools.py`）以 `definitions()` 声明 `list_files`、`search_markdown`、`read_markdown`、`write_file`、`remember_fact`、`save_rule` 6 个内置 `ToolDefinition`（`read_markdown` 配备参数空白/数字预处理及越界总行数结构化提示），`build_tools()` 委托 `wrap_tool_definition`；`prompts.py` / `context.py` 支持可选 `tool_catalog` 注入静态 `【工具使用指引】`；`AssistantApp` 挂载 `app.tool_catalog` 并在 `_run_stream_turn` 通过 `before_tool_call` 钩子实施同轮网络工具污染阻断 `save_rule`、`tool_start`/`tool_step` 帧透传 `label`/`is_error`/`details`；`cli.py` `_stream_printer` 使用 `tool_catalog` 渲染终端调用与失败态；`CommandSpec`、`shell_tools.py`、`web_tools.py`、`custom_tools.py`、`history_tools.py`、`study_tools.py` 补全中文 `label` 与结构化 `ToolExecutionResult(is_error, details)`；`personal_assistant/assistant/__init__.py` 采用 `__getattr__` 按需懒加载导出。
-3. **成对原子 SQLite 状态存储（[../personal_assistant/assistant/db.py](../personal_assistant/assistant/db.py)）**：
-   - `StateStore` 基于 SQLite WAL 与 `RLock` 管理 `messages` 与 `session_compactions`：
+3. **成对原子与双独立游标 SQLite 状态存储（[../personal_assistant/assistant/db.py](../personal_assistant/assistant/db.py)）**：
+   - `StateStore` 基于 SQLite WAL 与 `RLock` 管理 `messages`（`raw_log` 单一真相源）、`session_compactions`（含 `PRAGMA table_info` 自动迁移的 `retry_failures`/`degraded`）与 `session_consolidations`（`consolidated_until_id`）：
      - `append_turn(chat_id, user_content, assistant_content)` 在同一事务中成对写入问答消息；
-     - `get_context_snapshot(chat_id)` 在同一把锁内原子返回二元组 `(compaction, active_messages)`，消除前情摘要与活跃历史错配导致的消息漏读或重复注入（快照上界由独立的 `max_message_id()` 获取），同时被 `scripts/web_chat.py` 的 `/api/history` 复用。
-4. **上下文与 KV Cache 装配引擎、外层回合预算与后台沉淀韧性（`context.py`、`prompts.py`、`app.py`、`commands.py`、`consolidator.py`）**：
+     - `get_context_snapshot(chat_id)` 在同一把锁内原子返回二元组 `(compaction, active_messages)`，消除前情摘要与活跃历史错配导致的消息漏读或重复注入（快照上界由独立的 `max_message_id()` 获取），同时被 `scripts/web_chat.py` 的 `/api/history` 复用；
+     - `advance_consolidation_cursor()` 与 `unconsolidated_messages()` 完全独立于 `compacted_until_id`，`record_compaction_failure(..., retry_budget=2)` / `reset_compaction_degraded()` / `degraded_session_stats()` / `cursor_diagnostics()` 支撑压缩降级门控与游标重叠诊断。
+4. **上下文装配引擎、读写解耦双后台路径与混合触发机制（`context.py`、`prompts.py`、`bg_runner.py`、`consolidator.py`、`compactor.py`、`app.py`、`commands.py`）**：
    - `ToolsConfig.build_provider_registry()` 合并 `default_registry().copy()` 与 `plugin_manager.providers` 形成应用级隔离翻译器通讯录，`build_llm()` / `build_consolidator_llm()` 经 `from_model_profile(..., registry=registry)` 构造 `ModelInvoker`；
    - `_GuardedTurnLLM`（实现 `ModelInvoker`）在 `AssistantApp._run_stream_turn` 外层实施五项安全预算（取消态优先于预算兜底）：单轮最大步数 `max_turn_steps=24`、累计 Token 上限 `max_turn_tokens=250_000`、单调墙钟上限 `max_turn_seconds=180.0`、完全相同工具与归一化 JSON 参数连续重复上限 `max_repeated_tool_calls=3`，以及 `StreamDone.reason == "length"` 且含工具调用时的截断熔断收束；`AssistantApp` 维护按 `chat_id` 的在途 `AbortController` 表并提供 `abort_turn(chat_id)`（联动 CLI 临时 `SIGINT` 转接、`web_chat.py` 受同源/Bearer 保护的 `POST /api/chat/abort` 与前端「停止」按钮及 `close()` 优雅收尾），取消或遇 `StreamError` 时零写入 SQLite，在 `finally` 回滚未提交 `turn_tag` 暂存事实、广播 `TaskEvent(kind="turn_aborted")` 清理在途遥测并即刻释放会话锁；
-   - 独立上下文装配引擎（[../personal_assistant/assistant/context.py](../personal_assistant/assistant/context.py) 的 `ContextAssembler` + `TurnContextProjector` 与 [../personal_assistant/assistant/prompts.py](../personal_assistant/assistant/prompts.py)）：将动静分离、空闲 TTL 冻结、每日过期归档失效、粘性按块历史裁剪与轮内高水位投影从 `AssistantApp` 彻底解耦——`format_system_prompt()` 保持 100% 静态（内置 `MEMORY.md` 索引可能滞后、事实冲突以最新对话及 `search_markdown`/`read_markdown` 工具结果为准的静态声明，绝不含动态日期），日期通过 `format_user_envelope()` 随每条用户消息定格（库内存干净原话，回放按 `created_at` 逐字节还原），前情摘要经 `format_compaction_summary()` 套 `<system-reminder>` 信源隔离围栏（消毒内嵌标签防逃逸）后置于 `messages` 头部，热聊期（默认 5 分钟 `prompt_cache_ttl_seconds=300`）死锁 `system_prompt`（后台沉淀完成回调仅调用 `clear_history_floor()` 而不再调用 `reset_session_prompt()` 击穿热缓存，待空闲超时或用户显式 `/refresh` 再刷新）；`select_chunked_history()` 按会话粘性 `floor_id` 在 `60` 条 / `24,000` 字符上限内保持队头稳定，超限时整块切至目标水位对齐 `user` 边界；轮内 `TurnContextProjector` 接入 `convert_to_llm`，低水位（`<= 48,000` 字符）零改动，超水位按滞回阈值一次性折叠前半批大 `ToolResultMessage`（保留有界 `read_markdown` 回读指针与完整 `TurnEnd.messages` 原文）并锁定边界；
-   - `MemoryConsolidator` 与 `BackgroundConsolidator`：统一通过 `ModelInvoker.complete(Context(...))` 调用沉淀模型；单批最多截取 `ConsolidationPolicy.max_batch_messages=24` 条偶数成对消息以防超长积压撑爆单次沉淀上下文；仅按真实落盘生效的 `applied_texts` 清理已吸收原始事实；后台沉淀失败后按 `chat_id` 记录指数退避冷却（默认 `2s -> 4s -> ... -> 256s`，上限封顶 `300s`），避免每轮对话重复打爆故障接口；
-   - `AssistantApp` 支持接收外部预加载的共享 `tools_config`（按所有权决定是否在 `close()` 时回收 `plugin_manager`）与 `auto_consolidate=False`（供评测隔离复用），同时绑定 `consolidator` 的逻辑时钟 `today_fn`、在 `reload_llm()` / `configure_model()` 中通过 `_llm_lock` 串行化热切换。
+   - 独立上下文装配引擎（[../personal_assistant/assistant/context.py](../personal_assistant/assistant/context.py) 的 `ContextAssembler` + `TurnContextProjector` 与 [../personal_assistant/assistant/prompts.py](../personal_assistant/assistant/prompts.py)）：将动静分离、空闲 TTL 冻结、每日过期归档失效、粘性按块历史裁剪、确定性省略窗口兜底与轮内高水位投影从 `AssistantApp` 彻底解耦——`format_system_prompt()` 保持 100% 静态（内置 `MEMORY.md` 索引可能滞后、事实冲突以最新对话及 `search_markdown`/`read_markdown` 工具结果为准的静态声明，绝不含动态日期），日期通过 `format_user_envelope()` 随每条用户消息定格（库内存干净原话，回放按 `created_at` 逐字节还原），前情摘要与省略提示经 `format_compaction_summary(summary_text, *, elision_notice=...)` 套 `<system-reminder>` 信源隔离围栏（消毒内嵌标签防逃逸）后置于 `messages` 头部，热聊期（默认 5 分钟 `prompt_cache_ttl_seconds=300`）死锁 `system_prompt`（仅后台读压缩路径完成回调调用 `clear_history_floor()`，后台写沉淀路径绝不干扰热窗前缀或 `history_floor`，待空闲超时或用户显式 `/refresh` 再刷新）；`select_history()` 调用 `select_chunked_history()` 按会话粘性 `floor_id` 在 `60` 条 / `24,000` 字符上限内保持队头稳定，超限时整块切至目标水位对齐 `user` 边界，并经 `build_deterministic_elision_notice()` 仅引用已持久化整数 `id` 生成 `【确定性降级窗口省略】`（`raw#<first>-<last>`，切块区间内逐字节稳定）；轮内 `TurnContextProjector` 接入 `convert_to_llm`，低水位（`<= 48,000` 字符）零改动，超水位按滞回阈值一次性折叠前半批大 `ToolResultMessage`（保留有界 `read_markdown` 回读指针与完整 `TurnEnd.messages` 原文）并锁定边界；
+   - **读写彻底解耦的双后台路径（共享 `BackgroundSessionRunner` 调度与指数退避）**：[../personal_assistant/assistant/bg_runner.py](../personal_assistant/assistant/bg_runner.py) 统一封装按会话互斥、有界指数退避（`2s -> ... -> 300s`）与 `TaskEvent` 分账上报；`MemoryConsolidator` / `BackgroundConsolidator`（纯写路径）仅从 `unconsolidated_messages()` 抽取原始对话（不生成 `session_summary`、不导入 `compactor`），支持阈值、空闲时钟（`idle_seconds=300` / `flush_idle_consolidations()`）与 REPL 退出强刷（`flush_consolidation()`）三类写触发；`SessionCompactor` / `BackgroundCompactor`（纯读路径，绝不导入 `consolidator` 或 `memory`）独立维护 `session_compactions`，连续失败达 `retry_budget=2` 进入 `degraded=True` 停止盲目重试（由 `/refresh` 清除恢复）；
+   - `AssistantApp` 支持接收外部预加载的共享 `tools_config`（按所有权决定是否在 `close()` 时回收 `plugin_manager`）、`auto_consolidate=False` 与 `auto_compact=False`（供评测隔离复用），同时绑定 `today_fn`、在 `reload_llm()` 中通过 `_llm_lock` 串行化热切换主模型、沉淀模型与压缩模型，并在 `status()["compaction"]` 与 `TelemetryObserver.snapshot()["background"]["by_kind"]` 中分别可观测。
 
 ---
 
@@ -261,8 +265,8 @@ Layer 1 内部按 Pi ch04 拆分为严格解耦的三层加缓存观测模块（
 ## 6. 可复现评测与测试隔离架构（`evals/` 与 `tests/`）
 
 1. **单测宿主环境隔离、跨协议契约与架构守卫（[../tests/conftest.py](../tests/conftest.py)、[../tests/test_architecture.py](../tests/test_architecture.py)、[../tests/test_providers.py](../tests/test_providers.py)）**：
-   - 全局 `autouse` fixture 默认屏蔽仓库 `.env` 自动加载、清空宿主机 `LLM_*` / 搜索 API 环境变量、隔离默认 `config/models.*` 路径并快照恢复 `default_registry()`（`ApiProviderRegistry`），确保单测在无网或任意宿主配置下均确定性可复现（当前 `242 passed`，含 [../tests/test_ch05_tools_pipeline.py](../tests/test_ch05_tools_pipeline.py) 覆盖三层工具隔离、5 步垂直流水线、真三阶段并发及真实结构化 `is_error`）；
-   - `tests/test_architecture.py` 对 `personal_assistant/`、`plugins/`、`scripts/`、`evals/` 四棵目录树强制执行零 `# type: ignore` 静态硬守卫，锁死三层依赖漏斗、`ToolSchema → Tool → ToolDefinition` 三层递进隔离、`ai/` 内部 Pi ch04 三层解耦边界（`protocol.py` 零内部依赖、`registry.py` 仅依 `protocol.py`、`providers/http.py` 仅依 `protocol.py`）、`agent/`/`assistant/` 零旧 OpenAI 方言及旧双轨兼容壳符号残留、`react.py` 零 `startswith("错误：")` 启发式、零业务字面量与子进程断层独立运行；
+   - 全局 `autouse` fixture 默认屏蔽仓库 `.env` 自动加载、清空宿主机 `LLM_*` / 搜索 API 环境变量、隔离默认 `config/models.*` 路径并快照恢复 `default_registry()`（`ApiProviderRegistry`），确保单测在无网或任意宿主配置下均确定性可复现（当前 `249 passed`，含 [../tests/test_ch05_tools_pipeline.py](../tests/test_ch05_tools_pipeline.py) 覆盖三层工具隔离、5 步垂直流水线、真三阶段并发及真实结构化 `is_error`，以及 [../tests/test_decoupled_consolidation_compaction.py](../tests/test_decoupled_consolidation_compaction.py) 覆盖读写解耦五项 Day-1 核心不变量）；
+   - `tests/test_architecture.py` 对 `personal_assistant/`、`plugins/`、`scripts/`、`evals/` 四棵目录树强制执行零 `# type: ignore` 静态硬守卫，锁死三层依赖漏斗、`consolidator.py` 与 `compactor.py` 零互导（且 `compactor.py` 零导 `memory` / `memory_lifecycle`、`context.py` 零导 `.compactor`）、`ToolSchema → Tool → ToolDefinition` 三层递进隔离、`ai/` 内部 Pi ch04 三层解耦边界（`protocol.py` 零内部依赖、`registry.py` 仅依 `protocol.py`、`providers/http.py` 仅依 `protocol.py`）、`agent/`/`assistant/` 零旧 OpenAI 方言及旧双轨兼容壳符号残留、`react.py` 零 `startswith("错误：")` 启发式、零业务字面量与子进程断层独立运行；
    - `tests/test_providers.py` 与 `tests/test_reasoning_provider.py` 覆盖协议契约、四大内建原生翻译器线协议边界、同一条对话轨迹跨 4 种异构协议热切换端到端测试（`anthropic-messages` → `openai-completions` → `google-generative-ai` → `openai-reasoning` → `anthropic-messages`），以及新增第 5 套虚构私有协议（`custom-acme-rpc`）仅靠 1 个 Slot 4 插件与 `models.dsl` 零核心改动跑通全链路的单点扩展契约测试。
 2. **统一 `AssistantApp` 评测装配与防泄漏边界（`evals/`）**：
    - `evals/cli.py` 单次加载 `ToolsConfig` 并向下透传（支持 `--consolidator-model` 指定独立沉淀模型及 `--fail-under <0~1>` CI 门禁；GitHub Actions 对离线检索启用 `--fail-under 0.90` 与 `timeout-minutes: 10`）；

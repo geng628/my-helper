@@ -23,13 +23,13 @@ from personal_assistant.ai import (
     UserMessage,
 )
 from personal_assistant.assistant.app import AssistantApp
-from personal_assistant.assistant.common import format_date_with_weekday
+from personal_assistant.assistant.common import format_date_with_weekday, parse_json_object
+from personal_assistant.assistant.compactor import CompactionPolicy
 from personal_assistant.assistant.consolidator import (
     CONSOLIDATION_SYSTEM_PROMPT,
     BackgroundConsolidator,
     ConsolidationPolicy,
     MemoryConsolidator,
-    _parse_json_object,
 )
 from personal_assistant.assistant.db import StateStore
 from personal_assistant.assistant.memory import MemoryStore
@@ -102,8 +102,8 @@ def test_consolidator_distills_memories_deduplicates_and_compacts_context(tmp_pa
             state.append_message("s1", "assistant", f"早期回答 {i}")
 
         policy = ConsolidationPolicy(
-            max_active_messages=6,
-            max_active_chars=10000,
+            max_unconsolidated_messages=6,
+            max_unconsolidated_chars=10000,
             keep_recent_messages=2,
             min_batch_messages=4,
         )
@@ -113,7 +113,6 @@ def test_consolidator_distills_memories_deduplicates_and_compacts_context(tmp_pa
                 "```json\n"
                 + json.dumps(
                     {
-                        "session_summary": "用户正在搭建纯 Python Agent，并决定采用索引式 Markdown 记忆。",
                         "memories": [
                             {
                                 "topic": "projects",
@@ -138,7 +137,6 @@ def test_consolidator_distills_memories_deduplicates_and_compacts_context(tmp_pa
                 # 第二轮重复提到相同事实时应自动去重，不重复写入
                 json.dumps(
                     {
-                        "session_summary": "延续纯 Python Agent 开发，补充了后台沉淀与压缩。",
                         "memories": [
                             {
                                 "topic": "projects",
@@ -161,22 +159,22 @@ def test_consolidator_distills_memories_deduplicates_and_compacts_context(tmp_pa
         assert consolidator.select_batch("s1") is None
         assert consolidator.consolidate_once("s1") is None
 
-        # 再加 2 条达到阈值（共 6 条：应沉淀前 4 条，保留最近 2 条）
+        # 再加 2 条达到阈值（共 6 条：应沉淀前 4 条，保留最近 2 条未沉淀消息）
         state.append_message("s1", "user", "最近提问")
         state.append_message("s1", "assistant", "最近回答")
 
         res1 = consolidator.consolidate_once("s1")
         assert res1 is not None
-        assert res1.compacted_messages == 4
+        assert res1.consolidated_messages == 4
         assert res1.saved_files == ("data/memory/projects.md",)
         assert "纯 Python 标准库" in (memory.memory_dir / "projects.md").read_text(encoding="utf-8")
         assert "data/memory/projects.md" in memory.read_memory_index()
         assert "不应写入" not in memory.read_memory_index()
-        # 活跃消息从 6 条缩减为 2 条，但 SQLite 原始表仍完整保留全部 6 条
-        assert len(state.active_messages("s1")) == 2
+        # 未沉淀消息从 6 条缩减为 2 条，而原始表与未压缩读游标保持完整
+        assert len(state.unconsolidated_messages("s1")) == 2
         assert state.count_messages("s1") == 6
 
-        # 再追加 4 条再次达到阈值，验证滚动摘要更新与记忆条目去重
+        # 再追加 4 条再次达到阈值，验证写游标推进与记忆条目去重
         for i in range(2):
             state.append_message("s1", "user", f"后续提问 {i}")
             state.append_message("s1", "assistant", f"后续回答 {i}")
@@ -190,7 +188,7 @@ def test_consolidator_distills_memories_deduplicates_and_compacts_context(tmp_pa
         state.close()
 
 
-# 测试沉淀解析失败时绝不推进压缩游标，后台线程捕获异常不崩溃主流程
+# 测试沉淀解析失败时绝不推进写游标，后台线程捕获异常不崩溃主流程
 def test_consolidator_failure_never_advances_cursor_or_loses_context(tmp_path: Path) -> None:
     state = StateStore(tmp_path / "data" / "state" / "chat.sqlite3")
     memory = MemoryStore(tmp_path / "data")
@@ -198,22 +196,22 @@ def test_consolidator_failure_never_advances_cursor_or_loses_context(tmp_path: P
         for i in range(3):
             state.append_message("s2", "user", f"u-{i}")
             state.append_message("s2", "assistant", f"a-{i}")
-        policy = ConsolidationPolicy(max_active_messages=6, keep_recent_messages=2, min_batch_messages=4)
+        policy = ConsolidationPolicy(max_unconsolidated_messages=6, keep_recent_messages=2, min_batch_messages=4)
         bad_llm = ControlledLLM(["这不是合法 JSON"])
         bg = BackgroundConsolidator(MemoryConsolidator(state, memory, bad_llm, policy=policy))
 
         assert bg.maybe_schedule("s2") is True
         bg.wait(timeout=5.0)
 
-        # 游标保持 0，所有 6 条活跃消息完整保留，且错误记录在状态中
-        assert state.get_compaction("s2")["compacted_until_id"] == 0
-        assert len(state.active_messages("s2")) == 6
+        # 游标保持 0，所有 6 条未沉淀消息完整保留，且错误记录在状态中
+        assert state.get_consolidation_cursor("s2")["consolidated_until_id"] == 0
+        assert len(state.unconsolidated_messages("s2")) == 6
         assert bg.status()["last_error"] is not None
     finally:
         state.close()
 
 
-# 测试 AssistantApp 端到端自动后台沉淀：不阻塞当前回复、后台落盘后下一轮上下文明显缩减
+# 测试 AssistantApp 端到端自动后台沉淀与压缩：不阻塞当前回复、后台落盘后下一轮上下文明显缩减
 def test_assistant_app_auto_background_consolidation_and_context_shrinking(tmp_path: Path) -> None:
     started = threading.Event()
     gate = threading.Event()
@@ -223,7 +221,6 @@ def test_assistant_app_auto_background_consolidation_and_context_shrinking(tmp_p
         [
             json.dumps(
                 {
-                    "session_summary": "用户偏好简洁中文回答，正在开发 my-helper 助手。",
                     "memories": [
                         {
                             "topic": "preferences",
@@ -239,7 +236,21 @@ def test_assistant_app_auto_background_consolidation_and_context_shrinking(tmp_p
         gate=gate,
         started=started,
     )
+    compactor_llm = ControlledLLM(
+        [
+            json.dumps(
+                {"session_summary": "用户偏好简洁中文回答，正在开发 my-helper 助手。"},
+                ensure_ascii=False,
+            )
+        ]
+    )
     policy = ConsolidationPolicy(
+        max_unconsolidated_messages=6,
+        max_unconsolidated_chars=10000,
+        keep_recent_messages=2,
+        min_batch_messages=4,
+    )
+    comp_policy = CompactionPolicy(
         max_active_messages=6,
         max_active_chars=10000,
         keep_recent_messages=2,
@@ -249,26 +260,35 @@ def test_assistant_app_auto_background_consolidation_and_context_shrinking(tmp_p
         data_root=tmp_path / "data",
         llm=chat_llm,
         consolidator_llm=consolidator_llm,
+        compactor_llm=compactor_llm,
         consolidation_policy=policy,
+        compaction_policy=comp_policy,
     )
     try:
         r1 = app.chat("第1轮：我喜欢简洁中文回答", chat_id="auto-1")
         assert r1["consolidation_scheduled"] is False
+        assert r1["compaction_scheduled"] is False
         r2 = app.chat("第2轮：我在开发 my-helper", chat_id="auto-1")
         assert r2["consolidation_scheduled"] is False
+        assert r2["compaction_scheduled"] is False
 
-        # 第 3 轮结束后共 6 条活跃消息，立刻在后台拉起沉淀，且主线程不等待门控事件就直接返回
+        # 第 3 轮结束后共 6 条消息，立刻在后台拉起沉淀与压缩，且主线程不等待门控事件就直接返回
         r3 = app.chat("第3轮：继续推进", chat_id="auto-1")
         assert r3["reply"] == "答3"
         assert r3["consolidation_scheduled"] is True
+        assert r3["compaction_scheduled"] is True
         assert started.wait(timeout=3.0)
 
-        # 放行后台线程并等待其完成沉淀与压缩
+        # 放行后台沉淀线程并等待双路径完成
         gate.set()
         app.wait_for_consolidation(timeout=5.0)
+        app.wait_for_compaction(timeout=5.0)
 
         assert "data/memory/preferences.md" in app.memory.read_memory_index()
-        assert app.status()["consolidation"]["last_result"]["compacted_messages"] == 4  # type: ignore[index]
+        cons_last = app.status()["consolidation"]["last_result"]  # type: ignore[index]
+        assert isinstance(cons_last, dict) and cons_last["consolidated_messages"] == 4
+        comp_last = app.status()["compaction"]["last_result"]  # type: ignore[index]
+        assert isinstance(comp_last, dict) and comp_last["compacted_messages"] == 4
 
         # 第 4 轮验证上下文已缩减：热聊窗口内 system_prompt 保持逐字节冻结（保护 KV Cache）且不混入摘要，
         # 摘要落在 messages 头部 + 仅保留第3轮 2 条原话 + 本轮提问；显式 reset_session_prompt 后可见最新索引
@@ -300,22 +320,22 @@ def test_assistant_app_auto_background_consolidation_and_context_shrinking(tmp_p
         app.close()
 
 
-# 测试 _parse_json_object 稳健容忍尾部多余文本与重复输出第二个 JSON，同时拒绝非法内容
+# 测试 parse_json_object 稳健容忍尾部多余文本与重复输出第二个 JSON，同时拒绝非法内容
 def test_parse_json_object_tolerates_trailing_text_and_duplicate_json() -> None:
     # 复现真实评测 q016：模型输出合法 JSON 后多吐了一段换行说明或第二个 JSON 对象
     dup = '{"correct": true, "reason": "all matched"}\n\n{"correct": true, "reason": "duplicate"}'
-    assert _parse_json_object(dup) == {"correct": True, "reason": "all matched"}
+    assert parse_json_object(dup) == {"correct": True, "reason": "all matched"}
 
-    trailing = '以下为结果（参考 {非JSON}）：\n{"session_summary": "ok", "memories": []}\n说明：整理完成。'
-    assert _parse_json_object(trailing) == {"session_summary": "ok", "memories": []}
+    trailing = '以下为结果（参考 {非JSON}）：\n{"memories": []}\n说明：整理完成。'
+    assert parse_json_object(trailing) == {"memories": []}
 
     fenced_extra = '```json\n{"a": {"b": 1}}\n```\n额外备注'
-    assert _parse_json_object(fenced_extra) == {"a": {"b": 1}}
+    assert parse_json_object(fenced_extra) == {"a": {"b": 1}}
 
     with pytest.raises((ValueError, json.JSONDecodeError)):
-        _parse_json_object("[1, 2, 3]")
+        parse_json_object("[1, 2, 3]")
     with pytest.raises((ValueError, json.JSONDecodeError)):
-        _parse_json_object("纯文本无 JSON")
+        parse_json_object("纯文本无 JSON")
 
 
 # 测试对话系统提示词与后台记忆沉淀器均统一注入带中文星期几的北京时间日期
@@ -335,8 +355,8 @@ def test_weekday_injected_consistently_in_system_prompt_and_consolidator(tmp_pat
     try:
         state.append_message("s-day", "user", "下周三提交季度架构评审报告。")
         state.append_message("s-day", "assistant", "收到。")
-        llm = ControlledLLM([json.dumps({"session_summary": "ok", "memories": []})])
-        policy = ConsolidationPolicy(max_active_messages=2, keep_recent_messages=0, min_batch_messages=2)
+        llm = ControlledLLM([json.dumps({"memories": []})])
+        policy = ConsolidationPolicy(max_unconsolidated_messages=2, keep_recent_messages=0, min_batch_messages=2)
         runner = MemoryConsolidator(state, memory, llm, policy=policy)
         runner.consolidate_once("s-day", today=monday)
         first_msg = llm.requests[0].messages[0]
@@ -385,7 +405,6 @@ def test_consolidator_executes_op_merge_end_to_end_and_prompt_declares_merge(
             [
                 json.dumps(
                     {
-                        "session_summary": "User noted marathon target time was 4:10:00.",
                         "memories": [
                             {
                                 "topic": "fitness",
@@ -404,7 +423,7 @@ def test_consolidator_executes_op_merge_end_to_end_and_prompt_declares_merge(
                 )
             ]
         )
-        policy = ConsolidationPolicy(max_active_messages=2, keep_recent_messages=0, min_batch_messages=2)
+        policy = ConsolidationPolicy(max_unconsolidated_messages=2, keep_recent_messages=0, min_batch_messages=2)
         runner = MemoryConsolidator(state, memory, llm, policy=policy)
         result = runner.consolidate_once("m-merge", today=date(2023, 5, 24))
         assert result is not None
@@ -441,7 +460,6 @@ def test_consolidator_op_merge_prunes_consolidated_raw_facts_ghost(tmp_path: Pat
             [
                 json.dumps(
                     {
-                        "session_summary": "用户补充马拉松目标成绩为 4:10:00。",
                         "memories": [
                             {
                                 "topic": "fitness",
@@ -462,7 +480,7 @@ def test_consolidator_op_merge_prunes_consolidated_raw_facts_ghost(tmp_path: Pat
                 )
             ]
         )
-        policy = ConsolidationPolicy(max_active_messages=4, keep_recent_messages=0, min_batch_messages=4)
+        policy = ConsolidationPolicy(max_unconsolidated_messages=4, keep_recent_messages=0, min_batch_messages=4)
         runner = MemoryConsolidator(state, memory, llm, policy=policy)
         runner.consolidate_once("merge-prune", today=date(2023, 5, 24))
 
@@ -487,7 +505,6 @@ def test_consolidator_ignores_legacy_items_format(tmp_path: Path) -> None:
             [
                 json.dumps(
                     {
-                        "session_summary": "用户喜欢乌龙茶。",
                         "memories": [
                             {
                                 "topic": "preferences",
@@ -501,7 +518,7 @@ def test_consolidator_ignores_legacy_items_format(tmp_path: Path) -> None:
                 )
             ]
         )
-        policy = ConsolidationPolicy(max_active_messages=2, keep_recent_messages=0, min_batch_messages=2)
+        policy = ConsolidationPolicy(max_unconsolidated_messages=2, keep_recent_messages=0, min_batch_messages=2)
         runner = MemoryConsolidator(state, memory, llm, policy=policy)
         result = runner.consolidate_once("legacy-items", today=date(2026, 11, 20))
         assert result is not None
@@ -519,18 +536,18 @@ def test_consolidator_batch_cap_today_fn_turn_tag_protection_and_backoff(tmp_pat
         # 1. 验证 max_batch_messages=24（默认）与奇数配额时均按偶数对截取且不劈开 user+assistant
         for i in range(18):
             state.append_turn("s-batch", f"u-{i}", f"a-{i}")
-        policy_default = ConsolidationPolicy(max_active_messages=16, keep_recent_messages=6, min_batch_messages=4)
+        policy_default = ConsolidationPolicy(max_unconsolidated_messages=16, keep_recent_messages=6, min_batch_messages=4)
         assert policy_default.max_batch_messages == 24
         llm_noop = ControlledLLM([])
         cons_default = MemoryConsolidator(state, memory, llm_noop, policy=policy_default)
         selected_default = cons_default.select_batch("s-batch")
         assert selected_default is not None
-        assert len(selected_default[1]) == 24
-        assert selected_default[1][0]["role"] == "user"
-        assert selected_default[1][-1]["role"] == "assistant"
+        assert len(selected_default) == 24
+        assert selected_default[0]["role"] == "user"
+        assert selected_default[-1]["role"] == "assistant"
 
         policy_odd = ConsolidationPolicy(
-            max_active_messages=10,
+            max_unconsolidated_messages=10,
             keep_recent_messages=2,
             min_batch_messages=4,
             max_batch_messages=7,
@@ -538,8 +555,8 @@ def test_consolidator_batch_cap_today_fn_turn_tag_protection_and_backoff(tmp_pat
         cons_odd = MemoryConsolidator(state, memory, llm_noop, policy=policy_odd)
         selected_odd = cons_odd.select_batch("s-batch")
         assert selected_odd is not None
-        assert len(selected_odd[1]) == 6
-        assert selected_odd[1][-1]["role"] == "assistant"
+        assert len(selected_odd) == 6
+        assert selected_odd[-1]["role"] == "assistant"
 
         # 2. 验证 today_fn 注入、read_topic_snapshots 跳过仅含在途行空块、未落盘操作绝不误删 (msg#...) 事实、以及在途回滚不丢已沉淀同文事实
         only_inflight_mem = MemoryStore(tmp_path / "only_inflight_data")
@@ -556,7 +573,6 @@ def test_consolidator_batch_cap_today_fn_turn_tag_protection_and_backoff(tmp_pat
             [
                 json.dumps(
                     {
-                        "session_summary": "用户昨天买了新键盘。",
                         "memories": [
                             {
                                 "topic": "facts",
@@ -583,7 +599,7 @@ def test_consolidator_batch_cap_today_fn_turn_tag_protection_and_backoff(tmp_pat
             state,
             memory,
             cons_llm,
-            policy=ConsolidationPolicy(max_active_messages=4, keep_recent_messages=0, min_batch_messages=4),
+            policy=ConsolidationPolicy(max_unconsolidated_messages=4, keep_recent_messages=0, min_batch_messages=4),
             today_fn=lambda: logical_day,
         )
         res_day = cons_day.consolidate_once("s-turn-protect")
@@ -600,14 +616,14 @@ def test_consolidator_batch_cap_today_fn_turn_tag_protection_and_backoff(tmp_pat
         assert "被篡改" not in facts_body
         assert "(turn#fake999)" not in facts_body
         assert f"(msg#{m_mouse}) 前天买过旧鼠标" in facts_body
-        assert "[2025-03-15] 2025-03-14 买了新键盘。" in facts_body
-        assert "[2025-03-15] 尚未落库的在途事实" in facts_body
+        assert "- [2025-03-15] [v1]" in facts_body and "2025-03-14 买了新键盘。" in facts_body
+        assert "尚未落库的在途事实" in facts_body
 
         # 前台流异常回滚移除 (turn#deadbeef1234) 后，后台已沉淀落盘的同文正式条目依然保留不丢失
         memory.finalize_turn_fact("deadbeef1234", message_id=None)
         facts_after_rollback = (memory.memory_dir / "facts.md").read_text(encoding="utf-8")
         assert "(turn#deadbeef1234)" not in facts_after_rollback
-        assert "[2025-03-15] 尚未落库的在途事实" in facts_after_rollback
+        assert "尚未落库的在途事实" in facts_after_rollback
         assert f"(msg#{m_mouse}) 前天买过旧鼠标" in facts_after_rollback
 
         # 3. 验证 BackgroundConsolidator 按 chat_id 失败计数与指数退避（注入确定性时钟零等待）
@@ -640,12 +656,12 @@ def test_consolidator_batch_cap_today_fn_turn_tag_protection_and_backoff(tmp_pat
                     if self.calls.count("s-backoff") <= 2:
                         raise RuntimeError("transient llm error")
                     return AssistantMessage.from_text(
-                        json.dumps({"session_summary": "backoff recovered", "memories": []}),
+                        json.dumps({"memories": []}),
                         stop_reason="stop",
                     )
                 self.calls.append("s-other")
                 return AssistantMessage.from_text(
-                    json.dumps({"session_summary": "other ok", "memories": []}),
+                    json.dumps({"memories": []}),
                     stop_reason="stop",
                 )
 
@@ -664,7 +680,7 @@ def test_consolidator_batch_cap_today_fn_turn_tag_protection_and_backoff(tmp_pat
                 state,
                 memory,
                 probe_llm,
-                policy=ConsolidationPolicy(max_active_messages=6, keep_recent_messages=2, min_batch_messages=4),
+                policy=ConsolidationPolicy(max_unconsolidated_messages=6, keep_recent_messages=2, min_batch_messages=4),
             ),
             clock=lambda: now_ts[0],
             base_backoff_seconds=2.0,

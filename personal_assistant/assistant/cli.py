@@ -250,10 +250,16 @@ def run_repl(
             if isinstance(cache_info, dict) and cache_info.get("llm_calls"):
                 print(f"  [Cache] {format_cache_summary(cache_info)}")
             if result.get("consolidation_scheduled"):
-                print("  [Memory] 上下文已达阈值，后台正在自动沉淀长期记忆并缩减上下文…")
+                print("  [Memory] 后台正在自动沉淀长期记忆…")
+            if result.get("compaction_scheduled"):
+                print("  [Compaction] 上下文已达阈值，后台正在自动压缩前情摘要…")
     finally:
         if owned:
-            active_app.close()
+            try:
+                if active_app.auto_consolidate:
+                    active_app.flush_consolidation(chat_id, timeout=5.0)
+            finally:
+                active_app.close()
 
 
 # 零代码终端交互配置向导：只需选厂商编号并粘贴 API Key，自动生成 0600 权限的 models.dsl 与 models.json

@@ -1,4 +1,4 @@
-"""极简 SQLite 状态存储：维护对话历史 messages 与上下文压缩状态 session_compactions。"""
+"""极简 SQLite 状态存储：维护对话历史 messages、读路径压缩状态 session_compactions 与写路径沉淀游标 session_consolidations。"""
 from __future__ import annotations
 
 import sqlite3
@@ -18,7 +18,7 @@ def connect_sqlite(path: Path | str, timeout: float = 5.0) -> sqlite3.Connection
     return conn
 
 
-# 幂等初始化 messages 与 session_compactions 表结构及查询索引
+# 幂等初始化 messages、session_compactions 与 session_consolidations 表结构及兼容迁移
 def init_schema(conn: sqlite3.Connection) -> None:
     conn.execute(
         """
@@ -40,6 +40,29 @@ def init_schema(conn: sqlite3.Connection) -> None:
             chat_id TEXT PRIMARY KEY,
             summary TEXT NOT NULL,
             compacted_until_id INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL,
+            retry_failures INTEGER NOT NULL DEFAULT 0,
+            degraded INTEGER NOT NULL DEFAULT 0
+        )
+        """
+    )
+    existing_cols = {
+        str(row["name"] if isinstance(row, sqlite3.Row) else row[1])
+        for row in conn.execute("PRAGMA table_info(session_compactions)").fetchall()
+    }
+    if "retry_failures" not in existing_cols:
+        conn.execute(
+            "ALTER TABLE session_compactions ADD COLUMN retry_failures INTEGER NOT NULL DEFAULT 0"
+        )
+    if "degraded" not in existing_cols:
+        conn.execute(
+            "ALTER TABLE session_compactions ADD COLUMN degraded INTEGER NOT NULL DEFAULT 0"
+        )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS session_consolidations (
+            chat_id TEXT PRIMARY KEY,
+            consolidated_until_id INTEGER NOT NULL DEFAULT 0,
             updated_at TEXT NOT NULL
         )
         """
@@ -124,26 +147,34 @@ class StateStore:
             ).fetchone()
         return int(row["max_id"]) if row is not None else 0
 
-    # 读取指定会话的上下文压缩状态（前情摘要与已沉淀截止消息编号）
+    # 读取指定会话的上下文压缩状态（前情摘要、已压缩截止编号与降级失败计数）
     def get_compaction(self, chat_id: str) -> dict[str, object]:
         with self._lock:
             row = self.conn.execute(
                 """
-                SELECT summary, compacted_until_id, updated_at
+                SELECT summary, compacted_until_id, updated_at, retry_failures, degraded
                 FROM session_compactions
                 WHERE chat_id = ?
                 """,
                 (chat_id,),
             ).fetchone()
         if row is None:
-            return {"summary": "", "compacted_until_id": 0, "updated_at": ""}
+            return {
+                "summary": "",
+                "compacted_until_id": 0,
+                "updated_at": "",
+                "retry_failures": 0,
+                "degraded": False,
+            }
         return {
             "summary": str(row["summary"]),
             "compacted_until_id": int(row["compacted_until_id"]),
             "updated_at": str(row["updated_at"]),
+            "retry_failures": int(row["retry_failures"]),
+            "degraded": bool(row["degraded"]),
         }
 
-    # 原子保存会话前情摘要并单调推进已沉淀游标（不会回退游标，也不删除原始消息）
+    # 原子保存会话前情摘要并单调推进已压缩游标，同时清除失败计数与降级标志
     def save_compaction(self, chat_id: str, summary: str, compacted_until_id: int) -> None:
         updated_at = datetime.now(UTC).isoformat()
         with self._lock:
@@ -152,16 +183,129 @@ class StateStore:
                 return
             self.conn.execute(
                 """
-                INSERT INTO session_compactions (chat_id, summary, compacted_until_id, updated_at)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO session_compactions (
+                    chat_id, summary, compacted_until_id, updated_at, retry_failures, degraded
+                )
+                VALUES (?, ?, ?, ?, 0, 0)
                 ON CONFLICT(chat_id) DO UPDATE SET
                     summary = excluded.summary,
                     compacted_until_id = excluded.compacted_until_id,
-                    updated_at = excluded.updated_at
+                    updated_at = excluded.updated_at,
+                    retry_failures = 0,
+                    degraded = 0
                 """,
                 (chat_id, summary.strip(), int(compacted_until_id), updated_at),
             )
             self.conn.commit()
+
+    # 记录一次压缩失败并累加 retry_failures，达到 retry_budget 时置为 degraded（绝不推进游标或覆盖旧摘要）
+    def record_compaction_failure(self, chat_id: str, *, retry_budget: int = 2) -> dict[str, object]:
+        updated_at = datetime.now(UTC).isoformat()
+        budget = max(1, int(retry_budget))
+        with self._lock:
+            current = self.get_compaction(chat_id)
+            new_failures = int(current["retry_failures"]) + 1
+            degraded = 1 if (bool(current["degraded"]) or new_failures >= budget) else 0
+            self.conn.execute(
+                """
+                INSERT INTO session_compactions (
+                    chat_id, summary, compacted_until_id, updated_at, retry_failures, degraded
+                )
+                VALUES (?, '', 0, ?, ?, ?)
+                ON CONFLICT(chat_id) DO UPDATE SET
+                    updated_at = excluded.updated_at,
+                    retry_failures = excluded.retry_failures,
+                    degraded = excluded.degraded
+                """,
+                (chat_id, updated_at, new_failures, degraded),
+            )
+            self.conn.commit()
+            return self.get_compaction(chat_id)
+
+    # 重置指定会话的压缩降级状态与失败计数（仅在行存在时更新）
+    def reset_compaction_degraded(self, chat_id: str) -> None:
+        updated_at = datetime.now(UTC).isoformat()
+        with self._lock:
+            self.conn.execute(
+                """
+                UPDATE session_compactions
+                SET retry_failures = 0, degraded = 0, updated_at = ?
+                WHERE chat_id = ?
+                """,
+                (updated_at, chat_id),
+            )
+            self.conn.commit()
+
+    # 读取指定会话的后台记忆沉淀写路径游标（与压缩游标完全独立）
+    def get_consolidation_cursor(self, chat_id: str) -> dict[str, object]:
+        with self._lock:
+            row = self.conn.execute(
+                """
+                SELECT consolidated_until_id, updated_at
+                FROM session_consolidations
+                WHERE chat_id = ?
+                """,
+                (chat_id,),
+            ).fetchone()
+        if row is None:
+            return {"consolidated_until_id": 0, "updated_at": ""}
+        return {
+            "consolidated_until_id": int(row["consolidated_until_id"]),
+            "updated_at": str(row["updated_at"]),
+        }
+
+    # 单调推进指定会话的记忆沉淀游标（不回退，也不触碰 session_compactions 表）
+    def advance_consolidation_cursor(self, chat_id: str, consolidated_until_id: int) -> None:
+        target_id = int(consolidated_until_id)
+        updated_at = datetime.now(UTC).isoformat()
+        with self._lock:
+            current = self.get_consolidation_cursor(chat_id)
+            if target_id <= int(current["consolidated_until_id"]):
+                return
+            self.conn.execute(
+                """
+                INSERT INTO session_consolidations (chat_id, consolidated_until_id, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(chat_id) DO UPDATE SET
+                    consolidated_until_id = excluded.consolidated_until_id,
+                    updated_at = excluded.updated_at
+                """,
+                (chat_id, target_id, updated_at),
+            )
+            self.conn.commit()
+
+    # 在已持有锁的临界区内按游标下界正序查询会话消息，可选截取尾部 limit 条
+    def _messages_after(
+        self,
+        chat_id: str,
+        after_id: int,
+        *,
+        limit: int | None = None,
+    ) -> list[dict[str, object]]:
+        if limit is None:
+            rows = self.conn.execute(
+                """
+                SELECT id, chat_id, role, content, created_at
+                FROM messages
+                WHERE chat_id = ? AND id > ?
+                ORDER BY id ASC
+                """,
+                (chat_id, after_id),
+            ).fetchall()
+            return [self._row_to_message(row) for row in rows]
+        if limit <= 0:
+            return []
+        rows = self.conn.execute(
+            """
+            SELECT id, chat_id, role, content, created_at
+            FROM messages
+            WHERE chat_id = ? AND id > ?
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (chat_id, after_id, limit),
+        ).fetchall()
+        return [self._row_to_message(row) for row in reversed(rows)]
 
     # 在单个互斥锁临界区内原子读取会话压缩状态与活跃消息列表，避免后台推进游标导致空洞
     def get_context_snapshot(
@@ -173,30 +317,7 @@ class StateStore:
         with self._lock:
             compaction = self.get_compaction(chat_id)
             compacted_until = int(compaction["compacted_until_id"])
-            if limit is None:
-                rows = self.conn.execute(
-                    """
-                    SELECT id, chat_id, role, content, created_at
-                    FROM messages
-                    WHERE chat_id = ? AND id > ?
-                    ORDER BY id ASC
-                    """,
-                    (chat_id, compacted_until),
-                ).fetchall()
-                return compaction, [self._row_to_message(row) for row in rows]
-            if limit <= 0:
-                return compaction, []
-            rows = self.conn.execute(
-                """
-                SELECT id, chat_id, role, content, created_at
-                FROM messages
-                WHERE chat_id = ? AND id > ?
-                ORDER BY id DESC
-                LIMIT ?
-                """,
-                (chat_id, compacted_until, limit),
-            ).fetchall()
-            return compaction, [self._row_to_message(row) for row in reversed(rows)]
+            return compaction, self._messages_after(chat_id, compacted_until, limit=limit)
 
     # 按时间正序返回指定会话尚未被压缩的活跃消息（id > compacted_until_id）
     def active_messages(
@@ -204,6 +325,74 @@ class StateStore:
     ) -> list[dict[str, object]]:
         _, messages = self.get_context_snapshot(chat_id, limit=limit)
         return messages
+
+    # 按时间正序返回指定会话尚未被记忆沉淀的原始消息（id > consolidated_until_id，对压缩游标完全盲视）
+    def unconsolidated_messages(
+        self, chat_id: str, *, limit: int | None = None
+    ) -> list[dict[str, object]]:
+        with self._lock:
+            cursor = self.get_consolidation_cursor(chat_id)
+            return self._messages_after(
+                chat_id, int(cursor["consolidated_until_id"]), limit=limit
+            )
+
+    # 统计全部会话的压缩降级数量与占比（用于监控降级会话率）
+    def degraded_session_stats(self) -> dict[str, object]:
+        with self._lock:
+            total_row = self.conn.execute(
+                """
+                SELECT COUNT(*) AS total FROM (
+                    SELECT chat_id FROM messages
+                    UNION
+                    SELECT chat_id FROM session_compactions
+                )
+                """
+            ).fetchone()
+            degraded_row = self.conn.execute(
+                "SELECT COUNT(*) AS total FROM session_compactions WHERE degraded = 1"
+            ).fetchone()
+        total_sessions = int(total_row["total"]) if total_row is not None else 0
+        degraded_sessions = int(degraded_row["total"]) if degraded_row is not None else 0
+        ratio = round(degraded_sessions / total_sessions, 4) if total_sessions > 0 else 0.0
+        return {
+            "total_sessions": total_sessions,
+            "degraded_sessions": degraded_sessions,
+            "degraded_sessions_ratio": ratio,
+        }
+
+    # 返回指定会话的读写双游标诊断信息（含重叠消息数、重叠率与降级状态）
+    def cursor_diagnostics(self, chat_id: str) -> dict[str, object]:
+        with self._lock:
+            comp = self.get_compaction(chat_id)
+            cons = self.get_consolidation_cursor(chat_id)
+            comp_id = int(comp["compacted_until_id"])
+            cons_id = int(cons["consolidated_until_id"])
+            low_id = min(comp_id, cons_id)
+            high_id = max(comp_id, cons_id)
+            row = self.conn.execute(
+                """
+                SELECT
+                    COALESCE(MAX(id), 0) AS max_id,
+                    SUM(CASE WHEN id <= ? THEN 1 ELSE 0 END) AS overlap_cnt,
+                    SUM(CASE WHEN id <= ? THEN 1 ELSE 0 END) AS union_cnt
+                FROM messages
+                WHERE chat_id = ?
+                """,
+                (low_id, high_id, chat_id),
+            ).fetchone()
+        max_id = int(row["max_id"]) if row is not None else 0
+        overlap_cnt = int(row["overlap_cnt"] or 0) if row is not None else 0
+        union_cnt = int(row["union_cnt"] or 0) if row is not None else 0
+        overlap_ratio = round(overlap_cnt / union_cnt, 4) if union_cnt > 0 else 0.0
+        return {
+            "chat_id": chat_id,
+            "compacted_until_id": comp_id,
+            "consolidated_until_id": cons_id,
+            "max_message_id": max_id,
+            "overlap_messages": overlap_cnt,
+            "overlap_ratio": overlap_ratio,
+            "degraded": bool(comp["degraded"]),
+        }
 
     # 统计全部或单个会话已保存的消息总数
     def count_messages(self, chat_id: str | None = None) -> int:

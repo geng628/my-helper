@@ -51,6 +51,39 @@ def _valid_msg_id(raw_id: object) -> int | None:
     return None
 
 
+# 将被窗口省略的已落库原始消息确定性摘要为纯静态索引提示（零 LLM 调用，仅引用持久化 raw_log 整数编号）
+def build_deterministic_elision_notice(elided: list[dict[str, object]]) -> str:
+    persisted: list[tuple[int, dict[str, object]]] = []
+    for msg in elided:
+        mid = _valid_msg_id(msg.get("id"))
+        if mid is not None:
+            persisted.append((mid, msg))
+    if not persisted:
+        return ""
+    first_id = min(mid for mid, _ in persisted)
+    last_id = max(mid for mid, _ in persisted)
+    user_msgs = [
+        cleaned
+        for _, msg in persisted
+        if msg.get("role") == "user" and (cleaned := " ".join(str(msg.get("content") or "").split()))
+    ]
+    assistant_count = sum(1 for _, msg in persisted if msg.get("role") == "assistant")
+    lines = [
+        (
+            f"因上下文窗口限制，已确定性省略 {len(persisted)} 条已持久化消息"
+            f"（raw#{first_id}-{last_id}；用户 {len(user_msgs)} 条、助手 {assistant_count} 条）。"
+        )
+    ]
+    if user_msgs:
+        first_snip = user_msgs[0][:60] + ("…" if len(user_msgs[0]) > 60 else "")
+        lines.append(f"- 早期首条用户提问：{first_snip}")
+        if len(user_msgs) > 1:
+            last_snip = user_msgs[-1][:60] + ("…" if len(user_msgs[-1]) > 60 else "")
+            lines.append(f"- 省略段末条用户提问：{last_snip}")
+    lines.append("如需查阅被省略原话，请调用 search_chat_history 按关键词回溯原始对话记录。")
+    return "\n".join(lines)
+
+
 # 粘性边界按块裁剪活跃历史：未超上限保持队头纹丝不动，仅在超限时整块切至目标水位并推进 floor_id 以守护 KV Cache
 def select_chunked_history(
     active_all: list[dict[str, object]],
@@ -369,12 +402,12 @@ class ContextAssembler:
             self._last_archive_day = max(self._last_archive_day, today_str)
             return archived
 
-    # 按会话粘性边界裁剪活跃历史并按真 LRU 刷新命中会话热度（全程持锁避免并发后台回调清空 floor 时被旧结果覆写）
+    # 按会话粘性边界裁剪活跃历史并返回确定性省略提示，按真 LRU 刷新命中会话热度（保持两次切块之间字节级稳定）
     def select_history(
         self,
         chat_id: str,
         active_all: list[dict[str, object]],
-    ) -> list[dict[str, object]]:
+    ) -> tuple[list[dict[str, object]], str]:
         cap = self._session_cap()
         with self._lock:
             existing = self._history_trim_floors.pop(chat_id, None)
@@ -389,9 +422,21 @@ class ContextAssembler:
                 while len(self._history_trim_floors) >= cap:
                     self._history_trim_floors.pop(next(iter(self._history_trim_floors)))
                 self._history_trim_floors[chat_id] = new_floor
-            return selected
+            active_floor = new_floor
+        elision_notice = (
+            build_deterministic_elision_notice(
+                [
+                    msg
+                    for msg in active_all
+                    if (mid := _valid_msg_id(msg.get("id"))) is not None and mid <= active_floor
+                ]
+            )
+            if active_floor > 0
+            else ""
+        )
+        return selected, elision_notice
 
-    # 按变化频率分层组装中立 Context：静态 system 前缀 -> <system-reminder> 隔离前情摘要 + 稳定历史 -> 带日期信封的当前提问
+    # 按变化频率分层组装中立 Context：静态 system 前缀 -> <system-reminder> 隔离前情摘要/省略提示 + 稳定历史 -> 带日期信封的当前提问
     def assemble(
         self,
         *,
@@ -401,9 +446,10 @@ class ContextAssembler:
         user_text: str,
         registry: ToolRegistry,
         today: date | None = None,
+        elision_notice: str = "",
     ) -> Context:
         messages: list[Message] = []
-        rendered_summary = format_compaction_summary(summary_text)
+        rendered_summary = format_compaction_summary(summary_text, elision_notice=elision_notice)
         if rendered_summary:
             messages.append(UserMessage(content=rendered_summary))
         for msg in build_history_messages(history):

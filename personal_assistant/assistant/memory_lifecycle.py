@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 
@@ -10,9 +11,13 @@ from personal_assistant.assistant.common import parse_iso_date, today_shanghai
 from personal_assistant.assistant.text_search import tokenize_text
 
 UNTIL_PATTERN = re.compile(r"\(until:\s*(\d{4}-\d{2}-\d{2})\)")
+VERSION_PATTERN = re.compile(r"\[v(\d+)\]")
+SUPERSEDES_PATTERN = re.compile(r"\(supersedes:\s*([^)]+)\)")
+SRC_PATTERN = re.compile(r"\(src:\s*([^)]+)\)")
 MSG_TAG_PATTERN = re.compile(r"\(msg#(\d+)\)")
+_DATE_PREFIX_PATTERN = re.compile(r"\[(\d{4}-\d{2}-\d{2})(?:\s+\d{2}:\d{2})?\]")
 ECHOED_PREFIX_PATTERN = re.compile(
-    r"^(?:-\s+)?(?:\[\d{4}-\d{2}-\d{2}(?:\s+\d{2}:\d{2})?\]\s*)*(?:\(until:\s*\d{4}-\d{2}-\d{2}\)\s*)?"
+    r"^(?:-\s+)?(?:\[\d{4}-\d{2}-\d{2}(?:\s+\d{2}:\d{2})?\]\s*|\[v\d+\]\s*|\(until:\s*\d{4}-\d{2}-\d{2}\)\s*|\(supersedes:\s*[^)]+\)\s*|\(src:\s*[^)]+\)\s*|-\s+)*"
 )
 RESERVED_MEMORY_TOPICS = frozenset({"memory", "audit", "rules", "archive"})
 ARCHIVE_INDEX_PATH = "data/memory/archive"
@@ -27,6 +32,67 @@ IndexFn = Callable[[str, str], None]
 AuditFn = Callable[..., dict[str, object]]
 
 
+# 结构化记忆条目信封：承载生效日期、版本号、正文与可选有效期/替代引用/原始消息溯源编号
+@dataclass(frozen=True)
+class MemoryEnvelope:
+    effective_at: str
+    version: int
+    body: str
+    until: str | None = None
+    supersedes: str | None = None
+    source_raw_ids: tuple[int, ...] = ()
+
+
+# 将正整数原始消息编号集合去重排序并压缩为连续区间文本（如 [1,2,3,5,6] -> "raw#1-3,5-6"）
+def format_raw_id_span(raw_ids: Iterable[int]) -> str:
+    ids = sorted(
+        {x for x in raw_ids if isinstance(x, int) and not isinstance(x, bool) and x > 0}
+    )
+    if not ids:
+        return ""
+    parts: list[str] = []
+    start = end = ids[0]
+    for num in ids[1:]:
+        if num == end + 1:
+            end = num
+        else:
+            parts.append(f"{start}-{end}" if end > start else f"{start}")
+            start = end = num
+    parts.append(f"{start}-{end}" if end > start else f"{start}")
+    return "raw#" + ",".join(parts)
+
+
+# 将溯源区间字符串（如 "raw#1-3,5-6" 或 "1-3,5-6"）还原为升序去重的正整数元组
+def parse_raw_id_span(raw: str) -> tuple[int, ...]:
+    text = raw.strip()
+    if text.lower().startswith("raw#"):
+        text = text[4:].strip()
+    if not text:
+        return ()
+    ids: set[int] = set()
+    for chunk in text.split(","):
+        part = chunk.strip()
+        if not part:
+            continue
+        if "-" in part:
+            left, right = part.split("-", 1)
+            try:
+                start = int(left.strip())
+                end = int(right.strip())
+            except ValueError:
+                continue
+            if start > 0 and end >= start:
+                ids.update(range(start, end + 1))
+        else:
+            try:
+                num = int(part)
+            except ValueError:
+                continue
+            if num > 0:
+                ids.add(num)
+    return tuple(sorted(ids))
+
+
 # 判断单行记忆是否带 (until: YYYY-MM-DD) 且已严格过期（until < today 为过期，当天仍有效）
 def is_line_expired(line: str, today: date | None = None) -> bool:
     match = UNTIL_PATTERN.search(line)
@@ -39,18 +105,61 @@ def is_line_expired(line: str, today: date | None = None) -> bool:
     return until_day < ref_day
 
 
-# 清洗模型输出中可能误复读的列表符、旧日期与旧 until 前缀，避免出现重复时间戳
+# 清洗模型输出或旧行中的列表符、日期、版本号、[until/supersedes/src] 等元数据前缀，提取纯正文
 def clean_memory_body(text: str) -> str:
     collapsed = " ".join(text.split())
     return ECHOED_PREFIX_PATTERN.sub("", collapsed).strip()
 
 
-# 格式化单条主题记忆行（可选附加 (until: YYYY-MM-DD) 有效期标记）
-def format_memory_bullet(text: str, stamp_day: date, until_day: date | None = None) -> str:
+# 格式化单条主题记忆行（统一写入 [YYYY-MM-DD] [vN] 及可选 until / supersedes / src 元数据标签）
+def format_memory_bullet(
+    text: str,
+    stamp_day: date,
+    until_day: date | None = None,
+    *,
+    version: int = 1,
+    supersedes: str | None = None,
+    source_raw_ids: Iterable[int] = (),
+) -> str:
     body = clean_memory_body(text)
+    parts = [f"- [{stamp_day.isoformat()}]", f"[v{max(1, int(version))}]"]
     if until_day is not None:
-        return f"- [{stamp_day.isoformat()}] (until: {until_day.isoformat()}) {body}"
-    return f"- [{stamp_day.isoformat()}] {body}"
+        parts.append(f"(until: {until_day.isoformat()})")
+    if supersedes is not None and supersedes.strip():
+        parts.append(f"(supersedes: {supersedes.strip()})")
+    raw_span = format_raw_id_span(source_raw_ids)
+    if raw_span:
+        parts.append(f"(src: {raw_span})")
+    if body:
+        parts.append(body)
+    return " ".join(parts)
+
+
+# 解析新版或历史主题记忆列表行为结构化 MemoryEnvelope；非 `- ` 开头的行返回 None
+def parse_memory_bullet(line: str) -> MemoryEnvelope | None:
+    stripped = line.lstrip()
+    if not stripped.startswith("- "):
+        return None
+    prefix_match = ECHOED_PREFIX_PATTERN.match(stripped)
+    prefix = prefix_match.group(0) if prefix_match else ""
+    date_match = _DATE_PREFIX_PATTERN.search(prefix)
+    effective_at = date_match.group(1) if date_match else ""
+    ver_match = VERSION_PATTERN.search(prefix)
+    version = max(1, int(ver_match.group(1))) if ver_match else 1
+    until_match = UNTIL_PATTERN.search(stripped)
+    until = until_match.group(1) if until_match else None
+    sup_match = SUPERSEDES_PATTERN.search(prefix)
+    supersedes = sup_match.group(1).strip() if sup_match else None
+    src_match = SRC_PATTERN.search(prefix)
+    source_raw_ids = parse_raw_id_span(src_match.group(1)) if src_match else ()
+    return MemoryEnvelope(
+        effective_at=effective_at,
+        version=version,
+        body=clean_memory_body(stripped),
+        until=until,
+        supersedes=supersedes,
+        source_raw_ids=source_raw_ids,
+    )
 
 
 # 判断文本或列表行是否包含尚未提交的 (turn#...) 流式暂存标记
@@ -92,31 +201,38 @@ def _bullet_contains_clause(line: str, clause: str) -> bool:
     return re.search(pattern, body) is not None
 
 
-# 将补充维度无损拼接至已有记忆行尾部，保留原日期、原正文与既有 until 标记
+# 将补充维度无损拼接至已有记忆行尾部，保留原日期、既有 until/supersedes 并递增版本号与并集溯源编号
 def _merge_memory_bullet(
     existing_line: str,
     addition: str,
     *,
     stamp_day: date,
     until_day: date | None = None,
+    source_raw_ids: Iterable[int] = (),
 ) -> str:
+    old_env = parse_memory_bullet(existing_line)
+    old_day = parse_iso_date(old_env.effective_at) if old_env and old_env.effective_at else None
+    effective_day = old_day or stamp_day
+    old_until = parse_iso_date(old_env.until) if old_env and old_env.until else None
+    merged_until = old_until or until_day
+    new_version = (old_env.version + 1) if old_env else 2
+    merged_supersedes = old_env.supersedes if old_env else None
+    merged_raw_ids = sorted(
+        set(old_env.source_raw_ids if old_env else ())
+        | {x for x in source_raw_ids if isinstance(x, int) and not isinstance(x, bool) and x > 0}
+    )
+    old_body = old_env.body if old_env else clean_memory_body(existing_line)
     clean_addition = clean_memory_body(addition)
-    base = existing_line.rstrip()
-    if until_day is not None and not UNTIL_PATTERN.search(base):
-        until_tag = f"(until: {until_day.isoformat()}) "
-        base = re.sub(
-            r"^(\s*-\s+\[\d{4}-\d{2}-\d{2}(?:\s+\d{2}:\d{2})?\]\s+)",
-            rf"\1{until_tag}",
-            base,
-            count=1,
-        )
-        if until_tag not in base:
-            indent = base[: len(base) - len(base.lstrip())]
-            stripped_body = re.sub(r"^\s*-\s+", "", base).strip()
-            base = f"{indent}- [{stamp_day.isoformat()}] {until_tag}{stripped_body}"
-    sep = "；" if re.search(r"[\u4e00-\u9fff]", base + clean_addition) else "; "
-    base = base.rstrip("。；;.")
-    return f"{base}{sep}{clean_addition}"
+    sep = "；" if re.search(r"[\u4e00-\u9fff]", old_body + clean_addition) else "; "
+    merged_body = f"{old_body.rstrip('。；;.')}{sep}{clean_addition}" if old_body else clean_addition
+    return format_memory_bullet(
+        merged_body,
+        effective_day,
+        merged_until,
+        version=new_version,
+        supersedes=merged_supersedes,
+        source_raw_ids=merged_raw_ids,
+    )
 
 
 # 读取全部活跃主题记忆文件快照（排除 MEMORY.md、archive/ 与未提交的 turn# 暂存行），供沉淀器读旧改旧消冲突
@@ -172,18 +288,17 @@ def _append_to_monthly_archive(
     return f"data/memory/archive/{archive_name}"
 
 
-# 将被 replace/remove 软退休的旧事实及替代链追加写入 archive/YYYY-MM.md（跳过正在规范化的 msg# 裸原话）
+# 将被 replace/remove 软退休的旧事实及显式版本替代链追加写入 archive/YYYY-MM.md（跳过正在规范化的 msg# 裸原话）
 def _append_superseded_records(
     archive_dir: Path,
-    source_name: str,
-    retired: list[tuple[str, str]],
+    retired: list[tuple[str, str, str]],
     *,
     write_fn: WriteFn,
     ref_day: date,
 ) -> str:
     entries = [
-        f"- [superseded {ref_day.isoformat()} | from: {source_name}] {old_line} -> superseded_by: {repl}"
-        for old_line, repl in retired
+        f"- [superseded {ref_day.isoformat()} | from: {from_ver}] {old_line} -> superseded_by: {to_ver}"
+        for from_ver, old_line, to_ver in retired
         if not MSG_TAG_PATTERN.search(old_line)
     ]
     return _append_to_monthly_archive(archive_dir, ref_day, entries, write_fn=write_fn)
@@ -203,6 +318,7 @@ def apply_topic_operations(
     archive_dir: Path | None = None,
     today: date | None = None,
     applied_texts: list[str] | None = None,
+    source_raw_ids: Iterable[int] = (),
 ) -> str | None:
     slug = re.sub(r"[^a-z0-9_-]+", "-", topic.strip().lower()).strip("-_")[:40]
     if not slug or slug in RESERVED_MEMORY_TOPICS:
@@ -211,6 +327,11 @@ def apply_topic_operations(
         return None
 
     ref_day = today or today_shanghai()
+    raw_ids = tuple(
+        sorted(
+            {x for x in source_raw_ids if isinstance(x, int) and not isinstance(x, bool) and x > 0}
+        )
+    )
     memory_dir.mkdir(parents=True, exist_ok=True)
     target = memory_dir / f"{slug}.md"
     rel_path = f"data/memory/{slug}.md"
@@ -224,7 +345,7 @@ def apply_topic_operations(
     changed = False
     removed_log: list[str] = []
     added_log: list[str] = []
-    superseded_records: list[tuple[str, str]] = []
+    superseded_records: list[tuple[str, str, str]] = []
 
     for op_entry in operations:
         if not isinstance(op_entry, dict):
@@ -240,7 +361,9 @@ def apply_topic_operations(
                 continue
             if any(not _is_inflight_turn_line(existing_line) and body in existing_line for existing_line in lines):
                 continue
-            lines.append(format_memory_bullet(body, ref_day, until_day))
+            lines.append(
+                format_memory_bullet(body, ref_day, until_day, version=1, source_raw_ids=raw_ids)
+            )
             added_log.append(body)
             changed = True
 
@@ -258,7 +381,11 @@ def apply_topic_operations(
                 if _bullet_contains_clause(existing_line, addition):
                     continue
                 lines[idx] = _merge_memory_bullet(
-                    existing_line, addition, stamp_day=ref_day, until_day=until_day
+                    existing_line,
+                    addition,
+                    stamp_day=ref_day,
+                    until_day=until_day,
+                    source_raw_ids=raw_ids,
                 )
                 added_log.append(addition)
                 changed = True
@@ -270,7 +397,11 @@ def apply_topic_operations(
                 and _bullet_contains_clause(existing_line, addition)
                 for existing_line in lines
             ):
-                lines.append(format_memory_bullet(addition, ref_day, until_day))
+                lines.append(
+                    format_memory_bullet(
+                        addition, ref_day, until_day, version=1, source_raw_ids=raw_ids
+                    )
+                )
                 added_log.append(addition)
                 changed = True
 
@@ -281,13 +412,27 @@ def apply_topic_operations(
                 continue
             if until_day is not None and until_day < ref_day:
                 continue
-            formatted = format_memory_bullet(new_body, ref_day, until_day)
             matched_indices = _find_matching_indices(lines, old_key)
             if matched_indices:
                 first_idx = matched_indices[0]
+                old_env = parse_memory_bullet(lines[first_idx])
+                old_ver = old_env.version if old_env else 1
+                new_ver = old_ver + 1
+                sup_ref = f"{slug}.md@v{old_ver}"
+                formatted = format_memory_bullet(
+                    new_body,
+                    ref_day,
+                    until_day,
+                    version=new_ver,
+                    supersedes=sup_ref,
+                    source_raw_ids=raw_ids,
+                )
+                to_ver = f"{slug}.md@v{new_ver}"
                 for idx in matched_indices:
+                    line_env = parse_memory_bullet(lines[idx])
+                    from_ver = f"{slug}.md@v{line_env.version if line_env else 1}"
                     removed_log.append(lines[idx])
-                    superseded_records.append((lines[idx], formatted))
+                    superseded_records.append((from_ver, lines[idx], to_ver))
                 lines[first_idx] = formatted
                 for idx in reversed(matched_indices[1:]):
                     lines.pop(idx)
@@ -299,7 +444,11 @@ def apply_topic_operations(
                 not _is_inflight_turn_line(existing_line) and new_body in existing_line
                 for existing_line in lines
             ):
-                lines.append(formatted)
+                lines.append(
+                    format_memory_bullet(
+                        new_body, ref_day, until_day, version=1, source_raw_ids=raw_ids
+                    )
+                )
                 added_log.append(new_body)
                 changed = True
 
@@ -311,8 +460,10 @@ def apply_topic_operations(
             kept: list[str] = []
             for idx, line in enumerate(lines):
                 if idx in matched_set:
+                    line_env = parse_memory_bullet(line)
+                    from_ver = f"{slug}.md@v{line_env.version if line_env else 1}"
                     removed_log.append(line)
-                    superseded_records.append((line, "(removed)"))
+                    superseded_records.append((from_ver, line, "(removed)"))
                     changed = True
                 else:
                     kept.append(line)
@@ -329,7 +480,6 @@ def apply_topic_operations(
     if archive_dir is not None and superseded_records:
         archive_rel = _append_superseded_records(
             archive_dir,
-            f"{slug}.md",
             superseded_records,
             write_fn=write_fn,
             ref_day=ref_day,

@@ -554,14 +554,17 @@
       return parts.join(" · ");
     }
 
-    function renderMetaRow(wrap, cache, consolidationScheduled, telemetry) {
+    function renderMetaRow(wrap, cache, consolidationScheduled, compactionScheduled, telemetry) {
       const metaBits = [];
       const perfText = formatTelemetryLine(telemetry);
       if (perfText) metaBits.push(`<span>⏱ ${escapeHtml(perfText)}</span>`);
       const cacheText = formatCacheLine(cache);
       if (cacheText) metaBits.push(`<span>⚡ ${escapeHtml(cacheText)}</span>`);
       if (consolidationScheduled) {
-        metaBits.push(`<span class="badge-mem">🧠 已达阈值，后台正在自动沉淀记忆并压缩上下文</span>`);
+        metaBits.push(`<span class="badge-mem">🧠 后台正在自动沉淀长期记忆</span>`);
+      }
+      if (compactionScheduled) {
+        metaBits.push(`<span class="badge-mem">🗜️ 上下文已达阈值，后台正在自动压缩摘要</span>`);
       }
       if (metaBits.length > 0) {
         const sub = document.createElement("div");
@@ -721,7 +724,7 @@
         const finalReply = String(ev.reply || ctx.replyText);
         ctx.bubble.innerHTML = renderMarkdownLite(finalReply);
         if (ctx.toolState && ctx.toolState.details) ctx.toolState.details.open = false;
-        renderMetaRow(ctx.wrap, ev.cache, ev.consolidation_scheduled, ev.telemetry);
+        renderMetaRow(ctx.wrap, ev.cache, ev.consolidation_scheduled, ev.compaction_scheduled, ev.telemetry);
         chatEl.scrollTop = chatEl.scrollHeight;
       } else if (ev.type === "aborted") {
         collapseThinking(ctx.thinkingState);
@@ -766,7 +769,7 @@
         }
       }
 
-      renderMetaRow(wrap, extra.cache, extra.consolidationScheduled, extra.telemetry);
+      renderMetaRow(wrap, extra.cache, extra.consolidationScheduled, extra.compactionScheduled, extra.telemetry);
 
       chatEl.appendChild(wrap);
       chatEl.scrollTop = chatEl.scrollHeight;
@@ -1096,7 +1099,8 @@
         }
         modalBody.textContent =
           `${mem.overview}\n\n【已启用工具 (${(st.tools || []).length})】\n${(st.tools || []).join(", ")}\n\n` +
-          `【后台沉淀状态】\n${JSON.stringify(st.consolidation || {}, null, 2)}`;
+          `【后台沉淀状态】\n${JSON.stringify(st.consolidation || {}, null, 2)}\n\n` +
+          `【上下文压缩状态】\n${JSON.stringify(st.compaction || {}, null, 2)}`;
       } catch (err) {
         modalBody.textContent = `读取失败：${err}`;
       }
