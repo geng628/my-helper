@@ -343,6 +343,22 @@
   - 实模评测口径：本次聚焦确定性测试基础设施与检索/生命周期缺陷修复，未发起新实模 API 跑分，沿用 `9a9d000` / `1b421d2` 实模基线。
 - **已知边界与下一步**：覆盖率统计基于 `sys.settrace`/`threading.settrace` 采集工作线程与主线程；`plugins/tools/custom_tools.py` 等少数工具分支及未连外网真实 API 路径留待按需补强或实模验收。
 
+### [2026-12-04] 协议翻译器三项边缘缺陷修复、对抗性/多线程/跨重启 E2E 套件与 CI 90% 覆盖率门禁（Issue `#123`，待提交）
+- **背景与目标**：针对四大 Layer 1 协议翻译器在极端畸形/负值/类型错位 SSE 分片下的健壮性、HTTP 传输层边界、并发生命周期竞态及跨冷重启全链路持久化闭环开展对抗性加固，并将多线程语句覆盖率 `>= 90%` 纳入 CI 强制门禁。
+- **核心改动**：
+  - **协议翻译器修复（[../personal_assistant/ai/providers/openai_completions.py](../personal_assistant/ai/providers/openai_completions.py)、[../personal_assistant/ai/providers/anthropic_messages.py](../personal_assistant/ai/providers/anthropic_messages.py)）**：
+    - `extract_openai_usage` 移除 `if prompt_tokens > 0:` 条件，强制对任意非负输入执行 `cached_tokens = min(cached_tokens, prompt_tokens)`，确保负/零 `prompt_tokens` 场景仍严守三元 Token 守恒；
+    - `OpenAICompletionsProvider.stream` 在初始化新工具槽前跳过 `id`/`name`/`arguments` 全空畸形分片（如 `{"index": "bad", "function": null}`），杜绝幽灵无名 `ToolCall`；
+    - `AnthropicMessagesProvider.stream` 在 `content_block_start` 改用 `isinstance(..., str)` 校验文本/思考/签名/工具名字段，并在 `content_block_delta` 校验 `b_type`、缓冲区成员存在性与字符串类型，彻底消除类型错位 delta 引发的 `KeyError` 与 `str(123)` 污染。
+  - **对抗性测试套件与 CI 门禁（[../tests/test_adversarial_providers_concurrency_e2e.py](../tests/test_adversarial_providers_concurrency_e2e.py)、[../.github/workflows/test.yml](../.github/workflows/test.yml)）**：
+    - 固定种子 `20261204` 新增 4 项确定性零 `sleep` 测试：四大协议对抗 SSE Fuzz + Bug #1/#2/#3 不变量、`http.py` 边界/`Retry-After`/脱敏/`_abort_response`/`_post_with_retry` 重试路径、多线程并发 `AssistantApp` 竞态（含 `reload_llm`/`abort_turn`/双后台等待/游标与零 `.tmp-*` 守卫）以及跨冷重启端到端完整旅程（`9091 -> 9092` 冲突替换、`remember_fact` 中止回滚、压缩失败降级 + `【确定性降级窗口省略】`、`/refresh` 恢复、退出冲刷与冷重启工具查证）；
+    - CI 新增 `Run multi-thread coverage gate (>= 90%)`（`uv run python scripts/coverage_report.py --fail-under 90`）。
+- **验证与同口径对比（`55f243e` → 本次提交）**：
+  - 单元测试：`255 passed → 259 passed`（`uv run pytest -v`，`14.54s` 100% 通过）；
+  - 多线程语句覆盖率（`uv run python scripts/coverage_report.py --fail-under 90`）：`TOTAL_STMT_COV=92.61% (covered=7696/8310, miss=614)`（[../personal_assistant/ai/providers/http.py](../personal_assistant/ai/providers/http.py) `89.29%`、[../personal_assistant/ai/providers/anthropic_messages.py](../personal_assistant/ai/providers/anthropic_messages.py) `93.21%`、[../personal_assistant/ai/providers/openai_completions.py](../personal_assistant/ai/providers/openai_completions.py) `94.54%`、[../personal_assistant/ai/providers/openai_reasoning.py](../personal_assistant/ai/providers/openai_reasoning.py) `100.00%`）；
+  - 实模评测口径：本次聚焦协议边缘修复、离线并发/跨重启测试与 CI 门禁，未发起新实模 API 跑分，沿用 `9a9d000` / `1b421d2` 实模基线。
+- **已知边界与下一步**：全量离线测试、并发竞态与覆盖率门禁均已闭环；真实外网模型端点长连接流式表现仍以实模评测账本为准。
+
 ---
 
 ## 六、后续迭代追加记录模板
