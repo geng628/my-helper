@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 from personal_assistant.agent.plugins import Plugin
 from personal_assistant.assistant.common import require_positive_int, today_shanghai
 from personal_assistant.assistant.memory import SearchHit
-from personal_assistant.assistant.memory_lifecycle import UNTIL_PATTERN
+from personal_assistant.assistant.memory_lifecycle import extract_until_date
 from personal_assistant.assistant.text_search import (
     parse_retrieval_thresholds,
     tokenize_text,
@@ -23,12 +23,6 @@ if TYPE_CHECKING:
     from personal_assistant.assistant.memory import MemoryStore
 
 RETRIEVER_NAME = "fts5_bm25"
-
-
-# 解析单行文本中的 (until: YYYY-MM-DD) 截止日期，无截止日期时返回空字符串
-def _extract_until_date(line: str) -> str:
-    match = UNTIL_PATTERN.search(line)
-    return match.group(1) if match else ""
 
 
 # 单个搜索根目录对应的内存 SQLite FTS5 增量索引容器
@@ -127,7 +121,7 @@ class _RootFTSIndex:
         is_archive: int,
     ) -> None:
         lines = text.splitlines()
-        until_dates = [_extract_until_date(line) if track_expiry else "" for line in lines]
+        until_dates = [extract_until_date(line) if track_expiry else "" for line in lines]
         self.file_lines[display_path] = (lines, until_dates)
         if not lines:
             return
