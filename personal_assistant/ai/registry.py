@@ -340,6 +340,9 @@ def from_env(
     raw_max_tokens = str(source.get("LLM_MAX_TOKENS", "") or "").strip()
     if raw_max_tokens:
         raw["max_tokens"] = raw_max_tokens
+    raw_context_window = str(source.get("LLM_CONTEXT_WINDOW", "") or "").strip()
+    if raw_context_window:
+        raw["context_window"] = raw_context_window
     raw_reasoning = str(source.get("LLM_REASONING", "") or "").strip()
     if raw_reasoning:
         raw["reasoning"] = raw_reasoning

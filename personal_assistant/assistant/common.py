@@ -534,32 +534,36 @@ def select_turn_aligned_batch(
     if clamped <= 0:
         return []
     if max_batch > 0 and clamped > max_batch:
-        cap = max_batch - (max_batch % 2) if max_batch >= 2 else max_batch
-        if (
-            1 < cap < len(messages)
-            and messages[cap - 1].get("role") == "user"
-            and messages[cap].get("role") == "assistant"
-        ):
-            cap -= 1
-        clamped = max(1, cap)
+        clamped = max_batch - (max_batch % 2) if max_batch >= 2 else max_batch
+    if (
+        1 < clamped < len(messages)
+        and messages[clamped - 1].get("role") == "user"
+        and messages[clamped].get("role") == "assistant"
+    ):
+        clamped -= 1
+    clamped = max(1, clamped)
     return messages[:clamped]
 
 
-# 按消息条数或总字符数阈值挑选保留最近消息后的待处理前缀批次，未达阈值或不足最小批大小时返回 None
+# 按消息条数、总字符数或强制动态红线挑选保留最近消息后的待处理前缀批次，未达门槛或不足最小批大小时返回 None
 def select_threshold_batch(
     messages: list[dict[str, object]],
     *,
-    max_messages: int,
-    max_chars: int,
+    max_messages: int | None,
+    max_chars: int | None,
     keep_recent: int,
     min_batch: int,
     max_batch: int,
+    force_trigger: bool = False,
 ) -> list[dict[str, object]] | None:
     if not messages:
         return None
-    total_chars = sum(len(str(msg.get("content") or "")) for msg in messages)
-    if len(messages) < max_messages and total_chars < max_chars:
-        return None
+    if not force_trigger:
+        total_chars = sum(len(str(msg.get("content") or "")) for msg in messages)
+        hit_messages = max_messages is not None and len(messages) >= max_messages
+        hit_chars = max_chars is not None and total_chars >= max_chars
+        if not hit_messages and not hit_chars:
+            return None
     cutoff = len(messages) - max(0, keep_recent)
     if cutoff < min_batch or cutoff <= 0:
         return None

@@ -403,12 +403,12 @@ class StreamAbortedError(RuntimeError):
     """流式调用或回合被协同取消时抛出。"""
 
 
-# 解析并校验可选正整数 max_tokens 字段（严格拒绝布尔值、浮点数与非正数）
-def _parse_optional_max_tokens(raw_value: object, name: str) -> int | None:
+# 解析并校验可选正整数字段（如 max_tokens / context_window，严格拒绝布尔值、浮点数与非正数）
+def _parse_optional_positive_int(raw_value: object, name: str, field_name: str) -> int | None:
     if raw_value is None or raw_value == "":
         return None
     if isinstance(raw_value, bool):
-        raise ValueError(f"模型 {name!r} 的 max_tokens 必须是正整数。")
+        raise ValueError(f"模型 {name!r} 的 {field_name} 必须是正整数。")
     if isinstance(raw_value, int):
         parsed = raw_value
     elif isinstance(raw_value, str):
@@ -418,11 +418,11 @@ def _parse_optional_max_tokens(raw_value: object, name: str) -> int | None:
         try:
             parsed = int(stripped)
         except ValueError as error:
-            raise ValueError(f"模型 {name!r} 的 max_tokens 必须是正整数。") from error
+            raise ValueError(f"模型 {name!r} 的 {field_name} 必须是正整数。") from error
     else:
-        raise ValueError(f"模型 {name!r} 的 max_tokens 必须是正整数。")
+        raise ValueError(f"模型 {name!r} 的 {field_name} 必须是正整数。")
     if parsed < 1:
-        raise ValueError(f"模型 {name!r} 的 max_tokens 必须大于等于 1。")
+        raise ValueError(f"模型 {name!r} 的 {field_name} 必须大于等于 1。")
     return parsed
 
 
@@ -483,6 +483,7 @@ class ModelProfile:
     max_tokens: int | None = None
     reasoning: ThinkingLevel = "off"
     cache_retention: CacheRetention = "short"
+    context_window: int | None = None
 
     # 从标准 JSON 字典构造并严格校验 ModelProfile（拒绝旧 provider 字段、非法数值与越界参数）
     @classmethod
@@ -517,7 +518,10 @@ class ModelProfile:
         if not math.isfinite(temp) or not (0.0 <= temp <= 2.0):
             raise ValueError(f"模型 {name!r} 的 temperature 必须在 [0, 2] 之间且为有限数。")
 
-        max_tokens = _parse_optional_max_tokens(raw.get("max_tokens"), name)
+        max_tokens = _parse_optional_positive_int(raw.get("max_tokens"), name, "max_tokens")
+        context_window = _parse_optional_positive_int(
+            raw.get("context_window"), name, "context_window"
+        )
         reasoning = _parse_thinking_level(raw.get("reasoning"), name)
         cache_retention = _parse_cache_retention(raw.get("cache_retention"), name)
         return cls(
@@ -531,6 +535,7 @@ class ModelProfile:
             max_tokens=max_tokens,
             reasoning=reasoning,
             cache_retention=cache_retention,
+            context_window=context_window,
         )
 
     # 解析实际可用的 API Key（优先使用直写的非空 api_key，其次读取 key_env 对应的环境变量）
@@ -558,6 +563,7 @@ class ModelProfile:
             "model": self.model,
             "temperature": self.temperature,
             "max_tokens": self.max_tokens,
+            "context_window": self.context_window,
             "reasoning": self.reasoning,
             "cache_retention": self.cache_retention,
             "api_key_configured": bool(resolved),

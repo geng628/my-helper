@@ -7,14 +7,27 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from personal_assistant.agent.plugins import TaskEvent
-from personal_assistant.ai import Context, ModelInvoker, NoopModelClient, TokenUsage, UserMessage
+from personal_assistant.ai import (
+    THINKING_BUDGETS,
+    Context,
+    ModelInvoker,
+    ModelProfile,
+    NoopModelClient,
+    TokenUsage,
+    UserMessage,
+)
 from personal_assistant.assistant.bg_runner import BackgroundSessionRunner
 from personal_assistant.assistant.common import (
     format_message_transcript,
     parse_json_object,
+    require_positive_int,
     select_threshold_batch,
+    select_turn_aligned_batch,
 )
 from personal_assistant.assistant.db import StateStore
+
+DEFAULT_RESERVE_TOKENS = 16_384
+MAX_OBSERVED_SESSIONS = 256
 
 COMPACTION_SYSTEM_PROMPT = (
     "你是个人助手的后台会话压缩器。你会收到已有前情摘要（如有）与一段即将移出活跃上下文窗口的历史对话。\n"
@@ -28,15 +41,82 @@ COMPACTION_SYSTEM_PROMPT = (
 )
 
 
-# 会话上下文窗口压缩读路径的触发阈值、重试预算与批次策略配置
+# 会话上下文窗口压缩读路径的触发阈值、预留预算、重试预算与批次策略配置
 @dataclass(frozen=True)
 class CompactionPolicy:
-    max_active_messages: int = 40
-    max_active_chars: int = 20_000
+    max_active_messages: int | None = 40
+    max_active_chars: int | None = 20_000
     keep_recent_messages: int = 12
     min_batch_messages: int = 8
     max_batch_messages: int = 40
     retry_budget: int = 2
+    reserve_tokens: int | None = None
+
+    # 校验全部策略参数合法性（拒绝布尔值与越界数值）
+    def __post_init__(self) -> None:
+        if self.max_active_messages is not None:
+            require_positive_int(self.max_active_messages, "max_active_messages")
+        if self.max_active_chars is not None:
+            require_positive_int(self.max_active_chars, "max_active_chars")
+        if (
+            isinstance(self.keep_recent_messages, bool)
+            or not isinstance(self.keep_recent_messages, int)
+            or self.keep_recent_messages < 0
+        ):
+            raise ValueError("keep_recent_messages 必须是非负整数。")
+        require_positive_int(self.min_batch_messages, "min_batch_messages")
+        require_positive_int(self.max_batch_messages, "max_batch_messages")
+        require_positive_int(self.retry_budget, "retry_budget")
+        if self.reserve_tokens is not None:
+            require_positive_int(self.reserve_tokens, "reserve_tokens")
+
+
+# 估算单段中英文混排文本的近似 Token 数（非 ASCII 按 1 token、ASCII 按 4 字符 1 token 向上取整）
+def estimate_text_tokens(text: str) -> int:
+    if not text:
+        return 0
+    ascii_chars = sum(1 for ch in text if ord(ch) < 128)
+    non_ascii_chars = len(text) - ascii_chars
+    return non_ascii_chars + (ascii_chars + 3) // 4
+
+
+# 估算活跃对话消息与已有前情摘要的近似总 Token 数（每条消息计入 4 token 角色开销，仅在无服务端 usage 时回退）
+def estimate_active_tokens(
+    active: list[dict[str, object]],
+    summary: str = "",
+) -> int:
+    total = estimate_text_tokens(summary)
+    for msg in active:
+        total += 4 + estimate_text_tokens(str(msg.get("content") or ""))
+    return total
+
+
+# 根据模型上下文窗口与输出/思考配置及压缩策略计算动态触发预算 (context_window, effective_reserve, redline)
+def compute_compaction_budget(
+    profile: ModelProfile | None,
+    policy: CompactionPolicy,
+) -> tuple[int, int, int] | None:
+    if profile is None or profile.context_window is None:
+        return None
+    window = profile.context_window
+    base_reserve = (
+        policy.reserve_tokens
+        if policy.reserve_tokens is not None
+        else min(DEFAULT_RESERVE_TOKENS, max(1, window // 4))
+    )
+    if profile.reasoning != "off":
+        thinking = THINKING_BUDGETS[profile.reasoning]
+        if profile.max_tokens is None:
+            model_reserve = thinking + 4096
+        else:
+            model_reserve = max(profile.max_tokens, thinking + 1024)
+    elif profile.max_tokens is not None:
+        model_reserve = profile.max_tokens
+    else:
+        model_reserve = 0
+    effective_reserve = max(base_reserve, model_reserve)
+    redline = max(1, window - effective_reserve)
+    return window, effective_reserve, redline
 
 
 # 单次上下文压缩完成后的结构化结果
@@ -59,18 +139,80 @@ class CompactionResult:
 
 # 纯同步会话压缩读路径核心（严禁导入 consolidator 或 memory，仅更新 session_compactions）
 class SessionCompactor:
-    # 绑定状态存储、模型调用句柄与压缩策略
+    # 绑定状态存储、模型调用句柄、压缩策略与可选前台模型档案（用于计算动态 token 红线）
     def __init__(
         self,
         state: StateStore,
         llm: ModelInvoker,
         *,
         policy: CompactionPolicy | None = None,
+        model_profile: ModelProfile | None = None,
     ) -> None:
         self.state = state
         self.llm = llm
         self.policy = policy or CompactionPolicy()
+        self._state_lock = threading.RLock()
+        self._model_profile = model_profile
+        self._observed_tokens: dict[str, tuple[int, int]] = {}
         self._usage_local = threading.local()
+
+    # 线程安全读取当前关联的前台模型档案
+    @property
+    def model_profile(self) -> ModelProfile | None:
+        with self._state_lock:
+            return self._model_profile
+
+    # 线程安全更新当前关联的前台模型档案（供 reload_llm 热切换调用）
+    def set_model_profile(self, profile: ModelProfile | None) -> None:
+        with self._state_lock:
+            self._model_profile = profile
+
+    # 记录指定会话最近一次回合观测到的服务端真实 prompt_tokens 与快照游标（防止迟到陈旧覆盖，超上限执行 LRU 淘汰）
+    def observe_prompt_tokens(
+        self,
+        chat_id: str,
+        prompt_tokens: int,
+        *,
+        compacted_until_id: int = 0,
+    ) -> None:
+        valid_tokens = require_positive_int(prompt_tokens, "prompt_tokens")
+        if (
+            isinstance(compacted_until_id, bool)
+            or not isinstance(compacted_until_id, int)
+            or compacted_until_id < 0
+        ):
+            raise ValueError("compacted_until_id 必须是非负整数。")
+        with self._state_lock:
+            existing = self._observed_tokens.get(chat_id)
+            if existing is not None and compacted_until_id < existing[1]:
+                return
+            self._observed_tokens.pop(chat_id, None)
+            while len(self._observed_tokens) >= MAX_OBSERVED_SESSIONS:
+                self._observed_tokens.pop(next(iter(self._observed_tokens)))
+            self._observed_tokens[chat_id] = (valid_tokens, compacted_until_id)
+
+    # 清理指定会话（或全部会话）已记录的服务端 prompt_tokens 观测值，避免压缩后陈旧触发
+    def clear_observed_prompt_tokens(self, chat_id: str | None = None) -> None:
+        with self._state_lock:
+            if chat_id is None:
+                self._observed_tokens.clear()
+            else:
+                self._observed_tokens.pop(chat_id, None)
+
+    # 返回当前生效的动态上下文窗口预算快照，供 /status 观测展示
+    def budget_snapshot(self) -> dict[str, int | None]:
+        budget = compute_compaction_budget(self.model_profile, self.policy)
+        if budget is None:
+            return {
+                "context_window": None,
+                "reserve_tokens": None,
+                "redline_tokens": None,
+            }
+        return {
+            "context_window": budget[0],
+            "reserve_tokens": budget[1],
+            "redline_tokens": budget[2],
+        }
 
     # 读取当前线程最近一次压缩调用记录的 TokenUsage（隔离热重载与并发调用）
     @property
@@ -78,11 +220,31 @@ class SessionCompactor:
         value = getattr(self._usage_local, "value", None)
         return value if isinstance(value, TokenUsage) else None
 
-    # 检查指定会话是否处于正常可压缩状态并达到高水位阈值；降级会话立即返回 None
-    def select_batch(self, chat_id: str) -> tuple[str, list[dict[str, object]]] | None:
+    # 检查指定会话是否达到条数/字符或动态 token 红线；小窗口超限时按轮次边界应急选批并至少保留最新一轮
+    def select_batch(
+        self,
+        chat_id: str,
+    ) -> tuple[str, list[dict[str, object]]] | None:
         compaction, active = self.state.get_context_snapshot(chat_id)
         if bool(compaction.get("degraded")) or not active:
             return None
+        summary = str(compaction.get("summary") or "")
+        current_until = int(compaction.get("compacted_until_id") or 0)
+
+        with self._state_lock:
+            profile = self._model_profile
+            observed = self._observed_tokens.get(chat_id)
+
+        token_triggered = False
+        budget = compute_compaction_budget(profile, self.policy)
+        if budget is not None:
+            _, _, redline = budget
+            if observed is not None and observed[1] == current_until:
+                effective_tokens = observed[0]
+            else:
+                effective_tokens = estimate_active_tokens(active, summary)
+            token_triggered = effective_tokens >= redline
+
         batch = select_threshold_batch(
             active,
             max_messages=self.policy.max_active_messages,
@@ -90,13 +252,27 @@ class SessionCompactor:
             keep_recent=self.policy.keep_recent_messages,
             min_batch=self.policy.min_batch_messages,
             max_batch=self.policy.max_batch_messages,
+            force_trigger=token_triggered,
         )
+        if batch is None and token_triggered and len(active) >= 4:
+            keep = min(max(2, self.policy.keep_recent_messages), max(2, len(active) // 2))
+            emergency_cutoff = len(active) - keep
+            candidate = select_turn_aligned_batch(
+                active,
+                emergency_cutoff,
+                self.policy.max_batch_messages,
+            )
+            if len(candidate) >= 2 and len(candidate) <= len(active) - 2:
+                batch = candidate
         if batch is None:
             return None
-        return str(compaction.get("summary") or ""), batch
+        return summary, batch
 
-    # 对指定会话执行一次滚动前情压缩；任何调用或解析异常均计入 retry_budget 并绝不推进游标
-    def compact_once(self, chat_id: str) -> CompactionResult | None:
+    # 对指定会话执行一次滚动前情压缩；成功后清理已观测 token 并推进游标，异常计入 retry_budget
+    def compact_once(
+        self,
+        chat_id: str,
+    ) -> CompactionResult | None:
         llm = self.llm
         self._usage_local.value = None
         if isinstance(llm, NoopModelClient):
@@ -131,6 +307,7 @@ class SessionCompactor:
         last_id = batch[-1].get("id")
         assert isinstance(last_id, int)
         self.state.save_compaction(chat_id, summary, last_id)
+        self.clear_observed_prompt_tokens(chat_id)
         return CompactionResult(
             chat_id=chat_id,
             compacted_messages=len(batch),
@@ -185,6 +362,9 @@ class BackgroundCompactor:
     def wait(self, timeout: float = 15.0) -> None:
         self._runner.wait(timeout=timeout)
 
-    # 返回当前后台压缩运行状态、冷却中会话数与最近一次结果/错误信息
+    # 返回当前后台压缩运行状态、冷却中会话数、最近结果与生效的动态预算红线
     def status(self) -> dict[str, object]:
-        return self._runner.status()
+        return {
+            **self._runner.status(),
+            **self.compactor.budget_snapshot(),
+        }

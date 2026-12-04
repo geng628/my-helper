@@ -141,17 +141,32 @@ def _build_policy(raw: object) -> ConsolidationPolicy:
     )
 
 
-# 根据场景配置构造 CompactionPolicy
+# 根据场景配置构造 CompactionPolicy（支持可选 reserve_tokens 与 None 上限纯动态模式，拒绝布尔值）
 def _build_compaction_policy(raw: object) -> CompactionPolicy:
     if not isinstance(raw, dict):
         return CompactionPolicy()
+
+    # 将非布尔配置值严格解析为 int，避免 JSON 布尔值被静默转成 0 或 1
+    def _to_int(val: object, name: str) -> int:
+        if isinstance(val, bool) or not isinstance(val, (int, str)):
+            raise ValueError(f"{name} 必须是整数。")
+        return int(val)
+
+    raw_max_msgs = raw.get("max_active_messages", 40)
+    raw_max_chars = raw.get("max_active_chars", 20_000)
+    raw_reserve = raw.get("reserve_tokens")
     return CompactionPolicy(
-        max_active_messages=int(raw.get("max_active_messages", 40)),
-        max_active_chars=int(raw.get("max_active_chars", 20_000)),
-        keep_recent_messages=int(raw.get("keep_recent_messages", 12)),
-        min_batch_messages=int(raw.get("min_batch_messages", 8)),
-        max_batch_messages=int(raw.get("max_batch_messages", 40)),
-        retry_budget=int(raw.get("retry_budget", 2)),
+        max_active_messages=_to_int(raw_max_msgs, "max_active_messages")
+        if raw_max_msgs is not None
+        else None,
+        max_active_chars=_to_int(raw_max_chars, "max_active_chars")
+        if raw_max_chars is not None
+        else None,
+        keep_recent_messages=_to_int(raw.get("keep_recent_messages", 12), "keep_recent_messages"),
+        min_batch_messages=_to_int(raw.get("min_batch_messages", 8), "min_batch_messages"),
+        max_batch_messages=_to_int(raw.get("max_batch_messages", 40), "max_batch_messages"),
+        retry_budget=_to_int(raw.get("retry_budget", 2), "retry_budget"),
+        reserve_tokens=_to_int(raw_reserve, "reserve_tokens") if raw_reserve is not None else None,
     )
 
 

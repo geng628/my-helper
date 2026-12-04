@@ -21,6 +21,7 @@ _ALLOWED_FIELDS = frozenset(
         "temp",
         "temperature",
         "max_tokens",
+        "context_window",
         "reasoning",
         "cache_retention",
     }
@@ -37,6 +38,7 @@ class ModelPreset:
     needs_key: bool = True
     aliases: tuple[str, ...] = ()
     api: str = "openai-completions"
+    context_window: int | None = None
 
     # 导出给终端向导与网页下拉框使用的展示字典
     def to_dict(self) -> dict[str, object]:
@@ -47,12 +49,13 @@ class ModelPreset:
             "default_model": self.default_model,
             "needs_key": self.needs_key,
             "api": self.api,
+            "context_window": self.context_window,
             "aliases": list(self.aliases),
         }
 
 
 MODEL_PRESETS: tuple[ModelPreset, ...] = (
-    ModelPreset("deepseek", "DeepSeek（推荐）", "https://api.deepseek.com/v1", "deepseek-chat", True, ("ds",)),
+    ModelPreset("deepseek", "DeepSeek（推荐）", "https://api.deepseek.com/v1", "deepseek-chat", True, ("ds",), context_window=65536),
     ModelPreset(
         "deepseek-reasoner",
         "DeepSeek Reasoner (R1 深度推理)",
@@ -61,6 +64,7 @@ MODEL_PRESETS: tuple[ModelPreset, ...] = (
         True,
         ("deepseek_reasoner", "ds-r1", "reasoner", "r1"),
         "openai-reasoning",
+        context_window=65536,
     ),
     ModelPreset(
         "anthropic",
@@ -70,6 +74,7 @@ MODEL_PRESETS: tuple[ModelPreset, ...] = (
         True,
         ("claude",),
         "anthropic-messages",
+        context_window=200000,
     ),
     ModelPreset(
         "gemini",
@@ -79,6 +84,7 @@ MODEL_PRESETS: tuple[ModelPreset, ...] = (
         True,
         ("google",),
         "google-generative-ai",
+        context_window=1048576,
     ),
     ModelPreset(
         "qwen",
@@ -87,10 +93,11 @@ MODEL_PRESETS: tuple[ModelPreset, ...] = (
         "qwen-plus",
         True,
         ("tongyi", "千问", "通义千问", "dashscope"),
+        context_window=131072,
     ),
-    ModelPreset("kimi", "Kimi (Moonshot)", "https://api.moonshot.cn/v1", "moonshot-v1-8k", True, ("moonshot",)),
-    ModelPreset("glm", "智谱 GLM", "https://open.bigmodel.cn/api/paas/v4", "glm-4-flash", True, ("zhipu", "智谱")),
-    ModelPreset("openai", "OpenAI", "https://api.openai.com/v1", "gpt-4o-mini", True, ("gpt",)),
+    ModelPreset("kimi", "Kimi (Moonshot)", "https://api.moonshot.cn/v1", "moonshot-v1-8k", True, ("moonshot",), context_window=8192),
+    ModelPreset("glm", "智谱 GLM", "https://open.bigmodel.cn/api/paas/v4", "glm-4-flash", True, ("zhipu", "智谱"), context_window=131072),
+    ModelPreset("openai", "OpenAI", "https://api.openai.com/v1", "gpt-4o-mini", True, ("gpt",), context_window=128000),
     ModelPreset(
         "siliconflow",
         "硅基流动 (SiliconFlow)",
@@ -98,8 +105,9 @@ MODEL_PRESETS: tuple[ModelPreset, ...] = (
         "deepseek-ai/DeepSeek-V3",
         True,
         ("硅基流动",),
+        context_window=65536,
     ),
-    ModelPreset("ollama", "本地 Ollama（免费免密钥）", "http://127.0.0.1:11434/v1", "qwen2.5:7b", False, ("local",)),
+    ModelPreset("ollama", "本地 Ollama（免费免密钥）", "http://127.0.0.1:11434/v1", "qwen2.5:7b", False, ("local",), context_window=32768),
 )
 
 
@@ -144,6 +152,7 @@ def render_models_dsl(
     reasoning: str = "",
     max_tokens: int | None = None,
     cache_retention: str = "",
+    context_window: int | None = None,
 ) -> str:
     header = "# 由 My Helper 自动生成（已默认 .gitignore + 0600 权限 + 沙箱屏蔽保护）\n"
     matched = resolve_preset(preset)
@@ -168,6 +177,8 @@ def render_models_dsl(
         raise ValueError(f"非法的缓存策略 cache_retention={clean_cache!r}（允许：{'、'.join(CACHE_RETENTIONS)}）。")
     if max_tokens is not None and (isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens < 1):
         raise ValueError("max_tokens 必须是正整数。")
+    if context_window is not None and (isinstance(context_window, bool) or not isinstance(context_window, int) or context_window < 1):
+        raise ValueError("context_window 必须是正整数。")
 
     final_api = clean_api or (matched.api if matched else "openai-completions")
     has_advanced = bool(
@@ -178,6 +189,7 @@ def render_models_dsl(
         or (clean_reasoning and clean_reasoning != "off")
         or max_tokens is not None
         or (clean_cache and clean_cache != "short")
+        or context_window is not None
     )
 
     if matched is not None and not has_advanced:
@@ -238,6 +250,8 @@ def render_models_dsl(
         lines.append(f"  temp     {temperature}")
     if max_tokens is not None:
         lines.append(f"  max_tokens {max_tokens}")
+    if context_window is not None:
+        lines.append(f"  context_window {context_window}")
     if clean_reasoning and clean_reasoning != "off":
         lines.append(f"  reasoning {clean_reasoning}")
     if clean_cache and clean_cache != "short":
@@ -535,6 +549,8 @@ class _DSLParser:
             "model": (model_val, model_loc[0], model_loc[1]),
             "api_key": (api_key_val, key_loc[0], key_loc[1]),
         }
+        if preset.context_window is not None and model_val == preset.default_model:
+            fields["context_window"] = (str(preset.context_window), preset_tok.line, preset_tok.col)
         return ModelDecl(name=preset.id, fields=fields, line=preset_tok.line, col=preset_tok.col), is_default
 
     # 解析单个 `model <name> { ... }` 高级代码块
@@ -600,6 +616,33 @@ def _resolve_target_model(
         line=line,
         col=col,
     )
+
+
+# 解析并校验 DSL 块内正整数字段（如 max_tokens / context_window）并附带精确行列号报错
+def _parse_dsl_positive_int(
+    field_name: str,
+    field_tuple: tuple[str, int, int],
+    *,
+    source: str,
+) -> int:
+    raw_val, line_no, col_no = field_tuple
+    try:
+        parsed = int(raw_val)
+    except ValueError as error:
+        raise DSLCompileError(
+            f"{field_name} 必须是正整数：{raw_val!r}",
+            source=source,
+            line=line_no,
+            col=col_no,
+        ) from error
+    if parsed < 1:
+        raise DSLCompileError(
+            f"{field_name} 必须大于等于 1：{parsed}",
+            source=source,
+            line=line_no,
+            col=col_no,
+        )
+    return parsed
 
 
 # 解析并编译极简模型配置 DSL 文本为标准 models.json 字典（支持一行预设与完整 model 块）
@@ -683,24 +726,13 @@ def compile_models_dsl(text: str, source: str = "models.dsl") -> dict[str, objec
         if "key_env" in decl.fields:
             entry["key_env"] = decl.fields["key_env"][0]
         if "max_tokens" in decl.fields:
-            raw_max, m_line, m_col = decl.fields["max_tokens"]
-            try:
-                max_tok = int(raw_max)
-            except ValueError as error:
-                raise DSLCompileError(
-                    f"max_tokens 必须是正整数：{raw_max!r}",
-                    source=source,
-                    line=m_line,
-                    col=m_col,
-                ) from error
-            if max_tok < 1:
-                raise DSLCompileError(
-                    f"max_tokens 必须大于等于 1：{max_tok}",
-                    source=source,
-                    line=m_line,
-                    col=m_col,
-                )
-            entry["max_tokens"] = max_tok
+            entry["max_tokens"] = _parse_dsl_positive_int(
+                "max_tokens", decl.fields["max_tokens"], source=source
+            )
+        if "context_window" in decl.fields:
+            entry["context_window"] = _parse_dsl_positive_int(
+                "context_window", decl.fields["context_window"], source=source
+            )
         if "reasoning" in decl.fields:
             raw_reasoning, r_line, r_col = decl.fields["reasoning"]
             norm_reasoning = raw_reasoning.strip().lower()
@@ -785,6 +817,7 @@ class ModelsDSLCompiler:
         reasoning: str = "",
         max_tokens: int | None = None,
         cache_retention: str = "",
+        context_window: int | None = None,
     ) -> str:
         return render_models_dsl(
             preset=preset,
@@ -798,6 +831,7 @@ class ModelsDSLCompiler:
             reasoning=reasoning,
             max_tokens=max_tokens,
             cache_retention=cache_retention,
+            context_window=context_window,
         )
 
 

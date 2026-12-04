@@ -359,6 +359,20 @@
   - 实模评测口径：本次聚焦协议边缘修复、离线并发/跨重启测试与 CI 门禁，未发起新实模 API 跑分，沿用 `9a9d000` / `1b421d2` 实模基线。
 - **已知边界与下一步**：全量离线测试、并发竞态与覆盖率门禁均已闭环；真实外网模型端点长连接流式表现仍以实模评测账本为准。
 
+### [2026-12-04] 按模型 `context_window - reserve_tokens` 动态触发会话上下文压缩红线（Issue `#125`，待提交）
+- **背景与目标**：原 `CompactionPolicy` 仅依靠固定 `40` 条 / `20_000` 字符阈值触发会话压缩，既无法保护 `moonshot-v1-8k` 等小窗口模型，也无法在开启 `reasoning` 深度思考或较大 `max_tokens` 时预留足额输出/思考预算；同时长系统提示词与多工具定义占用场景下，仅看消息文本易与服务端真实 `prompt_tokens` 脱节。
+- **核心改动**：
+  - **模型窗口字段与配置透传（[../personal_assistant/ai/protocol.py](../personal_assistant/ai/protocol.py)、[../personal_assistant/ai/registry.py](../personal_assistant/ai/registry.py)、[../plugins/models_dsl.py](../plugins/models_dsl.py)、[../personal_assistant/assistant/commands.py](../personal_assistant/assistant/commands.py)）**：`ModelProfile` 泛化 `_parse_optional_positive_int` 统一校验 `max_tokens` 与可选 `context_window`；`from_env` 支持 `LLM_CONTEXT_WINDOW`；`models_dsl` 抽取 `_parse_dsl_positive_int` 单点校验、支持 `context_window` 编译/渲染与主流预设默认窗口（覆盖默认模型名时不误套预设窗口）；`ToolsConfig.build_llm` 预设回退同步透传 `LLM_CONTEXT_WINDOW`（不覆盖显式设置）。
+  - **动态红线预算与防陈旧观测单轨设计（[../personal_assistant/assistant/compactor.py](../personal_assistant/assistant/compactor.py)、[../personal_assistant/assistant/common.py](../personal_assistant/assistant/common.py)、[../personal_assistant/assistant/app.py](../personal_assistant/assistant/app.py)、[../evals/memory_eval.py](../evals/memory_eval.py)）**：`CompactionPolicy` 支持可选 `reserve_tokens` 与 `None` 上限纯动态模式并在 `__post_init__` 拒绝布尔与非法数值；新增 `compute_compaction_budget`（结合 `min(16384, window//4)` 与 `reasoning`/`max_tokens` 思考输出预留）与 `estimate_text_tokens`/`estimate_active_tokens`；`SessionCompactor` 单轨采用 `observe_prompt_tokens(..., compacted_until_id=...)`（256 会话 LRU + 防游标回退 + 压缩后清理防死循环 + 无 usage 文本估算回退 + 小窗口短轮次按 `select_turn_aligned_batch` 应急选批保留至少最新 1 轮）；`AssistantApp` 始终绑定前台 `ModelProfile`、随 `reload_llm` 热刷新、由 `_GuardedTurnLLM.peak_prompt_tokens` 记录多步 ReAct 峰值且中止不污染观测，并在 `/status` 展示实时 `context_window`/`reserve_tokens`/`redline_tokens`。
+  - **TDD 测试与性质 Fuzz（[../tests/test_dynamic_compaction_redline.py](../tests/test_dynamic_compaction_redline.py)）**：覆盖配置校验与预设边界、200 组固定种子 `20261204` 单调性性质 Fuzz、小窗口应急选批/防陈旧循环/无 usage 回退/纯动态模式及多步峰值与工具在途中止端到端验证。
+- **验证与同口径对比（`ed49652` → 本次提交）**：
+  - 单元测试：`259 passed → 263 passed`（`uv run pytest -v`，含 `tests/test_architecture.py`）；
+  - 多线程语句覆盖率（`uv run python scripts/coverage_report.py --fail-under 90`）：`TOTAL_STMT_COV=92.75% (covered=7825/8437, miss=612)`（[../personal_assistant/assistant/compactor.py](../personal_assistant/assistant/compactor.py) `95.93%`）；
+  - 离线检索（`fts5_bm25`）：保持 `38/40 (95.0%)`、`negative_clean_rate=1.0`；`scripts/demo.py --show-messages` 通过；AST 五树中文 `#` 注释缺失 `0`、四树 `# type: ignore` 为 `0`、文档相对链接断链 `0`；
+  - 独立只读减法 Code Review：`VERDICT: APPROVE`（`0 Blockers`）；
+  - 实模评测口径：本次聚焦动态压缩红线机制与确定性测试，未发起新实模 API 跑分，沿用 `9a9d000` / `1b421d2` 实模基线。
+- **已知边界与下一步**：动态红线在各模型预设与模拟场景均通过确定性测试与性质 Fuzz；真实长上下文外网 API 会话表现留待按需补跑实模多轮记忆基准；后续可执行轻量核心模块瘦身拆分（`app.py` / `common.py` / `memory.py`）。
+
 ---
 
 ## 六、后续迭代追加记录模板
