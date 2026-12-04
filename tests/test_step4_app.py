@@ -852,7 +852,8 @@ def test_assistant_app_budget_guardrails_adaptive_window_untrusted_and_lifecycle
     import threading
     from datetime import date
 
-    from personal_assistant.assistant.app import AssistantApp, TurnBudgetExceeded
+    from personal_assistant.assistant.app import AssistantApp
+    from personal_assistant.assistant.turn_guard import TurnBudgetExceeded
     from personal_assistant.assistant.consolidator import ConsolidationPolicy
     from personal_assistant.assistant.context import select_chunked_history
     from tests.test_streaming import ScriptedStreamLLM
