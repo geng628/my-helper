@@ -65,7 +65,7 @@ from personal_assistant.assistant.context import (
     ContextAssembler,
 )
 from personal_assistant.assistant.db import StateStore
-from personal_assistant.assistant.files_policy import FilesPolicy
+from personal_assistant.shared.files_policy import FilesPolicy
 from personal_assistant.assistant.memory import MemoryStore
 from personal_assistant.assistant.session_runtime import (
     DEFAULT_MAX_SESSION_LOCKS,

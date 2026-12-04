@@ -11,8 +11,8 @@ import pytest
 from personal_assistant.assistant.builtin_tools import MemoryToolsetProvider
 from personal_assistant.assistant.commands import ToolsConfig
 from personal_assistant.ai import AssistantMessage, Context, StreamDone, ToolCall, UserMessage
-from personal_assistant.assistant.files_policy import FilesPolicy
 from personal_assistant.assistant.memory import MemoryStore
+from personal_assistant.shared.files_policy import FilesPolicy
 from personal_assistant.agent.react import run_react
 
 
@@ -414,24 +414,27 @@ def test_memory_split_modules_zero_deps_and_line_budget(tmp_path: Path) -> None:
     import personal_assistant.assistant as assistant_pkg
     import personal_assistant.assistant.memory as memory_mod
     from personal_assistant.assistant import (
-        FilesPolicy as ExportedFilesPolicy,
         LinearRetriever as ExportedLinearRetriever,
         MemoryStore as ExportedMemoryStore,
         MemoryToolsetProvider as ExportedProvider,
         SearchHit,
-        tokenize_text,
     )
     from personal_assistant.assistant.builtin_tools import (
         MemoryToolsetProvider as DirectProvider,
     )
-    from personal_assistant.assistant.files_policy import FilesPolicy as DirectFilesPolicy
-    from personal_assistant.assistant.text_search import tokenize_text as direct_tokenize
+    from personal_assistant.shared import (
+        FilesPolicy as ExportedFilesPolicy,
+        tokenize_text,
+    )
+    from personal_assistant.shared.files_policy import FilesPolicy as DirectFilesPolicy
+    from personal_assistant.shared.text_search import tokenize_text as direct_tokenize
 
     repo_root = Path(__file__).resolve().parent.parent
     assistant_dir = repo_root / "personal_assistant" / "assistant"
+    shared_dir = repo_root / "personal_assistant" / "shared"
 
-    files_policy_path = assistant_dir / "files_policy.py"
-    text_search_path = assistant_dir / "text_search.py"
+    files_policy_path = shared_dir / "files_policy.py"
+    text_search_path = shared_dir / "text_search.py"
     builtin_tools_path = assistant_dir / "builtin_tools.py"
     memory_path = assistant_dir / "memory.py"
 
@@ -467,6 +470,8 @@ def test_memory_split_modules_zero_deps_and_line_budget(tmp_path: Path) -> None:
     assert SearchHit is memory_mod.SearchHit
     assert memory_mod.__all__ == ["LinearRetriever", "MAX_SEARCH_FILE_BYTES", "MemoryStore", "SearchHit"]
     assert not hasattr(assistant_pkg, "BuiltinTool")
+    assert not hasattr(assistant_pkg, "FilesPolicy")
+    assert not hasattr(assistant_pkg, "tokenize_text")
     assert not hasattr(memory_mod, "MemoryToolsetProvider")
     assert not hasattr(memory_mod, "BuiltinTool")
     assert not hasattr(memory_mod, "DEFAULT_REJECT_SEGMENTS")
@@ -549,7 +554,7 @@ def test_builtin_tools_defaults_and_runtime_keyword_overrides(tmp_path: Path) ->
 
 # 测试 APFS Unicode 折叠/大小写敏感路径、隐藏零宽字符、逐级软链接逃逸与内核 Inode 防护
 def test_files_policy_unicode_casefold_symlink_and_inode_protection(tmp_path: Path) -> None:
-    from personal_assistant.assistant.files_policy import (
+    from personal_assistant.shared.files_policy import (
         collect_protected_inodes,
         hits_protected_inode,
         is_sensitive_segment,

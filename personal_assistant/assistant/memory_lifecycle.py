@@ -8,7 +8,7 @@ from datetime import date
 from pathlib import Path
 
 from personal_assistant.shared.primitives import parse_iso_date, today_shanghai
-from personal_assistant.assistant.text_search import tokenize_text
+from personal_assistant.shared.text_search import tokenize_text
 
 UNTIL_PATTERN = re.compile(r"\(until:\s*(\d{4}-\d{2}-\d{2})\)")
 _TRAILING_UNTIL_PATTERN = re.compile(r"\(until:\s*(\d{4}-\d{2}-\d{2})\)\s*$")

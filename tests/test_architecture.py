@@ -156,8 +156,9 @@ def test_dependency_funnel_has_no_upward_or_cyclic_imports() -> None:
         elif mod in {
             "personal_assistant.assistant.common",
             "personal_assistant.assistant.db",
-            "personal_assistant.assistant.files_policy",
-            "personal_assistant.assistant.text_search",
+            "personal_assistant.shared.primitives",
+            "personal_assistant.shared.files_policy",
+            "personal_assistant.shared.text_search",
         }:
             assert not deps, f"底座模块 {mod} 不应有任何内部依赖，实际：{deps}"
         elif mod == "personal_assistant.assistant.memory":
@@ -611,10 +612,11 @@ def test_zero_type_ignore_in_package_and_purified_plugin_context() -> None:
         "observers",
     }
 
-    # 验证 assistant/__init__.py 按需延迟导出：导入 text_search 时绝不急切拖入 app / context / db / consolidator / compactor
+    # 验证按需延迟导出：导入 shared.text_search 与 assistant.common 时绝不急切拖入 app / context / db / consolidator / compactor
     lazy_code = (
         "import json, sys\n"
-        "import personal_assistant.assistant.text_search\n"
+        "import personal_assistant.shared.text_search\n"
+        "import personal_assistant.assistant.common\n"
         "eager = [m for m in sys.modules if m in {"
         "'personal_assistant.assistant.app', "
         "'personal_assistant.assistant.context', "
