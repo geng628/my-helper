@@ -18,7 +18,7 @@ from typing import IO
 
 from personal_assistant.agent.tools import ToolExecutionResult, tool
 from personal_assistant.ai.protocol import AbortSignal
-from personal_assistant.assistant.files_policy import (
+from personal_assistant.shared.files_policy import (
     DEFAULT_REJECT_SEGMENTS,
     collect_protected_inodes,
     hits_protected_inode,

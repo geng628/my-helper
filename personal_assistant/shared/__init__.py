@@ -1,6 +1,14 @@
-"""零向上依赖共享底座包：提供跨层复用的基础原语与 TOAST 截断分页工具，绝不导入 ai/agent/assistant/evals。"""
+"""零向上依赖共享底座包：提供跨层复用的基础原语、TOAST 截断分页、文件策略与中英分词检索工具，绝不导入 ai/agent/assistant/evals。"""
 from __future__ import annotations
 
+from personal_assistant.shared.files_policy import (
+    DEFAULT_REJECT_SEGMENTS,
+    FilesPolicy,
+    collect_protected_inodes,
+    hits_protected_inode,
+    is_sensitive_segment,
+    normalize_segment,
+)
 from personal_assistant.shared.output_truncation import (
     DEFAULT_MAX_OFFLOAD_BYTES,
     DEFAULT_MAX_PREVIEW_LINES,
@@ -25,26 +33,44 @@ from personal_assistant.shared.primitives import (
     require_positive_int,
     today_shanghai,
 )
+from personal_assistant.shared.text_search import (
+    EN_IRREGULAR_LEMMAS,
+    EN_STOPWORDS,
+    parse_retrieval_thresholds,
+    tokenize_text,
+    validate_retrieval_thresholds,
+)
 
 __all__ = [
     "DEFAULT_MAX_OFFLOAD_BYTES",
     "DEFAULT_MAX_PREVIEW_LINES",
     "DEFAULT_OFFLOAD_MAX_FILES",
     "DEFAULT_OFFLOAD_TTL_SECONDS",
+    "DEFAULT_REJECT_SEGMENTS",
     "DEFAULT_SOFT_WRAP_CHARS",
+    "EN_IRREGULAR_LEMMAS",
+    "EN_STOPWORDS",
+    "FilesPolicy",
     "OFFLOAD_SUBDIR",
     "REPO_ROOT",
     "SHANGHAI_TZ",
     "atomic_write_text",
+    "collect_protected_inodes",
     "default_offload_dir",
     "format_date_with_weekday",
     "format_read_markdown_page",
+    "hits_protected_inode",
+    "is_sensitive_segment",
     "load_dotenv",
+    "normalize_segment",
     "now_shanghai",
     "parse_iso_date",
+    "parse_retrieval_thresholds",
     "require_non_negative_float",
     "require_positive_int",
     "today_shanghai",
+    "tokenize_text",
     "truncate_or_offload",
     "truncate_utf8",
+    "validate_retrieval_thresholds",
 ]

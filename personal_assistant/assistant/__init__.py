@@ -24,7 +24,6 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
         "build_deterministic_elision_notice",
     ),
     "StateStore": ("personal_assistant.assistant.db", "StateStore"),
-    "FilesPolicy": ("personal_assistant.assistant.files_policy", "FilesPolicy"),
     "LinearRetriever": ("personal_assistant.assistant.memory", "LinearRetriever"),
     "MemoryStore": ("personal_assistant.assistant.memory", "MemoryStore"),
     "SearchHit": ("personal_assistant.assistant.memory", "SearchHit"),
@@ -40,7 +39,6 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "format_system_prompt": ("personal_assistant.assistant.prompts", "format_system_prompt"),
     "format_user_envelope": ("personal_assistant.assistant.prompts", "format_user_envelope"),
     "select_chunked_history": ("personal_assistant.assistant.context", "select_chunked_history"),
-    "tokenize_text": ("personal_assistant.assistant.text_search", "tokenize_text"),
     "wrap_tool_definition": ("personal_assistant.assistant.tool_definitions", "wrap_tool_definition"),
 }
 

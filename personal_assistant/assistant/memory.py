@@ -19,7 +19,7 @@ from personal_assistant.shared.primitives import (
     now_shanghai,
     today_shanghai,
 )
-from personal_assistant.assistant.files_policy import FilesPolicy, is_sensitive_segment
+from personal_assistant.shared.files_policy import FilesPolicy, is_sensitive_segment
 from personal_assistant.assistant.linear_search import (
     extract_linear_terms,
     score_markdown_file,
