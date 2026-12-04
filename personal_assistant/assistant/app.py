@@ -5,8 +5,8 @@ import os
 import threading
 import time
 import uuid
-from collections.abc import Callable, Generator, Iterable, Iterator
-from contextlib import closing, contextmanager
+from collections.abc import Callable, Generator, Iterable
+from contextlib import closing
 from datetime import date
 from pathlib import Path
 
@@ -67,10 +67,12 @@ from personal_assistant.assistant.context import (
 from personal_assistant.assistant.db import StateStore
 from personal_assistant.assistant.files_policy import FilesPolicy
 from personal_assistant.assistant.memory import MemoryStore
+from personal_assistant.assistant.session_runtime import (
+    DEFAULT_MAX_SESSION_LOCKS,
+    SessionRuntime,
+)
 from personal_assistant.assistant.tool_definitions import ToolPresentationCatalog
 from personal_assistant.assistant.turn_guard import GuardedTurnLLM
-
-MAX_SESSION_LOCKS = 256
 
 
 # 从前端 ModelInvoker 剥离 TrackingModelClient 监控包装并提取底层 ModelProfile（非标准客户端返回 None）
@@ -110,6 +112,7 @@ class AssistantApp:
         max_repeated_tool_calls: int = 3,
         prompt_cache_ttl_seconds: float = DEFAULT_PROMPT_CACHE_TTL_SECONDS,
         max_turn_context_chars: int = DEFAULT_FOLD_TRIGGER_CHARS,
+        max_session_locks: int = DEFAULT_MAX_SESSION_LOCKS,
         clock: Callable[[], float] | None = None,
     ) -> None:
         self.max_turn_steps = require_positive_int(max_turn_steps, "max_turn_steps")
@@ -191,10 +194,7 @@ class AssistantApp:
             clock=self._clock,
             tool_catalog=self._tool_catalog,
         )
-        self._chat_locks_guard = threading.Lock()
-        self._chat_locks: dict[str, tuple[threading.Lock, int]] = {}
-        self._abort_lock = threading.Lock()
-        self._active_aborts: dict[str, AbortController] = {}
+        self.session_runtime = SessionRuntime(max_locks=max_session_locks)
         self.cache_monitor = CacheMonitor()
         self.observers: tuple[ObserverProtocol, ...] = (
             tuple(observers) if observers is not None else tuple(self.tools_config.build_observers())
@@ -375,18 +375,11 @@ class AssistantApp:
 
     # 主动向指定会话正在执行的前台回合发送协同取消信号；存在在途回合并首次触发取消时返回 True
     def abort_turn(self, chat_id: str, *, reason: str = "用户已取消当前请求") -> bool:
-        with self._abort_lock:
-            controller = self._active_aborts.get(chat_id)
-        if controller is None:
-            return False
-        return controller.abort(reason)
+        return self.session_runtime.abort(chat_id, reason=reason)
 
     # 先中止所有在途前台回合、等待双后台线程收尾，再按所有权关闭已加载插件生命周期，最后关闭底层状态存储资源
     def close(self) -> None:
-        with self._abort_lock:
-            controllers = list(self._active_aborts.values())
-        for controller in controllers:
-            controller.abort("服务正在关闭")
+        self.session_runtime.abort_all(reason="服务正在关闭")
         try:
             self.background_consolidator.wait(timeout=15.0)
             self.background_compactor.wait(timeout=15.0)
@@ -466,34 +459,6 @@ class AssistantApp:
         if chat_id is not None:
             self.state.reset_compaction_degraded(chat_id)
 
-    # 为指定 chat_id 获取有界会话级互斥锁，确保同会话并发请求严格串行并在空闲或中断时安全清理引用计数
-    @contextmanager
-    def _chat_turn_lock(self, chat_id: str) -> Iterator[None]:
-        with self._chat_locks_guard:
-            entry = self._chat_locks.pop(chat_id, None)
-            lock, refs = entry if entry is not None else (threading.Lock(), 0)
-            self._chat_locks[chat_id] = (lock, refs + 1)
-            if len(self._chat_locks) > MAX_SESSION_LOCKS:
-                for idle_id in [k for k, (_, r) in self._chat_locks.items() if r == 0]:
-                    if len(self._chat_locks) <= MAX_SESSION_LOCKS:
-                        break
-                    self._chat_locks.pop(idle_id, None)
-        acquired = False
-        try:
-            acquired = lock.acquire()
-            yield
-        finally:
-            if acquired:
-                lock.release()
-            with self._chat_locks_guard:
-                current = self._chat_locks.get(chat_id)
-                if current is not None and current[0] is lock:
-                    new_refs = max(0, current[1] - 1)
-                    if new_refs == 0 and len(self._chat_locks) > MAX_SESSION_LOCKS:
-                        self._chat_locks.pop(chat_id, None)
-                    else:
-                        self._chat_locks[chat_id] = (lock, new_refs)
-
     # 处理一轮流式对话（单一主流程）：先同步校验输入与模型就绪状态，再返回支持协同取消的事件帧生成器
     def stream_chat(
         self,
@@ -547,9 +512,8 @@ class AssistantApp:
 
             done_payload: dict[str, object] | None = None
             aborted_payload: dict[str, object] | None = None
-            with self._chat_turn_lock(chat_id):
-                with self._abort_lock:
-                    self._active_aborts[chat_id] = turn_controller
+            with self.session_runtime.turn_lock(chat_id):
+                self.session_runtime.register_abort(chat_id, turn_controller)
                 turn_persisted = False
                 turn_ended = False
                 fact_used = False
@@ -748,9 +712,7 @@ class AssistantApp:
                         )
                     if not turn_persisted and fact_used:
                         self.memory.finalize_turn_fact(turn_tag, message_id=None)
-                    with self._abort_lock:
-                        if self._active_aborts.get(chat_id) is turn_controller:
-                            self._active_aborts.pop(chat_id, None)
+                    self.session_runtime.unregister_abort(chat_id, turn_controller)
 
             if aborted_payload is not None:
                 yield aborted_payload

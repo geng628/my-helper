@@ -363,11 +363,9 @@ def test_per_chat_id_mutex_serialization_and_bounded_caches(
     import threading
     import time
 
-    import personal_assistant.assistant.app as app_mod
     import personal_assistant.assistant.context as context_mod
 
     monkeypatch.setattr(context_mod, "MAX_SESSION_PROMPTS", 4)
-    monkeypatch.setattr(app_mod, "MAX_SESSION_LOCKS", 4)
 
     lock = threading.Lock()
     active_same = 0
@@ -418,7 +416,11 @@ def test_per_chat_id_mutex_serialization_and_bounded_caches(
             del options
             return self._reply_for(context)
 
-    app = AssistantApp(data_root=tmp_path / "data", llm=ConcurrencyProbeLLM())
+    app = AssistantApp(
+        data_root=tmp_path / "data",
+        llm=ConcurrencyProbeLLM(),
+        max_session_locks=4,
+    )
     try:
         errors: list[BaseException] = []
 
@@ -452,11 +454,11 @@ def test_per_chat_id_mutex_serialization_and_bounded_caches(
         assert stored[1]["content"] == f"reply:{stored[0]['content']}"
         assert stored[3]["content"] == f"reply:{stored[2]['content']}"
 
-        # 验证跨多个不同 chat_id 后，ContextAssembler._session_prompts 与 _chat_locks 均保持在上限以内
+        # 验证跨多个不同 chat_id 后，ContextAssembler._session_prompts 与 SessionRuntime 锁表均保持在上限以内
         for i in range(10):
             app.chat(f"ping-{i}", chat_id=f"bounded-{i}")
         assert len(app.context_assembler._session_prompts) <= 4
-        assert len(app._chat_locks) <= 4
+        assert app.session_runtime.lock_count() <= 4
     finally:
         release_same.set()
         app.close()
@@ -652,7 +654,7 @@ def test_atomic_turn_persistence_prevents_fts5_ghost_and_handles_fact_lifecycle(
         app.close()
 
 
-# 测试 _chat_turn_lock 在 acquire() 阻塞期间收到异常/中断时不泄漏引用计数也不误释放锁
+# 测试 SessionRuntime.turn_lock 在 acquire() 阻塞期间收到异常/中断时不泄漏引用计数也不误释放锁
 def test_chat_turn_lock_interrupt_during_acquire_does_not_leak_refs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -679,18 +681,18 @@ def test_chat_turn_lock_interrupt_during_acquire_does_not_leak_refs(
                 self.released = True
 
         fake_lock = InterruptingLock()
-        app._chat_locks["lock-err"] = (fake_lock, 0)  # type: ignore[assignment]
+        app.session_runtime._locks["lock-err"] = (fake_lock, 0)  # type: ignore[assignment]
         with pytest.raises(KeyboardInterrupt, match="interrupted while waiting"):
-            with app._chat_turn_lock("lock-err"):
+            with app.session_runtime.turn_lock("lock-err"):
                 pass
         assert fake_lock.released is False
-        assert app._chat_locks["lock-err"][1] == 0
+        assert app.session_runtime.ref_count("lock-err") == 0
 
         # 替换回正常锁后，同 chat_id 仍可正常执行对话而不死锁
-        app._chat_locks["lock-err"] = (threading.Lock(), 0)
+        app.session_runtime._locks["lock-err"] = (threading.Lock(), 0)
         res = app.chat("恢复调用", chat_id="lock-err")
         assert res["reply"] == "ok"
-        assert app._chat_locks["lock-err"][1] == 0
+        assert app.session_runtime.ref_count("lock-err") == 0
     finally:
         app.close()
 
