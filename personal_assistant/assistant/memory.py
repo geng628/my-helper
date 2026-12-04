@@ -13,37 +13,26 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 
 from personal_assistant.agent.plugins import RetrieverProtocol
-from personal_assistant.assistant.common import atomic_write_text, format_read_markdown_page, now_shanghai, today_shanghai
+from personal_assistant.assistant.common import (
+    atomic_write_text,
+    format_read_markdown_page,
+    now_shanghai,
+    today_shanghai,
+)
 from personal_assistant.assistant.files_policy import FilesPolicy, is_sensitive_segment
+from personal_assistant.assistant.linear_search import (
+    extract_linear_terms,
+    score_markdown_file,
+)
 from personal_assistant.assistant.memory_lifecycle import (
-    apply_topic_operations, archive_expired_topics, is_line_expired as _is_line_expired,
-    prune_raw_facts_for_batch, read_topic_snapshots as _read_topic_snapshots,
+    apply_topic_operations,
+    archive_expired_topics,
+    prune_raw_facts_for_batch,
+    read_topic_snapshots as _read_topic_snapshots,
 )
 
-_atomic_write = atomic_write_text
 MAX_SEARCH_FILE_BYTES = 1024 * 1024
 __all__ = ["LinearRetriever", "MAX_SEARCH_FILE_BYTES", "MemoryStore", "SearchHit"]
-
-
-# 从中英文查询语句提取主检索词（primary）与中文二元组兜底词（secondary）
-def _extract_terms(query: str) -> tuple[list[str], list[str]]:
-    normalized = " ".join(query.strip().lower().split())
-    if not normalized:
-        return [], []
-    primary = list(dict.fromkeys(normalized.split(" ")))
-    for token in re.findall(r"[a-z0-9_+-]+", normalized):
-        if len(token) >= 2 and token not in primary:
-            primary.append(token)
-    secondary: list[str] = []
-    for run in re.findall(r"[\u4e00-\u9fff]+", normalized):
-        if len(run) >= 2 and run not in primary:
-            primary.append(run)
-        if len(run) >= 4:
-            for idx in range(len(run) - 1):
-                bg = run[idx : idx + 2]
-                if bg not in primary and bg not in secondary:
-                    secondary.append(bg)
-    return primary, secondary
 
 
 # 单条 Markdown 搜索命中结果（路径、行号、所属章节、上下文片段与得分）
@@ -64,7 +53,7 @@ class LinearRetriever:
     def search_hits(
         self, memory: "MemoryStore", query: str, root: str = "data/memory", limit: int = 10, today: date | None = None
     ) -> list[SearchHit]:
-        primary, secondary = _extract_terms(query)
+        primary, secondary = extract_linear_terms(query)
         if not primary and not secondary:
             raise ValueError("搜索关键词不能为空。")
         ref_day = today or today_shanghai()
@@ -76,7 +65,13 @@ class LinearRetriever:
             except (OSError, UnicodeDecodeError):
                 continue
             candidates.extend(
-                memory._score_file(display_path, text, primary, secondary, skip_expired_today=ref_day if is_memory else None)
+                score_markdown_file(
+                    display_path,
+                    text,
+                    primary,
+                    secondary,
+                    skip_expired_today=ref_day if is_memory else None,
+                )
             )
         candidates.sort(key=lambda item: (-item[0], item[1], item[2]))
         return [
@@ -345,61 +340,6 @@ class MemoryStore:
             f"{hit.path}:{hit.line} [章节: {hit.section or '正文'}]\n{hit.snippet}" for hit in hits
         )
 
-    # 对单篇笔记按文件名、章节标题与正文行打分，并提取不重叠的上下文片段（支持跳过已过期记忆行）
-    def _score_file(
-        self, display_path: str, text: str, primary: list[str], secondary: list[str],
-        *, skip_expired_today: date | None = None,
-    ) -> list[tuple[float, str, int, str, str]]:
-        lines = text.splitlines()
-        if not lines:
-            return []
-        expired_flags = [
-            skip_expired_today is not None and _is_line_expired(line, today=skip_expired_today)
-            for line in lines
-        ]
-        path_bonus = sum(4.0 for t in primary if t in display_path.lower())
-        section = ""
-        hits: list[tuple[float, int, str]] = []
-        for idx, line in enumerate(lines, start=1):
-            if expired_flags[idx - 1]:
-                continue
-            stripped = line.strip()
-            if stripped.startswith("#"):
-                section = stripped.lstrip("# ").strip() or section
-            line_lower, sec_lower = line.lower(), section.lower()
-            score, matched = 0.0, 0
-            for term in primary:
-                if term in line_lower:
-                    score += 5.0 if stripped.startswith("#") else 3.0
-                    matched += 1
-                elif term in sec_lower:
-                    score += 0.6
-            if score == 0.0 and secondary:
-                sec_hits = sum(1 for t in secondary if t in line_lower)
-                if sec_hits >= 2 or (len(secondary) == 1 and sec_hits == 1):
-                    score += sec_hits * 0.9
-            if score > 0.0:
-                hits.append((score + max(0, matched - 1) * 2.0 + (path_bonus * 0.5 if matched else 0.0), idx, section))
-        if not hits and path_bonus > 0.0:
-            hits.append((path_bonus, 1, ""))
-        hits.sort(key=lambda item: (-item[0], item[1]))
-
-        picked: list[tuple[float, str, int, str, str]] = []
-        used: list[int] = []
-        for score, line_no, sec in hits:
-            if any(abs(line_no - prev) <= 4 for prev in used):
-                continue
-            used.append(line_no)
-            snippet = "\n".join(
-                f"  {n}: {lines[n - 1]}"
-                for n in range(max(1, line_no - 2), min(len(lines), line_no + 2) + 1)
-                if not expired_flags[n - 1]
-            )
-            picked.append((score, display_path, line_no, sec, snippet))
-            if len(picked) >= 3:
-                break
-        return picked
-
     # 按行号分页读取允许目录下的 Markdown/文本文件，附带总行数和字节截断保护
     def read_markdown(self, path: str, start_line: int = 1, end_line: int = 120) -> str:
         if start_line < 1 or end_line < start_line:
@@ -449,7 +389,7 @@ class MemoryStore:
                 backup.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(target, backup)
                 backup_rel = self.display_path(backup)
-            _atomic_write(target, content)
+            atomic_write_text(target, content)
             rel_path = self.display_path(target)
             self.record_audit(
                 action="write_file", actor="agent", target=rel_path,
@@ -469,7 +409,7 @@ class MemoryStore:
             if target_path in existing or f"/{Path(target_path).name})" in existing:
                 return
             sep = "" if not existing or existing.endswith("\n") else "\n"
-            _atomic_write(self.memory_file, f"{existing}{sep}{entry_line}\n")
+            atomic_write_text(self.memory_file, f"{existing}{sep}{entry_line}\n")
 
     # 将用户原话按时间戳与消息/回合编号幂等追加到 data/memory/facts.md，不撑大 MEMORY.md 索引
     def remember_user_statement(
@@ -488,7 +428,7 @@ class MemoryStore:
             stamp = now_shanghai().strftime("%Y-%m-%d %H:%M")
             tag = f" (msg#{message_id})" if message_id is not None else (f" (turn#{turn_tag})" if turn_tag else "")
             sep = "" if not existing or existing.endswith("\n") else "\n"
-            _atomic_write(self.facts_file, f"{existing}{sep}- [{stamp}]{tag} {clean}\n")
+            atomic_write_text(self.facts_file, f"{existing}{sep}- [{stamp}]{tag} {clean}\n")
             self._ensure_index_entry(
                 "data/memory/facts.md",
                 "- [事实备忘](data/memory/facts.md) — 通过 remember_fact 记录的长期事实，需要时请按需检索",
@@ -508,10 +448,10 @@ class MemoryStore:
             if marker not in content:
                 return
             if message_id is not None:
-                _atomic_write(self.facts_file, content.replace(marker, f"(msg#{message_id})"))
+                atomic_write_text(self.facts_file, content.replace(marker, f"(msg#{message_id})"))
                 return
             rebuilt = "\n".join(line for line in content.splitlines() if marker not in line).rstrip()
-            _atomic_write(self.facts_file, f"{rebuilt}\n" if rebuilt else "")
+            atomic_write_text(self.facts_file, f"{rebuilt}\n" if rebuilt else "")
 
     # 对指定主题记忆文件执行 add / merge / replace / remove 操作，写入期直接消解冲突、软退休旧事实并登记 MEMORY.md 索引
     def apply_memory_operations(
@@ -532,7 +472,7 @@ class MemoryStore:
                 title=title,
                 index_summary=index_summary,
                 operations=operations,
-                write_fn=_atomic_write,
+                write_fn=atomic_write_text,
                 ensure_index_fn=self._ensure_index_entry,
                 audit_fn=self.record_audit,
                 archive_dir=self.archive_dir,
@@ -545,7 +485,7 @@ class MemoryStore:
     def archive_expired_memories(self, today: date | None = None) -> dict[str, int]:
         with self._write_lock:
             return archive_expired_topics(
-                self.memory_dir, self.archive_dir, write_fn=_atomic_write,
+                self.memory_dir, self.archive_dir, write_fn=atomic_write_text,
                 audit_fn=self.record_audit, ensure_index_fn=self._ensure_index_entry, today=today,
             )
 
@@ -554,7 +494,7 @@ class MemoryStore:
         with self._write_lock:
             return prune_raw_facts_for_batch(
                 self.memory_dir, batch_msg_ids, written_texts,
-                write_fn=_atomic_write, audit_fn=self.record_audit,
+                write_fn=atomic_write_text, audit_fn=self.record_audit,
             )
 
     # 将一条行为规则保存为 data/memory/rules/ 下独立可读的 Markdown 文件
@@ -572,7 +512,7 @@ class MemoryStore:
                 path = self.rules_dir / f"{timestamp}-{slug[:36]}-{counter}.md"
                 counter += 1
             body = f"# Rule: {clean}\n\n- Statement: {clean}\n- Source: {source}\n- Created: {datetime.now(UTC).isoformat()}\n"
-            _atomic_write(path, body)
+            atomic_write_text(path, body)
             self.record_audit(action="save_rule", actor=source, target=f"data/memory/rules/{path.name}", old_value=None, new_value=clean)
             return path
 

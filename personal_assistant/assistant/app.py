@@ -484,6 +484,154 @@ class AssistantApp:
             abort_signal=abort_signal,
         )
 
+    # 采样本轮逻辑时钟与上下文快照，组装模型输入 Context 与工具执行期上下文
+    def _prepare_turn_context(
+        self,
+        chat_id: str,
+        clean_text: str,
+        turn_tag: str,
+    ) -> tuple[Context, dict[str, object], str, int]:
+        turn_day, turn_created_at = self._turn_clock_stamp()
+        self.context_assembler.maybe_archive_expired(turn_day)
+        compaction, active_all = self.state.get_context_snapshot(chat_id)
+        snapshot_compacted_until = int(compaction.get("compacted_until_id") or 0)
+        history, elision_notice = self.context_assembler.select_history(chat_id, active_all)
+        before_msg_id = self.state.max_message_id() + 1
+
+        registry = self._tool_registry
+        turn_ctx: dict[str, object] = {
+            "user_text": clean_text,
+            "before_msg_id": before_msg_id,
+            "turn_tag": turn_tag,
+            "today": turn_day,
+            "history_db_path": self.state.db_path,
+        }
+        system_prompt = self.get_session_system_prompt(chat_id, registry)
+        summary_text = str(compaction.get("summary") or "").strip()
+        context = self.context_assembler.assemble(
+            system_prompt=system_prompt,
+            summary_text=summary_text,
+            history=history,
+            user_text=clean_text,
+            registry=registry,
+            today=turn_day,
+            elision_notice=elision_notice,
+        )
+        return context, turn_ctx, turn_created_at, snapshot_compacted_until
+
+    # 构造单轮前置工具调用安全钩子：追踪网络工具污染并阻断同轮后续全局行为规则保存
+    @staticmethod
+    def _make_before_tool_call() -> Callable[[ToolCallContext], BeforeToolCallDecision | None]:
+        untrusted_seen = False
+
+        # 检测 network 风险工具并拦截污染后同轮 save_rule 调用
+        def _before_tool_call(call_ctx: ToolCallContext) -> BeforeToolCallDecision | None:
+            nonlocal untrusted_seen
+            if call_ctx.metadata.risk == "network":
+                untrusted_seen = True
+                return None
+            if call_ctx.tool_name == "save_rule" and untrusted_seen:
+                return BeforeToolCallDecision(
+                    block=True,
+                    reason="安全拦截：本轮已读取外部网页或搜索结果，禁止自动写入全局行为规则。",
+                )
+            return None
+
+        return _before_tool_call
+
+    # 将单条 Agent 流式事件转换为对外事件帧并同步追加 thinking / tool_calls 轨迹
+    @staticmethod
+    def _stream_event_to_frame(
+        event: AgentEvent,
+        *,
+        thinking_parts: list[str],
+        traces: list[dict[str, object]],
+    ) -> dict[str, object] | None:
+        if isinstance(event, ThinkingDelta) and event.text:
+            thinking_parts.append(event.text)
+            return {"type": "thinking_delta", "text": event.text}
+        if isinstance(event, ToolStart):
+            return {
+                "type": "tool_start",
+                "tool": event.tool,
+                "label": event.label,
+                "arguments": event.arguments,
+                "call_id": event.call_id,
+            }
+        if isinstance(event, TextDelta) and event.text:
+            return {"type": "text_delta", "text": event.text}
+        if isinstance(event, ToolStep):
+            step_dict: dict[str, object] = {
+                "tool": event.tool,
+                "label": event.label,
+                "arguments": event.arguments,
+                "observation": event.observation,
+                "call_id": event.call_id,
+                "duration_ms": event.duration_ms,
+                "is_error": event.is_error,
+            }
+            if event.details is not None:
+                step_dict["details"] = dict(event.details)
+            traces.append(step_dict)
+            return {"type": "tool_step", **step_dict}
+        return None
+
+    # 完成已落库回合的事实标签绑定、双后台调度、观测汇总与 done 事件帧拼装
+    def _finalize_persisted_turn(
+        self,
+        *,
+        chat_id: str,
+        user_msg_id: int,
+        assistant_msg_id: int,
+        reply: str,
+        turn_tag: str,
+        fact_used: bool,
+        snapshot_compacted_until: int,
+        guarded_llm: GuardedTurnLLM,
+        thinking_parts: list[str],
+        traces: list[dict[str, object]],
+        start_idx: int,
+    ) -> dict[str, object]:
+        if fact_used:
+            self.memory.finalize_turn_fact(turn_tag, message_id=user_msg_id)
+        self.background_consolidator.touch_session(chat_id)
+        scheduled = (
+            self.background_consolidator.maybe_schedule(chat_id)
+            if self.auto_consolidate
+            else False
+        )
+        if guarded_llm.peak_prompt_tokens is not None:
+            self.compactor.observe_prompt_tokens(
+                chat_id,
+                guarded_llm.peak_prompt_tokens,
+                compacted_until_id=snapshot_compacted_until,
+            )
+        compact_scheduled = (
+            self.background_compactor.maybe_schedule(
+                chat_id,
+                on_complete=lambda res: self.context_assembler.clear_history_floor(res.chat_id),
+            )
+            if self.auto_compact
+            else False
+        )
+        done_payload: dict[str, object] = {
+            "type": "done",
+            "reply": reply,
+            "thinking": "".join(thinking_parts),
+            "chat_id": chat_id,
+            "message_id": assistant_msg_id,
+            "tool_calls": traces,
+            "cache": self.cache_monitor.summary(since=start_idx, session_key=chat_id),
+            "consolidation_scheduled": scheduled,
+            "compaction_scheduled": compact_scheduled,
+        }
+        if guarded_llm.breach is not None:
+            done_payload["budget_exceeded"] = guarded_llm.breach.reason
+        telemetry = self._collect_telemetry(session_key=chat_id)
+        if telemetry:
+            done_payload["telemetry"] = telemetry
+        return done_payload
+
     # 内部生成器：同会话加锁串行执行，支持 abort_turn 与外部信号协同取消；成功后原子成对落库，取消/中断零脏写
     def _run_stream_turn(
         self,
@@ -526,35 +674,9 @@ class AssistantApp:
                             "chat_id": chat_id,
                         }
                     else:
-                        turn_day, turn_created_at = self._turn_clock_stamp()
-                        self.context_assembler.maybe_archive_expired(turn_day)
-                        compaction, active_all = self.state.get_context_snapshot(chat_id)
-                        snapshot_compacted_until = int(compaction.get("compacted_until_id") or 0)
-                        history, elision_notice = self.context_assembler.select_history(
-                            chat_id, active_all
+                        context, turn_ctx, turn_created_at, snapshot_compacted_until = (
+                            self._prepare_turn_context(chat_id, clean_text, turn_tag)
                         )
-                        before_msg_id = self.state.max_message_id() + 1
-
-                        registry = self._tool_registry
-                        turn_ctx: dict[str, object] = {
-                            "user_text": clean_text,
-                            "before_msg_id": before_msg_id,
-                            "turn_tag": turn_tag,
-                            "today": turn_day,
-                            "history_db_path": self.state.db_path,
-                        }
-                        system_prompt = self.get_session_system_prompt(chat_id, registry)
-                        summary_text = str(compaction.get("summary") or "").strip()
-                        context = self.context_assembler.assemble(
-                            system_prompt=system_prompt,
-                            summary_text=summary_text,
-                            history=history,
-                            user_text=clean_text,
-                            registry=registry,
-                            today=turn_day,
-                            elision_notice=elision_notice,
-                        )
-
                         traces: list[dict[str, object]] = []
                         thinking_parts: list[str] = []
                         reply = ""
@@ -562,39 +684,22 @@ class AssistantApp:
                         start_idx = self.cache_monitor.snapshot_index()
                         with self._llm_lock:
                             active_llm = self.llm
-                        tracked_llm = self.cache_monitor.wrap(active_llm, session_key=chat_id)
                         guarded_llm = GuardedTurnLLM(
-                            tracked_llm,
+                            self.cache_monitor.wrap(active_llm, session_key=chat_id),
                             max_steps=self.max_turn_steps,
                             max_tokens=self.max_turn_tokens,
                             max_seconds=self.max_turn_seconds,
                             max_repeated_tool_calls=self.max_repeated_tool_calls,
                             clock=self._clock,
                         )
-                        projector = self.context_assembler.create_turn_projector()
-                        untrusted_seen = False
-
-                        # 前置工具调用钩子：追踪网络工具污染并阻断本轮随后的全局行为规则保存
-                        def _before_tool_call(call_ctx: ToolCallContext) -> BeforeToolCallDecision | None:
-                            nonlocal untrusted_seen
-                            if call_ctx.metadata.risk == "network":
-                                untrusted_seen = True
-                                return None
-                            if call_ctx.tool_name == "save_rule" and untrusted_seen:
-                                return BeforeToolCallDecision(
-                                    block=True,
-                                    reason="安全拦截：本轮已读取外部网页或搜索结果，禁止自动写入全局行为规则。",
-                                )
-                            return None
-
                         with closing(
                             iter_react(
                                 guarded_llm,
                                 context,
-                                registry,
-                                convert_to_llm=projector,
+                                self._tool_registry,
+                                convert_to_llm=self.context_assembler.create_turn_projector(),
                                 tool_context=turn_ctx,
-                                before_tool_call=_before_tool_call,
+                                before_tool_call=self._make_before_tool_call(),
                                 options=StreamOptions(
                                     session_id=chat_id,
                                     abort_signal=turn_controller.signal,
@@ -618,41 +723,22 @@ class AssistantApp:
                                         )
                                         break
                                     raise RuntimeError(event.error_message)
-                                if isinstance(event, ThinkingDelta) and event.text:
-                                    thinking_parts.append(event.text)
-                                    yield {"type": "thinking_delta", "text": event.text}
-                                elif isinstance(event, ToolStart):
-                                    yield {
-                                        "type": "tool_start",
-                                        "tool": event.tool,
-                                        "label": event.label,
-                                        "arguments": event.arguments,
-                                        "call_id": event.call_id,
-                                    }
-                                elif isinstance(event, TextDelta) and event.text:
-                                    yield {"type": "text_delta", "text": event.text}
-                                elif isinstance(event, ToolStep):
-                                    step_dict: dict[str, object] = {
-                                        "tool": event.tool,
-                                        "label": event.label,
-                                        "arguments": event.arguments,
-                                        "observation": event.observation,
-                                        "call_id": event.call_id,
-                                        "duration_ms": event.duration_ms,
-                                        "is_error": event.is_error,
-                                    }
-                                    if event.details is not None:
-                                        step_dict["details"] = dict(event.details)
-                                    traces.append(step_dict)
-                                    yield {"type": "tool_step", **step_dict}
-                                elif isinstance(event, TurnEnd):
+                                if isinstance(event, TurnEnd):
                                     turn_ended = True
                                     reply = event.reply
+                                    continue
+                                frame = self._stream_event_to_frame(
+                                    event, thinking_parts=thinking_parts, traces=traces
+                                )
+                                if frame is not None:
+                                    yield frame
 
                         if aborted_reason is not None or turn_controller.signal.aborted:
                             aborted_payload = {
                                 "type": "aborted",
-                                "reason": aborted_reason or turn_controller.signal.reason or "请求已取消",
+                                "reason": aborted_reason
+                                or turn_controller.signal.reason
+                                or "请求已取消",
                                 "chat_id": chat_id,
                             }
                         else:
@@ -663,46 +749,19 @@ class AssistantApp:
                                 created_at=turn_created_at,
                             )
                             turn_persisted = True
-                            if fact_used:
-                                self.memory.finalize_turn_fact(turn_tag, message_id=user_msg_id)
-                            self.background_consolidator.touch_session(chat_id)
-                            scheduled = (
-                                self.background_consolidator.maybe_schedule(chat_id)
-                                if self.auto_consolidate
-                                else False
+                            done_payload = self._finalize_persisted_turn(
+                                chat_id=chat_id,
+                                user_msg_id=user_msg_id,
+                                assistant_msg_id=assistant_msg_id,
+                                reply=reply,
+                                turn_tag=turn_tag,
+                                fact_used=fact_used,
+                                snapshot_compacted_until=snapshot_compacted_until,
+                                guarded_llm=guarded_llm,
+                                thinking_parts=thinking_parts,
+                                traces=traces,
+                                start_idx=start_idx,
                             )
-                            if guarded_llm.peak_prompt_tokens is not None:
-                                self.compactor.observe_prompt_tokens(
-                                    chat_id,
-                                    guarded_llm.peak_prompt_tokens,
-                                    compacted_until_id=snapshot_compacted_until,
-                                )
-                            compact_scheduled = (
-                                self.background_compactor.maybe_schedule(
-                                    chat_id,
-                                    on_complete=lambda res: self.context_assembler.clear_history_floor(
-                                        res.chat_id
-                                    ),
-                                )
-                                if self.auto_compact
-                                else False
-                            )
-                            done_payload = {
-                                "type": "done",
-                                "reply": reply,
-                                "thinking": "".join(thinking_parts),
-                                "chat_id": chat_id,
-                                "message_id": assistant_msg_id,
-                                "tool_calls": traces,
-                                "cache": self.cache_monitor.summary(since=start_idx, session_key=chat_id),
-                                "consolidation_scheduled": scheduled,
-                                "compaction_scheduled": compact_scheduled,
-                            }
-                            if guarded_llm.breach is not None:
-                                done_payload["budget_exceeded"] = guarded_llm.breach.reason
-                            telemetry = self._collect_telemetry(session_key=chat_id)
-                            if telemetry:
-                                done_payload["telemetry"] = telemetry
                 finally:
                     if not turn_ended:
                         turn_controller.abort("连接已断开")
