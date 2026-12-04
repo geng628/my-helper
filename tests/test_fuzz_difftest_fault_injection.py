@@ -728,7 +728,7 @@ def test_fault_injection_mid_consolidation_self_heals_index(
         def stream(self, context: Context, options: StreamOptions | None = None) -> Iterator[object]:
             raise NotImplementedError
 
-    real_atomic_write = memory_mod._atomic_write
+    real_atomic_write = memory_mod.atomic_write_text
 
     for fail_at in range(1, 6):
         case_dir = tmp_path / f"case_{fail_at}"
@@ -752,7 +752,7 @@ def test_fault_injection_mid_consolidation_self_heals_index(
                     raise OSError(f"injected disk fault at write #{fail_at}")
                 real_atomic_write(target, content, mode=mode)
 
-            monkeypatch.setattr(memory_mod, "_atomic_write", _faulty_atomic_write)
+            monkeypatch.setattr(memory_mod, "atomic_write_text", _faulty_atomic_write)
             injected_error = False
             res_first = None
             try:
@@ -763,7 +763,7 @@ def test_fault_injection_mid_consolidation_self_heals_index(
                 assert int(state.get_consolidation_cursor("c1")["consolidated_until_id"]) == 0
                 assert list(memory.memory_dir.rglob(".tmp-*")) == []
             finally:
-                monkeypatch.setattr(memory_mod, "_atomic_write", real_atomic_write)
+                monkeypatch.setattr(memory_mod, "atomic_write_text", real_atomic_write)
 
             assert injected_error is True
             # 磁盘恢复后重试 consolidate_once：MEMORY.md 必须自愈登记两个主题且正文单份无重复

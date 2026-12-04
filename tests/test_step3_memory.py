@@ -207,7 +207,7 @@ def test_memory_store_concurrent_writes_have_zero_lost_updates(
     # 1. 确定性竞态测试：在第一次写入 facts.md 时停顿 50ms，验证并发第二写不会在无锁时覆盖丢失第一条事实
     race_mem = MemoryStore(tmp_path / "race_data")
     assert hasattr(race_mem, "_write_lock")
-    orig_atomic_write = memory_mod._atomic_write
+    orig_atomic_write = memory_mod.atomic_write_text
     first_entered = threading.Event()
 
     # 在首次写 facts.md 时制造并发窗口以暴露无锁覆盖丢失
@@ -217,7 +217,7 @@ def test_memory_store_concurrent_writes_have_zero_lost_updates(
             time.sleep(0.05)
         orig_atomic_write(target, content)
 
-    monkeypatch.setattr(memory_mod, "_atomic_write", delayed_atomic_write)
+    monkeypatch.setattr(memory_mod, "atomic_write_text", delayed_atomic_write)
 
     errors: list[BaseException] = []
 
@@ -247,7 +247,7 @@ def test_memory_store_concurrent_writes_have_zero_lost_updates(
     assert "并发第一条关键事实" in facts_content
     assert "并发第二条关键事实" in facts_content
 
-    monkeypatch.setattr(memory_mod, "_atomic_write", orig_atomic_write)
+    monkeypatch.setattr(memory_mod, "atomic_write_text", orig_atomic_write)
 
     # 2. 高并发多线程压测：混合写入 facts.md / 主题文件 / rules / audit.jsonl，校验零丢行且 JSONL 全部合法
     stress_mem = MemoryStore(tmp_path / "stress_data")
