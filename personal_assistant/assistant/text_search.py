@@ -6,6 +6,8 @@ import re
 from collections.abc import Mapping
 
 _ASCII_WORD_RE = re.compile(r"[a-z0-9]+")
+_SYMBOL_TERM_RE = re.compile(r"(?<![a-z0-9])[a-z][a-z0-9]*(?:\+{2}|#)(?![a-z0-9])")
+_HYPHEN_TERM_RE = re.compile(r"(?<![a-z0-9])[a-z0-9]+(?:-[a-z0-9]+)+(?![a-z0-9])")
 _CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
 
 # 高频英文功能词/疑问词停用表，避免长对话检索被 what/did/the 等噪声淹没
@@ -120,6 +122,14 @@ def tokenize_text(text: str, *, for_query: bool = False) -> list[str]:
         if norm in EN_STOPWORDS:
             continue
         tokens.append(norm)
+
+    for sym_term in _SYMBOL_TERM_RE.findall(lowered):
+        tokens.append(sym_term.replace("+", "_plus").replace("#", "_sharp"))
+
+    for hyphen_term in _HYPHEN_TERM_RE.findall(lowered):
+        parts = hyphen_term.split("-")
+        if len(parts) <= 3 and any(len(part) == 1 and part.isalpha() for part in parts):
+            tokens.append("_".join(parts))
 
     splitter = _CJK_QUERY_NOISE_RE if for_query else _CJK_DOC_PARTICLE_RE
     for run in _CJK_RUN_RE.findall(lowered):

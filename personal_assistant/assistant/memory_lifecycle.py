@@ -11,6 +11,7 @@ from personal_assistant.assistant.common import parse_iso_date, today_shanghai
 from personal_assistant.assistant.text_search import tokenize_text
 
 UNTIL_PATTERN = re.compile(r"\(until:\s*(\d{4}-\d{2}-\d{2})\)")
+_TRAILING_UNTIL_PATTERN = re.compile(r"\(until:\s*(\d{4}-\d{2}-\d{2})\)\s*$")
 VERSION_PATTERN = re.compile(r"\[v(\d+)\]")
 SUPERSEDES_PATTERN = re.compile(r"\(supersedes:\s*([^)]+)\)")
 SRC_PATTERN = re.compile(r"\(src:\s*([^)]+)\)")
@@ -93,12 +94,24 @@ def parse_raw_id_span(raw: str) -> tuple[int, ...]:
     return tuple(sorted(ids))
 
 
+# 提取记忆行元数据中的 (until: YYYY-MM-DD) 截止日期（结构化 [vN] 行仅认前缀元数据，历史行兼容末尾标签）
+def extract_until_date(line: str) -> str:
+    stripped = line.lstrip()
+    prefix_match = ECHOED_PREFIX_PATTERN.match(stripped)
+    prefix = prefix_match.group(0) if prefix_match else ""
+    if VERSION_PATTERN.search(prefix):
+        match = UNTIL_PATTERN.search(prefix)
+        return match.group(1) if match else ""
+    match = UNTIL_PATTERN.search(prefix) or _TRAILING_UNTIL_PATTERN.search(stripped)
+    return match.group(1) if match else ""
+
+
 # 判断单行记忆是否带 (until: YYYY-MM-DD) 且已严格过期（until < today 为过期，当天仍有效）
 def is_line_expired(line: str, today: date | None = None) -> bool:
-    match = UNTIL_PATTERN.search(line)
-    if not match:
+    until_str = extract_until_date(line)
+    if not until_str:
         return False
-    until_day = parse_iso_date(match.group(1))
+    until_day = parse_iso_date(until_str)
     if until_day is None:
         return False
     ref_day = today or today_shanghai()
@@ -146,8 +159,7 @@ def parse_memory_bullet(line: str) -> MemoryEnvelope | None:
     effective_at = date_match.group(1) if date_match else ""
     ver_match = VERSION_PATTERN.search(prefix)
     version = max(1, int(ver_match.group(1))) if ver_match else 1
-    until_match = UNTIL_PATTERN.search(stripped)
-    until = until_match.group(1) if until_match else None
+    until = extract_until_date(stripped) or None
     sup_match = SUPERSEDES_PATTERN.search(prefix)
     supersedes = sup_match.group(1).strip() if sup_match else None
     src_match = SRC_PATTERN.search(prefix)
@@ -469,13 +481,17 @@ def apply_topic_operations(
                     kept.append(line)
             lines = kept
 
+    summary_line = " ".join(index_summary.split()) or f"自动沉淀的 {clean_title} 记录，请按需检索"
     if not changed:
+        if target.is_file() and any(
+            ln.lstrip().startswith("- ") and not _is_inflight_turn_line(ln) for ln in lines
+        ):
+            ensure_index_fn(rel_path, f"- [{clean_title}]({rel_path}) — {summary_line}")
         return None
 
     write_fn(target, "\n".join(lines).rstrip() + "\n")
     if applied_texts is not None:
         applied_texts.extend(added_log)
-    summary_line = " ".join(index_summary.split()) or f"自动沉淀的 {clean_title} 记录，请按需检索"
     ensure_index_fn(rel_path, f"- [{clean_title}]({rel_path}) — {summary_line}")
     if archive_dir is not None and superseded_records:
         archive_rel = _append_superseded_records(

@@ -326,6 +326,23 @@
   - 实模评测口径：本次未发起新的实模 API 跑分，沿用 `9a9d000` / `1b421d2` 实模基线。
 - **已知边界与下一步**：当前未启用定时后台扫描线程，`flush_idle_consolidations()` 由宿主或空闲检查按注入时钟显式触发、`run_repl` 在退出时自动 `flush_consolidation()`；后续可按需扩展实模场景验证 `action="compact"`。
 
+### [2026-12-04] 模糊测试、差分 Oracle 与故障注入套件及 3 项真实根因修复（Issue `#121`，待提交）
+- **背景与目标**：补充针对双游标状态机、有界缓存统计、FTS5 与线性检索引擎、安全解析边界、掉电写盘自愈与中止回滚的自动化压测与差分验证；同步闭环测试发现的 3 处真实内核/插件缺陷，并落地零第三方依赖多线程语句覆盖率统计工具。
+- **核心改动**：
+  - **3 项根因修复与单源收口（[../personal_assistant/assistant/memory_lifecycle.py](../personal_assistant/assistant/memory_lifecycle.py)、[../plugins/fts5_retriever.py](../plugins/fts5_retriever.py)、[../personal_assistant/assistant/text_search.py](../personal_assistant/assistant/text_search.py)）**：
+    - 新增单一事实来源 `extract_until_date(line)`（结构化 `[vN]` 条目仅在前缀元数据区匹配 `(until: YYYY-MM-DD)`，旧格式兼容匹配前缀或行尾），消除正文引用 `(until: 2020-01-01)` 误触发永久记忆过期及劫持 `parse_memory_bullet`；移除 `fts5_retriever.py` 重复 `_extract_until_date` 改为直接复用；
+    - 修复 `apply_topic_operations` 在主题文件已落盘但 `MEMORY.md` 索引写入前崩溃时，重试因 `not changed` 提前返回导致的孤儿主题问题：检测到已存在非在途 `- ` 条目时先通过 `ensure_index_fn` 幂等自愈索引；
+    - 在 `tokenize_text` 中对称支持符号后缀词（`C++`/`C#`/`g++`/`F#` 归一化为 `c_plus_plus`/`c_sharp` 等合法 FTS5 `tokenchars '_'` 词元）及短连字符复合词（如 `a-b` 补齐 `a_b`），修复静默零命中。
+  - **永久 Fuzz / DiffTest / 故障注入套件与多线程覆盖率脚本（[../tests/test_fuzz_difftest_fault_injection.py](../tests/test_fuzz_difftest_fault_injection.py)、[../scripts/coverage_report.py](../scripts/coverage_report.py)）**：
+    - 固定种子 `20261204` 新增 6 项确定性零 `sleep` 测试（约 `0.52s`）：250 步双游标状态机 Oracle 差分、400 步有界 `CacheMonitor` 差分与三元 Token 守恒、FTS5 vs 线性检索差分与恶意语法防御、8 大解析/安全边界 Fuzz、多主题写盘第 1–5 次 `OSError` 注入自愈及 `remember_fact` 中止回滚；
+    - 新增纯标准库 `scripts/coverage_report.py`（`sys.settrace` + `threading.settrace` + AST 可执行语句行分析，准确计入后台工作线程与 `--fail-under` 门禁）。
+- **验证与同口径对比（`a2cbd98` → 本次提交）**：
+  - 单元测试：`249 passed → 255 passed`（`uv run pytest -v`，`13.69s` 100% 通过，含 `test_architecture.py` 与 `memory.py == 600` 行守卫）；
+  - 多线程语句覆盖率（`uv run python scripts/coverage_report.py`）：`TOTAL_STMT_COV=92.14% (covered=7656/8309, miss=653)`（`bg_runner.py` `97.73%`、`memory_lifecycle.py` `94.40%`、`fts5_retriever.py` `94.03%`、`text_search.py` `88.30%`、`ai/cache.py`/`prompts.py`/`telemetry.py` `100.00%`）；
+  - 离线检索（`fts5_bm25`）：`38/40 (95.0%)`（`mean_source_recall: 0.9483`、`mean_mrr: 0.9483`、`negative_clean_rate: 1.0`）；`scripts/demo.py --show-messages` 通过；AST 五树中文 `#` 注释缺失 `0`、四树 `# type: ignore` 为 `0`、文档相对链接断链 `0`；
+  - 实模评测口径：本次聚焦确定性测试基础设施与检索/生命周期缺陷修复，未发起新实模 API 跑分，沿用 `9a9d000` / `1b421d2` 实模基线。
+- **已知边界与下一步**：覆盖率统计基于 `sys.settrace`/`threading.settrace` 采集工作线程与主线程；`plugins/tools/custom_tools.py` 等少数工具分支及未连外网真实 API 路径留待按需补强或实模验收。
+
 ---
 
 ## 六、后续迭代追加记录模板
