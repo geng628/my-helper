@@ -73,9 +73,7 @@ def extract_openai_usage(response: Mapping[str, object]) -> TokenUsage | None:
             cached_raw = details.get("cached_tokens")
     if cached_raw is None:
         cached_raw = raw.get("cache_read_input_tokens")
-    cached_tokens = non_negative_int(cached_raw)
-    if prompt_tokens > 0:
-        cached_tokens = min(cached_tokens, prompt_tokens)
+    cached_tokens = min(non_negative_int(cached_raw), prompt_tokens)
 
     return TokenUsage(
         prompt_tokens=prompt_tokens,
@@ -453,6 +451,8 @@ class OpenAICompletionsProvider:
                             else ""
                         )
                         if slot_idx not in tool_slots:
+                            if not (tc_id or fn_name or fn_args):
+                                continue
                             acc = _ToolCallAcc(id=tc_id or f"call_{slot_idx}", name=fn_name)
                             block_idx = len(blocks)
                             blocks.append(ToolCall(id=acc.id, name=acc.name, arguments=""))

@@ -354,10 +354,10 @@ class AnthropicMessagesProvider:
                     cb = data.get("content_block")
                     if not isinstance(cb, dict):
                         continue
-                    cb_type = str(cb.get("type") or "")
+                    cb_type = raw_cb_type if isinstance((raw_cb_type := cb.get("type")), str) else ""
                     cidx = len(blocks)
                     if cb_type == "text":
-                        init_text = str(cb.get("text") or "")
+                        init_text = raw if isinstance((raw := cb.get("text")), str) else ""
                         blocks.append(TextBlock(text=init_text))
                         text_bufs[cidx] = [init_text] if init_text else []
                         block_map[anth_idx] = (cidx, "text")
@@ -368,8 +368,8 @@ class AnthropicMessagesProvider:
                                 ttft_ms = round((time.perf_counter() - t0) * 1000, 3)
                             yield TextDelta(content_index=cidx, text=init_text, partial=snapshot())
                     elif cb_type == "thinking":
-                        init_think = str(cb.get("thinking") or "")
-                        init_sig = str(cb.get("signature") or "")
+                        init_think = raw_t if isinstance((raw_t := cb.get("thinking")), str) else ""
+                        init_sig = raw_s if isinstance((raw_s := cb.get("signature")), str) else ""
                         blocks.append(ThinkingBlock(text=init_think, signature=init_sig))
                         thinking_bufs[cidx] = [init_think] if init_think else []
                         signature_bufs[cidx] = [init_sig] if init_sig else []
@@ -383,8 +383,9 @@ class AnthropicMessagesProvider:
                     elif cb_type == "tool_use":
                         if ttft_ms is None:
                             ttft_ms = round((time.perf_counter() - t0) * 1000, 3)
-                        call_id = str(cb.get("id") or f"call_{cidx}")
-                        name = str(cb.get("name") or "")
+                        raw_id = cb.get("id")
+                        call_id = raw_id if isinstance(raw_id, str) and raw_id else f"call_{cidx}"
+                        name = raw_name if isinstance((raw_name := cb.get("name")), str) else ""
                         acc = _AnthropicToolAcc(id=call_id, name=name)
                         init_input = cb.get("input")
                         if isinstance(init_input, dict) and init_input:
@@ -405,51 +406,51 @@ class AnthropicMessagesProvider:
                     anth_idx = non_negative_int(data.get("index"))
                     if anth_idx not in block_map:
                         continue
-                    cidx, _ = block_map[anth_idx]
+                    cidx, b_type = block_map[anth_idx]
                     delta = data.get("delta")
                     if not isinstance(delta, dict):
                         continue
-                    d_type = str(delta.get("type") or "")
+                    d_type = raw_dtype if isinstance((raw_dtype := delta.get("type")), str) else ""
                     if d_type == "text_delta":
-                        piece = str(delta.get("text") or "")
-                        if piece:
+                        raw_piece = delta.get("text")
+                        if b_type == "text" and cidx in text_bufs and isinstance(raw_piece, str) and raw_piece:
                             if ttft_ms is None:
                                 ttft_ms = round((time.perf_counter() - t0) * 1000, 3)
-                            text_bufs[cidx].append(piece)
+                            text_bufs[cidx].append(raw_piece)
                             blocks[cidx] = TextBlock(text="".join(text_bufs[cidx]))
-                            yield TextDelta(content_index=cidx, text=piece, partial=snapshot())
+                            yield TextDelta(content_index=cidx, text=raw_piece, partial=snapshot())
                     elif d_type == "thinking_delta":
-                        piece = str(delta.get("thinking") or "")
-                        if piece:
+                        raw_piece = delta.get("thinking")
+                        if b_type == "thinking" and cidx in thinking_bufs and isinstance(raw_piece, str) and raw_piece:
                             if ttft_ms is None:
                                 ttft_ms = round((time.perf_counter() - t0) * 1000, 3)
-                            thinking_bufs[cidx].append(piece)
+                            thinking_bufs[cidx].append(raw_piece)
                             blocks[cidx] = ThinkingBlock(
                                 text="".join(thinking_bufs[cidx]),
                                 signature="".join(signature_bufs[cidx]),
                             )
-                            yield ThinkingDelta(content_index=cidx, text=piece, partial=snapshot())
+                            yield ThinkingDelta(content_index=cidx, text=raw_piece, partial=snapshot())
                     elif d_type == "signature_delta":
-                        sig = str(delta.get("signature") or "")
-                        if sig:
-                            signature_bufs[cidx].append(sig)
+                        raw_sig = delta.get("signature")
+                        if b_type == "thinking" and cidx in signature_bufs and isinstance(raw_sig, str) and raw_sig:
+                            signature_bufs[cidx].append(raw_sig)
                             blocks[cidx] = ThinkingBlock(
                                 text="".join(thinking_bufs[cidx]),
                                 signature="".join(signature_bufs[cidx]),
                             )
                     elif d_type == "input_json_delta":
-                        piece = str(delta.get("partial_json") or "")
-                        if piece:
+                        raw_piece = delta.get("partial_json")
+                        if b_type == "tool_use" and cidx in tool_accs and isinstance(raw_piece, str) and raw_piece:
                             if ttft_ms is None:
                                 ttft_ms = round((time.perf_counter() - t0) * 1000, 3)
                             acc = tool_accs[cidx]
-                            acc.args.append(piece)
+                            acc.args.append(raw_piece)
                             blocks[cidx] = ToolCall(
                                 id=acc.id,
                                 name=acc.name,
                                 arguments="".join(acc.args),
                             )
-                            yield ToolCallDelta(content_index=cidx, delta=piece, partial=snapshot())
+                            yield ToolCallDelta(content_index=cidx, delta=raw_piece, partial=snapshot())
                     continue
 
                 if ev_type == "content_block_stop":
