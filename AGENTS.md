@@ -1,14 +1,14 @@
 # My Helper v2 协作约定（跨模型交接必读）
 
-任何新会话或切换模型后，在动手改代码前必须先阅读本文件与 [docs/dev-log.md](docs/dev-log.md)，沿着既有架构、基线与演进路线继续推进。
+任何新会话或切换模型后，在动手改代码前必须先阅读本文件、[docs/architecture.md](docs/architecture.md) 与 [docs/dev-log.md](docs/dev-log.md)，沿着既有架构、基线与演进路线继续推进。
 
 ## 核心红线
 
 1. **零第三方运行依赖**：生产代码仅使用 Python 3.12+ 标准库（`sqlite3`、`urllib`、`http.client`、`threading`、`http.server` 等）；`pytest` 仅作为开发测试依赖。
-2. **插件优先、三层漏斗与 Pi ch04 三层翻译架构**：
-   - 严格守住三层单向依赖：`personal_assistant/` 仅保留纯净三层产品代码——`ai`（Layer 1：零向上依赖，内部遵循 Pi ch04 三层解耦：`protocol.py` 中立 12 事件协议 ← `registry.py` 统一前台 `stream`/`stream_simple`/`complete` 与 `ApiProviderRegistry` ← `providers/` 原生翻译器，加 `cache.py` 中立缓存观测） ← `agent`（Layer 2：通用 ReAct 循环、纯值对象 `Tool(ToolSchema)` 与零业务字段插件主板，只依赖 `ai`） ← `assistant`（Layer 3：个人助手业务）；顶层评测包 `evals/` 与 `tests/`、`plugins/` 平级（`personal_assistant/` 绝不反向依赖 `evals/`，且 `evals/` 绝不反向依赖 `assistant/cli.py`）。
-   - Layer 2（`agent/`）与 Layer 3（`assistant/`）**严禁重新引入 OpenAI 方言渗透**（禁止 `to_openai_schema` / `to_openai_dict` / `extract_tool_calls` 或裸厂商 wire 字典）；统一消费中立 `Context` / `Message` / `ToolSchema` / `ModelInvoker`。每次改动必须通过 [tests/test_architecture.py](tests/test_architecture.py) 架构守卫（三层漏斗、`ai/` 内部三层解耦、零 OpenAI 方言符号、零业务字面量与四棵受管目录树 `0` 处 `# type: ignore`）。
-   - 新增工具优先写入 [plugins/tools/](plugins/tools/) 下的 `@tool` 模块并由 [plugins/tools/plugin.py](plugins/tools/plugin.py)（`ToolsPlugin`）统一接入 `Tool` 协议；新增检索引擎、配置编译器、模型协议翻译器或运行观测器则实现为继承外层统一主板基类 `Plugin(ABC)` 的独立插件 `plugins/*.py`，分别接入 `RetrieverProtocol`、`ConfigCompilerProtocol`、`ApiProvider`（Slot 4，按 `models.dsl` 的 `api` 字段单点扩展新厂商，无需改动核心代码）或 `ObserverProtocol`；核心 [personal_assistant/agent/react.py](personal_assistant/agent/react.py) 可按通用引擎演进需要直接修改（如并行只读工具、保序提交等），只需保持 Layer 2 纯净（零业务耦合、零厂商方言）。
+2. **插件优先、共享底座 + 三层漏斗与 Pi ch04 三层翻译架构**：
+   - 严格守住共享底座与三层单向依赖：`personal_assistant/` 仅保留 `shared`、`ai`、`agent`、`assistant` 四个子包——`shared/`（零向上依赖纯标准库共享底座：`primitives.py`、`output_truncation.py`、`files_policy.py`、`text_search.py`，供 `assistant/` 与外围 `plugins/` 复用，绝不依赖 `ai`/`agent`/`assistant`/`evals`，且 `ai/` 与 `agent/` 也绝不导入 `shared/`）与三层单向漏斗 `ai`（Layer 1：零向上依赖，内部遵循 Pi ch04 三层解耦：`protocol.py` 中立 12 事件协议 ← `registry.py` 统一前台 `stream`/`stream_simple`/`complete` 与 `ApiProviderRegistry` ← `providers/` 原生翻译器，加 `cache.py` 中立缓存观测） ← `agent`（Layer 2：通用 ReAct 循环、纯值对象 `Tool(ToolSchema)` 与零业务字段插件主板，只依赖 `ai`） ← `assistant`（Layer 3：个人助手业务）；顶层评测包 `evals/` 与 `tests/`、`plugins/` 平级（`personal_assistant/` 绝不反向依赖 `evals/`，且 `evals/` 绝不反向依赖 `assistant/cli.py`）。
+   - Layer 2（`agent/`）与 Layer 3（`assistant/`）**严禁重新引入 OpenAI 方言渗透**（禁止 `to_openai_schema` / `to_openai_dict` / `extract_tool_calls` 或裸厂商 wire 字典）；统一消费中立 `Context` / `Message` / `ToolSchema` / `ModelInvoker`。外围 `plugins/` 严守 AST 与干净子进程隔离边界：全部通用插件文件（`plugins/models_dsl.py`、`plugins/telemetry.py`、`plugins/tools/plugin.py` 与 `plugins/tools/` 下 5 个工具模块，共 8 个 `.py` 文件）零依赖 `personal_assistant.assistant.*`；仅记忆域检索插件 `plugins/fts5_retriever.py` 精确白名单放行 `personal_assistant.assistant.memory` 与 `personal_assistant.assistant.memory_lifecycle`；任意插件均严禁导入 `evals/` 或 `assistant.cli`。每次改动必须通过 [tests/test_architecture.py](tests/test_architecture.py) 全套架构守卫（`shared/` 与三层漏斗、`ai/` 内部三层解耦、`plugins/` AST 与子进程隔离、`config/tools.json` 单源默认不变式、零 OpenAI 方言符号、零业务字面量与四棵受管目录树 `0` 处 `# type: ignore`）。
+   - 新增工具优先写入 [plugins/tools/](plugins/tools/) 下的 `@tool` 模块并由 [plugins/tools/plugin.py](plugins/tools/plugin.py)（`ToolsPlugin`）统一接入 `Tool` 协议（如需复用文件策略、双语分词、TOAST 截断或基础原语，一律从 `personal_assistant.shared` 导入，禁止回挂 `assistant/`）；新增检索引擎、配置编译器、模型协议翻译器或运行观测器则实现为继承外层统一主板基类 `Plugin(ABC)` 的独立插件 `plugins/*.py`，分别接入 `RetrieverProtocol`、`ConfigCompilerProtocol`、`ApiProvider`（Slot 4，按 `models.dsl` 的 `api` 字段单点扩展新厂商，无需改动核心代码）或 `ObserverProtocol`；核心 [personal_assistant/agent/react.py](personal_assistant/agent/react.py) 可按通用引擎演进需要直接修改（如并行只读工具、保序提交等），只需保持 Layer 2 纯净（零业务耦合、零厂商方言）。
 3. **安全与隐私边界**：
    - 保持 `write_root = data/workspace`、APFS Unicode/Inode 文件隔离、只读 Shell 白名单（含 `find` 原语白名单与 `git` 逐子命令只读白名单）、DNS Pinning 防 SSRF 与同轮联网锁死 `save_rule`；**禁止**开放让 LLM 无人工审批直接写入 `plugins/` 或 `personal_assistant/`。
    - 严禁提交 `.env`、`data/`、`evals/public/`；不得修改父目录中的旧版仓库。
@@ -40,7 +40,7 @@
    - 追加交接记录到 [docs/dev-log.md](docs/dev-log.md)。
 4. **提 PR + 等 CI + 确认合并**：
    - 推送分支至远端（`GIT_SSH_COMMAND="ssh -o BatchMode=yes" git push -u origin <branch>`）并创建 PR（正文按 `.github/PULL_REQUEST_TEMPLATE.md` 填写 `Closes #<编号>` 与改前/改后对比表）；
-   - **只有当 GitHub Actions CI 全绿、评测结果达标且用户确认后**，才合并至 `main`（推荐 Squash Merge）并清理已合并分支。
+   - **只有当 GitHub Actions CI 全绿、评测结果达标且用户确认后**，才合并至 `main`（采用**小步原子提交 + Rebase Merge**，执行 `gh pr merge --rebase`，在 `main` 上完整保留每条独立可验证的原子提交历史，便于 `git bisect` 与 `git blame` 精准定位）并清理已合并分支。
 
 ## 小 PR + 并行 Worktree 与三层接力 Review 规范
 
@@ -59,7 +59,7 @@
 5. **三层接力 Review（严禁写代码子 Agent 自审）**：
    - **第 1 层（机器硬守卫）**：`uv run pytest -v`（含 `tests/test_architecture.py`）、AST 中文 `#` 注释 0 缺失、GitHub Actions CI、同口径 Benchmark；
    - **第 2 层（独立只读 Reviewer Agent）**：另开全新上下文的只读 Reviewer 子 Agent 对照 Issue 验收标准与 `git diff main...HEAD` 执行**“减法 Code Review”强制红线**（不只验功能与测试通过，必须逐行审全量 `git diff main...HEAD`，硬性拦截 4 类问题，命中任意一项直接判 `Blocker` 打回重写）：(1) 跨文件/跨层重复实现；(2) 为迁就旧代码/旧测试留下的兼容垫片、双轨 API 与单次转发壳；(3) 无真实业务调用方的孤儿代码或死字段；(4) 魔法字符串/子串猜错或猜状态（同时核查范围漂移、跨 PR 语义冲突、测试放水与安全/KV Cache 不变量破坏）；修净后才端到用户面前；
-   - **第 3 层（项目 Owner 终审拍板）**：全部完成后集中汇总每个 PR 的分支/链接、测试与评测结果、Reviewer 结论及失败/遗留项（失败任务如实写明卡点，绝不假装完成），由用户终审架构边界、核心 Diff 与真实评测账本后拍板 Squash Merge。
+   - **第 3 层（项目 Owner 终审拍板）**：全部完成后集中汇总每个 PR 的分支/链接、测试与评测结果、Reviewer 结论及失败/遗留项（失败任务如实写明卡点，绝不假装完成），由用户终审架构边界、核心 Diff 与真实评测账本后，按**小步原子提交 + Rebase Merge（`gh pr merge --rebase`）**合入 `main`，完整保留原子提交历史以支撑 `git bisect` 与 `git blame`。
 
 ## 跨模型交接日志协议（每次改动必做）
 
