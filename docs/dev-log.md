@@ -373,6 +373,22 @@
   - 实模评测口径：本次聚焦动态压缩红线机制与确定性测试，未发起新实模 API 跑分，沿用 `9a9d000` / `1b421d2` 实模基线。
 - **已知边界与下一步**：动态红线在各模型预设与模拟场景均通过确定性测试与性质 Fuzz；真实长上下文外网 API 会话表现留待按需补跑实模多轮记忆基准；后续可执行轻量核心模块瘦身拆分（`app.py` / `common.py` / `memory.py`）。
 
+### [2026-12-04] 拆分 AssistantApp 护栏/会话锁与流式主流程并给 memory.py 腾出余量（Issue `#127`，分支 `refactor/issue-127-slim-app-and-memory`）
+- **背景与目标**：`app.py` 膨胀至 1069 行，将回合预算护栏、会话互斥锁/取消表与超长流式编排紧耦合在一起，难以独立单测与并发差分；同时 `memory.py` 达到 600 行恰好卡死 `tests/test_step3_memory.py` 的 `<= 600` 行守卫。本次以纯单轨重构（零兼容垫片、零重导出壳、零孤儿代码）完成高内聚拆分与独立测试加固。
+- **核心改动**：
+  - **Commit 1（`a1bcc9c`）— 抽离回合预算护栏（[../personal_assistant/assistant/turn_guard.py](../personal_assistant/assistant/turn_guard.py)）**：移入 `TurnBudgetExceeded`、`canonical_tool_args` 与 `GuardedTurnLLM`；复用 `common.require_positive_int` / `require_non_negative_float` 严格校验构造参数，守住 `steps >= 0`、`total_tokens >= 0`、`repeat_streak >= 0` 与 `peak_prompt_tokens` 单调非减不变式；单轨更新 `app.py` 与 `tests/test_step4_app.py`、`tests/test_cancellation.py` 导入路径。
+  - **Commit 2（`9c6c454`）— 抽离会话锁与取消注册表（[../personal_assistant/assistant/session_runtime.py](../personal_assistant/assistant/session_runtime.py)）**：新增 `DEFAULT_MAX_SESSION_LOCKS = 256` 与 `SessionRuntime`，提供 `turn_lock`（阻塞期中断绝不误释放锁、引用计数防下溢与空闲淘汰）、按对象身份 `is` 解绑的 `register_abort`/`unregister_abort`、`abort`/`abort_all`、`lock_count`/`ref_count`/`active_abort_count` 及 `verify_invariants()`；`AssistantApp` 增加 `max_session_locks` 并单轨委托 `self.session_runtime`，同步更新 `tests/test_step4_app.py`、`tests/test_web_chat.py`、`tests/test_cancellation.py`。
+  - **Commit 3（`fc16281`）— 拆清流式主流程与线性打分纯函数（[../personal_assistant/assistant/app.py](../personal_assistant/assistant/app.py)、[../personal_assistant/assistant/linear_search.py](../personal_assistant/assistant/linear_search.py)、[../personal_assistant/assistant/memory.py](../personal_assistant/assistant/memory.py)）**：将 `_run_stream_turn` 拆为 `_prepare_turn_context`、`_make_before_tool_call`、`_stream_event_to_frame`、`_finalize_persisted_turn` 四阶段辅助方法（`app.py` 1069 → 878 行）；将 `extract_linear_terms` 与 `score_markdown_file` 抽至 `linear_search.py`（仅依赖 `memory_lifecycle.is_line_expired`），移除 `memory.py` 中冗余 `_atomic_write` 别名（`memory.py` 600 → 540 行，保留 `memory.__all__` 不变）并同步更新 `tests/test_step3_memory.py`、`tests/test_fuzz_difftest_fault_injection.py`。
+  - **Commit 4（`c650a37`）— 独立单测、不变式与并发差分压测（[../tests/test_turn_guard_and_session_runtime.py](../tests/test_turn_guard_and_session_runtime.py)）**：固定种子 `20261204` 新增 14 项确定性测试，覆盖 `GuardedTurnLLM` 5 类熔断/取消优先/`complete()` 全部路径/100 组性质 Fuzz、`SessionRuntime` 互斥并行/中断保护/身份解绑/8 线程 × 40 步影子模型并发压测及 `linear_search` 纯函数单测。
+- **验证与同口径对比（`0570835` → 本次提交）**：
+  - 单元测试：`263 passed → 277 passed`（`uv run pytest -v`，`15.01s`，含 `test_architecture.py` 与 `test_step3_memory.py`）；
+  - 多线程语句覆盖率（`uv run python scripts/coverage_report.py --fail-under 90`）：`92.75% → 93.08% (covered=7937/8527, miss=590)`（`turn_guard.py` `100.00%`、`linear_search.py` `100.00%`、`session_runtime.py` `98.98%`、`app.py` `97.25%`、`memory.py` `86.67%`）；
+  - 文件行数变化：`app.py` `1069 → 878`（`-191` 行）、`memory.py` `600 → 540`（`-60` 行），新增 `turn_guard.py`（260 行）、`session_runtime.py`（132 行）、`linear_search.py`（96 行）；
+  - 离线检索（`fts5_bm25`）：保持 `38/40 (0.95)` 无退步；`scripts/demo.py --show-messages` 退出码 `0`；5 棵树中文 `#` 注释缺失 `0`、4 棵受管树 `# type: ignore` 为 `0`、文档相对链接断链 `0`；
+  - 独立只读减法 Code Review：`VERDICT: APPROVE`（`0 Blockers`）；
+  - 实模评测口径：本次为纯结构重构与确定性测试加固，未发起新实模 API 跑分，沿用 `9a9d000` / `1b421d2` 实模基线。
+- **已知边界与下一步**：本次拆分已解决 `memory.py` 行数触顶与 `app.py` 核心运行态/护栏耦合问题；后续可按需继续观察 `common.py` 体积，待评审确认后采用 Rebase 合并保留 5 条原子提交历史。
+
 ---
 
 ## 六、后续迭代追加记录模板
