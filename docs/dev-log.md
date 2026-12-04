@@ -128,7 +128,7 @@
   1. 消除 `plugins/tools/history_tools.py -> plugins.fts5_retriever` 跨插件导入耦合，并将 `972` 行的 `memory.py` 拆分为单一职责模块；
   2. 清除 Layer 2 `agent/plugins.py` 中残留的业务目录字面量、具名插件配置键、动态 `type()` 造类与 `object.__setattr__`，实现 `AssistantApp._tool_registry` 启动期单次构建与 `ToolSchema.required` 默认参数自动推断。
 - **核心改动**：
-  - 新增零内部依赖底座 [../personal_assistant/assistant/text_search.py](../personal_assistant/assistant/text_search.py) 与 [../personal_assistant/assistant/files_policy.py](../personal_assistant/assistant/files_policy.py)，新增 [../personal_assistant/assistant/builtin_tools.py](../personal_assistant/assistant/builtin_tools.py)，`memory.py` 精简至 `570` 行；
+  - 新增零内部依赖底座 `personal_assistant/assistant/text_search.py` 与 `personal_assistant/assistant/files_policy.py`（后于 `#129` 迁至 [../personal_assistant/shared/text_search.py](../personal_assistant/shared/text_search.py) 与 [../personal_assistant/shared/files_policy.py](../personal_assistant/shared/files_policy.py)），新增 [../personal_assistant/assistant/builtin_tools.py](../personal_assistant/assistant/builtin_tools.py)，`memory.py` 精简至 `570` 行；
   - `ToolSchema` 支持精确 `required`，`build_tool` 自动识别 Python 默认参数与执行期 `accepted_context_keys`，`iter_react(..., tool_context=turn_ctx)` 按轮注入动态上下文，`plugins.py` 精简至 `431` 行并由 `test_architecture.py` AST 硬守卫锁死零业务字面量。
 - **验证结果（`cede4bb` → `f039de1`）**：确定性单测 `167 → 179 passed`；16 场景实模配对回归保持 `15/16 (93.75%)`，因省略默认参数重复输出，`completion_tokens` 由 `12,674` 降至 `9,919`（`-21.7%`），服务端 KV Cache 命中率升至 `82.37%`。
 
@@ -141,7 +141,7 @@
      - 清除 `evals/memory_eval.py` 评分提示词中的公开集人物名（`Caroline` / `Melanie`），升级为 `JUDGE_PROMPT_VERSION = "v2-neutral"` 并在报告中记录 `prompt_sha256`、`model` 与 `self_judged`；补齐单场景异常隔离与短 ASCII 词边界匹配（避免 `"Go"` 误中 `"Google"`），收紧 `memory_scenarios.jsonl` 断言并兼容 `"企微"` / `"企业微信"`；
      - `evals/agent_eval.py` 改为逐题独立临时 `MemoryStore`；`evals/cli.py` 与 `.github/workflows/test.yml` 增加 `--fail-under 0.90` 与 `timeout-minutes: 10`；新增 [../tests/conftest.py](../tests/conftest.py) 全局隔离宿主机 `.env`、环境变量与 `models.*`。
   2. **沙箱绕过、SSRF 二次解析与规则注入封堵（Issue `#72` / PR `#77`，`1ad1e0d`）**：
-     - [../personal_assistant/assistant/files_policy.py](../personal_assistant/assistant/files_policy.py) 统一实现 `Cf` 格式符剥离 + `NFKC + casefold()` 与受保护目录有界递归 `(st_dev, st_ino)` 采集，彻底拦截 macOS APFS `ſ -> s` 折叠与硬链接绕过；
+     - [../personal_assistant/shared/files_policy.py](../personal_assistant/shared/files_policy.py) 统一实现 `Cf` 格式符剥离 + `NFKC + casefold()` 与受保护目录有界递归 `(st_dev, st_ino)` 采集，彻底拦截 macOS APFS `ſ -> s` 折叠与硬链接绕过；
      - [../plugins/tools/shell_tools.py](../plugins/tools/shell_tools.py) 实装逐子命令只读 `git` 白名单（封堵 `git branch -D/-m/--edit-description`、`git log -p` 及 `git show`/`diff` 裸 `<blob>`/`<tree>`/空树 SHA，自动为 `git diff` 注入 `:(exclude,glob,icase)` 敏感路径排除），启用隔离空 `HOME`、1 MB 流式管道上限与 `os.killpg` 整组强杀（含父进程秒退后残留持管道孙进程回收）；
      - [../plugins/tools/web_tools.py](../plugins/tools/web_tools.py) 实装 `_PinnedHTTPConnection` / `_PinnedHTTPSConnection` 直连已校验 IP 消除 DNS Rebinding、`ProxyHandler({})` 禁系统代理、`allow_fake_ip` 默认关闭、NAT64/6to4/Teredo 私网拦截与单调总截止时间；
      - [../personal_assistant/assistant/builtin_tools.py](../personal_assistant/assistant/builtin_tools.py) 与 [../personal_assistant/assistant/prompts.py](../personal_assistant/assistant/prompts.py) 增加 `rules/` 注入非越权边界声明与 `save_rule` 双重门控（同轮运行过 `risk="network"` 工具即硬拒，且校验显式长期规则设定意图）；[../scripts/web_chat.py](../scripts/web_chat.py) 补齐安全响应头、SSE `closing()` 与 `--auth-token` / `MY_HELPER_WEB_TOKEN` 常量时间 UTF-8 Bearer 鉴权。
@@ -200,7 +200,7 @@
 - **核心改动**：
   1. **封版前安全与关键缺陷修复（Issue `#87` / PR `#88`，`19f2595`）**：
      - [../plugins/tools/shell_tools.py](../plugins/tools/shell_tools.py)：新增独立 `_validate_find_args` 只读原语白名单（含括号分组），阻断 `--` 绕过 `-exec`/`-delete` 并禁 `-L`/`-H`；加固 `ls`/`wc`/`rg`（`--iglob`）；
-     - [../personal_assistant/assistant/files_policy.py](../personal_assistant/assistant/files_policy.py) 与 [../personal_assistant/assistant/memory.py](../personal_assistant/assistant/memory.py)：暴露 `FilesPolicy.protected_inodes(data_root)` 并在 `list_files` 与 `iter_searchable_files` 全链路阻断敏感硬链接/软链接；
+     - [../personal_assistant/shared/files_policy.py](../personal_assistant/shared/files_policy.py) 与 [../personal_assistant/assistant/memory.py](../personal_assistant/assistant/memory.py)：暴露 `FilesPolicy.protected_inodes(data_root)` 并在 `list_files` 与 `iter_searchable_files` 全链路阻断敏感硬链接/软链接；
      - [../plugins/tools/web_tools.py](../plugins/tools/web_tools.py)：修复 DuckDuckGo 备用解析解包反转，支持非 ASCII URL 百分号编码与 IDNA 主机名，每次 `getresponse` 与阻塞读前刷新 socket 剩余截止超时；
      - [../scripts/web_chat.py](../scripts/web_chat.py)、[../scripts/web_ui.html](../scripts/web_ui.html)、[../personal_assistant/assistant/cli.py](../personal_assistant/assistant/cli.py)、[../plugins/fts5_retriever.py](../plugins/fts5_retriever.py) 与 [../plugins/telemetry.py](../plugins/telemetry.py)：补齐静态壳免头 + `/api/*` Bearer 鉴权、前端 `AbortController` 切流、CLI `finally: app.close()` 与 REPL 异常容错、FTS5 高频词 `coverage >= 0.6` 正值托底、`configure_model` 纳锁与异常中止广播 `turn_aborted` 清理在途遥测。
   2. **Pi ch04 三层模型调用翻译架构零兼容重构（Issue `#89` / PR `#90`，`d833400`）**：
@@ -329,7 +329,7 @@
 ### [2026-12-04] 模糊测试、差分 Oracle 与故障注入套件及 3 项真实根因修复（Issue `#121`，待提交）
 - **背景与目标**：补充针对双游标状态机、有界缓存统计、FTS5 与线性检索引擎、安全解析边界、掉电写盘自愈与中止回滚的自动化压测与差分验证；同步闭环测试发现的 3 处真实内核/插件缺陷，并落地零第三方依赖多线程语句覆盖率统计工具。
 - **核心改动**：
-  - **3 项根因修复与单源收口（[../personal_assistant/assistant/memory_lifecycle.py](../personal_assistant/assistant/memory_lifecycle.py)、[../plugins/fts5_retriever.py](../plugins/fts5_retriever.py)、[../personal_assistant/assistant/text_search.py](../personal_assistant/assistant/text_search.py)）**：
+  - **3 项根因修复与单源收口（[../personal_assistant/assistant/memory_lifecycle.py](../personal_assistant/assistant/memory_lifecycle.py)、[../plugins/fts5_retriever.py](../plugins/fts5_retriever.py)、[../personal_assistant/shared/text_search.py](../personal_assistant/shared/text_search.py)）**：
     - 新增单一事实来源 `extract_until_date(line)`（结构化 `[vN]` 条目仅在前缀元数据区匹配 `(until: YYYY-MM-DD)`，旧格式兼容匹配前缀或行尾），消除正文引用 `(until: 2020-01-01)` 误触发永久记忆过期及劫持 `parse_memory_bullet`；移除 `fts5_retriever.py` 重复 `_extract_until_date` 改为直接复用；
     - 修复 `apply_topic_operations` 在主题文件已落盘但 `MEMORY.md` 索引写入前崩溃时，重试因 `not changed` 提前返回导致的孤儿主题问题：检测到已存在非在途 `- ` 条目时先通过 `ensure_index_fn` 幂等自愈索引；
     - 在 `tokenize_text` 中对称支持符号后缀词（`C++`/`C#`/`g++`/`F#` 归一化为 `c_plus_plus`/`c_sharp` 等合法 FTS5 `tokenchars '_'` 词元）及短连字符复合词（如 `a-b` 补齐 `a_b`），修复静默零命中。
@@ -388,6 +388,22 @@
   - 独立只读减法 Code Review：`VERDICT: APPROVE`（`0 Blockers`）；
   - 实模评测口径：本次为纯结构重构与确定性测试加固，未发起新实模 API 跑分，沿用 `9a9d000` / `1b421d2` 实模基线。
 - **已知边界与下一步**：本次拆分已解决 `memory.py` 行数触顶与 `app.py` 核心运行态/护栏耦合问题；后续可按需继续观察 `common.py` 体积，待评审确认后采用 Rebase 合并保留 5 条原子提交历史。
+
+### [2026-12-04] 抽离零依赖 shared 底座、解耦通用插件并纳入 AST 依赖守卫（Issue `#129`，分支 `refactor/issue-129-plugin-shared-decoupling`）
+- **背景与目标**：`personal_assistant/assistant/common.py`（570 行）混放通用基础原语、TOAST 截断分页与 Layer 3 对话批次函数，且通用插件（`plugins/tools/*`）因复用 `common.py`、`files_policy.py`、`text_search.py` 被迫导入 `personal_assistant.assistant.*`，无法脱离 Layer 3 业务层独立运行；同时 `config/tools.json` 重复硬编码了 `shell`/`files` 默认白名单，且 `tests/test_architecture.py` 尚未覆盖 `plugins/` AST 依赖边界。本次按纯单轨重构（零重导出兼容壳、零第三方依赖）拆出零向上依赖底座 `personal_assistant/shared/`，彻底解耦通用插件并补齐静态/子进程双守卫。
+- **核心改动**：
+  - **Commit 1（`66b00bf`）— 抽离零依赖基础原语与 TOAST 截断分页（[../personal_assistant/shared/primitives.py](../personal_assistant/shared/primitives.py)、[../personal_assistant/shared/output_truncation.py](../personal_assistant/shared/output_truncation.py)、[../personal_assistant/shared/__init__.py](../personal_assistant/shared/__init__.py)、[../personal_assistant/assistant/common.py](../personal_assistant/assistant/common.py)）**：新建零向上依赖底座包 `personal_assistant/shared/`；迁入时间/日期、参数校验、原子写盘、`.env` 加载（`primitives.py`）与 TOAST 输出卸载/分页（`output_truncation.py`，仅依赖 `shared.primitives`）；`assistant/common.py` 瘦身至 95 行仅保留 Layer 3 对话/批次原语；`assistant/__init__.py` 移除 `REPO_ROOT`/`load_dotenv`/`truncate_utf8` 重导出；单轨更新全仓全部调用方，同步更新 [../tests/conftest.py](../tests/conftest.py) 守护 `shared.primitives.load_dotenv` 并补齐 `LLM_CONTEXT_WINDOW` 宿主环境变量隔离。
+  - **Commit 2（`ff2c8ae`）— 迁移 `files_policy` 与 `text_search` 至 `shared` 并断开通用插件对 `assistant` 依赖（[../personal_assistant/shared/files_policy.py](../personal_assistant/shared/files_policy.py)、[../personal_assistant/shared/text_search.py](../personal_assistant/shared/text_search.py)）**：`git mv` 迁移两份零内部依赖底座至 `personal_assistant/shared/`（100% 保留重命名历史），移除 `assistant/__init__.py` 中 `FilesPolicy`/`tokenize_text` 重导出，单轨更新全仓导入；全部通用插件（`plugins/tools/*`、`plugins/models_dsl.py`、`plugins/telemetry.py`）实现 `0` 导入 `personal_assistant.assistant`（仅记忆域插件 `plugins/fts5_retriever.py` 保留 `memory`/`memory_lifecycle` 契约依赖）。
+  - **Commit 3（`27a157c`）— 消除 `config/tools.json` 重复白名单默认值（[../config/tools.json](../config/tools.json)、[../tests/test_shell_plugin.py](../tests/test_shell_plugin.py)）**：移除 `config/tools.json` 中与代码单源默认重复的 `shell.allowed_executables`、`shell.allowed_git_subcommands`、`shell.reject_segments` 与 `files.reject_segments`，由 `ShellPolicy.from_dict` / `FilesPolicy.from_dict` 缺省自动继承单源默认并继续支持显式覆盖。
+  - **Commit 4（`8dce075`）— 架构 AST 守卫、插件子进程隔离与配置单源守卫（[../tests/test_architecture.py](../tests/test_architecture.py)）**：升级三层漏斗与 `shared/` AST 守卫（`ai`/`agent` 零 `shared` 依赖，`shared` 零向上依赖）；新增 `test_plugins_ast_dependency_boundaries` 全量扫描 `plugins/**/*.py`、`test_generic_plugins_run_without_importing_assistant_in_subprocess`（干净子进程实跑 `get_current_time`/`add_numbers`/`run_command("pwd")` 断言 `sys.modules` 零 `personal_assistant.assistant*`）及 `test_tools_json_single_source_policy_defaults`；同步更新 [../README.md](../README.md)、[mvp-design.md](mvp-design.md) 与本文件历史相对链接确保全站 0 断链。
+- **验证与同口径对比（`b17cb0a` → 本次提交）**：
+  - 单元测试：`277 passed → 280 passed`（`uv run pytest -v`，`17.25s`，含新增 `plugins/` AST 守卫、通用插件子进程隔离与配置单源守卫）；
+  - 多线程语句覆盖率（`uv run python scripts/coverage_report.py --fail-under 90`）：`93.08% → 93.10% (covered=7956/8546, miss=590)`（`shared/__init__.py` `100.00%`、`shared/output_truncation.py` `94.01%`、`shared/primitives.py` `92.42%`、`shared/files_policy.py` `88.74%`、`shared/text_search.py` `88.30%`、`assistant/common.py` `93.44%`）；
+  - 模块瘦身与插件解耦：`assistant/common.py` `570 → 95` 行（`-475` 行）；`grep -rn "personal_assistant\.assistant" plugins/` 由 5 个文件 `11` 处收敛为仅 `plugins/fts5_retriever.py` 的 `3` 处记忆契约引用，所有通用插件均为 `0`；
+  - 离线检索（`fts5_bm25`）：保持 `38/40 (0.95)`（recall `0.9483` / MRR `0.9483` / `negative_clean_rate=1.0`）无退步；`scripts/demo.py --show-messages` 退出码 `0`；5 棵树 AST 中文 `#` 注释缺失 `0`（1667 个定义）、4 棵受管树 `# type: ignore` 为 `0`、全仓受跟踪 Markdown 相对链接断链 `0`、`git diff --check` 零告警；
+  - 独立只读减法 Code Review：`VERDICT: APPROVE`（`0 Blockers`）；
+  - 实模评测口径：本次为纯模块边界重构与配置单源收敛，未发起新实模 API 跑分，沿用 `9a9d000` / `1b421d2` 实模基线。
+- **已知边界与下一步**：记忆域插件 `plugins/fts5_retriever.py` 按设计仍依赖 `assistant.memory`（`SearchHit`/`MemoryStore`）与 `assistant.memory_lifecycle.extract_until_date` 记忆契约，由 `tests/test_architecture.py` 精确白名单锁死不外扩；待评审确认后采用 Rebase 合并保留 5 条原子提交历史。
 
 ---
 
