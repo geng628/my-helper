@@ -1,0 +1,411 @@
+"""TOAST 超长输出安全截断、原子卸载落盘与按行分页渲染原语（仅依赖 shared.primitives）。"""
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import threading
+import time
+from datetime import UTC, datetime
+from pathlib import Path
+
+from personal_assistant.shared.primitives import (
+    REPO_ROOT,
+    atomic_write_text,
+    require_positive_int,
+)
+
+OFFLOAD_SUBDIR = "tool_outputs"
+DEFAULT_MAX_OFFLOAD_BYTES = 1024 * 1024
+DEFAULT_MAX_PREVIEW_LINES = 200
+DEFAULT_SOFT_WRAP_CHARS = 1000
+DEFAULT_OFFLOAD_MAX_FILES = 20
+DEFAULT_OFFLOAD_TTL_SECONDS = 24 * 3600
+_OFFLOAD_CAP_NOTICE = "…（原始输出超过落盘上限，后续字节未保存）"
+_OFFLOAD_LOCK = threading.Lock()
+
+__all__ = [
+    "DEFAULT_MAX_OFFLOAD_BYTES",
+    "DEFAULT_MAX_PREVIEW_LINES",
+    "DEFAULT_OFFLOAD_MAX_FILES",
+    "DEFAULT_OFFLOAD_TTL_SECONDS",
+    "DEFAULT_SOFT_WRAP_CHARS",
+    "OFFLOAD_SUBDIR",
+    "default_offload_dir",
+    "format_read_markdown_page",
+    "truncate_or_offload",
+    "truncate_utf8",
+]
+
+
+# 按 UTF-8 字节上限安全截断长文本，避免单次工具输出撑爆上下文
+def truncate_utf8(text: str, max_bytes: int) -> str:
+    data = text.encode("utf-8")
+    if len(data) <= max_bytes:
+        return text
+    return data[:max_bytes].decode("utf-8", errors="ignore") + "\n…（输出已截断）"
+
+
+# 返回默认工具大输出落盘目录（遵循 MY_HELPER_DATA 环境变量，回退至仓库 data/workspace/tool_outputs）
+def default_offload_dir() -> Path:
+    data_root = Path(os.getenv("MY_HELPER_DATA", str(REPO_ROOT / "data"))).resolve()
+    return data_root / "workspace" / OFFLOAD_SUBDIR
+
+
+# 清洗落盘文件名前缀标签，剔除路径穿越字符与非安全符号
+def _sanitize_tag(tag: str) -> str:
+    cleaned = re.sub(r"[^a-z0-9_-]+", "-", (tag or "").strip().lower()).strip("-_")
+    return cleaned[:24] or "output"
+
+
+# 对超长无换行单行做软折行，确保 read_markdown 按行分页与 FTS5 检索有效
+def _soft_wrap_lines(text: str, max_line_chars: int) -> str:
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    if max_line_chars <= 0:
+        return normalized
+    wrapped: list[str] = []
+    for line in normalized.split("\n"):
+        if len(line) <= max_line_chars:
+            wrapped.append(line)
+            continue
+        pos = 0
+        length = len(line)
+        while pos < length:
+            end = min(pos + max_line_chars, length)
+            if end < length:
+                split_at = line.rfind(" ", pos + max_line_chars // 2, end + 1)
+                if split_at > pos:
+                    end = split_at
+            piece = line[pos:end].rstrip(" ") if end < length else line[pos:end]
+            wrapped.append(piece if piece else line[pos:end])
+            pos = end + 1 if (end < length and line[end] == " ") else end
+    return "\n".join(wrapped)
+
+
+# 将待落盘文本严格裁剪到 max_offload_bytes 以内，保证不超过 FTS5 检索文件上限
+def _cap_offload_text(text: str, max_offload_bytes: int) -> str:
+    raw = text.encode("utf-8")
+    if len(raw) <= max_offload_bytes:
+        return text
+    notice = f"\n{_OFFLOAD_CAP_NOTICE}"
+    notice_bytes = len(notice.encode("utf-8"))
+    if max_offload_bytes <= notice_bytes:
+        return raw[:max_offload_bytes].decode("utf-8", errors="ignore")
+    budget = max_offload_bytes - notice_bytes
+    trimmed = raw[:budget].decode("utf-8", errors="ignore")
+    if "\n" in trimmed:
+        head_part = trimmed.rsplit("\n", 1)[0]
+        if head_part:
+            trimmed = head_part
+    return trimmed + notice
+
+
+# 懒清理落盘目录中的过期或超量临时输出文件，防止磁盘堆积与 FTS5 内存膨胀
+def _cleanup_offload_dir(
+    target_dir: Path,
+    *,
+    keep_name: str,
+    max_files: int,
+    ttl_seconds: float,
+) -> None:
+    now = time.time()
+    others: list[tuple[int, str, Path]] = []
+    for item in target_dir.iterdir():
+        if item.name == keep_name or not item.name.endswith(".txt") or item.name.startswith("."):
+            continue
+        try:
+            if not item.is_file() or item.is_symlink():
+                continue
+            st = item.stat()
+        except OSError:
+            continue
+        if ttl_seconds > 0 and (now - st.st_mtime) > ttl_seconds:
+            try:
+                item.unlink()
+            except OSError:
+                pass
+            continue
+        others.append((st.st_mtime_ns, item.name, item))
+
+    if max_files > 0:
+        others.sort(key=lambda entry: (entry[0], entry[1]), reverse=True)
+        for _, _, path in others[max(0, max_files - 1) :]:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+
+
+# 将超长工具输出在互斥锁保护下原子落盘到目标目录并触发懒清理，避免并发写入与清理互删
+def _write_offload_file(
+    target_dir: Path,
+    *,
+    tag: str,
+    content: str,
+    max_files: int,
+    ttl_seconds: float,
+) -> str:
+    payload = content.encode("utf-8")
+    digest = hashlib.sha256(payload).hexdigest()[:8]
+    with _OFFLOAD_LOCK:
+        target_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+        filename = f"{stamp}-{_sanitize_tag(tag)}-{digest}.txt"
+        atomic_write_text(target_dir / filename, content)
+        _cleanup_offload_dir(
+            target_dir,
+            keep_name=filename,
+            max_files=max_files,
+            ttl_seconds=ttl_seconds,
+        )
+        return filename
+
+
+# 按 UTF-8 字节上限安全截取文本前缀，不切碎多字节字符
+def _slice_utf8_prefix(text: str, max_bytes: int) -> str:
+    if max_bytes <= 0:
+        return ""
+    return text.encode("utf-8")[:max_bytes].decode("utf-8", errors="ignore")
+
+
+# 按 UTF-8 字节上限安全截取文本后缀，不切碎多字节字符
+def _slice_utf8_suffix(text: str, max_bytes: int) -> str:
+    if max_bytes <= 0:
+        return ""
+    raw = text.encode("utf-8")
+    return raw[-max_bytes:].decode("utf-8", errors="ignore")
+
+
+# 在字节与行数双重预算内从头部贪心选取尽可能多的完整行，返回选取行数
+def _take_head_lines(lines: list[str], budget: int, max_lines: int) -> int:
+    used = 0
+    count = 0
+    for line in lines:
+        if count >= max_lines:
+            break
+        size = len(line.encode("utf-8")) + (1 if count > 0 else 0)
+        if used + size > budget:
+            break
+        used += size
+        count += 1
+    return count
+
+
+# 在字节与行数双重预算内从尾部贪心选取尽可能多的完整行（不越过 min_index），返回选取行数
+def _take_tail_lines(lines: list[str], budget: int, max_lines: int, min_index: int = 0) -> int:
+    used = 0
+    count = 0
+    for idx in range(len(lines) - 1, min_index - 1, -1):
+        if count >= max_lines:
+            break
+        size = len(lines[idx].encode("utf-8")) + (1 if count > 0 else 0)
+        if used + size > budget:
+            break
+        used += size
+        count += 1
+    return count
+
+
+# 统一拼装 TOAST 输出截断说明与分页续读/全文检索调用提示
+def _format_offload_notice(
+    *,
+    summary: str,
+    total: int,
+    display_path: str,
+    display_root: str,
+    start_line: int,
+    end_line: int,
+    action: str = "分页读取",
+) -> str:
+    return (
+        f"…（输出已截断：{summary}完整共 {total} 行，已保存至 {display_path}；"
+        f'可用 read_markdown(path="{display_path}", start_line={start_line}, end_line={end_line}) {action}，'
+        f'或用 search_markdown(query="关键词", root="{display_root}") 检索）'
+    )
+
+
+# 渲染 head 模式整行预览与 TOAST 续读指针（适合网页正文与长文章）
+def _render_head_preview(
+    lines: list[str],
+    max_bytes: int,
+    max_lines: int,
+    display_path: str,
+    display_root: str,
+) -> str:
+    total = len(lines)
+    head_count = _take_head_lines(lines, max_bytes, max_lines)
+    if head_count == 0:
+        preview = _slice_utf8_prefix(lines[0], max_bytes)
+        notice = _format_offload_notice(
+            summary="以上仅含第 1 行前缀，",
+            total=total,
+            display_path=display_path,
+            display_root=display_root,
+            start_line=1,
+            end_line=min(total, 200),
+        )
+        return f"{preview}\n{notice}"
+
+    preview = "\n".join(lines[:head_count])
+    notice = _format_offload_notice(
+        summary=f"以上为第 1-{head_count} 行预览，",
+        total=total,
+        display_path=display_path,
+        display_root=display_root,
+        start_line=min(total, head_count + 1),
+        end_line=min(total, head_count + 200),
+        action="续读",
+    )
+    return f"{preview}\n{notice}"
+
+
+# 渲染 head_tail 模式首尾整行预览与中间省略行号指针（适合 pytest 与命令日志）
+def _render_head_tail_preview(
+    lines: list[str],
+    max_bytes: int,
+    max_lines: int,
+    display_path: str,
+    display_root: str,
+) -> str:
+    if max_lines < 2:
+        return _render_head_preview(lines, max_bytes, max_lines, display_path, display_root)
+    total = len(lines)
+    head_budget = max_bytes // 2
+    tail_budget = max_bytes - head_budget
+    head_line_budget = max_lines // 2
+    tail_line_budget = max_lines - head_line_budget
+    head_count = _take_head_lines(lines, head_budget, head_line_budget)
+    tail_count = _take_tail_lines(lines, tail_budget, tail_line_budget, min_index=head_count)
+
+    # 若首尾恰好贴合（仅因拼接换行多出 1 字节触发卸载），退让 1 行以保证存在明确的省略区间
+    if head_count + tail_count >= total:
+        if head_count > 1:
+            head_count -= 1
+        elif tail_count > 1:
+            tail_count -= 1
+        else:
+            return _render_head_preview(lines, max_bytes, max_lines, display_path, display_root)
+
+    if head_count >= 1 and tail_count >= 1:
+        omit_start = head_count + 1
+        omit_end = total - tail_count
+        omitted = omit_end - omit_start + 1
+        head_block = "\n".join(lines[:head_count])
+        tail_block = "\n".join(lines[total - tail_count :])
+        notice = _format_offload_notice(
+            summary=f"中间省略第 {omit_start}-{omit_end} 行，共省略 {omitted} 行；",
+            total=total,
+            display_path=display_path,
+            display_root=display_root,
+            start_line=omit_start,
+            end_line=min(omit_end, omit_start + 199),
+            action="查看中间内容",
+        )
+        return f"{head_block}\n\n{notice}\n\n{tail_block}"
+
+    head_block = "\n".join(lines[:head_count]) if head_count > 0 else _slice_utf8_prefix(lines[0], head_budget)
+    tail_block = (
+        "\n".join(lines[total - tail_count :])
+        if tail_count > 0
+        else _slice_utf8_suffix(lines[-1], tail_budget)
+    )
+    start_hint = max(1, head_count + 1)
+    notice = _format_offload_notice(
+        summary="",
+        total=total,
+        display_path=display_path,
+        display_root=display_root,
+        start_line=start_hint,
+        end_line=min(total, start_hint + 199),
+    )
+    return f"{head_block}\n\n{notice}\n\n{tail_block}"
+
+
+# 极简 TOAST 输出卸载原语：未超行数与字节双重上限直接透传，先触者胜触发原子落盘与带行号指针预览
+def truncate_or_offload(
+    text: str,
+    max_bytes: int,
+    *,
+    max_lines: int = DEFAULT_MAX_PREVIEW_LINES,
+    tag: str = "output",
+    mode: str = "head",
+    offload_dir: Path | None = None,
+    display_root: str = f"data/workspace/{OFFLOAD_SUBDIR}",
+    max_offload_bytes: int = DEFAULT_MAX_OFFLOAD_BYTES,
+    soft_wrap_chars: int = DEFAULT_SOFT_WRAP_CHARS,
+    max_files: int = DEFAULT_OFFLOAD_MAX_FILES,
+    ttl_seconds: float = DEFAULT_OFFLOAD_TTL_SECONDS,
+) -> str:
+    max_bytes = require_positive_int(max_bytes, "max_bytes")
+    max_lines = require_positive_int(max_lines, "max_lines")
+    if mode not in {"head", "head_tail"}:
+        raise ValueError("mode 只能是 head 或 head_tail。")
+    if len(text.encode("utf-8")) <= max_bytes and len(text.splitlines()) <= max_lines:
+        return text
+
+    prepared = _cap_offload_text(_soft_wrap_lines(text, soft_wrap_chars), max_offload_bytes)
+    lines = prepared.splitlines() or [""]
+    if len(prepared.encode("utf-8")) <= max_bytes and len(lines) <= max_lines:
+        return prepared
+
+    target_dir = offload_dir.resolve() if offload_dir is not None else default_offload_dir()
+    try:
+        filename = _write_offload_file(
+            target_dir,
+            tag=tag,
+            content=prepared,
+            max_files=max_files,
+            ttl_seconds=ttl_seconds,
+        )
+    except OSError:
+        head_count = _take_head_lines(lines, max_bytes, max_lines)
+        if head_count > 0:
+            return "\n".join(lines[:head_count]) + "\n…（输出已截断）"
+        return truncate_utf8(text, max_bytes)
+
+    clean_root = display_root.rstrip("/") or f"data/workspace/{OFFLOAD_SUBDIR}"
+    display_path = f"{clean_root}/{filename}"
+    if mode == "head_tail":
+        return _render_head_tail_preview(lines, max_bytes, max_lines, display_path, clean_root)
+    return _render_head_preview(lines, max_bytes, max_lines, display_path, clean_root)
+
+
+# 按行号与单次读取字节上限分页渲染文件内容，触发字节截断时更新真实页眉区间并附带续读指针
+def format_read_markdown_page(
+    lines: list[str],
+    *,
+    display_path: str,
+    start_line: int,
+    end_line: int,
+    max_bytes: int,
+) -> str:
+    total = len(lines)
+    actual_end = min(total, end_line)
+    numbered = [f"{n}: {lines[n - 1]}" for n in range(start_line, actual_end + 1)]
+    full_header = f"文件：{display_path}（共 {total} 行，显示第 {start_line}-{actual_end} 行）"
+    full_output = f"{full_header}\n" + "\n".join(numbered)
+    if len(full_output.encode("utf-8")) <= max_bytes:
+        return full_output
+
+    body_budget = max(0, max_bytes - len(full_header.encode("utf-8")) - 1)
+    count = _take_head_lines(numbered, body_budget, len(numbered))
+    if count > 0:
+        shown_end = start_line + count - 1
+        header = f"文件：{display_path}（共 {total} 行，显示第 {start_line}-{shown_end} 行）"
+        body = "\n".join(numbered[:count])
+        notice = (
+            f"…（输出已截断：单次读取达到 {max_bytes} 字节上限，已显示第 {start_line}-{shown_end} 行；"
+            f'可用 read_markdown(path="{display_path}", start_line={shown_end + 1}, end_line={actual_end}) 续读）'
+        )
+        return f"{header}\n{body}\n{notice}"
+
+    header = f"文件：{display_path}（共 {total} 行，第 {start_line} 行单行超过单次 {max_bytes} 字节上限，仅显示前缀）"
+    prefix = _slice_utf8_prefix(numbered[0], body_budget)
+    if start_line < actual_end:
+        notice = (
+            f"…（输出已截断：第 {start_line} 行单行超过 {max_bytes} 字节上限，仅显示安全前缀；"
+            f'可用 read_markdown(path="{display_path}", start_line={start_line + 1}, end_line={actual_end}) 读取后续行）'
+        )
+    else:
+        notice = f"…（输出已截断：第 {start_line} 行单行超过 {max_bytes} 字节上限，仅显示安全前缀）"
+    return f"{header}\n{prefix}\n{notice}" if prefix else f"{header}\n{notice}"

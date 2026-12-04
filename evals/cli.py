@@ -9,7 +9,7 @@ from pathlib import Path
 
 from personal_assistant.ai import ModelInvoker, from_env
 from personal_assistant.assistant.commands import ToolsConfig
-from personal_assistant.assistant.common import load_dotenv
+from personal_assistant.shared.primitives import load_dotenv
 from personal_assistant.assistant.memory import MemoryStore
 from evals.agent_eval import evaluate_agent
 from evals.common import load_cases, resolve_eval_paths, safe_write_report

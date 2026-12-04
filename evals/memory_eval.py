@@ -24,9 +24,10 @@ from personal_assistant.ai import (
 )
 from personal_assistant.assistant.app import AssistantApp
 from personal_assistant.assistant.commands import ToolsConfig
-from personal_assistant.assistant.common import parse_json_object, today_shanghai
+from personal_assistant.assistant.common import parse_json_object
 from personal_assistant.assistant.compactor import CompactionPolicy
 from personal_assistant.assistant.consolidator import ConsolidationPolicy
+from personal_assistant.shared.primitives import today_shanghai
 from evals.common import current_git_commit, parse_optional_date, resolve_eval_tools_config
 
 ProgressCallback = Callable[[int, int, dict[str, object]], None]

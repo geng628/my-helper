@@ -36,7 +36,8 @@ from personal_assistant.ai import (
     UserMessage,
 )
 from personal_assistant.assistant.app import AssistantApp
-from personal_assistant.assistant.common import REPO_ROOT, truncate_or_offload
+from personal_assistant.shared.output_truncation import truncate_or_offload
+from personal_assistant.shared.primitives import REPO_ROOT
 from plugins.tools.web_tools import WebPolicy, execute_fetch_webpage
 
 

@@ -6,7 +6,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 
 from personal_assistant.ai import AbortController
-from personal_assistant.assistant.common import require_positive_int
+from personal_assistant.shared.primitives import require_positive_int
 
 DEFAULT_MAX_SESSION_LOCKS = 256
 

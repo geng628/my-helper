@@ -22,7 +22,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from personal_assistant.ai import LLMNotConfigured, StreamAbortedError
 from personal_assistant.assistant.app import AssistantApp, build_app
-from personal_assistant.assistant.common import load_dotenv
+from personal_assistant.shared.primitives import load_dotenv
 
 UI_HTML_PATH = Path(__file__).resolve().parent / "web_ui.html"
 MAX_REQUEST_BYTES = 256 * 1024

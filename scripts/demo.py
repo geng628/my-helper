@@ -36,7 +36,7 @@ from personal_assistant.ai import (
     UserMessage,
 )
 from personal_assistant.assistant.commands import ToolsConfig
-from personal_assistant.assistant.common import load_dotenv
+from personal_assistant.shared.primitives import load_dotenv
 from personal_assistant.assistant.prompts import SYSTEM_PROMPT
 
 

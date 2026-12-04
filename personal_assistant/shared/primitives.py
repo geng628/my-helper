@@ -1,0 +1,107 @@
+"""零内部依赖基础原语：仓库根目录、北京时间/日期解析、参数校验、原子写盘与 .env 加载。"""
+from __future__ import annotations
+
+import math
+import os
+import tempfile
+from datetime import date, datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+_CN_WEEKDAYS = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
+
+__all__ = [
+    "REPO_ROOT",
+    "SHANGHAI_TZ",
+    "atomic_write_text",
+    "format_date_with_weekday",
+    "load_dotenv",
+    "now_shanghai",
+    "parse_iso_date",
+    "require_non_negative_float",
+    "require_positive_int",
+    "today_shanghai",
+]
+
+
+# 获取当前北京时间（Asia/Shanghai 带时区 datetime）
+def now_shanghai() -> datetime:
+    return datetime.now(SHANGHAI_TZ)
+
+
+# 获取当前北京时间自然日日期
+def today_shanghai() -> date:
+    return datetime.now(SHANGHAI_TZ).date()
+
+
+# 安全解析可选日期对象或 YYYY-MM-DD 字符串，非法或空值返回 None
+def parse_iso_date(raw: object) -> date | None:
+    if isinstance(raw, datetime):
+        return raw.date()
+    if isinstance(raw, date):
+        return raw
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    candidate = text[:10] if len(text) > 10 and text[10] in {"T", " "} else text
+    try:
+        return date.fromisoformat(candidate)
+    except ValueError:
+        return None
+
+
+# 严格校验参数为正整数（>= 1 且拒绝布尔值）
+def require_positive_int(value: object, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} 必须是正整数。")
+    return value
+
+
+# 严格校验参数为非负有限浮点数（>= 0 且拒绝布尔值、NaN 与 Inf）
+def require_non_negative_float(value: object, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+        raise ValueError(f"{name} 必须是非负有限数字。")
+    return float(value)
+
+
+# 通过同目录 .tmp- 临时文件与 os.replace 原子落盘 UTF-8 文本（可选在写内容前通过 fchmod 设置权限如 0o600）
+def atomic_write_text(target: Path, content: str, *, mode: int | None = None) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", dir=str(target.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+            if mode is not None and hasattr(os, "fchmod"):
+                os.fchmod(handle.fileno(), mode)
+            handle.write(content)
+        if mode is not None and not hasattr(os, "fchmod"):
+            os.chmod(tmp_path, mode)
+        os.replace(tmp_path, target)
+        if mode is not None:
+            os.chmod(target, mode)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+# 将日期格式化为带中文星期与时区的统一展示文本（如 2026-11-16（星期一，北京时间））
+def format_date_with_weekday(day: date) -> str:
+    return f"{day.isoformat()}（{_CN_WEEKDAYS[day.weekday()]}，北京时间）"
+
+
+# 读取本地 .env 文件（默认仓库根目录 .env）并将未设置的 KEY=VALUE 注入当前进程环境变量
+def load_dotenv(dotenv_path: Path | None = None) -> None:
+    target = dotenv_path if dotenv_path is not None else (REPO_ROOT / ".env")
+    if not target.is_file():
+        return
+    for raw_line in target.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key:
+            os.environ.setdefault(key, value)

@@ -1,4 +1,4 @@
-"""极简 TOAST 工具输出卸载原语（common.truncate_or_offload）单元测试与 MemoryStore 联调测试（TDD）。"""
+"""极简 TOAST 工具输出卸载原语（shared.output_truncation.truncate_or_offload）单元测试与 MemoryStore 联调测试（TDD）。"""
 from __future__ import annotations
 
 import os
@@ -8,8 +8,8 @@ from pathlib import Path
 
 import pytest
 
-from personal_assistant.assistant.common import truncate_or_offload
 from personal_assistant.assistant.memory import MemoryStore
+from personal_assistant.shared.output_truncation import truncate_or_offload
 from plugins.fts5_retriever import FTS5Retriever
 
 
@@ -232,7 +232,7 @@ def test_assistant_app_custom_data_root_binds_toast_offload_without_env_var(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from personal_assistant.assistant.app import AssistantApp
-    from personal_assistant.assistant.common import REPO_ROOT
+    from personal_assistant.shared.primitives import REPO_ROOT
 
     monkeypatch.delenv("MY_HELPER_DATA", raising=False)
     custom_data = tmp_path / "isolated_instance_data"

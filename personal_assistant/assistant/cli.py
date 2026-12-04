@@ -27,7 +27,7 @@ from personal_assistant.ai import (
 )
 from personal_assistant.assistant.app import AssistantApp, build_app
 from personal_assistant.assistant.commands import ToolsConfig
-from personal_assistant.assistant.common import REPO_ROOT, load_dotenv
+from personal_assistant.shared.primitives import REPO_ROOT, load_dotenv
 from personal_assistant.assistant.tool_definitions import ToolPresentationCatalog
 
 

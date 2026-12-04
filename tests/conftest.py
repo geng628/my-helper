@@ -10,7 +10,7 @@ import pytest
 
 from personal_assistant.ai import default_registry
 from personal_assistant.assistant import commands as commands_mod
-from personal_assistant.assistant import common as common_mod
+from personal_assistant.shared import primitives as primitives_mod
 
 _HOST_ENV_VARS = (
     "LLM_MODE",
@@ -20,6 +20,7 @@ _HOST_ENV_VARS = (
     "LLM_MODEL",
     "LLM_TEMPERATURE",
     "LLM_MAX_TOKENS",
+    "LLM_CONTEXT_WINDOW",
     "LLM_REASONING",
     "LLM_CACHE_RETENTION",
     "LLM_CONSOLIDATOR_MODEL",
@@ -31,9 +32,9 @@ _HOST_ENV_VARS = (
     "MY_HELPER_WEB_TOKEN",
 )
 
-_ORIG_LOAD_DOTENV = common_mod.load_dotenv
+_ORIG_LOAD_DOTENV = primitives_mod.load_dotenv
 _ORIG_LOAD_MODELS_CONFIG = commands_mod.ToolsConfig.load_models_config
-_REAL_REPO_ROOT = common_mod.REPO_ROOT.resolve()
+_REAL_REPO_ROOT = primitives_mod.REPO_ROOT.resolve()
 _REPO_DOTENV = (_REAL_REPO_ROOT / ".env").resolve()
 _REPO_CONFIG_DIR = (_REAL_REPO_ROOT / "config").resolve()
 
@@ -49,17 +50,17 @@ def isolate_host_environment(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 
     # 跳过仓库根目录真实 .env 防止宿主配置污染测试；测试临时目录中的 .env 正常执行原加载逻辑
     def _guarded_load_dotenv(dotenv_path: Path | None = None) -> None:
-        target = (dotenv_path if dotenv_path is not None else (common_mod.REPO_ROOT / ".env")).resolve()
+        target = (dotenv_path if dotenv_path is not None else (primitives_mod.REPO_ROOT / ".env")).resolve()
         if target == _REPO_DOTENV:
             return
         _ORIG_LOAD_DOTENV(target)
 
-    monkeypatch.setattr(common_mod, "load_dotenv", _guarded_load_dotenv)
+    monkeypatch.setattr(primitives_mod, "load_dotenv", _guarded_load_dotenv)
     for mod in list(sys.modules.values()):
-        if mod is None or mod is common_mod:
+        if mod is None or mod is primitives_mod:
             continue
         mod_name = getattr(mod, "__name__", "")
-        if not mod_name.startswith(("personal_assistant.", "evals.", "scripts.")):
+        if not mod_name.startswith(("personal_assistant.", "plugins.", "evals.", "scripts.")):
             continue
         current_fn = getattr(mod, "load_dotenv", None)
         if current_fn is _ORIG_LOAD_DOTENV or getattr(current_fn, "__name__", "") == "_guarded_load_dotenv":

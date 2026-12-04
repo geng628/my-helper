@@ -23,7 +23,7 @@ from urllib.parse import parse_qs, quote, unquote, urljoin, urlparse, urlsplit
 
 from personal_assistant.agent.tools import ToolExecutionResult, tool
 from personal_assistant.ai.protocol import AbortSignal, StreamAbortedError
-from personal_assistant.assistant.common import DEFAULT_SOFT_WRAP_CHARS, truncate_or_offload, truncate_utf8
+from personal_assistant.shared.output_truncation import DEFAULT_SOFT_WRAP_CHARS, truncate_or_offload, truncate_utf8
 
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "

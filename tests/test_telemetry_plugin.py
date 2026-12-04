@@ -20,7 +20,7 @@ from personal_assistant.ai import (
 )
 from personal_assistant.assistant.app import AssistantApp
 from personal_assistant.assistant.commands import ToolsConfig
-from personal_assistant.assistant.common import REPO_ROOT
+from personal_assistant.shared.primitives import REPO_ROOT
 from personal_assistant.assistant.consolidator import ConsolidationPolicy
 from plugins.telemetry import TelemetryConfig, TelemetryObserver
 from tests.test_streaming import ScriptedStreamLLM

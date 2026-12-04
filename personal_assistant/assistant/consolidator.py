@@ -11,15 +11,14 @@ from personal_assistant.agent.plugins import TaskEvent
 from personal_assistant.ai import Context, ModelInvoker, NoopModelClient, TokenUsage, UserMessage
 from personal_assistant.assistant.bg_runner import BackgroundSessionRunner
 from personal_assistant.assistant.common import (
-    format_date_with_weekday,
     format_message_transcript,
     parse_json_object,
     select_threshold_batch,
     select_turn_aligned_batch,
-    today_shanghai,
 )
 from personal_assistant.assistant.db import StateStore
 from personal_assistant.assistant.memory import MemoryStore
+from personal_assistant.shared.primitives import format_date_with_weekday, today_shanghai
 
 CONSOLIDATION_SYSTEM_PROMPT = (
     "你是个人助手的后台记忆整理器。你会收到当前日期、已有主题记忆内容、MEMORY.md 索引，以及一段待沉淀的原始历史对话。\n"

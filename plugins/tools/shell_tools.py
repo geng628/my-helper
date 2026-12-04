@@ -18,7 +18,6 @@ from typing import IO
 
 from personal_assistant.agent.tools import ToolExecutionResult, tool
 from personal_assistant.ai.protocol import AbortSignal
-from personal_assistant.assistant.common import truncate_or_offload
 from personal_assistant.assistant.files_policy import (
     DEFAULT_REJECT_SEGMENTS,
     collect_protected_inodes,
@@ -26,8 +25,9 @@ from personal_assistant.assistant.files_policy import (
     is_sensitive_segment,
     normalize_segment,
 )
+from personal_assistant.shared.output_truncation import truncate_or_offload
+from personal_assistant.shared.primitives import REPO_ROOT
 
-REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_ALLOWED_EXECUTABLES = ("ls", "find", "grep", "rg", "wc", "head", "tail", "cat", "pwd", "date", "df", "git", "pytest")
 DEFAULT_GIT_SUBCOMMANDS = ("status", "log", "diff", "show", "branch", "rev-parse")
 _MAX_CAPTURE_BYTES = 1024 * 1024

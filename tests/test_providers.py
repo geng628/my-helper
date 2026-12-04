@@ -57,7 +57,7 @@ from personal_assistant.ai import (
 from personal_assistant.ai.providers.http import redact_error_tokens
 from personal_assistant.assistant.app import build_app
 from personal_assistant.assistant.builtin_tools import MemoryToolsetProvider
-from personal_assistant.assistant.common import REPO_ROOT
+from personal_assistant.shared.primitives import REPO_ROOT
 from personal_assistant.assistant.memory import MemoryStore
 from plugins.telemetry import TelemetryObserver
 

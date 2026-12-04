@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from personal_assistant.agent.plugins import Plugin
-from personal_assistant.assistant.common import require_positive_int, today_shanghai
+from personal_assistant.shared.primitives import require_positive_int, today_shanghai
 from personal_assistant.assistant.memory import SearchHit
 from personal_assistant.assistant.memory_lifecycle import extract_until_date
 from personal_assistant.assistant.text_search import (

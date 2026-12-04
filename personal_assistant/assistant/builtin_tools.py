@@ -6,7 +6,7 @@ from datetime import date
 from typing import Any
 
 from personal_assistant.agent.tools import Tool, ToolExecutionResult, ToolsetProvider
-from personal_assistant.assistant.common import parse_iso_date
+from personal_assistant.shared.primitives import parse_iso_date
 from personal_assistant.assistant.tool_definitions import (
     ToolDefinition,
     ToolExtensionContext,
