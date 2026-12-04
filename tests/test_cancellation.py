@@ -46,7 +46,8 @@ from personal_assistant.ai import (
     complete,
 )
 from personal_assistant.ai.providers import http as http_mod
-from personal_assistant.assistant.app import AssistantApp, _GuardedTurnLLM
+from personal_assistant.assistant.app import AssistantApp
+from personal_assistant.assistant.turn_guard import GuardedTurnLLM
 from personal_assistant.assistant.cli import _sigint_to_abort, run_repl
 from plugins.telemetry import TelemetryObserver
 from plugins.tools import shell_tools, web_tools
@@ -773,8 +774,8 @@ def test_app_abort_turn_rolls_back_facts_telemetry_and_releases_lock_plus_cli(tm
         with pytest.raises(StreamAbortedError, match="外部信号取消"):
             app.chat("不应执行", chat_id="s1", abort_signal=ext_ctrl.signal)
 
-        # _GuardedTurnLLM 在预算耗尽且已取消时必须优先产出 StreamError(reason="aborted")，而非预算兜底文本
-        guarded = _GuardedTurnLLM(
+        # GuardedTurnLLM 在预算耗尽且已取消时必须优先产出 StreamError(reason="aborted")，而非预算兜底文本
+        guarded = GuardedTurnLLM(
             _BlockingAppLLM(),
             max_steps=1,
             max_tokens=100,
