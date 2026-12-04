@@ -575,18 +575,28 @@ def test_shell_plugin_blocks_attached_short_flags_git_colon_refs_and_env_variant
     wc_out = execute_safe_command("wc --files0-from .env", wc_policy)
     assert wc_out.is_error is True and wc_out.content.startswith("错误：") and "找不到可执行程序" not in wc_out.content
 
-    # 验证 config/tools.json 的 shell.reject_segments 已同步包含 .git，单轨移除 from_config/config_path，且合法 git 命令放行
+    # 验证 config/tools.json 不再重复硬编码默认白名单，ShellPolicy.from_dict 继承单源默认（含 .git），且合法 git 命令放行
     import inspect
-    from plugins.tools.shell_tools import run_command
+    from personal_assistant.shared.files_policy import DEFAULT_REJECT_SEGMENTS
+    from plugins.tools.shell_tools import (
+        DEFAULT_ALLOWED_EXECUTABLES,
+        DEFAULT_GIT_SUBCOMMANDS,
+        run_command,
+    )
 
     assert not hasattr(ShellPolicy, "from_config")
     assert "config_path" not in inspect.signature(run_command).parameters
 
     repo_root = Path(__file__).resolve().parent.parent
     raw_tools = json.loads((repo_root / "config" / "tools.json").read_text(encoding="utf-8"))
-    assert ".git" in raw_tools["shell"]["reject_segments"]
+    for duplicated_key in ("allowed_executables", "allowed_git_subcommands", "reject_segments"):
+        assert duplicated_key not in raw_tools["shell"]
 
     repo_policy = ShellPolicy.from_dict(raw_tools["shell"], project_root=repo_root)
+    assert ".git" in repo_policy.reject_segments
+    assert repo_policy.reject_segments == DEFAULT_REJECT_SEGMENTS
+    assert repo_policy.allowed_executables == DEFAULT_ALLOWED_EXECUTABLES
+    assert repo_policy.allowed_git_subcommands == DEFAULT_GIT_SUBCOMMANDS
     no_pager_out = execute_safe_command("git --no-pager status --short", repo_policy)
     assert no_pager_out.is_error is False and "退出码：0" in no_pager_out.content
     safe_glob_out = execute_safe_command("git diff HEAD -- '*.py'", repo_policy)
