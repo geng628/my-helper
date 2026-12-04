@@ -199,6 +199,19 @@
   - 实模评测口径：本次为纯模块边界重构与配置单源收敛，未发起新实模 API 跑分，沿用 `9a9d000` / `1b421d2` 实模基线。
 - **已知边界与下一步**：记忆域插件 `plugins/fts5_retriever.py` 按设计仍依赖 `assistant.memory`（`SearchHit`/`MemoryStore`）与 `assistant.memory_lifecycle.extract_until_date` 记忆契约，由 `tests/test_architecture.py` 精确白名单锁死不外扩；待评审确认后采用 Rebase 合并保留 5 条原子提交历史。
 
+### [2026-12-04] 重写面向人类的 README、拆分详尽架构文档、归档 dev-log 并同步 AGENTS.md（Issue `#131`，分支 `docs/issue-131-human-readme-and-devlog-archive`）
+- **背景与目标**：此前 [../README.md](../README.md) 膨胀至 `30,577` 字节（`218` 行），开篇前 55 行堆叠密集架构术语并残留“极简”“微内核”夸大措辞及过期单测计数（`249 passed`）；[dev-log.md](dev-log.md) 累积至 `100,183` 字节（`420` 行）抬高查阅与交接成本；[../AGENTS.md](../AGENTS.md) 尚未同步 `#129` 引入的 `personal_assistant/shared/` 底座、`plugins/` AST/子进程隔离边界及“小步原子提交 + Rebase Merge”合入约定。本次严格限定纯文档改动（零生产与测试代码修改），按 3 条原子提交完成人类友好重写、架构深潜外迁、历史无损归档与规范同步。
+- **核心改动**：
+  - **Commit 1（`f1669da`）— 面向人类的 README 重写与详尽架构外迁（[../README.md](../README.md)、[architecture.md](architecture.md)）**：将原 README 中的完整分层依赖、Pi ch04 三层翻译架构、12 种流事件、五大插件主板插槽、KV Cache 动静分离与读写解耦、动态压缩红线（`context_window - reserve_tokens`）、`turn_guard.py`/`session_runtime.py`/`linear_search.py`、插件隔离守卫、纵深安全边界及已知工程取舍无损迁入 `docs/architecture.md`（`137` 行 / `27,559` 字节）；重写 `README.md`（`138` 行 / `8,889` 字节），前 20 行直接讲清项目用途与 `uv sync` / `uv run pytest -v` / CLI·Web 启动三条命令，补齐经实盘核对的精确工具计数（6 内置 + 8 插件 = 14 代码工具；`config/tools.json` 默认启用 13 工具 + 2 只读命令）、`280 passed` / `93.10%` 覆盖率 / `38/40` `fts5_bm25` 诚实基线与文档导航表；清除“极简”“微内核”夸大表述。
+  - **Commit 2（`a10fe14`）— 历史 dev-log 无损归档与 `AGENTS.md` 同步（[archive/dev-log-2026-11.md](archive/dev-log-2026-11.md)、[dev-log.md](dev-log.md)、[../AGENTS.md](../AGENTS.md)）**：将 `main:docs/dev-log.md` 第 113–327 行（`5.1` 早期里程碑至 `2026-12-01` Issue `#119`，共 215 行）原样无损归档至 `docs/archive/dev-log-2026-11.md`（`222` 行 / `56,942` 字节）并校正全部 111 处相对链接；更新本文件第 1 节架构快照与 ADR-1（`turn_guard.py` `GuardedTurnLLM`、`shared/`、`plugins/` 隔离、`280 passed` / `93.10%` 覆盖率门禁），以归档索引替换旧段并原样保留 `2026-12-04`（`#121`–`#129`）记录与第 6 节模板；更新 `AGENTS.md` 链接 `docs/architecture.md`、补齐 `shared/` + 三层漏斗 + `plugins/` AST/子进程隔离规范，并将合入流程由 Squash Merge 更新为小步原子提交 + Rebase Merge（`gh pr merge --rebase`）。
+- **验证与同口径对比（`2a88afe` → 本次提交）**：
+  - 单元测试与覆盖率：`uv run pytest -v` 保持 `280 passed`，`uv run python scripts/coverage_report.py --fail-under 90` 保持 `93.10% (covered=7956/8546, miss=590)`；
+  - 离线检索（`fts5_bm25`）：保持 `38/40 (95.0%)`（`MRR=0.9483`、`negative_clean_rate=1.0`）；
+  - 文档完整性与范围守卫：全仓 17 个受跟踪 Markdown 文件全部相对链接断链 **`0`**、`README.md` 与 `docs/architecture.md` 含“极简/微内核” **`0`** 处、`git diff --name-only main..HEAD` 严格限定于 5 个文档文件、`git diff --check` 零告警；
+  - 独立只读文档审核：`VERDICT: APPROVE`（`0 Blockers`）；
+  - 实模评测口径：本次为纯文档重构，未改动任何 Python 源码，沿用 `9a9d000` / `1b421d2` 实模基线。
+- **已知边界与下一步**：后续月度/阶段日志继续按 `docs/archive/dev-log-YYYY-MM.md` 滚动归档以控制主日志阅读体量；待 CI 全绿与审阅确认后以 `gh pr merge --rebase` 合入 `main` 保留 3 条原子提交历史。
+
 ---
 
 ## 六、后续迭代追加记录模板
