@@ -1,4 +1,4 @@
-"""三层漏斗架构守卫测试（TDD）：AST 依赖方向校验、Pi ch04 三层解耦守卫与子进程断层独立运行测试。"""
+"""共享底座与三层漏斗架构守卫测试（TDD）：AST 依赖方向、plugins 隔离、子进程独立运行与配置单源不变式。"""
 from __future__ import annotations
 
 import ast
@@ -12,6 +12,7 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PKG_ROOT = REPO_ROOT / "personal_assistant"
 EVALS_ROOT = REPO_ROOT / "evals"
+PLUGINS_ROOT = REPO_ROOT / "plugins"
 
 
 # 判断模块名是否属于本仓库受控包（personal_assistant 或顶层 evals）
@@ -65,6 +66,46 @@ def _iter_evals_python_files() -> list[Path]:
     return files
 
 
+# 遍历外部 plugins/ 目录内的全部受管 Python 源码（排除 __pycache__）
+def _iter_plugin_python_files() -> list[Path]:
+    return [
+        py_file
+        for py_file in sorted(PLUGINS_ROOT.rglob("*.py"))
+        if "__pycache__" not in py_file.parts
+    ]
+
+
+# 校验单个插件文件的仓库内部依赖是否遵守插件隔离边界，返回违规说明列表
+def _plugin_import_violations(rel_posix: str, deps: set[str]) -> list[str]:
+    violations: list[str] = []
+    for dep in sorted(deps):
+        if dep == "evals" or dep.startswith("evals."):
+            violations.append(f"{rel_posix} 禁止导入评测包 evals：{dep}")
+            continue
+        if dep == "personal_assistant.eval" or dep.startswith("personal_assistant.eval."):
+            violations.append(f"{rel_posix} 禁止引用旧版 personal_assistant.eval：{dep}")
+            continue
+        if dep == "personal_assistant.assistant.cli" or dep.startswith("personal_assistant.assistant.cli."):
+            violations.append(f"{rel_posix} 禁止导入入口 assistant.cli：{dep}")
+            continue
+        if rel_posix == "plugins/fts5_retriever.py":
+            allowed = (
+                dep == "personal_assistant.shared"
+                or dep.startswith("personal_assistant.shared.")
+                or dep == "personal_assistant.agent"
+                or dep.startswith("personal_assistant.agent.")
+                or dep in {
+                    "personal_assistant.assistant.memory",
+                    "personal_assistant.assistant.memory_lifecycle",
+                }
+            )
+            if not allowed:
+                violations.append(f"{rel_posix} 超出记忆域检索插件白名单依赖：{dep}")
+        elif dep == "personal_assistant.assistant" or dep.startswith("personal_assistant.assistant."):
+            violations.append(f"{rel_posix} 通用插件严禁依赖 assistant 层：{dep}")
+    return violations
+
+
 # 将包内文件路径转换为标准点分模块名（如 personal_assistant.ai.registry 或 evals.cli）
 def _module_name(py_file: Path) -> str:
     rel = py_file.relative_to(REPO_ROOT).with_suffix("")
@@ -74,8 +115,9 @@ def _module_name(py_file: Path) -> str:
     return ".".join(parts)
 
 
-# 方法 1：AST 依赖漏斗守卫——严禁任何跨层反向依赖、ai 内部三层越界、产品包依赖 evals/ 与循环依赖
+# 方法 1：AST 依赖漏斗守卫——严禁 shared 向上依赖、跨层反向依赖、ai 内部越界、产品包依赖 evals/ 与循环依赖
 def test_dependency_funnel_has_no_upward_or_cyclic_imports() -> None:
+    assert (PKG_ROOT / "shared").is_dir(), "缺少共享底座包 personal_assistant/shared/"
     assert (PKG_ROOT / "ai").is_dir(), "缺少 Layer 1 包 personal_assistant/ai/"
     assert (PKG_ROOT / "agent").is_dir(), "缺少 Layer 2 包 personal_assistant/agent/"
     assert (PKG_ROOT / "assistant").is_dir(), "缺少 Layer 3 包 personal_assistant/assistant/"
@@ -106,11 +148,28 @@ def test_dependency_funnel_has_no_upward_or_cyclic_imports() -> None:
                 f"产品包残留旧版 personal_assistant.eval 引用：{mod} -> {dep}"
             )
 
-        # Layer 1 (ai) 绝对不能依赖 agent / assistant / evals，且内部严守 Pi ch04 三层解耦边界
-        if mod == "personal_assistant.ai" or mod.startswith("personal_assistant.ai."):
+        # 共享底座 shared/ 绝不允许依赖 ai / agent / assistant / evals，且内部严守最小单向依赖
+        if mod == "personal_assistant.shared" or mod.startswith("personal_assistant.shared."):
+            for dep in deps:
+                assert dep == "personal_assistant.shared" or dep.startswith("personal_assistant.shared."), (
+                    f"共享底座 shared/ 越权依赖其他层级或包：{mod} -> {dep}"
+                )
+            if mod in {
+                "personal_assistant.shared.primitives",
+                "personal_assistant.shared.files_policy",
+                "personal_assistant.shared.text_search",
+            }:
+                assert not deps, f"零依赖共享底座 {mod} 不应有任何仓库内部依赖，实际：{deps}"
+            elif mod == "personal_assistant.shared.output_truncation":
+                assert deps <= {"personal_assistant.shared.primitives"}, (
+                    f"shared/output_truncation.py 仅允许依赖 personal_assistant.shared.primitives，实际：{deps}"
+                )
+
+        # Layer 1 (ai) 绝对不能依赖 shared / agent / assistant / evals，且内部严守 Pi ch04 三层解耦边界
+        elif mod == "personal_assistant.ai" or mod.startswith("personal_assistant.ai."):
             for dep in deps:
                 assert dep == "personal_assistant.ai" or dep.startswith("personal_assistant.ai."), (
-                    f"Layer 1 越权向上依赖：{mod} -> {dep}"
+                    f"Layer 1 (ai) 越权依赖 shared/agent/assistant/evals：{mod} -> {dep}"
                 )
             if mod == "personal_assistant.ai.protocol":
                 assert not deps, f"ai/protocol.py 必须零内部依赖，实际：{deps}"
@@ -141,7 +200,7 @@ def test_dependency_funnel_has_no_upward_or_cyclic_imports() -> None:
                     "personal_assistant.ai.providers.http",
                 }, f"具体翻译器 {mod} 仅允许依赖 protocol 与 providers.http，实际：{deps}"
 
-        # Layer 2 (agent) 只能依赖 ai 或 agent，绝不能依赖 assistant / evals
+        # Layer 2 (agent) 只能依赖 ai 或 agent，绝不能依赖 shared / assistant / evals
         elif mod == "personal_assistant.agent" or mod.startswith("personal_assistant.agent."):
             for dep in deps:
                 allowed = (
@@ -150,17 +209,14 @@ def test_dependency_funnel_has_no_upward_or_cyclic_imports() -> None:
                     or dep == "personal_assistant.agent"
                     or dep.startswith("personal_assistant.agent.")
                 )
-                assert allowed, f"Layer 2 越权依赖业务层：{mod} -> {dep}"
+                assert allowed, f"Layer 2 (agent) 越权依赖 shared/assistant/evals：{mod} -> {dep}"
 
-        # Layer 3 约束：底座模块零内部依赖；memory 不横向依赖 commands；非入口模块绝不反向依赖 cli
+        # Layer 3 约束：common/db 零内部依赖；memory 不横向依赖 commands；非入口模块绝不反向依赖 cli
         elif mod in {
             "personal_assistant.assistant.common",
             "personal_assistant.assistant.db",
-            "personal_assistant.shared.primitives",
-            "personal_assistant.shared.files_policy",
-            "personal_assistant.shared.text_search",
         }:
-            assert not deps, f"底座模块 {mod} 不应有任何内部依赖，实际：{deps}"
+            assert not deps, f"Layer 3 底座模块 {mod} 不应有任何仓库内部依赖，实际：{deps}"
         elif mod == "personal_assistant.assistant.memory":
             for dep in deps:
                 assert "commands" not in dep and "cli" not in dep and ".app" not in dep, (
@@ -176,6 +232,16 @@ def test_dependency_funnel_has_no_upward_or_cyclic_imports() -> None:
                 assert dep != "personal_assistant.assistant.cli", (
                     f"业务层反向依赖入口 cli.py：{mod} -> {dep}"
                 )
+    for required_mod in (
+        "personal_assistant.shared",
+        "personal_assistant.shared.primitives",
+        "personal_assistant.shared.files_policy",
+        "personal_assistant.shared.text_search",
+        "personal_assistant.shared.output_truncation",
+        "personal_assistant.assistant.common",
+        "personal_assistant.assistant.db",
+    ):
+        assert required_mod in graph, f"缺少预期底座模块：{required_mod}"
     assert "personal_assistant.assistant.tool_definitions" in graph
     assert "personal_assistant.assistant.cli" not in graph["personal_assistant.assistant.tool_definitions"]
     assert "personal_assistant.assistant.consolidator" in graph
@@ -346,7 +412,7 @@ monitor = CacheMonitor()
 llm = monitor.wrap(ModelClient(profile=profile, registry=reg), session_key="s1")
 r1 = llm.complete(Context(messages=(UserMessage("hi"),), tools=(schema,)))
 r2 = llm.complete(Context(messages=(UserMessage("hi"), r1, UserMessage("next")), tools=(schema,)))
-leaked = [m for m in sys.modules if m in {"evals", "plugins"} or m.startswith(("personal_assistant.agent", "personal_assistant.assistant", "personal_assistant.eval", "evals.", "plugins."))]
+leaked = [m for m in sys.modules if m in {"evals", "plugins"} or m.startswith(("personal_assistant.shared", "personal_assistant.agent", "personal_assistant.assistant", "personal_assistant.eval", "evals.", "plugins."))]
 print(json.dumps({"reply": r2.text, "cached": monitor.summary()["cached_tokens"], "leaked": leaked}))
 """
     res_ai = subprocess.run(
@@ -388,7 +454,7 @@ class FakeLLM:
 registry = ToolRegistry(multiply.__agent_tool__)
 ctx = Context(system_prompt="You are a calculator.", messages=(UserMessage("6*7?"),))
 reply = run_react(FakeLLM(), ctx, registry)
-leaked = [m for m in sys.modules if m == "evals" or m.startswith(("personal_assistant.assistant", "personal_assistant.eval", "evals."))]
+leaked = [m for m in sys.modules if m == "evals" or m.startswith(("personal_assistant.shared", "personal_assistant.assistant", "personal_assistant.eval", "evals."))]
 print(json.dumps({"reply": reply, "leaked": leaked}))
 """
     res_agent = subprocess.run(
@@ -572,7 +638,7 @@ def test_zero_type_ignore_in_package_and_purified_plugin_context() -> None:
 
     guarded_trees: dict[str, list[Path]] = {
         "personal_assistant": sorted(p for p in PKG_ROOT.rglob("*.py") if "__pycache__" not in p.parts),
-        "plugins": sorted(p for p in (REPO_ROOT / "plugins").rglob("*.py") if "__pycache__" not in p.parts),
+        "plugins": _iter_plugin_python_files(),
         "scripts": sorted(p for p in (REPO_ROOT / "scripts").rglob("*.py") if "__pycache__" not in p.parts),
         "evals": _iter_evals_python_files(),
     }
@@ -612,18 +678,20 @@ def test_zero_type_ignore_in_package_and_purified_plugin_context() -> None:
         "observers",
     }
 
-    # 验证按需延迟导出：导入 shared.text_search 与 assistant.common 时绝不急切拖入 app / context / db / consolidator / compactor
+    # 验证按需延迟导出：导入 shared.text_search 不拖入任意其他层，导入 assistant.common 不急切拖入 app / context / db / consolidator / compactor
     lazy_code = (
         "import json, sys\n"
         "import personal_assistant.shared.text_search\n"
+        "shared_eager = [m for m in sys.modules if m.startswith(("
+        "'personal_assistant.ai', 'personal_assistant.agent', 'personal_assistant.assistant'))]\n"
         "import personal_assistant.assistant.common\n"
-        "eager = [m for m in sys.modules if m in {"
+        "common_eager = [m for m in sys.modules if m in {"
         "'personal_assistant.assistant.app', "
         "'personal_assistant.assistant.context', "
         "'personal_assistant.assistant.db', "
         "'personal_assistant.assistant.consolidator', "
         "'personal_assistant.assistant.compactor'}]\n"
-        "print(json.dumps(eager))\n"
+        "print(json.dumps({'shared_eager': shared_eager, 'common_eager': common_eager}))\n"
     )
     res_lazy = subprocess.run(
         [sys.executable, "-c", lazy_code],
@@ -633,4 +701,182 @@ def test_zero_type_ignore_in_package_and_purified_plugin_context() -> None:
         check=True,
         timeout=15,
     )
-    assert json.loads(res_lazy.stdout.strip()) == []
+    lazy_out = json.loads(res_lazy.stdout.strip())
+    assert lazy_out["shared_eager"] == []
+    assert lazy_out["common_eager"] == []
+
+
+# 方法 6：plugins/ 全量 AST 依赖守卫——通用插件零依赖 assistant，记忆域白名单精确收敛，且严禁依赖 evals/cli
+def test_plugins_ast_dependency_boundaries(tmp_path: Path) -> None:
+    plugin_files = _iter_plugin_python_files()
+    rel_paths = {p.relative_to(REPO_ROOT).as_posix() for p in plugin_files}
+    expected_plugins = {
+        "plugins/fts5_retriever.py",
+        "plugins/models_dsl.py",
+        "plugins/telemetry.py",
+        "plugins/tools/plugin.py",
+        "plugins/tools/custom_tools.py",
+        "plugins/tools/history_tools.py",
+        "plugins/tools/shell_tools.py",
+        "plugins/tools/study_tools.py",
+        "plugins/tools/web_tools.py",
+    }
+    assert expected_plugins <= rel_paths, f"缺少预期插件文件：{sorted(expected_plugins - rel_paths)}"
+
+    for py_file in plugin_files:
+        rel_posix = py_file.relative_to(REPO_ROOT).as_posix()
+        violations = _plugin_import_violations(rel_posix, _internal_imports(py_file))
+        assert not violations, f"插件 AST 依赖守卫失败：{violations}"
+
+    # 反向自测：确保守卫能稳定拦截通用插件越权依赖、白名单插件越界及任意插件导入 evals / cli
+    bad_generic = tmp_path / "bad_generic.py"
+    bad_generic.write_text(
+        "from personal_assistant import assistant\n"
+        "from personal_assistant.assistant import common\n"
+        "import personal_assistant.assistant.db\n"
+        "import evals\n",
+        encoding="utf-8",
+    )
+    generic_violations = _plugin_import_violations("plugins/tools/bad_generic.py", _internal_imports(bad_generic))
+    assert any("personal_assistant.assistant" in item for item in generic_violations)
+    assert any("personal_assistant.assistant.common" in item for item in generic_violations)
+    assert any("personal_assistant.assistant.db" in item for item in generic_violations)
+    assert any("evals" in item for item in generic_violations)
+
+    bad_fts = tmp_path / "bad_fts.py"
+    bad_fts.write_text(
+        "from personal_assistant.assistant.app import AssistantApp\n"
+        "from personal_assistant.assistant.cli import main\n"
+        "from personal_assistant.assistant.db import StateStore\n"
+        "from personal_assistant.assistant.commands import ToolsConfig\n"
+        "from evals.common import load_cases\n",
+        encoding="utf-8",
+    )
+    fts_violations = _plugin_import_violations("plugins/fts5_retriever.py", _internal_imports(bad_fts))
+    for bad_mod in (
+        "personal_assistant.assistant.app",
+        "personal_assistant.assistant.cli",
+        "personal_assistant.assistant.db",
+        "personal_assistant.assistant.commands",
+        "evals.common",
+    ):
+        assert any(bad_mod in item for item in fts_violations), f"白名单守卫漏检：{bad_mod}"
+
+    good_fts = tmp_path / "good_fts.py"
+    good_fts.write_text(
+        "from personal_assistant.shared.text_search import tokenize_text\n"
+        "from personal_assistant.agent.plugins import Plugin\n"
+        "from personal_assistant.assistant.memory import SearchHit\n"
+        "from personal_assistant.assistant.memory_lifecycle import extract_until_date\n",
+        encoding="utf-8",
+    )
+    assert _plugin_import_violations("plugins/fts5_retriever.py", _internal_imports(good_fts)) == []
+
+
+# 方法 7：子进程插件独立运行隔离测试——加载工具/编译/观测插件并实跑工具后，sys.modules 零加载 assistant 层
+def test_generic_plugins_run_without_importing_assistant_in_subprocess() -> None:
+    code = """
+import json, sys
+from pathlib import Path
+from personal_assistant.agent import PluginManager, ToolRegistry
+
+repo_root = Path(sys.argv[1]).resolve()
+pm = PluginManager.from_entries(
+    ["plugins/tools", "plugins/models_dsl.py", "plugins/telemetry.py"],
+    repo_root,
+)
+registry = ToolRegistry()
+registry.register_provider(pm)
+
+r_time = registry.execute("get_current_time", "{}")
+r_add = registry.execute("add_numbers", '{"a": "17", "b": "25"}')
+r_pwd = registry.execute("run_command", '{"command": "pwd"}')
+presets = pm.compilers["models_dsl"].presets()
+obs_snapshot = pm.observers["telemetry"]({}).snapshot()
+pm.terminate_all()
+
+assistant_leaked = [
+    m
+    for m in sys.modules
+    if m == "personal_assistant.assistant"
+    or m.startswith("personal_assistant.assistant.")
+]
+evals_leaked = [
+    m
+    for m in sys.modules
+    if m == "evals" or m.startswith("evals.")
+]
+print(json.dumps({
+    "plugin_ids": sorted(p.plugin_id for p in pm.plugins),
+    "tools": sorted(registry.names),
+    "compilers": sorted(pm.compilers),
+    "observers": sorted(pm.observers),
+    "preset_count": len(presets),
+    "observer_ok": isinstance(obs_snapshot, dict),
+    "time_is_error": r_time.is_error,
+    "time_content": r_time.content,
+    "add_is_error": r_add.is_error,
+    "add_content": r_add.content,
+    "pwd_is_error": r_pwd.is_error,
+    "pwd_content": r_pwd.content,
+    "assistant_leaked": assistant_leaked,
+    "evals_leaked": evals_leaked,
+}))
+"""
+    res = subprocess.run(
+        [sys.executable, "-c", code, str(REPO_ROOT)],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=15,
+    )
+    out = json.loads(res.stdout.strip())
+    assert out["plugin_ids"] == ["models_dsl", "telemetry", "tools"]
+    assert {"get_current_time", "add_numbers", "run_command"} <= set(out["tools"])
+    assert "models_dsl" in out["compilers"] and out["preset_count"] > 0
+    assert "telemetry" in out["observers"] and out["observer_ok"] is True
+    assert out["time_is_error"] is False and "(Asia/Shanghai)" in out["time_content"]
+    assert out["add_is_error"] is False and out["add_content"] == "42"
+    assert out["pwd_is_error"] is False
+    assert "退出码：0" in out["pwd_content"]
+    assert str(REPO_ROOT.resolve()) in out["pwd_content"]
+    assert out["assistant_leaked"] == []
+    assert out["evals_leaked"] == []
+
+
+# 方法 8：config/tools.json 单源默认不变式守卫——禁止重复硬编码白名单并验证 Policy 完整继承单源默认值
+def test_tools_json_single_source_policy_defaults() -> None:
+    from personal_assistant.shared.files_policy import DEFAULT_REJECT_SEGMENTS, FilesPolicy
+    from plugins.tools.shell_tools import (
+        DEFAULT_ALLOWED_EXECUTABLES,
+        DEFAULT_GIT_SUBCOMMANDS,
+        ShellPolicy,
+    )
+
+    raw = json.loads((REPO_ROOT / "config" / "tools.json").read_text(encoding="utf-8"))
+    shell_cfg = raw["shell"]
+    files_cfg = raw["files"]
+    assert isinstance(shell_cfg, dict)
+    assert isinstance(files_cfg, dict)
+
+    for forbidden_shell_key in ("allowed_executables", "allowed_git_subcommands", "reject_segments"):
+        assert forbidden_shell_key not in shell_cfg, (
+            f"config/tools.json 的 shell 段不应重复硬编码默认字段：{forbidden_shell_key}"
+        )
+    assert "reject_segments" not in files_cfg, (
+        "config/tools.json 的 files 段不应重复硬编码默认字段：reject_segments"
+    )
+
+    shell_policy = ShellPolicy.from_dict(shell_cfg, project_root=REPO_ROOT)
+    files_policy = FilesPolicy.from_dict(files_cfg, project_root=REPO_ROOT)
+
+    assert shell_policy.allowed_executables == DEFAULT_ALLOWED_EXECUTABLES
+    assert shell_policy.allowed_git_subcommands == DEFAULT_GIT_SUBCOMMANDS
+    assert shell_policy.reject_segments == DEFAULT_REJECT_SEGMENTS
+    assert files_policy.reject_segments == DEFAULT_REJECT_SEGMENTS
+
+    required_sensitive = {".git", ".env", "models.dsl", "models.json"}
+    assert required_sensitive <= set(DEFAULT_REJECT_SEGMENTS)
+    assert required_sensitive <= set(shell_policy.reject_segments)
+    assert required_sensitive <= set(files_policy.reject_segments)
