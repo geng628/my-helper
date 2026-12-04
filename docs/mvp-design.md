@@ -11,7 +11,8 @@
 2. **三层单向依赖漏斗（`ai ← agent ← assistant`）与 Layer 1 三层解耦**：
    - `personal_assistant/ai/`（Layer 1）：零向上依赖，内部严格遵循 **Pi ch04 三层模型调用翻译架构**：`protocol.py`（第二层·中立事件与契约协议，零内部依赖）← `registry.py`（第一层·统一前台 `stream`/`stream_simple`/`complete` 与通讯录注册表 `ApiProviderRegistry`，零感知具体翻译器）← `providers/`（第三层·共享 `http.py` 传输底座与 `openai_completions`/`openai_reasoning`/`anthropic_messages`/`google_genai` 四大原生翻译器）+ `cache.py`（中立 `Context` 有界 KV Cache 观测）；
    - `personal_assistant/agent/`（Layer 2）：仅依赖 `ai/`，彻底清除 OpenAI 字典渗透（无 `to_openai_schema`/`to_openai_dict`/`extract_tool_calls`）；包含中立 `Context` 驱动的通用 ReAct 循环、纯值对象工具递进扩展（`ToolSchema → Tool` + `bind_tool_context`）与零业务字段 `PluginContext` 统一插件主板（Slot 4 直接复刻 Layer 1 `ApiProvider` 宪法）；
-   - `personal_assistant/assistant/`（Layer 3）：个人与学习助手业务编排（零内部依赖底座 `common.py`/`text_search.py`/`files_policy.py`、Markdown 记忆与内置 `LinearRetriever` 兜底、SQLite 会话存储、外层回合预算、后台压缩与 CLI/Web 接入）；
+   - `personal_assistant/shared/`（共享零依赖底座）：绝不依赖 `ai/`、`agent/`、`assistant/` 或 `evals/`，提供 `primitives.py`、`output_truncation.py`、`files_policy.py`、`text_search.py`，支撑通用插件脱离业务层独立运行；
+   - `personal_assistant/assistant/`（Layer 3）：个人与学习助手业务编排（对话/批次原语 `common.py`、Markdown 记忆与内置 `LinearRetriever` 兜底、SQLite 会话存储、外层回合预算与会话运行态、后台沉淀/压缩与 CLI/Web 接入）；
    - 顶层评测包 `evals/` 与 `plugins/`、`tests/` 平级，产品包绝不反向导入 `evals/`，由 [../tests/test_architecture.py](../tests/test_architecture.py) 通过 AST 依赖图（含 `ai/` 内部三层解耦边界）、业务字面量与零 OpenAI 方言扫描、子进程 `sys.modules` 断层隔离测试与四棵目录树（`personal_assistant/`、`plugins/`、`scripts/`、`evals/`）零 `# type: ignore` 硬守卫强制保障。
 3. **极简单层 ReAct 内核 + 外层有界预算**：
    - 不引入面向多路并发抢占编码代理的双层插队队列（`steering` / `followUp`），将 [../personal_assistant/agent/react.py](../personal_assistant/agent/react.py) 保持为极简单层 `while True` 循环（`iter_react()` / `run_react()`），仅以 `done.reason != "toolUse" or not assistant_msg.tool_calls` 作为自然终止信号，遇 `StreamError` 透传退出，并提供单步 `convert_to_llm: ContextTransformer` 纯函数边界钩子与执行期 `tool_context` 透传；
@@ -38,7 +39,7 @@ flowchart TD
     subgraph L3["Layer 3: 个人与学习助手业务层 (personal_assistant/assistant/)"]
         App --> Ctx["上下文与 KV Cache 装配引擎 ContextAssembler (assistant/context.py)"]
         Ctx --> Prompts["提示词模板与 system-reminder 信源隔离 (assistant/prompts.py)"]
-        Ctx --> Mem["Markdown 记忆、安全策略与内置工具 (files_policy / text_search / memory / builtin_tools / memory_lifecycle)"]
+        Ctx --> Mem["Markdown 记忆与内置工具 (memory / linear_search / builtin_tools / memory_lifecycle)"]
         App --> Mem
         App --> State["SQLite 双独立游标状态存储 StateStore (assistant/db.py)"]
         App --> Cons["后台记忆沉淀写路径 (assistant/consolidator.py)"]
@@ -106,9 +107,11 @@ my_helper_v2/
 │   ├── fts5_retriever.py              # SQLite FTS5 + BM25 双语检索插件（RetrieverProtocol）
 │   ├── models_dsl.py                  # 模型配置 DSL 编译器插件（ConfigCompilerProtocol：支持 api/reasoning/cache_retention）
 │   └── telemetry.py                   # 有界 MRU 会话耗时拆解与后台任务观测插件（ObserverProtocol）
-├── personal_assistant/                # 纯净三层产品包（绝不反向依赖 evals/）
+├── personal_assistant/                # 共享零依赖底座 + 纯净三层产品包（绝不反向依赖 evals/）
 │   ├── __init__.py
 │   ├── __main__.py
+│   ├── shared/                        # 共享底座（零向上依赖）：primitives.py / output_truncation.py /
+│   │                                  #                       files_policy.py / text_search.py
 │   ├── ai/                            # Layer 1（Pi ch04 三层翻译架构 + 缓存观测）：
 │   │   ├── __init__.py                #   统一导出并在导入期注册四大内建原生翻译器
 │   │   ├── protocol.py                #   第二层·零内部依赖事件与契约协议层
@@ -122,10 +125,10 @@ my_helper_v2/
 │   │   │   └── google_genai.py        #     api="google-generative-ai" 原生翻译器
 │   │   └── cache.py                   #   中立 Context 有界 KV Cache 观测
 │   ├── agent/                         # Layer 2：tools.py / react.py / plugins.py
-│   └── assistant/                     # Layer 3：common.py / text_search.py / files_policy.py / prompts.py /
-│                                      #          tool_definitions.py / bg_runner.py / context.py / memory.py /
-│                                      #          builtin_tools.py / memory_lifecycle.py / db.py / consolidator.py /
-│                                      #          compactor.py / commands.py / app.py / cli.py
+│   └── assistant/                     # Layer 3：common.py / prompts.py / tool_definitions.py / bg_runner.py /
+│                                      #          turn_guard.py / session_runtime.py / context.py / linear_search.py /
+│                                      #          memory.py / builtin_tools.py / memory_lifecycle.py / db.py /
+│                                      #          consolidator.py / compactor.py / commands.py / app.py / cli.py
 ├── scripts/
 │   ├── demo.py                        # 离线演示与单句实测脚本
 │   ├── web_chat.py                    # 零依赖本地 HTTP/SSE 服务（ThreadingHTTPServer）
@@ -190,7 +193,7 @@ Layer 1 内部按 Pi ch04 拆分为严格解耦的三层加缓存观测模块（
 ### 3.2 Layer 2：通用 ReAct 内核与统一插件主板（`personal_assistant/agent/`）
 
 1. **工具类型递进扩展、5 步垂直流水线与注册表（[../personal_assistant/agent/tools.py](../personal_assistant/agent/tools.py)）**：
-   - `Tool(ToolSchema)` 保持纯值对象（以 `kw_only=True` 承载 `handler`、`metadata`、`accepted_context_keys`、`label` 与 `prepare_arguments`，绝不泄漏 Layer 3 `ToolExtensionContext` 或 UI 渲染器），其中 `ToolMetadata(risk, always_on, parallel=False)` 默认关闭并发（绝不泄漏至 `ToolSchema` 线协议），仅对经线程安全审计的只读/锁保护工具显式标记 `parallel=True`（如内存 FTS5 带 `RLock`、学习卡片读带 `_STUDY_LOCK`、`fetch_webpage` 的 TOAST 落盘与清理由 `common._OFFLOAD_LOCK` 串行化）；新增 `ToolExecutionResult(content, is_error, details)`、`ToolCallContext`、`BeforeToolCallDecision`、`AfterToolCallOverride` 与 `PreparedToolCall`；通过 `bind_tool_context()` 显式绑定动态执行上下文，`build_tool()` 在构造期解析一次函数签名，自动根据 Python 默认参数收窄 `ToolSchema.required` 并登记可接受的执行期上下文键，不使用动态 `type()` 造类或 `object.__setattr__`；
+   - `Tool(ToolSchema)` 保持纯值对象（以 `kw_only=True` 承载 `handler`、`metadata`、`accepted_context_keys`、`label` 与 `prepare_arguments`，绝不泄漏 Layer 3 `ToolExtensionContext` 或 UI 渲染器），其中 `ToolMetadata(risk, always_on, parallel=False)` 默认关闭并发（绝不泄漏至 `ToolSchema` 线协议），仅对经线程安全审计的只读/锁保护工具显式标记 `parallel=True`（如内存 FTS5 带 `RLock`、学习卡片读带 `_STUDY_LOCK`、`fetch_webpage` 的 TOAST 落盘与清理由 `output_truncation._OFFLOAD_LOCK` 串行化）；新增 `ToolExecutionResult(content, is_error, details)`、`ToolCallContext`、`BeforeToolCallDecision`、`AfterToolCallOverride` 与 `PreparedToolCall`；通过 `bind_tool_context()` 显式绑定动态执行上下文，`build_tool()` 在构造期解析一次函数签名，自动根据 Python 默认参数收窄 `ToolSchema.required` 并登记可接受的执行期上下文键，不使用动态 `type()` 造类或 `object.__setattr__`；
    - `ToolRegistry` 维护全集 `_all_tools` 与激活视图 `_tools`（受白名单 `allowed_names` 或 `always_on` 控制），提供 `is_parallel(name)`、`display_label(name)`，并拆出 `prepare_call()`（查找工具 -> JSON 解析 -> `prepare_arguments` -> `_validate_values` -> `before_tool_call`）、`execute_prepared()`（直接运行 `Tool.run_with_context()` 并捕获运行期异常）与 `finalize_call()`（执行 `after_tool_call` 覆盖与 `terminate` 控制）构成统一 5 步垂直流水线；`Tool.run_with_context()` / `Tool.run()` 与 `ToolRegistry.execute()` 单轨直接返回 `ToolExecutionResult`（零向后兼容双轨包装壳），将全部参数校验、钩子拦截或运行期异常收口为 `ToolExecutionResult(is_error=True)`；`schemas()` 仅导出中立 `ToolSchema` 元组（零厂商格式字典）。
 2. **单层 ReAct 循环与三阶段分批执行（[../personal_assistant/agent/react.py](../personal_assistant/agent/react.py)）**：
    - `iter_react()` / `run_react()` 进入循环前校验正整数 `max_parallel_tools`（默认 `DEFAULT_MAX_PARALLEL_TOOLS=4`）并固定中立 `active_tools = tuple(context.tools) if context.tools else tools.schemas()`，支持可选 `before_tool_call: BeforeToolCallHook` 与 `after_tool_call: AfterToolCallHook`；每步组装不可变 `Context` 并按需经 `convert_to_llm: ContextTransformer` 非破坏性投影后透传可选 `options: StreamOptions` 调用 `llm.stream(llm_ctx, options)`，透传全部 12 种 `AssistantMessageEvent`；
@@ -204,10 +207,10 @@ Layer 1 内部按 Pi ch04 拆分为严格解耦的三层加缓存观测模块（
 
 ### 3.3 Layer 3：个人与学习助手业务层（`personal_assistant/assistant/`）
 
-1. **零内部依赖底座（`common.py`、`text_search.py`、`files_policy.py`）**：
-   - `common.py` 沉淀全仓共享的基础工具：`now_shanghai` / `today_shanghai` / `parse_iso_date`、`require_positive_int`、`atomic_write_text`、`format_date_with_weekday`、`load_dotenv`、`truncate_or_offload()`（行数与字节双重上限先触者胜，默认最多 200 行预览，超长工具输出按 1 MB 上限落盘至 `data/workspace/tool_outputs/` 并返回带行号的 `head` / `head_tail` 预览；`OSError` 回退亦同步受双重上限约束）与 `format_read_markdown_page()`（按整行边界落实 `max_read_bytes` 单次读取上限、校正页眉显示范围并附带下一行续读指针，单行超限时按 UTF-8 安全前缀切片），供 `assistant/` 与 `plugins/tools/study_tools.py` 等外围插件统一复用；
-   - `text_search.py` 提供中英双语分词 `tokenize_text` 及统一检索阈值校验 `validate_retrieval_thresholds` / `parse_retrieval_thresholds`，由 `fts5_retriever.py` 与 `history_tools.py` 正交共享，消除插件间横向导入与重复解析逻辑；
-   - `files_policy.py` 保持零内部依赖，提供 `normalize_segment`（剥离 Unicode `Cf` 格式控制符 + `NFKC` + `casefold()`）、`is_sensitive_segment`、`FilesPolicy.protected_inodes(data_root)` 轻量受保护文件 `(st_dev, st_ino)` Inode 采集与 `FilesPolicy` 读写路径白名单，供 `MemoryStore`（含 `list_files` 与检索遍历）与 `shell_tools.py` 共享同一套路径防线。
+1. **共享零依赖底座（`personal_assistant/shared/`：`primitives.py`、`output_truncation.py`、`files_policy.py`、`text_search.py`）与 Layer 3 对话原语（`assistant/common.py`）**：
+   - `shared/primitives.py` 与 `shared/output_truncation.py` 沉淀跨层及通用插件共享的无业务耦合基础工具：`REPO_ROOT`、`now_shanghai` / `today_shanghai` / `parse_iso_date`、`require_positive_int` / `require_non_negative_float`、`atomic_write_text`、`format_date_with_weekday`、`load_dotenv`、`truncate_or_offload()`（行数与字节双重上限先触者胜，默认最多 200 行预览，超长工具输出按 1 MB 上限落盘至 `data/workspace/tool_outputs/` 并返回带行号的 `head` / `head_tail` 预览；`OSError` 回退亦同步受双重上限约束）与 `format_read_markdown_page()`（按整行边界落实 `max_read_bytes` 单次读取上限、校正页眉显示范围并附带下一行续读指针，单行超限时按 UTF-8 安全前缀切片）；`assistant/common.py` 仅保留 Layer 3 对话/批次原语（`parse_json_object`、`format_message_transcript`、`select_turn_aligned_batch`、`select_threshold_batch`）；
+   - `shared/text_search.py` 提供中英双语分词 `tokenize_text` 及统一检索阈值校验 `validate_retrieval_thresholds` / `parse_retrieval_thresholds`，由 `fts5_retriever.py` 与 `history_tools.py` 正交共享，消除插件间横向导入与重复解析逻辑；
+   - `shared/files_policy.py` 保持零内部依赖，提供 `normalize_segment`（剥离 Unicode `Cf` 格式控制符 + `NFKC` + `casefold()`）、`is_sensitive_segment`、`FilesPolicy.protected_inodes(data_root)` 轻量受保护文件 `(st_dev, st_ino)` Inode 采集与 `FilesPolicy` 读写路径白名单，供 `MemoryStore`（含 `list_files` 与检索遍历）与 `shell_tools.py` 共享同一套路径防线。
 2. **Markdown 记忆生命周期、内置兜底检索与内置工具（`memory.py`、`builtin_tools.py`、`memory_lifecycle.py`）**：
    - `MemoryStore` 内置零索引 `LinearRetriever`（实现 `RetrieverProtocol`）作为未挂载外部检索插件时的默认兜底；使用可重入写锁 `_write_lock` 保护磁盘写入与 `audit.jsonl`；`remember_user_statement` 在流式轮内先写入 `(turn#<tag>)` 暂存标记，回合落库成功后经 `finalize_turn_fact` 升级为 `(msg#<id>)`，中断或 `StreamError` 时回滚清理；
    - `apply_topic_operations`、`read_topic_snapshots`、`archive_expired_topics` 与 `prune_raw_facts_for_batch` 通过单点 `_is_inflight_turn_line` 原生隔离未提交 `(turn#...)` 暂存行，统一以 `MemoryEnvelope` 格式落盘（`- [YYYY-MM-DD] [vN] (until: ...) (supersedes: slug.md@vM) (src: raw#1-3,5-6) 正文`，提供 `format_raw_id_span` / `parse_raw_id_span` 与兼容旧无 `[vN]` 行的 `parse_memory_bullet`），支持 `add`、`merge`、`replace`、`remove` 四类操作，被替换或移除的旧条目附带 `from: slug.md@vM -> superseded_by: slug.md@vN` 软退休至 `data/memory/archive/YYYY-MM.md`（活跃主题文件零旧值残留，默认热检索隔离归档目录），每日首次对话自动归档过期 `(until: YYYY-MM-DD)` 条目；

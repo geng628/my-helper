@@ -15,7 +15,8 @@
      - **第三层·原生协议翻译器**（[personal_assistant/ai/providers/](personal_assistant/ai/providers/)）：共享标准库可中断连接/重试/脱敏/错误收口与通用 SSE 底座 `http.py`（依赖 `protocol.py`，支持 `AbortSignal` 毫秒级打断 TTFB/SSE 套接字与退避睡眠），内置四大原生翻译器——`openai_completions.py`（`openai-completions`，覆盖 OpenAI / DeepSeek Chat / 通义千问 / Kimi / GLM / Ollama 并兼容 `prompt_cache_hit_tokens`）、`openai_reasoning.py`（`openai-reasoning`，覆盖 DeepSeek Reasoner / R1 等 `reasoning_content` 推理方言，支持轮内续传与跨轮剥离）、`anthropic_messages.py`（`anthropic-messages`，支持 Prompt Caching 断点、严格三元守恒 `cache_write_tokens` 解析与带签名 Extended Thinking）、`google_genai.py`（`google-generative-ai`，支持 `systemInstruction`/`functionDeclarations`/`thinkingConfig`）；接入任意全新模型厂商或私有协议只需编写 **1 个 `ApiProvider` 翻译器 + 注册到通讯录（或 Slot 4 插件）+ 在 `models.dsl` 配 `api`**，上层零改动。
      - **中立 KV Cache 观测**（[personal_assistant/ai/cache.py](personal_assistant/ai/cache.py)）：基于中立 `Context` 序列化（`serialize_context` / `context_composition`）与 `TrackingModelClient` 统计服务端真实命中率、三元输入拆分（`cache_read_tokens` / `cache_write_tokens` / `uncached_input_tokens`、写入复用比 `cache_write_utilization` 与单次调用未命中增量 `uncached_tokens_per_call`）、本地前缀复用率、失配段归因（`cold_start` / `append` / `tools` / `system` / `message[i]:role`）与上下文各段字符构成，跨协议热切换时统计连续无断层。
    - **Layer 2 `personal_assistant/agent/`**：仅依赖 `ai/`，彻底清除 OpenAI 字典渗透（无 `to_openai_schema` / `to_openai_dict` / `extract_tool_calls`）；包含中立 `Context` 驱动的单层 ReAct 循环（支持纯单轨三阶段分批并发与 `before_tool_call` / `after_tool_call` 钩子）、纯值对象递进扩展（`ToolSchema → Tool(label/prepare_arguments)` + `ToolExecutionResult` + `PreparedToolCall` + `bind_tool_context`，`Tool.run_with_context()` 与 `ToolRegistry.execute()` 单轨返回 `ToolExecutionResult`，5 步垂直工具流水线与真结构化 `is_error`，`ToolRegistry.schemas()` 仅导出中立签名）与零业务字段 `PluginContext` 统一插件主板（Slot 4 直接复刻 Layer 1 `ApiProvider` 协议）。
-   - **Layer 3 `personal_assistant/assistant/`**：个人与学习助手业务层（零内部依赖底座 `common.py`/`text_search.py`/`files_policy.py`、Layer 3 工具扩展定义与展示目录 `tool_definitions.py`、`ToolDefinition → wrap_tool_definition → Tool` 闭包注入 `ToolExtensionContext`、Markdown 记忆与内置 `LinearRetriever` 兜底、SQLite 双独立游标存储、外层回合预算、共享后台会话调度 `bg_runner.py`、读写彻底解耦的 `consolidator.py` 写路径与 `compactor.py` 读路径，以及 CLI/Web 接入），全程面向中立 `Context` / `Message` / `ModelInvoker` 编排。
+   - **共享零依赖底座 `personal_assistant/shared/`**：绝不依赖 `ai/`、`agent/`、`assistant/` 或 `evals/`，沉淀跨层与通用插件复用的基础原语（[personal_assistant/shared/primitives.py](personal_assistant/shared/primitives.py)）、TOAST 超长输出截断分页（[personal_assistant/shared/output_truncation.py](personal_assistant/shared/output_truncation.py)）、文件白名单与 APFS/Inode 隔离策略（[personal_assistant/shared/files_policy.py](personal_assistant/shared/files_policy.py)）和中英双语分词与检索阈值校验（[personal_assistant/shared/text_search.py](personal_assistant/shared/text_search.py)）。
+   - **Layer 3 `personal_assistant/assistant/`**：个人与学习助手业务层（对话/批次原语 `common.py`、Layer 3 工具扩展定义与展示目录 `tool_definitions.py`、`ToolDefinition → wrap_tool_definition → Tool` 闭包注入 `ToolExtensionContext`、Markdown 记忆与内置 `LinearRetriever` 兜底、SQLite 双独立游标存储、外层回合预算与会话运行态 `turn_guard.py`/`session_runtime.py`、共享后台会话调度 `bg_runner.py`、读写彻底解耦的 `consolidator.py` 写路径与 `compactor.py` 读路径，以及 CLI/Web 接入），全程面向中立 `Context` / `Message` / `ModelInvoker` 编排。
    - 顶层评测包 `evals/` 与 `plugins/`、`tests/` 平级；[tests/test_architecture.py](tests/test_architecture.py) 通过 AST 依赖图（含 `ai/` 内部三层解耦边界）、业务字面量与零 OpenAI 方言符号扫描、子进程 `sys.modules` 隔离测试与四棵目录树（`personal_assistant/`、`plugins/`、`scripts/`、`evals/`）零 `# type: ignore` 静态硬守卫锁死架构纯度。
 2. **极简单层 ReAct 内核 + 并行只读工具 + 外层安全预算**：
    - 面向个人伴读与学习辅导场景，[personal_assistant/agent/react.py](personal_assistant/agent/react.py) 保持为极简单层 `while True` 循环（`iter_react()` / `run_react()`），仅以 `done.reason != "toolUse" or not assistant_msg.tool_calls` 作为自然终止信号，遇 `StreamError` 透传退出（`run_react()` 对取消抛 `StreamAbortedError`、其余抛 `RuntimeError`），并支持单步 `convert_to_llm: ContextTransformer` 非破坏性上下文投影、执行期 `tool_context` 注入、`StreamOptions`（含 `abort_signal` 全链路协同取消与 `ChainMap` 只读透传至慢 I/O 工具）全链路透传，以及基于 `ToolMetadata.parallel`（默认 `False` 安全串行）的**同轮只读工具分批并发 + 写/执行工具串行路障 + 按模型发射原序提交**（默认上限 `max_parallel_tools=4`，守护 KV Cache 前缀确定性）。
@@ -32,7 +33,7 @@
 ### 1. 五大插件主板插槽与单次初始化生命周期
 - 外层基类 `Plugin(ABC)` 在启动期执行一次 `initialize()` 向零业务字段的 `PluginContext` 注册五类强类型子协议（业务配置与运行时绑定统一由 Layer 3 `_build_plugin_bindings()` 注入 `context.bindings`），关闭时经 `AssistantApp.close()` 触发 `terminate_all()`：
   1. **工具插槽 `Tool(ToolSchema)`**：[plugins/tools/plugin.py](plugins/tools/plugin.py) 自动扫描 `plugins/tools/*.py` 命名空间子包中的 `@tool` 函数，受 `config/tools.json` 白名单管控；`shell_tools.py`/`web_tools.py`/`study_tools.py` 单轨消费主板注入的配置与 `data_root`，无旧配置文件回退或隐式 CWD 落盘。
-  2. **检索插槽 `RetrieverProtocol`**：[plugins/fts5_retriever.py](plugins/fts5_retriever.py)（`fts5_bm25`）外挂双语 BM25 索引，未启用插件时由 `MemoryStore` 内置零索引 `LinearRetriever` 自动兜底；与 `history_tools.py` 正交共享零内部依赖底座 [personal_assistant/assistant/text_search.py](personal_assistant/assistant/text_search.py) 的双语分词与检索阈值校验。
+  2. **检索插槽 `RetrieverProtocol`**：[plugins/fts5_retriever.py](plugins/fts5_retriever.py)（`fts5_bm25`）外挂双语 BM25 索引，未启用插件时由 `MemoryStore` 内置零索引 `LinearRetriever` 自动兜底；与 `history_tools.py` 正交共享零内部依赖底座 [personal_assistant/shared/text_search.py](personal_assistant/shared/text_search.py) 的双语分词与检索阈值校验。
   3. **配置编译插槽 `ConfigCompilerProtocol`**：[plugins/models_dsl.py](plugins/models_dsl.py)，手写词法与递归下降解析器，将精简 DSL（支持 `api`、`reasoning`、`max_tokens`、`cache_retention` 及 `anthropic`/`gemini`/`deepseek-reasoner` 等内置预设）编译为含通用 `roles` 映射的 `ModelsConfig` 标准字典，`ConfigCompilerProtocol.render` 与 `ModelsDSLCompiler.render` 均采用显式强类型具名参数（插件按需以带默认值参数扩展 `consolidator`/`reasoning`/`max_tokens`/`cache_retention`，不向 Layer 2 泄漏业务角色名）。
   4. **协议翻译器插槽 `ApiProvider`**：直接复用 Layer 1 `ApiProvider` 宪法，支持外部/私有协议插件通过 `PluginContext.register_provider()` 零核心改动接入新厂商（`ToolsConfig.build_provider_registry()` 将插件翻译器与内建四大翻译器合并为应用级隔离副本，不污染进程全局注册表）。
   5. **运行观测插槽 `ObserverProtocol`**：[plugins/telemetry.py](plugins/telemetry.py)，以显式字段累加与有界 MRU 会话账本（`max_sessions`）统计分阶段耗时（`total_ms` / `ttft_ms` / `llm_ms` / `tool_ms`）及后台任务分类型账本（`background["by_kind"]` 独立追踪 `consolidation` 写路径与 `compaction` 读路径的运行次数、失败数、耗时与 Token），遇 `StreamError` 或 `turn_aborted` 自动清理在途状态防止跨轮污染。
@@ -46,7 +47,7 @@
 - **已知工程取舍**：跨轮对话历史仅持久化 `user` 与 `assistant` 文本，剥离轮内 `tool_calls` 与原始 `tool` 观察以控制 Token 与保护缓存前缀（若上轮工具细节未写入回复正文，追问时需重新调工具读取）；回合中断仅回滚未提交问答对与 `turn_tag` 暂存事实，已落盘的 `write_file` / `save_study_card` 依赖 `data/workspace/.backups/` 备份恢复。
 
 ### 3. 纵深安全边界
-- **APFS Unicode 折叠与 Inode 文件隔离**：零内部依赖的 [personal_assistant/assistant/files_policy.py](personal_assistant/assistant/files_policy.py) 剥离零宽格式符并执行 `NFKC + casefold()`，配合受保护路径 `(st_dev, st_ino)` 硬链接/软链接校验（统一覆盖文件读写、`list_files` 列举与 `LinearRetriever`/`FTS5Retriever` 搜索遍历），阻断 macOS APFS 字符折叠绕过（如 `ſ -> s`），严格限制只读根目录与唯一写目录 `data/workspace/`。
+- **APFS Unicode 折叠与 Inode 文件隔离**：零内部依赖的 [personal_assistant/shared/files_policy.py](personal_assistant/shared/files_policy.py) 剥离零宽格式符并执行 `NFKC + casefold()`，配合受保护路径 `(st_dev, st_ino)` 硬链接/软链接校验（统一覆盖文件读写、`list_files` 列举与 `LinearRetriever`/`FTS5Retriever` 搜索遍历），阻断 macOS APFS 字符折叠绕过（如 `ſ -> s`），严格限制只读根目录与唯一写目录 `data/workspace/`。
 - **语法级只读 Shell 沙箱**：[plugins/tools/shell_tools.py](plugins/tools/shell_tools.py) 以 `shell=False`、隔离空 `HOME`（禁用系统/全局 `.gitconfig`）与独立进程组运行白名单命令：`find` 使用独立只读表达式白名单（绝不因 `--` 放过 `-exec`/`-delete` 并禁 `-L`/`-H`）；`ls`/`wc`/`rg` 封堵解引用与大小写绕过；`pytest` 强制限定 `tests/` 并忽略 `data/`；`git` 执行语法级逐子命令只读白名单（拦截 `branch -D/-m/--edit-description`、`log -p` 及冒号引用/解引用/裸对象哈希，无显式文件时自动补 `--stat`，并为 `git diff` 注入敏感路径负向排除）；超时或超 1 MB 管道输出时经 `os.killpg` 整组回收子孙进程。
 - **直连 `http.client` + TLS/DNS Pinning 防 SSRF 与间接注入防护**：[plugins/tools/web_tools.py](plugins/tools/web_tools.py) 基于标准库 `http.client` + `socket.create_connection` + TLS SNI/证书校验直接连接已校验公网 IP（天然不走系统环境代理、消除二次 DNS 解析 Rebinding 窗口，自动处理非 ASCII URL 百分号与 IDNA 编码，每次阻塞读前刷新 socket 剩余截止超时），默认关闭 Fake-IP 放行（`allow_fake_ip=False`），拦截私网及 NAT64/6to4/Teredo 隧道内嵌私网地址；同轮一旦调用网络类工具，执行期上下文立即锁死 `save_rule` 写入，防范网页内容持久化篡改全局系统提示词。
 - **本地 Web 服务防护**：[scripts/web_chat.py](scripts/web_chat.py) 校验 `Host`、`Origin`、`Sec-Fetch-Site` 与单一 `Content-Type: application/json`，下发 CSP / `nosniff` / `DENY` 响应头，支持非回环绑定下静态首页壳与 `/api/*` 常量时间 Bearer Token 鉴权；密钥配置文件纳入 `.gitignore` 并以 `0600` 权限原子写入。
@@ -181,7 +182,9 @@ my_helper_v2/
 │   ├── fts5_retriever.py              # RetrieverProtocol：SQLite FTS5 + BM25 双语检索
 │   ├── models_dsl.py                  # ConfigCompilerProtocol：模型配置 DSL 编译器（支持 api/reasoning/cache_retention）
 │   └── telemetry.py                   # ObserverProtocol：有界 MRU 会话耗时拆解与后台任务观测
-├── personal_assistant/                # 三层单向依赖产品包（ai ← agent ← assistant）
+├── personal_assistant/                # 共享零依赖底座 + 三层单向依赖产品包（shared；ai ← agent ← assistant）
+│   ├── shared/                        # 共享底座（零向上依赖）：primitives.py / output_truncation.py /
+│   │                                  #                       files_policy.py / text_search.py
 │   ├── ai/                            # Layer 1（Pi ch04 三层翻译架构 + 缓存观测）：
 │   │   ├── protocol.py                #   第二层·事件与契约协议（Context/Message/12 事件/ApiProvider）
 │   │   ├── registry.py                #   第一层·统一前台（stream/stream_simple/complete）与通讯录注册表
@@ -193,10 +196,10 @@ my_helper_v2/
 │   │   │   └── google_genai.py        #     google-generative-ai 原生翻译器（思考/函数调用）
 │   │   └── cache.py                   #   中立 Context 有界 KV Cache 观测（CacheMonitor/TrackingModelClient）
 │   ├── agent/                         # Layer 2：tools.py / react.py / plugins.py（零 OpenAI 方言渗透）
-│   └── assistant/                     # Layer 3：common.py / text_search.py / files_policy.py / prompts.py /
-│                                      #          tool_definitions.py / bg_runner.py / context.py / memory.py /
-│                                      #          builtin_tools.py / memory_lifecycle.py / db.py / consolidator.py /
-│                                      #          compactor.py / commands.py / app.py / cli.py
+│   └── assistant/                     # Layer 3：common.py / prompts.py / tool_definitions.py / bg_runner.py /
+│                                      #          turn_guard.py / session_runtime.py / context.py / linear_search.py /
+│                                      #          memory.py / builtin_tools.py / memory_lifecycle.py / db.py /
+│                                      #          consolidator.py / compactor.py / commands.py / app.py / cli.py
 ├── scripts/
 │   ├── demo.py                        # 零配置离线 ReAct 演示脚本
 │   ├── web_chat.py                    # 本地 HTTP/SSE 服务
