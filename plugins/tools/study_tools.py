@@ -8,7 +8,7 @@ from datetime import date, timedelta
 from pathlib import Path
 
 from personal_assistant.agent.tools import tool
-from personal_assistant.assistant.common import atomic_write_text, parse_iso_date, today_shanghai
+from personal_assistant.shared.primitives import atomic_write_text, parse_iso_date, today_shanghai
 
 VALID_GRADES = frozenset({"again", "hard", "good", "easy"})
 _STUDY_LOCK = threading.Lock()

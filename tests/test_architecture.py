@@ -83,8 +83,8 @@ def test_dependency_funnel_has_no_upward_or_cyclic_imports() -> None:
     assert not (PKG_ROOT / "ai" / "types.py").exists(), "旧版 ai/types.py 应已彻底删除"
     assert not (PKG_ROOT / "ai" / "client.py").exists(), "旧版 ai/client.py 应已彻底删除"
     subpackages = {p.name for p in PKG_ROOT.iterdir() if p.is_dir() and p.name != "__pycache__"}
-    assert subpackages == {"ai", "agent", "assistant"}, (
-        f"personal_assistant/ 仅允许保留纯净三层产品包，发现多余目录：{sorted(subpackages - {'ai', 'agent', 'assistant'})}"
+    assert subpackages == {"shared", "ai", "agent", "assistant"}, (
+        f"personal_assistant/ 仅允许保留共享底座与纯净三层产品包，发现多余目录：{sorted(subpackages - {'shared', 'ai', 'agent', 'assistant'})}"
     )
     assert (EVALS_ROOT / "__init__.py").is_file(), "缺少顶层评测包入口 evals/__init__.py"
     assert (EVALS_ROOT / "__main__.py").is_file(), "缺少顶层评测包命令行入口 evals/__main__.py"

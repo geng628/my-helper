@@ -47,7 +47,7 @@ from personal_assistant.assistant.app import AssistantApp
 from personal_assistant.assistant.cli import _handle_repl_command
 from personal_assistant.assistant.compactor import CompactionPolicy
 from personal_assistant.assistant.consolidator import ConsolidationPolicy
-from personal_assistant.assistant.common import REPO_ROOT
+from personal_assistant.shared.primitives import REPO_ROOT
 
 SEED = 20261204
 

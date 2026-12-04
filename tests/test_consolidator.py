@@ -23,8 +23,9 @@ from personal_assistant.ai import (
     UserMessage,
 )
 from personal_assistant.assistant.app import AssistantApp
-from personal_assistant.assistant.common import format_date_with_weekday, parse_json_object
+from personal_assistant.assistant.common import parse_json_object
 from personal_assistant.assistant.compactor import CompactionPolicy
+from personal_assistant.shared.primitives import format_date_with_weekday
 from personal_assistant.assistant.consolidator import (
     CONSOLIDATION_SYSTEM_PROMPT,
     BackgroundConsolidator,

@@ -17,7 +17,7 @@ from personal_assistant.ai import (
     ToolResultMessage,
     UserMessage,
 )
-from personal_assistant.assistant.common import (
+from personal_assistant.shared.primitives import (
     SHANGHAI_TZ,
     parse_iso_date,
     require_non_negative_float,

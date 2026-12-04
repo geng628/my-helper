@@ -256,7 +256,7 @@ def test_agent_eval_mounts_configured_retriever_and_isolates_toast_offload(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from personal_assistant.assistant.commands import ToolsConfig
-    from personal_assistant.assistant.common import REPO_ROOT
+    from personal_assistant.shared.primitives import REPO_ROOT
 
     monkeypatch.delenv("MY_HELPER_DATA", raising=False)
     data_dir = tmp_path / "temporal_data"
@@ -379,7 +379,7 @@ def test_eval_cli_unifies_build_llm_with_models_dsl_presets_and_judge_model(
 ) -> None:
     import os
     from personal_assistant.assistant.commands import ToolsConfig
-    from personal_assistant.assistant.common import REPO_ROOT
+    from personal_assistant.shared.primitives import REPO_ROOT
 
     # 隔离宿主 .env，模拟干净 CLI 进程
     monkeypatch.setattr("evals.cli.load_dotenv", lambda *_a, **_kw: None)
@@ -757,7 +757,7 @@ def test_eval_cli_fail_under_threshold_gate(tmp_path: Path, monkeypatch: pytest.
 # 测试 conftest 宿主机隔离第一段：向全局 ApiProviderRegistry 注册脏翻译器并加载临时 .env，确保下个测试零残留
 def test_conftest_isolation_step1_mutates_providers_and_loads_tmp_dotenv(tmp_path: Path) -> None:
     import os
-    from personal_assistant.assistant.common import load_dotenv
+    from personal_assistant.shared.primitives import load_dotenv
 
     # 临时注册的假翻译器以检验 conftest 注册表还原
     class _EphemeralProvider:
@@ -785,7 +785,7 @@ def test_conftest_isolation_step1_mutates_providers_and_loads_tmp_dotenv(tmp_pat
 # 测试 conftest 宿主机隔离第二段：验证上个测试的全局注册表与环境变量已自动还原，且仓库真实 .env 被拦截
 def test_conftest_isolation_step2_verifies_clean_state_and_repo_dotenv_guard(monkeypatch: pytest.MonkeyPatch) -> None:
     import os
-    from personal_assistant.assistant import common as common_mod
+    from personal_assistant.shared import primitives as primitives_mod
 
     assert "ephemeral-conftest-leak" not in available_api_providers()
     assert "LLM_API_KEY" not in os.environ
@@ -793,7 +793,7 @@ def test_conftest_isolation_step2_verifies_clean_state_and_repo_dotenv_guard(mon
 
     called_paths: list[Path] = []
     # 验证调用 load_dotenv(REPO_ROOT / ".env") 会被 conftest 守卫拦截而不读取宿主根目录 .env
-    real_repo_dotenv = common_mod.REPO_ROOT / ".env"
+    real_repo_dotenv = primitives_mod.REPO_ROOT / ".env"
     orig_is_file = Path.is_file
     orig_read_text = Path.read_text
 
@@ -812,6 +812,6 @@ def test_conftest_isolation_step2_verifies_clean_state_and_repo_dotenv_guard(mon
 
     monkeypatch.setattr(Path, "is_file", spy_is_file)
     monkeypatch.setattr(Path, "read_text", spy_read_text)
-    common_mod.load_dotenv(real_repo_dotenv)
+    primitives_mod.load_dotenv(real_repo_dotenv)
     assert called_paths == []
     assert "LLM_API_KEY" not in os.environ

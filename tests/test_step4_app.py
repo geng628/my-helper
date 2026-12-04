@@ -522,7 +522,7 @@ def test_cross_midnight_today_fn_refreshes_session_prompt_and_freezes_within_sam
 def test_atomic_turn_persistence_prevents_fts5_ghost_and_handles_fact_lifecycle(
     tmp_path: Path,
 ) -> None:
-    from personal_assistant.assistant.common import REPO_ROOT
+    from personal_assistant.shared.primitives import REPO_ROOT
 
     # 1. 验证 StateStore.append_turn 原子成对写入与 max_message_id
     store = StateStore(tmp_path / "atomic.sqlite3")
@@ -703,7 +703,7 @@ def test_assistant_app_reuses_single_tool_registry_with_turn_context_and_optiona
 ) -> None:
     from datetime import date
 
-    from personal_assistant.assistant.common import REPO_ROOT
+    from personal_assistant.shared.primitives import REPO_ROOT
 
     current_day = date(2026, 11, 16)
     llm = RecordingLLM(

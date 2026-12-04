@@ -20,7 +20,7 @@ from personal_assistant.ai import (
     TextStart,
     TokenUsage,
 )
-from personal_assistant.assistant.common import (
+from personal_assistant.shared.primitives import (
     require_non_negative_float,
     require_positive_int,
 )

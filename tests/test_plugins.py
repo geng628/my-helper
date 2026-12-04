@@ -250,7 +250,7 @@ def test_plugin_motherboard_abc_and_all_five_inner_protocols(tmp_path: Path) -> 
     )
     from personal_assistant.agent.tools import Tool
     from personal_assistant.ai import OpenAIReasoningProvider
-    from personal_assistant.assistant.common import REPO_ROOT
+    from personal_assistant.shared.primitives import REPO_ROOT
     from plugins.models_dsl import ModelsDSLCompiler
 
     manager = PluginManager.from_entries(["plugins"], REPO_ROOT)
@@ -506,7 +506,7 @@ class MemObserverPlugin(Plugin):
 # 测试自定义 Plugin 与非工具插件在多次 build_tools/app.chat 中仅 initialize() 一次，且工具每轮拿到最新动态上下文
 def test_plugin_initialize_runs_once_while_tools_rebind_dynamic_context(tmp_path: Path) -> None:
     from personal_assistant.assistant.app import AssistantApp
-    from personal_assistant.assistant.common import REPO_ROOT
+    from personal_assistant.shared.primitives import REPO_ROOT
 
     plugins_dir = tmp_path / "plugins"
     plugins_dir.mkdir()

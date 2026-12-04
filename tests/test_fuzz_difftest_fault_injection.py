@@ -35,6 +35,7 @@ from personal_assistant.ai import (
 )
 from personal_assistant.ai.providers.http import iter_sse_events
 from personal_assistant.assistant import common, memory as memory_mod, memory_lifecycle, prompts
+from personal_assistant.shared import output_truncation
 from personal_assistant.assistant.app import AssistantApp
 from personal_assistant.assistant.consolidator import ConsolidationPolicy, MemoryConsolidator
 from personal_assistant.assistant.context import (
@@ -493,7 +494,7 @@ def test_parsers_and_security_boundaries_fuzz(tmp_path: Path) -> None:
             continue
         assert isinstance(parsed, dict)
 
-    # 4b) common.truncate_or_offload 与 format_read_markdown_page：UTF-8 安全且透传不超预算
+    # 4b) output_truncation.truncate_or_offload 与 format_read_markdown_page：UTF-8 安全且透传不超预算
     nasty_chunks = ["a", "中", "😀", "🚀", "\x00", "line\n", "  ", "é", "\n"]
     offload_dir = tmp_path / "offload"
     for idx in range(120):
@@ -501,7 +502,7 @@ def test_parsers_and_security_boundaries_fuzz(tmp_path: Path) -> None:
         max_b = rng.choice([1, 5, 16, 64, 256])
         max_l = rng.choice([1, 2, 5])
         mode = rng.choice(["head", "head_tail"])
-        out = common.truncate_or_offload(
+        out = output_truncation.truncate_or_offload(
             text,
             max_b,
             max_lines=max_l,
@@ -516,7 +517,7 @@ def test_parsers_and_security_boundaries_fuzz(tmp_path: Path) -> None:
             assert len(out.splitlines()) <= max_l
 
         page_lines = (text.replace("\x00", "x").splitlines() or ["x"])[:12]
-        page_out = common.format_read_markdown_page(
+        page_out = output_truncation.format_read_markdown_page(
             page_lines,
             display_path="data/memory/fuzz.md",
             start_line=1,

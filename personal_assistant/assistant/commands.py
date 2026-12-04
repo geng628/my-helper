@@ -31,11 +31,11 @@ from personal_assistant.ai import (
     from_env,
     from_model_profile,
 )
-from personal_assistant.assistant.common import (
+from personal_assistant.shared.output_truncation import truncate_or_offload
+from personal_assistant.shared.primitives import (
     REPO_ROOT,
     atomic_write_text,
     require_positive_int,
-    truncate_or_offload,
 )
 
 COMMAND_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{2,40}$")

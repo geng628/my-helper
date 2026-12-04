@@ -20,11 +20,11 @@ from personal_assistant.assistant.bg_runner import BackgroundSessionRunner
 from personal_assistant.assistant.common import (
     format_message_transcript,
     parse_json_object,
-    require_positive_int,
     select_threshold_batch,
     select_turn_aligned_batch,
 )
 from personal_assistant.assistant.db import StateStore
+from personal_assistant.shared.primitives import require_positive_int
 
 DEFAULT_RESERVE_TOKENS = 16_384
 MAX_OBSERVED_SESSIONS = 256

@@ -13,9 +13,9 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 
 from personal_assistant.agent.plugins import RetrieverProtocol
-from personal_assistant.assistant.common import (
+from personal_assistant.shared.output_truncation import format_read_markdown_page
+from personal_assistant.shared.primitives import (
     atomic_write_text,
-    format_read_markdown_page,
     now_shanghai,
     today_shanghai,
 )

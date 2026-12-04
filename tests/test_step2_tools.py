@@ -331,7 +331,7 @@ def test_unified_tool_registry_converges_builtin_plugin_and_command_subclasses(
     import personal_assistant.assistant.commands as commands_mod
     from personal_assistant.agent.tools import ToolMetadata, extract_tool, is_tool, tool
     from personal_assistant.assistant.app import AssistantApp
-    from personal_assistant.assistant.common import REPO_ROOT
+    from personal_assistant.shared.primitives import REPO_ROOT
 
     assert not hasattr(tools_mod, "ToolDocument")
     assert not hasattr(ToolRegistry, "document")

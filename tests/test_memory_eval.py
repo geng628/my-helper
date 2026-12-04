@@ -1143,7 +1143,7 @@ def test_memory_eval_uses_dual_model_consolidator_and_cli_loads_tools_config_onc
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from personal_assistant.assistant.commands import ToolsConfig
-    from personal_assistant.assistant.common import REPO_ROOT
+    from personal_assistant.shared.primitives import REPO_ROOT
 
     main_calls: list[str] = []
     cons_calls: list[str] = []

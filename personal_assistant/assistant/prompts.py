@@ -6,7 +6,7 @@ import unicodedata
 from datetime import date
 from typing import TYPE_CHECKING
 
-from personal_assistant.assistant.common import format_date_with_weekday, today_shanghai
+from personal_assistant.shared.primitives import format_date_with_weekday, today_shanghai
 
 if TYPE_CHECKING:
     from personal_assistant.assistant.memory import MemoryStore
