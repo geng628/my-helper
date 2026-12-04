@@ -32,7 +32,9 @@ from personal_assistant.ai import (
     CacheMonitor,
     Context,
     LLMNotConfigured,
+    ModelClient,
     ModelInvoker,
+    ModelProfile,
     ModelsConfig,
     NoopModelClient,
     StreamAbortedError,
@@ -45,6 +47,7 @@ from personal_assistant.ai import (
     TextStart,
     ThinkingDelta,
     TokenUsage,
+    TrackingModelClient,
 )
 from personal_assistant.assistant.builtin_tools import MemoryToolsetProvider
 from personal_assistant.assistant.commands import ToolsConfig
@@ -96,6 +99,14 @@ def _canonical_tool_args(raw_arguments: str) -> str:
     return json.dumps(parsed, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
+# 从前端 ModelInvoker 剥离 TrackingModelClient 监控包装并提取底层 ModelProfile（非标准客户端返回 None）
+def _resolve_model_profile(invoker: ModelInvoker) -> ModelProfile | None:
+    current: object = invoker
+    while isinstance(current, TrackingModelClient):
+        current = current.inner
+    return current.profile if isinstance(current, ModelClient) else None
+
+
 # 外层回合预算护栏包装器（实现 ModelInvoker）：在零改动 Layer 2 微内核的前提下执行步数/Token/墙钟/重复/截断熔断
 class _GuardedTurnLLM:
     # 绑定底层 ModelInvoker、预算上限与单调时钟
@@ -123,6 +134,7 @@ class _GuardedTurnLLM:
         self.repeat_streak = 0
         self.breach: TurnBudgetExceeded | None = None
         self.last_usage: TokenUsage | None = None
+        self.peak_prompt_tokens: int | None = None
 
     # 记录每步已执行工具的规范化签名，累计连续相同调用次数
     def observe_tool_call(self, tool_name: str, raw_arguments: str) -> None:
@@ -167,11 +179,15 @@ class _GuardedTurnLLM:
             usage=usage,
         )
 
-    # 累加单次响应 TokenUsage 并同步 last_usage
+    # 累加单次响应 TokenUsage、同步 last_usage 并记录本轮峰值 prompt_tokens
     def _record_usage(self, usage: object) -> None:
         if isinstance(usage, TokenUsage):
             self.total_tokens += usage.prompt_tokens + usage.completion_tokens
             self.last_usage = usage
+            if usage.prompt_tokens > 0 and (
+                self.peak_prompt_tokens is None or usage.prompt_tokens > self.peak_prompt_tokens
+            ):
+                self.peak_prompt_tokens = usage.prompt_tokens
         else:
             self.last_usage = None
 
@@ -428,6 +444,7 @@ class AssistantApp:
             self.state,
             resolved_compactor_llm,
             policy=compaction_policy,
+            model_profile=_resolve_model_profile(self.llm),
         )
         self.background_compactor = BackgroundCompactor(
             self.compactor,
@@ -504,6 +521,7 @@ class AssistantApp:
             )
             self._consolidator_model = next_cons_model
             self.llm = new_llm
+            self.compactor.set_model_profile(_resolve_model_profile(new_llm))
             if not self._custom_consolidator_llm and resolved_bg_llm is not None:
                 self.consolidator.llm = resolved_bg_llm
             if not self._custom_compactor_llm and resolved_bg_llm is not None:
@@ -653,9 +671,10 @@ class AssistantApp:
     def get_session_system_prompt(self, chat_id: str, registry: ToolRegistry) -> str:
         return self.context_assembler.get_session_system_prompt(chat_id, registry)
 
-    # 主动重置指定会话（或全部会话）冻结的系统提示词与历史切块边界，并清除指定会话的压缩降级锁定
+    # 主动重置指定会话（或全部会话）冻结的系统提示词、历史切块边界与已观测压缩 Token，并清除压缩降级锁定
     def reset_session_prompt(self, chat_id: str | None = None) -> None:
         self.context_assembler.reset_session(chat_id)
+        self.compactor.clear_observed_prompt_tokens(chat_id)
         if chat_id is not None:
             self.state.reset_compaction_degraded(chat_id)
 
@@ -758,6 +777,7 @@ class AssistantApp:
                         turn_day, turn_created_at = self._turn_clock_stamp()
                         self.context_assembler.maybe_archive_expired(turn_day)
                         compaction, active_all = self.state.get_context_snapshot(chat_id)
+                        snapshot_compacted_until = int(compaction.get("compacted_until_id") or 0)
                         history, elision_notice = self.context_assembler.select_history(
                             chat_id, active_all
                         )
@@ -899,6 +919,12 @@ class AssistantApp:
                                 if self.auto_consolidate
                                 else False
                             )
+                            if guarded_llm.peak_prompt_tokens is not None:
+                                self.compactor.observe_prompt_tokens(
+                                    chat_id,
+                                    guarded_llm.peak_prompt_tokens,
+                                    compacted_until_id=snapshot_compacted_until,
+                                )
                             compact_scheduled = (
                                 self.background_compactor.maybe_schedule(
                                     chat_id,

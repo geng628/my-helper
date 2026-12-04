@@ -520,6 +520,8 @@ class ToolsConfig:
                 merged["LLM_BASE_URL"] = str(preset["base_url"])
             if preset.get("needs_key") is False and not merged.get("LLM_API_KEY", "").strip():
                 merged["LLM_API_KEY"] = str(preset.get("id") or "local")
+            if not merged.get("LLM_CONTEXT_WINDOW", "").strip() and preset.get("context_window"):
+                merged["LLM_CONTEXT_WINDOW"] = str(preset["context_window"])
         else:
             merged["LLM_MODEL"] = clean_name
         return from_env(merged, registry=registry)
