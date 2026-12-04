@@ -997,7 +997,7 @@ def test_web_chat_security_headers_sse_closing_non_loopback_warn_and_bearer_auth
         res_next = sse_app.chat("断开后恢复对话", chat_id="sse-drop")
         assert res_next["reply"] == "恢复后正常"
         assert "断连测试不应保留" not in sse_app.memory.read_recent_facts()
-        assert sse_app._chat_locks["sse-drop"][1] == 0
+        assert sse_app.session_runtime.ref_count("sse-drop") == 0
     finally:
         second_chunk_gate.set()
         sse_srv.shutdown()

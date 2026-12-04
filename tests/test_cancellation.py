@@ -882,10 +882,10 @@ def test_sigint_to_abort_real_signal_no_deadlock_and_second_sigint(tmp_path: Pat
     app = AssistantApp(tmp_path / "data_sig", auto_consolidate=False)
     orig_handler = signal.getsignal(signal.SIGINT)
     try:
-        # 8a) 持有 app._abort_lock 期间主线程收到真实 SIGINT 绝不自死锁，释放锁后后台线程即刻完成取消
+        # 8a) 持有 app.session_runtime._abort_lock 期间主线程收到真实 SIGINT 绝不自死锁，释放锁后后台线程即刻完成取消
         with _sigint_to_abort(app, "sig-lock") as sig:
             assert sig is not None
-            with app._abort_lock:
+            with app.session_runtime._abort_lock:
                 os.kill(os.getpid(), signal.SIGINT)
                 time.sleep(0.03)
             assert sig.wait(timeout=1.0) is True
