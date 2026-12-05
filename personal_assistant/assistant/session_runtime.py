@@ -99,6 +99,10 @@ class SessionRuntime:
             entry = self._locks.get(chat_id)
             return entry[1] if entry is not None else 0
 
+    # 判断指定会话当前是否正有回合持有或排队等待会话锁（供后台定时与值班任务优先让位）
+    def is_busy(self, chat_id: str) -> bool:
+        return self.ref_count(chat_id) > 0
+
     # 返回当前已登记的在途可取消回合数量
     def active_abort_count(self) -> int:
         with self._abort_lock:
