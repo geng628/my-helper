@@ -56,6 +56,7 @@ jobs:
           (cd "$TMP_STANDALONE" && docker compose -f compose.yaml config > standalone.yaml)
           grep -q 'ghcr.io/geng628/my-helper:latest' "$TMP_STANDALONE/standalone.yaml"
           grep -q 'read_only: true' "$TMP_STANDALONE/standalone.yaml"
+          grep -q 'MY_HELPER_SANDBOX_SHELL' "$TMP_STANDALONE/standalone.yaml"
           if grep -Eq '^[[:space:]]+build:' "$TMP_STANDALONE/standalone.yaml"; then
             echo "Standalone compose.yaml unexpectedly contains build:" >&2
             exit 1
@@ -93,6 +94,7 @@ jobs:
             -e MY_HELPER_DATA=/app/data \
             -e MY_HELPER_CONFIG=/app/config \
             -e MY_HELPER_USER_CONFIG=/app/data/config \
+            -e MY_HELPER_SANDBOX_SHELL=1 \
             -e HOME=/tmp \
             -e PYTHONDONTWRITEBYTECODE=1 \
             -e PYTHONUNBUFFERED=1 \
@@ -144,6 +146,9 @@ jobs:
           else:
               raise AssertionError("/tmp unexpectedly allowed executing a binary")
           assert ZoneInfo("Asia/Shanghai").key == "Asia/Shanghai"
+          git_ver = subprocess.run(["git", "--version"], capture_output=True, text=True, check=True)
+          curl_ver = subprocess.run(["curl", "--version"], capture_output=True, text=True, check=True)
+          assert "git version" in git_ver.stdout.lower() and "curl" in curl_ver.stdout.lower()
 
           # 4) 零 .env、零 models.dsl 实跑默认统一入口（--require-auth --enable-proactive）
           srv = subprocess.Popen(
@@ -174,7 +179,7 @@ jobs:
                       time.sleep(0.1)
               assert ready, f"Default entrypoint failed to start: rc={srv.poll()}"
 
-              # 5) 未认证 GET /api/status 必须 401；用 --login-url 签发 2 分钟票据换取 HttpOnly Cookie 并拦截重放
+              # 5) 未认证 GET /api/status 必须 401；用 --login-url 签发 10 分钟票据换取 HttpOnly Cookie 并拦截重放
               st_unauth, _h, _b = _req("GET", "/api/status")
               assert st_unauth == 401, f"Expected 401 without auth, got {st_unauth}"
 
@@ -242,6 +247,56 @@ jobs:
               if srv.poll() is None:
                   srv.kill()
                   srv.wait(timeout=2.0)
+
+          # 9) 在只读无特权实容器内验真 MY_HELPER_SANDBOX_SHELL=1 完整 Shell、edit_file 与脱敏 get_runtime_status
+          sys.path.insert(0, "/app")
+          from personal_assistant.assistant.app import build_app
+
+          sandbox_app = build_app(auto_consolidate=False, auto_compact=False)
+          try:
+              assert sandbox_app.execution_mode() == "docker-sandbox"
+              r_run = sandbox_app.tools.execute(
+                  "run_command",
+                  json.dumps({
+                      "command": (
+                          'python3 -c \'from pathlib import Path; '
+                          'Path("sandbox_probe.py").write_text("print(101)\\n", encoding="utf-8")\' '
+                          "&& python3 sandbox_probe.py | cat"
+                      )
+                  }),
+              )
+              assert not r_run.is_error and "101" in r_run.content, f"run_command failed: {r_run}"
+
+              r_edit = sandbox_app.tools.execute(
+                  "edit_file",
+                  json.dumps({
+                      "path": "sandbox_probe.py",
+                      "old_text": "print(101)",
+                      "new_text": "print(202)",
+                  }),
+              )
+              assert not r_edit.is_error, f"edit_file failed: {r_edit}"
+
+              r_run2 = sandbox_app.tools.execute(
+                  "run_command",
+                  json.dumps({"command": "python3 sandbox_probe.py"}),
+              )
+              assert not r_run2.is_error and "202" in r_run2.content, f"re-run failed: {r_run2}"
+
+              r_ro = sandbox_app.tools.execute(
+                  "run_command",
+                  json.dumps({"command": "python3 -c 'from pathlib import Path; Path(\"/app/ro_probe\").write_text(\"x\")'"}),
+              )
+              assert r_ro.is_error, f"Expected EROFS failure in sandbox run_command: {r_ro}"
+
+              r_stat = sandbox_app.tools.execute("get_runtime_status", "{}")
+              assert not r_stat.is_error and "sk-ci-docker-key" not in r_stat.content
+              rt_payload = json.loads(r_stat.content)
+              assert rt_payload["execution_mode"] == "docker-sandbox"
+              assert rt_payload["active_model"]["model"] == "deepseek-chat"
+              assert rt_payload["workspace_path"] == "/app/data/workspace"
+          finally:
+              sandbox_app.close()
           print("REAL LINUX KERNEL DOCKER SANDBOX VERIFIED OK!")
           PY
           grep -q "REAL LINUX KERNEL DOCKER SANDBOX VERIFIED OK!" "$TMP_ROOT/out.log"

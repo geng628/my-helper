@@ -49,6 +49,7 @@ def test_dockerfile_enforces_non_root_readonly_zero_pip_and_unified_web_entry() 
 
     assert "FROM python:3.12-slim-bookworm" in non_comment
     assert "ca-certificates" in non_comment and "tzdata" in non_comment
+    assert "git" in non_comment and "curl" in non_comment
     # 严禁在运行时镜像中安装任何第三方 Python 包
     assert "pip install" not in non_comment and "uv sync" not in non_comment
     # 严禁盲拷贝整个仓库或 config 目录（必须逐文件显式拷贝非敏感 config）
@@ -113,6 +114,7 @@ def test_compose_yaml_enforces_kernel_sandbox_named_volume_and_loopback_port() -
         "MY_HELPER_DATA: /app/data",
         "MY_HELPER_CONFIG: /app/config",
         "MY_HELPER_USER_CONFIG: /app/data/config",
+        'MY_HELPER_SANDBOX_SHELL: "1"',
         "HOME: /tmp",
         "- data:/app/data",
     ):
@@ -286,6 +288,12 @@ def test_ci_docker_sandbox_workflow_script_ast_and_contracts() -> None:
         "NoNewPrivs",
         "errno.EROFS",
         "Asia/Shanghai",
+        "git",
+        "curl",
+        "run_command",
+        "edit_file",
+        "get_runtime_status",
+        "docker-sandbox",
         "--require-auth",
         "--enable-proactive",
         "--login-url",
@@ -297,7 +305,8 @@ def test_ci_docker_sandbox_workflow_script_ast_and_contracts() -> None:
     ):
         assert required in dedented, f"CI docker-sandbox 脚本缺少关键验证项：{required!r}"
 
-    # CI 必须同时校验独立空目录解析 compose.yaml 与叠加 compose.dev.yaml 解析
+    # CI 必须同时校验独立空目录解析 compose.yaml 与叠加 compose.dev.yaml 解析，并传入 MY_HELPER_SANDBOX_SHELL=1
+    assert "MY_HELPER_SANDBOX_SHELL=1" in wf_text
     assert "cp compose.yaml" in wf_text
     assert "docker compose -f compose.yaml config" in wf_text
     assert "docker compose -f compose.yaml -f compose.dev.yaml config" in wf_text
