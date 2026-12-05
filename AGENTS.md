@@ -12,7 +12,7 @@
 3. **安全与隐私边界**：
    - 保持 `write_root = data/workspace`、APFS Unicode/Inode 文件隔离、只读 Shell 白名单（含 `find` 原语白名单与 `git` 逐子命令只读白名单）、DNS Pinning 防 SSRF 与同轮联网锁死 `save_rule`；**禁止**开放让 LLM 无人工审批直接写入 `plugins/` 或 `personal_assistant/`。
    - 严禁提交 `.env`、`data/`、`evals/public/`；不得修改父目录中的旧版仓库。
-   - 不引入 Telegram、旧版知识库或手动 `/compact`、`/yes` 队列。
+   - Telegram 通道仅以零第三方依赖的纯标准库单人白名单适配器接入（`personal_assistant/assistant/telegram_client.py`、`telegram_bot.py`、`scripts/telegram_bot.py`），绝不引入外部 Bot SDK、旧版知识库或手动 `/compact`、`/yes` 队列。
 4. **编码与测试规范**：
    - 严格遵循 **TDD（Red → Green → Refactor）**：先写失败单元测试并运行 `uv run pytest` 确认红灯，再写最小实现跑绿灯。
    - 所有 Python 文件（含 `tests/`）的每个 `class`、`def` 和 `async def`（含嵌套类/函数）上方写一句含中文字符的简洁 `#` 注释；`personal_assistant/`、`plugins/`、`scripts/`、`evals/` 四棵目录树保持 `0` 处 `# type: ignore`。

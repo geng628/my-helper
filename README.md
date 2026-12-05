@@ -10,13 +10,15 @@
 # 1. 安装开发环境（仅安装开发测试依赖 pytest）
 uv sync
 
-# 2. 运行确定性单测与架构/安全守卫（280 passed，零外部 API 调用）
+# 2. 运行确定性单测与架构/安全守卫（293 passed，零外部 API 调用）
 uv run pytest -v
 
-# 3. 配置模型并启动对话（CLI 终端或本地网页端二选一）
+# 3. 配置模型并启动对话（CLI 终端、本地网页端或 Linux Telegram 守护三选一）
 uv run python -m personal_assistant setup && uv run python -m personal_assistant chat
 # 或打开本地流式网页界面（默认监听 http://127.0.0.1:8765）
 uv run python scripts/web_chat.py --open
+# 或在 Linux 常开主机启动零依赖 Telegram 双向守护（需配置 TELEGRAM_BOT_TOKEN 与 TELEGRAM_ALLOWED_CHAT_ID）
+uv run python scripts/telegram_bot.py
 ```
 
 ---
@@ -31,8 +33,8 @@ uv run python scripts/web_chat.py --open
   内置 **6 个文件/记忆工具**（`list_files`、`search_markdown`、`read_markdown`、`write_file`、`remember_fact`、`save_rule`）与 **8 个插件工具**（时间、计算示例、跨会话历史检索、受控只读命令行、联网搜索与抓取、间隔复习卡片 `save_study_card`/`list_due_reviews`）；默认按 [config/tools.json](config/tools.json) 白名单启用 13 个工具与 2 个只读快捷命令（`cmd_git_status`、`cmd_disk_usage`）。
 - **默认开启的安全护栏**
   写文件严格限定在 `data/workspace/` 且覆盖自动备份；命令行工具仅放行只读白名单；联网工具默认拦截内网地址并在同轮联网后锁死全局规则写入；密钥以 `0600` 权限落盘且受 `.gitignore` 与沙箱屏蔽。
-- **本地 CLI 与原生网页端**
-  终端与网页共享同一套会话、记忆与工具编排；网页端为单文件原生 HTML/JS（[scripts/web_ui.html](scripts/web_ui.html)），无需前端构建，支持 `--auth-token` 开启局域网鉴权。
+- **本地 CLI、原生网页端与零依赖 Telegram 双向守护**
+  终端、网页与 Telegram 共享同一套会话、记忆与工具编排；网页端为单文件原生 HTML/JS（[scripts/web_ui.html](scripts/web_ui.html)）；Telegram 通道（[scripts/telegram_bot.py](scripts/telegram_bot.py)）基于纯标准库长轮询，支持单人白名单、`TELEGRAM_PROXY` 代理、`TELEGRAM_API_BASE` 反代、实时 `/stop` 打断与 Linux `systemd` 常驻（模板见 [deploy/my-helper-telegram.service](deploy/my-helper-telegram.service)），零端口暴露。
 
 ---
 
@@ -83,7 +85,7 @@ uv run python -m evals --mode memory --model deepseek --workers 3 --output /tmp/
 
 ## 测试基线与评测结果
 
-- **当前质量基线**：确定性单测 **`280 passed`**，多线程语句覆盖率 **`93.10%`**（CI 门禁 `>= 90%`），离线检索 `fts5_bm25` 回归 **`38/40 (95.0%)`**。
+- **当前质量基线**：确定性单测 **`293 passed`**，多线程语句覆盖率 **`92.99%`**（CI 门禁 `>= 90%`），离线检索 `fts5_bm25` 回归 **`38/40 (95.0%)`**。
 - **评测方法与局限说明**（逐轮明细见 [docs/dev-log.md](docs/dev-log.md)）：
   1. [evals/sample_cases.jsonl](evals/sample_cases.jsonl)（40 题）与 [evals/memory_scenarios.jsonl](evals/memory_scenarios.jsonl)（16 场景）为**仓库内开发回归集**，外部泛化请重点参考公开集。
   2. `LongMemEval_oracle` 为仅含证据会话的官方 Oracle 子集分层抽样（`70/500`，每类 10 题），衡量多轮提炼、更新与时序问答准确率，**非全库噪声检索召回率**。
@@ -111,9 +113,10 @@ my_helper_v2/
 │   ├── agent/                 # Layer 2：单层 ReAct 循环、工具流水线与插件主板
 │   └── assistant/             # Layer 3：Markdown 记忆、双游标 SQLite、上下文装配、回合护栏、双后台与 CLI
 ├── plugins/                   # 可插拔工具（plugins/tools/*.py）、FTS5 检索、DSL 编译与遥测插件
-├── scripts/                   # 离线演示（demo.py）、本地网页端（web_chat.py / web_ui.html）与覆盖率脚本
+├── scripts/                   # 离线演示（demo.py）、本地网页端（web_chat.py）、Telegram 守护（telegram_bot.py）与覆盖率脚本
+├── deploy/                    # Linux systemd 托管服务模板（my-helper-telegram.service）
 ├── evals/                     # 顶层离线与实模评测套件（search / agent / memory / download）
-├── tests/                     # 确定性单测、宿主隔离、跨协议契约、模糊/差分与架构守卫（280 passed）
+├── tests/                     # 确定性单测、宿主隔离、跨协议契约、模糊/差分与架构守卫（293 passed）
 ├── docs/
 │   ├── architecture.md        # 完整架构剖析、插件主板、KV Cache、动态压缩与纵深安全详解
 │   ├── mvp-design.md          # 系统设计图、模块职责与工程权衡
