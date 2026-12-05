@@ -254,6 +254,7 @@ class AssistantApp:
         )
         self._llm_lock = threading.RLock()
         self._proactive_status_provider: Callable[[], Mapping[str, object]] | None = None
+        self._bg_task_notifier: Callable[[Mapping[str, object]], None] | None = None
         self._memory_provider = MemoryToolsetProvider(
             self.memory,
             runtime_status=self.runtime_status_snapshot,
@@ -496,8 +497,27 @@ class AssistantApp:
     def abort_turn(self, chat_id: str, *, reason: str = "用户已取消当前请求") -> bool:
         return self.session_runtime.abort(chat_id, reason=reason)
 
+    # 绑定或解绑后台沙箱命令完成通知回调（供 ProactiveRuntime / Telegram 主动推送简报）
+    def set_background_task_notifier(
+        self, callback: Callable[[Mapping[str, object]], None] | None
+    ) -> None:
+        with self._llm_lock:
+            self._bg_task_notifier = callback
+
+    # 安全分发后台沙箱命令完成事件（任何外部回调异常绝不影响进程回收线程）
+    def _notify_background_task_complete(self, result: Mapping[str, object]) -> None:
+        with self._llm_lock:
+            notifier = self._bg_task_notifier
+        if notifier is None:
+            return
+        try:
+            notifier(result)
+        except Exception:  # noqa: BLE001
+            pass
+
     # 先中止所有在途前台回合、等待双后台线程收尾，再按所有权关闭已加载插件生命周期，最后关闭底层状态存储资源
     def close(self) -> None:
+        self.set_background_task_notifier(None)
         self.session_runtime.abort_all(reason="服务正在关闭")
         try:
             self.background_consolidator.wait(timeout=15.0)
@@ -533,7 +553,10 @@ class AssistantApp:
         return self.tools_config.build_registry(
             providers=[self._memory_provider, self._scheduler_provider],
             data_root=self.data_root,
-            tool_context={"history_db_path": self.state.db_path},
+            tool_context={
+                "history_db_path": self.state.db_path,
+                "on_task_complete": self._notify_background_task_complete,
+            },
         )
 
     # 返回应用常驻白名单工具注册表

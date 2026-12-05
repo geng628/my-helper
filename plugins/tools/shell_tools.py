@@ -11,10 +11,11 @@ import subprocess
 import sys
 import tempfile
 import threading
-from collections.abc import Mapping
+import time
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import IO
+from typing import IO, Literal
 
 from personal_assistant.agent.tools import ToolExecutionResult, tool
 from personal_assistant.ai.protocol import AbortSignal
@@ -29,7 +30,11 @@ from personal_assistant.shared.files_policy import (
     protected_data_subdirs,
 )
 from personal_assistant.shared.output_truncation import truncate_or_offload
-from personal_assistant.shared.primitives import REPO_ROOT
+from personal_assistant.shared.primitives import (
+    REPO_ROOT,
+    is_sandbox_shell_enabled,
+    require_non_negative_float,
+)
 
 DEFAULT_ALLOWED_EXECUTABLES = ("ls", "find", "grep", "rg", "wc", "head", "tail", "cat", "pwd", "date", "df", "git", "pytest")
 DEFAULT_GIT_SUBCOMMANDS = ("status", "log", "diff", "show", "branch", "rev-parse")
@@ -786,8 +791,21 @@ def _read_pipe_limited(
             pass
 
 
-# 强制向子进程所属进程组发送 SIGKILL 并回收进程，杜绝超时或超限后孙进程残留
-def _kill_process_group(proc: subprocess.Popen[bytes]) -> None:
+# 强制向未回收子进程所属进程组发送 SIGTERM/SIGKILL 并回收，避免已回收 PID 复用误杀且兼顾僵尸组长+存活孙进程
+def _kill_process_group(proc: subprocess.Popen[bytes], *, graceful_timeout: float = 0.0) -> None:
+    if proc.returncode is not None:
+        return
+    if graceful_timeout > 0.0:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        deadline = time.monotonic() + graceful_timeout
+        while proc.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.01)
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except OSError:
@@ -823,10 +841,20 @@ def _run_subprocess_limited(
     unsub: object = None
     threads: tuple[threading.Thread, ...] = ()
 
-    # 等待子进程退出并唤醒主线程
+    # 等待子进程退出并唤醒主线程（用 WNOWAIT 暂不回收 PID，确保孙进程持有管道时仍可安全按 PGID 清理）
     def _wait_proc() -> None:
         try:
-            proc.wait()
+            if hasattr(os, "waitid") and hasattr(os, "WNOWAIT"):
+                while True:
+                    try:
+                        os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT)
+                        break
+                    except InterruptedError:
+                        continue
+                    except ChildProcessError:
+                        break
+            else:
+                proc.wait()
         finally:
             wake.set()
 
@@ -951,29 +979,792 @@ def execute_safe_command(
     )
 
 
-# 插件工具入口：受 config/tools.json 的 shell 段白名单管控执行单条只读/受控命令
+DEFAULT_SANDBOX_FOREGROUND_TIMEOUT_S = 60.0
+DEFAULT_SANDBOX_YIELD_MS = 5000
+DEFAULT_SANDBOX_BG_YIELD_MS = 250
+MAX_SANDBOX_YIELD_MS = 30_000
+DEFAULT_SANDBOX_READ_WAIT_S = 5.0
+MAX_SANDBOX_READ_WAIT_S = 60.0
+DEFAULT_SANDBOX_MAX_EXECUTIONS = 32
+DEFAULT_SANDBOX_BUFFER_BYTES = 512 * 1024
+_SECRET_ENV_KEY_RE = re.compile(
+    r"(?:^|_)(?:API_?KEYS?|SECRETS?|TOKENS?|PASSWORDS?|PASSWD|PRIVATE_KEYS?|CREDENTIALS?|AUTH)(?:$|_)",
+    re.IGNORECASE,
+)
+SandboxStatus = Literal["running", "completed", "failed", "timeout", "stopped"]
+SandboxFinishReason = Literal["", "natural", "timeout", "stopped", "shutdown", "evicted"]
+TaskCompleteCallback = Callable[[dict[str, object]], None]
+
+
+# 沙箱统一执行协议结构化返回结果（覆盖短命令终态、长命令 execution_id 句柄与终止结果）
+@dataclass(frozen=True)
+class SandboxExecutionResult:
+    execution_id: int | None
+    status: SandboxStatus
+    exit_code: int | None
+    output: str
+    duration_ms: float
+    finish_reason: SandboxFinishReason = ""
+
+
+# 构造沙箱子进程环境：剥离敏感凭据与含密码代理环境变量，设置非交互终端默认值
+def _build_sandbox_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
+    source = os.environ if base_env is None else base_env
+    cleaned: dict[str, str] = {}
+    for key, val in source.items():
+        upper = key.upper()
+        if upper == "TELEGRAM_PROXY":
+            continue
+        if _SECRET_ENV_KEY_RE.search(upper):
+            continue
+        if (upper == "PROXY" or upper.endswith("_PROXY")) and "@" in val:
+            continue
+        cleaned[key] = val
+    cleaned["NO_COLOR"] = "1"
+    cleaned["TERM"] = "dumb"
+    cleaned["PAGER"] = "cat"
+    cleaned["GIT_PAGER"] = "cat"
+    cleaned["GIT_TERMINAL_PROMPT"] = "0"
+    cleaned["PYTHONUNBUFFERED"] = "1"
+    cleaned.setdefault("LANG", "C.UTF-8")
+    cleaned.setdefault("LC_ALL", "C.UTF-8")
+    return cleaned
+
+
+# 解析沙箱默认 Shell 执行 argv（优先 /bin/bash -lc，缺失时回退 /bin/sh -c）
+def _resolve_sandbox_shell_argv(command: str) -> tuple[str, ...]:
+    bash_path = "/bin/bash" if Path("/bin/bash").is_file() else shutil.which("bash")
+    if bash_path:
+        return (bash_path, "-lc", command)
+    sh_path = "/bin/sh" if Path("/bin/sh").is_file() else (shutil.which("sh") or "/bin/sh")
+    return (sh_path, "-c", command)
+
+
+# 解析沙箱命令工作目录：默认落于 data_root/workspace，支持相对或绝对 cwd 覆盖并校验目录存在
+def _resolve_sandbox_cwd(
+    cwd: str | None,
+    *,
+    data_root: Path | None,
+    offload_dir: Path | None,
+    project_root: Path,
+) -> Path:
+    if data_root is not None:
+        default_dir = data_root.resolve() / "workspace"
+        default_dir.mkdir(parents=True, exist_ok=True)
+    elif offload_dir is not None:
+        default_dir = offload_dir.resolve().parent
+        default_dir.mkdir(parents=True, exist_ok=True)
+    else:
+        default_dir = project_root.resolve()
+    if cwd is None or not cwd.strip():
+        return default_dir
+    raw = Path(cwd.strip()).expanduser()
+    resolved = raw.resolve() if raw.is_absolute() else (default_dir / raw).resolve()
+    if not resolved.is_dir():
+        raise ValueError(f"工作目录不存在或不是目录：{cwd}")
+    return resolved
+
+
+# 单个受管沙箱进程执行记录：维护有界尾部环形缓冲、增量读游标、完成事件与超时定时器
+class _ExecutionRecord:
+    # 初始化进程记录与线程同步原语
+    def __init__(
+        self,
+        *,
+        execution_id: int,
+        command: str,
+        cwd: str,
+        proc: subprocess.Popen[bytes],
+        run_in_background: bool,
+        max_buffer_bytes: int,
+        on_complete: TaskCompleteCallback | None,
+    ) -> None:
+        self.execution_id = execution_id
+        self.command = command
+        self.cwd = cwd
+        self.proc = proc
+        self.run_in_background = run_in_background
+        self.on_complete = on_complete
+        self._max_buffer_bytes = max(64, max_buffer_bytes)
+        self.started_at = time.monotonic()
+        self.last_accessed = self.started_at
+        self._cond = threading.Condition(threading.Lock())
+        self._buffer = bytearray()
+        self._buffer_start_offset = 0
+        self._total_bytes_received = 0
+        self._read_offset = 0
+        self.status: SandboxStatus = "running"
+        self.exit_code: int | None = None
+        self.finish_reason: SandboxFinishReason = ""
+        self.finished_at: float | None = None
+        self.done_event = threading.Event()
+        self.timer: threading.Timer | None = None
+        self.reader_thread: threading.Thread | None = None
+
+    # 追加新到达的输出字节并按有界上限滚动裁掉最旧头部，同时唤醒等待增量输出的线程
+    def append_bytes(self, data: bytes) -> None:
+        if not data:
+            return
+        with self._cond:
+            self._buffer.extend(data)
+            self._total_bytes_received += len(data)
+            overflow = len(self._buffer) - self._max_buffer_bytes
+            if overflow > 0:
+                del self._buffer[:overflow]
+                self._buffer_start_offset += overflow
+            self._cond.notify_all()
+
+    # 标记外部触发的终止原因（仅在尚未记录原因时生效，防止退出线程覆盖 timeout/stopped 标记）
+    def mark_finish_reason(self, reason: SandboxFinishReason) -> bool:
+        with self._cond:
+            if self.done_event.is_set() or self.finish_reason:
+                return False
+            self.finish_reason = reason
+            return True
+
+    # 在子进程退出且管道读尽后收敛终态、取消定时器并唤醒全部等待方
+    def mark_finished(self, exit_code: int) -> dict[str, object]:
+        with self._cond:
+            timer = self.timer
+            self.timer = None
+            self.exit_code = exit_code
+            self.finished_at = time.monotonic()
+            if not self.finish_reason:
+                self.finish_reason = "natural"
+            if self.finish_reason == "timeout":
+                self.status = "timeout"
+            elif self.finish_reason in {"stopped", "shutdown", "evicted"}:
+                self.status = "stopped"
+            else:
+                self.status = "completed" if exit_code == 0 else "failed"
+            tail_bytes = bytes(self._buffer[-2048:])
+            duration_ms = round((self.finished_at - self.started_at) * 1000.0, 1)
+            payload: dict[str, object] = {
+                "execution_id": self.execution_id,
+                "command": self.command,
+                "cwd": self.cwd,
+                "status": self.status,
+                "exit_code": exit_code,
+                "finish_reason": self.finish_reason,
+                "duration_ms": duration_ms,
+                "output_tail": tail_bytes.decode("utf-8", errors="replace").strip(),
+            }
+            self.done_event.set()
+            self._cond.notify_all()
+        if timer is not None:
+            timer.cancel()
+        return payload
+
+    # 唤醒阻塞在条件变量上的等待线程（供 AbortSignal 协同取消回调使用）
+    def wake_waiters(self) -> None:
+        with self._cond:
+            self._cond.notify_all()
+
+    # 等待新输出到达、进程退出或取消信号触发（最多阻塞 wait_seconds 秒）
+    def wait_for_update(
+        self,
+        wait_seconds: float,
+        *,
+        abort_signal: AbortSignal | None = None,
+        wait_until_exit: bool = False,
+    ) -> None:
+        if wait_seconds <= 0.0:
+            return
+        deadline = time.monotonic() + wait_seconds
+        unsub = abort_signal.subscribe(self.wake_waiters) if abort_signal is not None else None
+        try:
+            with self._cond:
+                while True:
+                    if self.done_event.is_set():
+                        return
+                    if abort_signal is not None and abort_signal.aborted:
+                        return
+                    if not wait_until_exit and self._total_bytes_received > self._read_offset:
+                        return
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        return
+                    self._cond.wait(timeout=remaining)
+        finally:
+            if unsub is not None:
+                unsub()
+
+    # 原子消费自上次读取以来的新增字节并同锁采样终态标志（防游标与 done_event 竞态丢输出）
+    def consume_new_output(self) -> tuple[str, SandboxStatus, int | None, SandboxFinishReason, float, bool]:
+        with self._cond:
+            omitted = max(0, self._buffer_start_offset - self._read_offset)
+            rel_start = max(0, self._read_offset - self._buffer_start_offset)
+            raw = bytes(self._buffer[rel_start:])
+            self._read_offset = self._total_bytes_received
+            self.last_accessed = time.monotonic()
+            end_ts = self.finished_at if self.finished_at is not None else self.last_accessed
+            duration_ms = round((end_ts - self.started_at) * 1000.0, 1)
+            status = self.status
+            exit_code = self.exit_code
+            reason = self.finish_reason
+            is_finished = self.done_event.is_set()
+        text = raw.decode("utf-8", errors="replace")
+        if omitted > 0:
+            prefix = f"[输出缓冲区溢出，已省略 {omitted} 字节较早输出]\n"
+            text = prefix + text
+        return text, status, exit_code, reason, duration_ms, is_finished
+
+
+# 纯标准库沙箱统一进程管理器（对齐 Akashic 统一执行协议）：进程组隔离、增量游标、容量淘汰与优雅停机
+class SandboxProcessManager:
+    # 初始化最大并发/驻留执行数与单任务内存缓冲上限
+    def __init__(
+        self,
+        *,
+        max_executions: int = DEFAULT_SANDBOX_MAX_EXECUTIONS,
+        max_buffer_bytes: int = DEFAULT_SANDBOX_BUFFER_BYTES,
+    ) -> None:
+        self._max_executions = max(1, int(max_executions))
+        self._max_buffer_bytes = max(64, int(max_buffer_bytes))
+        self._lock = threading.Lock()
+        self._records: dict[int, _ExecutionRecord] = {}
+        self._next_id = 1
+        self._closed = False
+
+    # 后台流式读取子进程合并输出管道直至 EOF，回收退出码并在后台任务结束时触发完成回调
+    def _pump_and_reap(self, rec: _ExecutionRecord) -> None:
+        pipe = rec.proc.stdout
+        if pipe is not None:
+            fd = pipe.fileno()
+            try:
+                while True:
+                    try:
+                        chunk = os.read(fd, 8192)
+                    except InterruptedError:
+                        continue
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    rec.append_bytes(chunk)
+            finally:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+        try:
+            code = rec.proc.wait()
+        except OSError:
+            code = -1
+        payload = rec.mark_finished(code)
+        if (
+            rec.run_in_background
+            and rec.on_complete is not None
+            and payload.get("finish_reason") != "shutdown"
+        ):
+            try:
+                rec.on_complete(payload)
+            except Exception:  # noqa: BLE001
+                pass
+
+    # 硬超时回调：标记 timeout 原因并整组回收目标进程树
+    def _on_hard_timeout(self, rec: _ExecutionRecord) -> None:
+        if rec.mark_finish_reason("timeout"):
+            _kill_process_group(rec.proc, graceful_timeout=0.2)
+
+    # 启动一条沙箱命令：同锁完成容量淘汰、计时器/读线程挂载与入表，等待 yield_time_ms 后返回终态或 execution_id
+    def start_command(
+        self,
+        command: str,
+        *,
+        cwd: Path,
+        yield_time_ms: int = DEFAULT_SANDBOX_YIELD_MS,
+        hard_timeout_s: float = DEFAULT_SANDBOX_FOREGROUND_TIMEOUT_S,
+        run_in_background: bool = False,
+        abort_signal: AbortSignal | None = None,
+        on_complete: TaskCompleteCallback | None = None,
+    ) -> SandboxExecutionResult:
+        if not isinstance(command, str) or not command.strip() or "\x00" in command:
+            raise ValueError("command 必须是非空有效命令且不能包含 NUL。")
+        if abort_signal is not None and abort_signal.aborted:
+            raise ValueError("命令执行已取消。")
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("沙箱进程管理器已关闭，无法启动新命令。")
+
+        argv = _resolve_sandbox_shell_argv(command)
+        env = _build_sandbox_env()
+        proc = subprocess.Popen(
+            argv,
+            shell=False,
+            cwd=cwd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=env,
+            start_new_session=True,
+        )
+
+        evicted_running: list[_ExecutionRecord] = []
+        rec: _ExecutionRecord | None = None
+        reader: threading.Thread | None = None
+        with self._lock:
+            if not self._closed:
+                while len(self._records) >= self._max_executions:
+                    finished = [r for r in self._records.values() if r.done_event.is_set()]
+                    if finished:
+                        oldest = min(finished, key=lambda r: r.last_accessed)
+                        self._records.pop(oldest.execution_id, None)
+                    else:
+                        oldest_running = min(self._records.values(), key=lambda r: r.last_accessed)
+                        victim = self._records.pop(oldest_running.execution_id, None)
+                        if victim is not None:
+                            evicted_running.append(victim)
+                exec_id = self._next_id
+                self._next_id += 1
+                rec = _ExecutionRecord(
+                    execution_id=exec_id,
+                    command=command,
+                    cwd=str(cwd),
+                    proc=proc,
+                    run_in_background=run_in_background,
+                    max_buffer_bytes=self._max_buffer_bytes,
+                    on_complete=on_complete,
+                )
+                if hard_timeout_s > 0.0:
+                    timer = threading.Timer(hard_timeout_s, self._on_hard_timeout, args=(rec,))
+                    timer.daemon = True
+                    rec.timer = timer
+                    timer.start()
+                reader = threading.Thread(
+                    target=self._pump_and_reap,
+                    args=(rec,),
+                    name=f"sandbox-shell-{exec_id}",
+                    daemon=True,
+                )
+                rec.reader_thread = reader
+                reader.start()
+                self._records[exec_id] = rec
+
+        if rec is None or reader is None:
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+            _kill_process_group(proc)
+            raise RuntimeError("沙箱进程管理器已关闭，无法启动新命令。")
+
+        for victim in evicted_running:
+            if victim.mark_finish_reason("evicted"):
+                _kill_process_group(victim.proc, graceful_timeout=0.15)
+            timer_v = victim.timer
+            if timer_v is not None:
+                timer_v.cancel()
+            if victim.reader_thread is not None and victim.reader_thread.is_alive():
+                victim.reader_thread.join(timeout=1.5)
+
+        clamped_ms = max(0, min(int(yield_time_ms), MAX_SANDBOX_YIELD_MS))
+        rec.wait_for_update(clamped_ms / 1000.0, abort_signal=abort_signal, wait_until_exit=True)
+        if not run_in_background and abort_signal is not None and abort_signal.aborted and not rec.done_event.is_set():
+            if rec.mark_finish_reason("stopped"):
+                _kill_process_group(rec.proc, graceful_timeout=0.15)
+            reader.join(timeout=1.5)
+        return self._collect_result(rec)
+
+    # 统一消费单条任务的新增输出：严格依据同锁采样的 is_finished 决定出表与终态，杜绝末尾丢字节
+    def _collect_result(self, rec: _ExecutionRecord) -> SandboxExecutionResult:
+        output, status, exit_code, reason, duration_ms, is_finished = rec.consume_new_output()
+        if is_finished:
+            with self._lock:
+                self._records.pop(rec.execution_id, None)
+            return SandboxExecutionResult(
+                execution_id=None,
+                status=status,
+                exit_code=exit_code,
+                output=output,
+                duration_ms=duration_ms,
+                finish_reason=reason,
+            )
+        return SandboxExecutionResult(
+            execution_id=rec.execution_id,
+            status="running",
+            exit_code=None,
+            output=output,
+            duration_ms=duration_ms,
+            finish_reason="",
+        )
+
+    # 增量读取指定 execution_id 的新增输出：有新数据立即返回，否则最多等待 wait_seconds 秒
+    def read_output(
+        self,
+        execution_id: int,
+        *,
+        wait_seconds: float = DEFAULT_SANDBOX_READ_WAIT_S,
+        abort_signal: AbortSignal | None = None,
+    ) -> SandboxExecutionResult:
+        with self._lock:
+            rec = self._records.get(execution_id)
+        if rec is None:
+            raise KeyError(f"未找到 execution_id={execution_id} 对应的运行任务。")
+        clamped_wait = max(0.0, min(float(wait_seconds), MAX_SANDBOX_READ_WAIT_S))
+        rec.wait_for_update(clamped_wait, abort_signal=abort_signal, wait_until_exit=False)
+        return self._collect_result(rec)
+
+    # 按 POSIX 进程组终止指定 execution_id 的全部子孙进程并回收句柄（已结束进程跳过 killpg 防 PID 复用）
+    def stop_execution(self, execution_id: int) -> SandboxExecutionResult:
+        with self._lock:
+            rec = self._records.pop(execution_id, None)
+        if rec is None:
+            raise KeyError(f"未找到 execution_id={execution_id} 对应的运行任务。")
+        if rec.mark_finish_reason("stopped"):
+            _kill_process_group(rec.proc, graceful_timeout=0.2)
+        if rec.reader_thread is not None and rec.reader_thread.is_alive():
+            rec.reader_thread.join(timeout=2.0)
+        output, status, exit_code, reason, duration_ms, _ = rec.consume_new_output()
+        return SandboxExecutionResult(
+            execution_id=execution_id,
+            status=status,
+            exit_code=exit_code,
+            output=output,
+            duration_ms=duration_ms,
+            finish_reason=reason,
+        )
+
+    # 终止并回收管理器内全部活跃进程组，返回被终止的运行中任务数（管理器仍可继续接收新任务）
+    def terminate_all(self, *, reason: SandboxFinishReason = "stopped") -> int:
+        with self._lock:
+            records = list(self._records.values())
+            self._records.clear()
+        terminated = 0
+        for rec in records:
+            if rec.mark_finish_reason(reason):
+                terminated += 1
+                _kill_process_group(rec.proc, graceful_timeout=0.15)
+            timer = rec.timer
+            if timer is not None:
+                timer.cancel()
+        for rec in records:
+            if rec.reader_thread is not None and rec.reader_thread.is_alive():
+                rec.reader_thread.join(timeout=1.5)
+        return terminated
+
+    # 永久关闭沙箱进程管理器：拒绝新任务并按进程组彻底清理所有残留作业
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+        self.terminate_all(reason="shutdown")
+
+
+# 解析并校验工具入参中的布尔开关字符串或布尔值（仅允许 true/false）
+def _parse_bool_flag(raw: object, name: str, *, default: bool = False) -> bool:
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    norm = str(raw).strip().lower()
+    if norm == "true":
+        return True
+    if norm == "false":
+        return False
+    raise ValueError(f"{name} 只能是 true 或 false。")
+
+
+# 解析并校验非负数字工具参数（复用 require_non_negative_float 拒绝布尔值、NaN、Inf 与负数）
+def _parse_optional_non_negative_float(raw: object, name: str) -> float | None:
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return None
+    if isinstance(raw, bool):
+        raise ValueError(f"{name} 必须是非负有限数字。")
+    try:
+        val = float(str(raw).strip())
+    except (ValueError, TypeError) as error:
+        raise ValueError(f"{name} 必须是非负有限数字。") from error
+    return require_non_negative_float(val, name)
+
+
+# 从 shell_config 提取正整数单次输出截断上限（缺省 8192 字节）
+def _resolve_max_output_bytes(shell_config: Mapping[str, object] | None) -> int:
+    raw = (shell_config or {}).get("max_output_bytes", 8192)
+    return int(raw) if isinstance(raw, (int, float, str)) and not isinstance(raw, bool) else 8192
+
+
+# 解析并校验正整数 execution_id 参数（拒绝布尔值与非正整数）
+def _parse_execution_id(raw: object) -> int:
+    if isinstance(raw, bool):
+        raise ValueError("execution_id 必须是正整数。")
+    try:
+        val = int(str(raw).strip())
+    except (ValueError, TypeError) as error:
+        raise ValueError("execution_id 必须是正整数。") from error
+    if val < 1:
+        raise ValueError("execution_id 必须是正整数。")
+    return val
+
+
+# 格式化沙箱统一执行结果为 ToolExecutionResult（按状态与输出上限接入 TOAST 卸载）
+def _format_sandbox_result(
+    res: SandboxExecutionResult,
+    *,
+    max_output_bytes: int,
+    offload_dir: Path | None,
+) -> ToolExecutionResult:
+    clean_out = res.output.strip()
+    body = (
+        truncate_or_offload(
+            clean_out,
+            max_output_bytes,
+            tag="sandbox-shell",
+            mode="head_tail",
+            offload_dir=offload_dir,
+        )
+        if clean_out
+        else ""
+    )
+    details: dict[str, object] = {
+        "mode": "docker-sandbox",
+        "status": res.status,
+        "duration_ms": res.duration_ms,
+    }
+    if res.execution_id is not None:
+        details["execution_id"] = res.execution_id
+    if res.exit_code is not None:
+        details["exit_code"] = res.exit_code
+    if res.finish_reason:
+        details["finish_reason"] = res.finish_reason
+
+    if res.status == "running" and res.execution_id is not None:
+        header = (
+            f"状态：running（execution_id={res.execution_id}；可用 "
+            f"read_task_output(execution_id={res.execution_id}) 增量读取输出，"
+            f"或 stop_task(execution_id={res.execution_id}) 终止）"
+        )
+        content = f"{header}\n{body}" if body else f"{header}\n（暂无新增输出）"
+        return ToolExecutionResult(content=content, is_error=False, details=details)
+
+    if res.status == "timeout":
+        header = f"错误：命令执行超时（退出码：{res.exit_code}，耗时 {res.duration_ms:.0f}ms）"
+        content = f"{header}\n{body}" if body else header
+        return ToolExecutionResult(content=content, is_error=True, details=details)
+
+    if res.status == "stopped":
+        id_part = f"execution_id={res.execution_id}，" if res.execution_id is not None else ""
+        header = f"状态：stopped（{id_part}进程组已终止，退出码：{res.exit_code}）"
+        content = f"{header}\n{body}" if body else header
+        return ToolExecutionResult(content=content, is_error=False, details=details)
+
+    header = f"退出码：{res.exit_code}"
+    content = f"{header}\n{body}" if body else header
+    return ToolExecutionResult(content=content, is_error=(res.exit_code != 0), details=details)
+
+
+# 预处理 run_command 参数：规范化 run_in_background 布尔值与数字参数为工具流水线标准字符串
+def _prepare_run_command_args(raw: Mapping[str, object]) -> Mapping[str, object]:
+    cleaned = dict(raw)
+    if "run_in_background" in cleaned and cleaned["run_in_background"] is not None:
+        val = cleaned["run_in_background"]
+        if isinstance(val, bool):
+            cleaned["run_in_background"] = "true" if val else "false"
+        elif isinstance(val, str):
+            cleaned["run_in_background"] = val.strip().lower()
+    for key in ("timeout", "yield_time_ms"):
+        if key in cleaned and isinstance(cleaned[key], float) and cleaned[key].is_integer():
+            cleaned[key] = str(int(cleaned[key]))
+    if isinstance(cleaned.get("cwd"), str):
+        stripped = str(cleaned["cwd"]).strip()
+        if stripped:
+            cleaned["cwd"] = stripped
+    return cleaned
+
+
+# 预处理任务控制工具参数：将浮点整数形式的 execution_id / wait_seconds 归一化为字符串
+def _prepare_task_id_args(raw: Mapping[str, object]) -> Mapping[str, object]:
+    cleaned = dict(raw)
+    for key in ("execution_id", "wait_seconds"):
+        if key in cleaned and isinstance(cleaned[key], float) and cleaned[key].is_integer():
+            cleaned[key] = str(int(cleaned[key]))
+    return cleaned
+
+
+# 插件工具入口：宿主机默认执行只读白名单，开启 MY_HELPER_SANDBOX_SHELL=1 时启用完整沙箱 bash/后台执行协议
 @tool(
     name="run_command",
     description=(
-        "在项目目录内执行单条受白名单保护的本地命令（如 ls、find、grep、rg、wc、head、tail、"
-        "cat、pwd、date、df、git 只读子命令、pytest）。不支持管道或命令拼接，禁止访问 .env 等敏感路径；"
-        "超长输出保留头尾预览并自动保存至 data/workspace/tool_outputs/ 供分页读取。"
+        "执行本地或 Docker 沙箱命令。宿主机默认处于只读白名单模式（仅放行 ls/find/grep/rg/cat/git 只读/pytest，禁管道与拼接）；"
+        "在 Docker 沙箱模式（MY_HELPER_SANDBOX_SHELL=1）下启用完整 bash 执行、管道、可选 cwd、后台运行（run_in_background=true）"
+        "与统一 execution_id 句柄（超时未结束自动返回 execution_id，供 read_task_output 增量读取与 stop_task 按进程组终止）。"
     ),
-    parameters={"command": "要执行的单条命令字符串，例如 'ls -la' 或 'git log -n 5 --oneline'"},
+    parameters={
+        "command": "要执行的命令字符串；沙箱模式支持完整 bash 语法与管道，宿主机只读模式仅支持单条白名单命令",
+        "cwd": "可选（仅沙箱模式）：工作目录路径，默认 data/workspace/",
+        "timeout": "可选（仅沙箱模式）：硬超时秒数（前台默认 60，后台默认 0 不设截止）",
+        "yield_time_ms": "可选（仅沙箱模式）：初始等待毫秒数（0..30000，前台默认 5000，后台默认 250）",
+        "run_in_background": "可选（仅沙箱模式）：是否后台运行并在完成时回调通知：true 或 false（默认 false）",
+    },
+    param_enums={"run_in_background": ("true", "false")},
     label="执行受控命令",
     risk="exec",
+    prepare_arguments=_prepare_run_command_args,
 )
 def run_command(
     command: str,
+    cwd: str | None = None,
+    timeout: str | int | float | None = None,
+    yield_time_ms: str | int | None = None,
+    run_in_background: str | bool = "false",
     *,
     project_root: Path | None = None,
+    data_root: Path | None = None,
     offload_dir: Path | None = None,
     shell_config: Mapping[str, object] | None = None,
     abort_signal: AbortSignal | None = None,
+    sandbox_manager: SandboxProcessManager | None = None,
+    on_task_complete: TaskCompleteCallback | None = None,
 ) -> ToolExecutionResult:
-    policy = ShellPolicy.from_dict(
-        shell_config,
-        project_root=project_root or REPO_ROOT,
-        offload_dir=offload_dir,
+    try:
+        is_bg = _parse_bool_flag(run_in_background, "run_in_background", default=False)
+    except ValueError as error:
+        return ToolExecutionResult(content=f"错误：{error}", is_error=True)
+
+    if not is_sandbox_shell_enabled(shell_config):
+        if is_bg or (cwd is not None and str(cwd).strip()):
+            return ToolExecutionResult(
+                content=(
+                    "错误：当前处于宿主机只读模式（host-readonly），不支持后台执行或自定义 cwd；"
+                    "请在 Docker 沙箱模式（MY_HELPER_SANDBOX_SHELL=1）下使用。"
+                ),
+                is_error=True,
+            )
+        policy = ShellPolicy.from_dict(
+            shell_config,
+            project_root=project_root or REPO_ROOT,
+            offload_dir=offload_dir,
+        )
+        return execute_safe_command(command, policy, abort_signal=abort_signal)
+
+    try:
+        parsed_timeout = _parse_optional_non_negative_float(timeout, "timeout")
+        parsed_yield = _parse_optional_non_negative_float(yield_time_ms, "yield_time_ms")
+        resolved_cwd = _resolve_sandbox_cwd(
+            cwd,
+            data_root=data_root,
+            offload_dir=offload_dir,
+            project_root=project_root or REPO_ROOT,
+        )
+    except ValueError as error:
+        return ToolExecutionResult(content=f"错误：{error}", is_error=True)
+
+    max_out = _resolve_max_output_bytes(shell_config)
+    eff_timeout = (
+        parsed_timeout
+        if parsed_timeout is not None
+        else (0.0 if is_bg else DEFAULT_SANDBOX_FOREGROUND_TIMEOUT_S)
     )
-    return execute_safe_command(command, policy, abort_signal=abort_signal)
+    eff_yield_ms = (
+        int(parsed_yield)
+        if parsed_yield is not None
+        else (DEFAULT_SANDBOX_BG_YIELD_MS if is_bg else DEFAULT_SANDBOX_YIELD_MS)
+    )
+    if sandbox_manager is None:
+        return ToolExecutionResult(
+            content="错误：沙箱进程管理器未初始化，无法执行沙箱命令。",
+            is_error=True,
+        )
+    try:
+        res = sandbox_manager.start_command(
+            command,
+            cwd=resolved_cwd,
+            yield_time_ms=eff_yield_ms,
+            hard_timeout_s=eff_timeout,
+            run_in_background=is_bg,
+            abort_signal=abort_signal,
+            on_complete=on_task_complete if is_bg else None,
+        )
+    except (ValueError, RuntimeError, OSError) as error:
+        return ToolExecutionResult(content=f"错误：{error}", is_error=True)
+    return _format_sandbox_result(res, max_output_bytes=max_out, offload_dir=offload_dir)
+
+
+# 插件工具入口：按 execution_id 增量读取沙箱运行中任务的新增输出与最终退出状态
+@tool(
+    name="read_task_output",
+    description=(
+        "读取沙箱模式中正在运行或刚结束命令（由 run_command 返回 execution_id）的增量输出。"
+        "仅返回自上次读取以来的新增片段（零重复），进程退出后返回最终退出码并释放句柄。"
+    ),
+    parameters={
+        "execution_id": "run_command 返回的整数任务句柄 execution_id",
+        "wait_seconds": "可选：若尚无新输出最多等待秒数（0..60，默认 5）",
+    },
+    label="读取任务输出",
+    risk="read",
+    parallel=True,
+    prepare_arguments=_prepare_task_id_args,
+)
+def read_task_output(
+    execution_id: str | int,
+    wait_seconds: str | int | float | None = None,
+    *,
+    offload_dir: Path | None = None,
+    shell_config: Mapping[str, object] | None = None,
+    abort_signal: AbortSignal | None = None,
+    sandbox_manager: SandboxProcessManager | None = None,
+) -> ToolExecutionResult:
+    if not is_sandbox_shell_enabled(shell_config):
+        return ToolExecutionResult(
+            content="错误：当前处于宿主机只读模式（host-readonly），未启用沙箱后台任务管理。",
+            is_error=True,
+        )
+    try:
+        exec_id = _parse_execution_id(execution_id)
+        parsed_wait = _parse_optional_non_negative_float(wait_seconds, "wait_seconds")
+    except ValueError as error:
+        return ToolExecutionResult(content=f"错误：{error}", is_error=True)
+    max_out = _resolve_max_output_bytes(shell_config)
+    if sandbox_manager is None:
+        return ToolExecutionResult(
+            content="错误：沙箱进程管理器未初始化，无法读取后台任务输出。",
+            is_error=True,
+        )
+    try:
+        res = sandbox_manager.read_output(
+            exec_id,
+            wait_seconds=parsed_wait if parsed_wait is not None else DEFAULT_SANDBOX_READ_WAIT_S,
+            abort_signal=abort_signal,
+        )
+    except KeyError as error:
+        return ToolExecutionResult(content=f"错误：{error.args[0]}", is_error=True)
+    return _format_sandbox_result(res, max_output_bytes=max_out, offload_dir=offload_dir)
+
+
+# 插件工具入口：按 execution_id 沿 POSIX 进程组终止沙箱任务及全部派生子孙进程
+@tool(
+    name="stop_task",
+    description="按 execution_id 终止沙箱中运行中的命令及其整个进程组（父进程与子孙进程一并回收）并释放句柄。",
+    parameters={"execution_id": "要终止的整数任务句柄 execution_id"},
+    label="终止任务",
+    risk="exec",
+    prepare_arguments=_prepare_task_id_args,
+)
+def stop_task(
+    execution_id: str | int,
+    *,
+    offload_dir: Path | None = None,
+    shell_config: Mapping[str, object] | None = None,
+    sandbox_manager: SandboxProcessManager | None = None,
+) -> ToolExecutionResult:
+    if not is_sandbox_shell_enabled(shell_config):
+        return ToolExecutionResult(
+            content="错误：当前处于宿主机只读模式（host-readonly），未启用沙箱后台任务管理。",
+            is_error=True,
+        )
+    try:
+        exec_id = _parse_execution_id(execution_id)
+    except ValueError as error:
+        return ToolExecutionResult(content=f"错误：{error}", is_error=True)
+    max_out = _resolve_max_output_bytes(shell_config)
+    if sandbox_manager is None:
+        return ToolExecutionResult(
+            content="错误：沙箱进程管理器未初始化，无法终止后台任务。",
+            is_error=True,
+        )
+    try:
+        res = sandbox_manager.stop_execution(exec_id)
+    except KeyError as error:
+        return ToolExecutionResult(content=f"错误：{error.args[0]}", is_error=True)
+    return _format_sandbox_result(res, max_output_bytes=max_out, offload_dir=offload_dir)
