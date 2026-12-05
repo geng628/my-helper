@@ -565,3 +565,210 @@ def test_telegram_runner_interruptible_long_poll_stop_race_and_script_parser(tmp
     assert parsed.allowed_chat_id == "123"
     assert parsed.proxy == "http://127.0.0.1:7890"
     assert parsed.poll_timeout == 15
+
+
+# 多线程随机风暴并发测试：混入陌生人/异常帧/命令/随机故障/并发后台推送与随机停机，严守安全、零脏写与停机不变式
+def test_telegram_bot_runner_concurrent_storm_fuzz_and_invariants(tmp_path: Path) -> None:
+    rng = random.Random(2026120502)
+    secret_token = "777777:STORM-TOKEN-XYZ"
+    secret_llm_key = "sk-storm-secret-999"
+
+    for round_idx in range(6):
+        mock = _MockTelegramServer(secret_token)
+        round_dir = tmp_path / f"round_{round_idx}"
+        offset_file = round_dir / "data" / "state" / "telegram_offset.json"
+        log_buf = io.StringIO()
+        thread_errors: list[BaseException] = []
+
+        # 模拟带随机延迟、偶发抛密错与实时响应 AbortSignal 的并发模型
+        class _StormLLM:
+            # 绑定随机种子与凭据字符串用于验证异常全脱敏
+            def __init__(self, seed: int) -> None:
+                self._rng = random.Random(seed)
+
+            # 按随机节奏产出回复、模拟异常或响应取消
+            def stream(
+                self,
+                context: Context,
+                options: StreamOptions | None = None,
+            ) -> Iterator[AssistantMessageEvent]:
+                del context
+                sig = options.abort_signal if options is not None else None
+                delay = self._rng.uniform(0.002, 0.02)
+                deadline = time.monotonic() + delay
+                while time.monotonic() < deadline:
+                    if sig is not None and sig.aborted:
+                        yield StreamError(
+                            reason="aborted",
+                            message=AssistantMessage(),
+                            error_message=sig.reason or "aborted",
+                        )
+                        return
+                    time.sleep(0.002)
+                if self._rng.random() < 0.15:
+                    raise RuntimeError(f"upstream failed with {secret_llm_key} and {secret_token}")
+                text = f"storm-reply-{round_idx}-{self._rng.randint(1, 999)}"
+                yield StreamStart()
+                yield TextStart(content_index=0)
+                yield TextDelta(content_index=0, text=text)
+                yield TextEnd(content_index=0, text=text)
+                yield StreamDone(
+                    reason="stop",
+                    message=AssistantMessage(blocks=(TextBlock(text=text),)),
+                    usage=TokenUsage(prompt_tokens=80, completion_tokens=16, cached_tokens=40),
+                )
+
+        app = AssistantApp(
+            data_root=round_dir / "data",
+            project_root=tmp_path,
+            llm=_StormLLM(2026120502 + round_idx),
+            auto_consolidate=False,
+            auto_compact=False,
+            today_fn=lambda: date(2026, 12, 5),
+        )
+        cfg = TelegramBotConfig(
+            bot_token=secret_token,
+            allowed_chat_id="777",
+            api_base=mock.base_url,
+            poll_timeout=0,
+            offset_path=offset_file,
+            retry_base_seconds=0.005,
+            retry_max_seconds=0.02,
+        )
+        client = TelegramClient(cfg.bot_token, api_base=cfg.api_base, timeout=5.0)
+        runner = TelegramBotRunner(app=app, client=client, config=cfg, log_stream=log_buf)
+
+        try:
+            # 守护线程持续运行 serve_forever，捕获任何未处理崩溃
+            def _run_serve() -> None:
+                try:
+                    runner.serve_forever()
+                except BaseException as exc:  # noqa: BLE001
+                    thread_errors.append(exc)
+
+            # 并发后台回合线程：在风暴期间尝试带 skip_if_busy 的后台推送
+            def _run_bg() -> None:
+                bg_llm = _FakeTelegramLLM(
+                    [
+                        (
+                            "",
+                            [
+                                ToolCall(
+                                    id=f"bg-{round_idx}",
+                                    name="push_message",
+                                    arguments=json.dumps({"text": f"bg-push-{round_idx}"}),
+                                )
+                            ],
+                        ),
+                        ("done", []),
+                    ]
+                )
+                try:
+                    app.run_background_turn(
+                        "风暴期间后台检查",
+                        target_chat_id=cfg.chat_id,
+                        deliver=runner.deliver,
+                        purpose="watch_wake",
+                        llm=bg_llm,
+                        skip_if_busy=True,
+                    )
+                except BaseException as exc:  # noqa: BLE001
+                    thread_errors.append(exc)
+
+            serve_thread = threading.Thread(target=_run_serve, daemon=True)
+            bg_thread = threading.Thread(target=_run_bg, daemon=True)
+            bg_started = False
+            serve_thread.start()
+
+            next_uid = 1
+            for _ in range(18):
+                kind = rng.choices(
+                    ["stranger", "bad_shape", "cmd", "chat", "stop_cmd", "fault"],
+                    weights=[18, 12, 18, 28, 12, 12],
+                    k=1,
+                )[0]
+                with mock._lock:
+                    if kind == "stranger":
+                        bad_cid = rng.choice([999, -42, None, True, "abc"])
+                        mock.updates.append({"update_id": next_uid, "message": {"chat": {"id": bad_cid}, "text": "hi"}})
+                        next_uid += 1
+                    elif kind == "bad_shape":
+                        mock.updates.append(
+                            rng.choice(
+                                [
+                                    {"update_id": next_uid, "edited_message": {"chat": {"id": 777}, "text": "edit"}},
+                                    {"update_id": next_uid, "message": {"chat": {"id": 777}, "photo": []}},
+                                ]
+                            )
+                        )
+                        next_uid += 1
+                    elif kind == "cmd":
+                        cmd = rng.choice(["/help", "/status", "/refresh", "/memory", "/unknown"])
+                        mock.updates.append({"update_id": next_uid, "message": {"chat": {"id": 777}, "text": cmd}})
+                        next_uid += 1
+                    elif kind == "chat":
+                        mock.updates.append(
+                            {"update_id": next_uid, "message": {"chat": {"id": 777}, "text": f"msg-{next_uid}"}}
+                        )
+                        next_uid += 1
+                    elif kind == "stop_cmd":
+                        mock.updates.append({"update_id": next_uid, "message": {"chat": {"id": 777}, "text": "/stop"}})
+                        next_uid += 1
+                    else:
+                        fault = rng.choice(["500", "truncated", "429"])
+                        if fault == "500":
+                            mock.fail_next_500 = True
+                        elif fault == "truncated":
+                            mock.fail_next_truncated = True
+                        else:
+                            mock.fail_next_send_429 = 0.005
+                if next_uid >= 8 and not bg_started:
+                    bg_started = True
+                    bg_thread.start()
+                time.sleep(0.004)
+
+            if not bg_started:
+                bg_started = True
+                bg_thread.start()
+            bg_thread.join(timeout=3.0)
+            runner.stop(timeout=3.0)
+            serve_thread.join(timeout=3.0)
+
+            # 不变式 1：零未捕获异常，全部线程干净退出，停机后拒绝入队
+            assert thread_errors == []
+            assert not serve_thread.is_alive()
+            assert runner._enqueue_user_message("after-stop") is False
+
+            # 不变式 2：零未授权外发，零密钥/令牌泄漏
+            with mock._lock:
+                sent_snapshot = list(mock.sent_messages)
+            assert all(str(m["chat_id"]) == "777" for m in sent_snapshot)
+            all_sent_text = "\n".join(str(m.get("text") or "") for m in sent_snapshot)
+            all_logs = log_buf.getvalue()
+            for leaked in (secret_token, secret_llm_key):
+                assert leaked not in all_sent_text
+                assert leaked not in all_logs
+
+            # 不变式 3：持久化 offset 合法且与内存同步
+            persisted_offset = load_update_offset(offset_file)
+            assert persisted_offset == runner._offset
+            assert persisted_offset >= 0
+
+            # 不变式 4：SessionRuntime 与 SQLite 零脏写（chat 消息严格成对，proactive 消息必已真实外发）
+            app.session_runtime.verify_invariants()
+            assert app.session_runtime.active_abort_count() == 0
+            all_msgs = app.state.active_messages(cfg.chat_id)
+            chat_msgs = [m for m in all_msgs if m["source"] == "chat"]
+            pro_msgs = [m for m in all_msgs if m["source"] == "proactive"]
+            assert len(chat_msgs) % 2 == 0
+            for idx in range(0, len(chat_msgs), 2):
+                assert chat_msgs[idx]["role"] == "user"
+                assert chat_msgs[idx + 1]["role"] == "assistant"
+            sent_texts_set = {str(m.get("text") or "") for m in sent_snapshot}
+            for pm in pro_msgs:
+                assert pm["role"] == "assistant"
+                assert str(pm["content"]) in sent_texts_set
+        finally:
+            runner.stop()
+            app.close()
+            mock.close()
