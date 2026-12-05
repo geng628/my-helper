@@ -3,14 +3,11 @@ from __future__ import annotations
 
 import codecs
 import http.client
-import ipaddress
 import json
 import os
 import re
 import socket
-import ssl
 import time
-import unicodedata
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -19,30 +16,35 @@ from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qs, quote, unquote, urljoin, urlparse, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlparse, urlsplit
 
 from personal_assistant.agent.tools import ToolExecutionResult, tool
 from personal_assistant.ai.protocol import AbortSignal, StreamAbortedError
+from personal_assistant.shared.net_http import (
+    DEFAULT_USER_AGENT,
+    DnsResolver,
+    FAKE_IP_NETWORK,
+    LOCAL_HOST_SUFFIXES,
+    MAX_REDIRECTS,
+    REDIRECT_STATUSES,
+    SENSITIVE_REDIRECT_HEADERS,
+    abort_http_connection as _abort_http_connection,
+    connect_pinned as _connect_pinned,
+    encode_request_target as _encode_request_target,
+    pinned_http_get,
+    read_body_with_deadline,
+    refresh_socket_timeout as _refresh_socket_timeout,
+    resolve_and_validate_public_url,
+    validate_public_url,
+)
 from personal_assistant.shared.output_truncation import DEFAULT_SOFT_WRAP_CHARS, truncate_or_offload, truncate_utf8
 
-DEFAULT_USER_AGENT = (
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-)
-LOCAL_HOST_SUFFIXES = (".local", ".localhost", ".internal")
-FAKE_IP_NETWORK = ipaddress.ip_network("198.18.0.0/15")
-MAX_REDIRECTS = 5
-REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
-SENSITIVE_REDIRECT_HEADERS = frozenset(
-    {"authorization", "proxy-authorization", "x-subscription-token", "cookie", "x-api-key"}
-)
 SKIP_HTML_TAGS = frozenset({"script", "style", "noscript", "svg", "iframe", "nav", "footer", "header"})
 BLOCK_HTML_TAGS = frozenset(
     {"p", "div", "section", "article", "main", "h1", "h2", "h3", "h4", "h5", "h6", "li", "tr", "br", "pre", "blockquote"}
 )
 ALLOWED_CONTENT_PREFIXES = ("text/", "application/json", "application/xml", "application/xhtml+xml")
 
-DnsResolver = Callable[..., list[tuple[object, ...]]]
 HttpGetFn = Callable[[str, dict[str, str], float, int], tuple[str, str, bytes]]
 HttpPostJsonFn = Callable[[str, dict[str, object], dict[str, str], float], dict[str, object]]
 
@@ -77,83 +79,6 @@ class WebPolicy:
             offload_dir=offload_dir,
             allow_fake_ip=bool(cfg.get("allow_fake_ip", False)),
         )
-
-
-# 判断单个 IPv4/IPv6 地址是否属于允许访问的公网地址（阻断私网、回环、多播、NAT64 与隧道地址）
-def _is_public_ip(
-    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address, *, is_literal_ip: bool = False, allow_fake_ip: bool = False
-) -> bool:
-    if isinstance(ip_obj, ipaddress.IPv4Address):
-        if allow_fake_ip and not is_literal_ip and ip_obj in FAKE_IP_NETWORK:
-            return True
-        return ip_obj.is_global and not ip_obj.is_multicast
-    if ip_obj.ipv4_mapped is not None:
-        return _is_public_ip(ip_obj.ipv4_mapped, is_literal_ip=is_literal_ip, allow_fake_ip=allow_fake_ip)
-    return (
-        ip_obj.is_global
-        and not ip_obj.is_multicast
-        and not ip_obj.is_reserved
-        and ip_obj.sixtofour is None
-        and ip_obj.teredo is None
-        and not ip_obj.compressed.lower().startswith("64:ff9b:")
-    )
-
-
-# 严格校验并解析公开 http/https URL，返回 (clean_url, hostname, port, pinned_ip)
-def resolve_and_validate_public_url(
-    url: str, *, resolve_dns: DnsResolver = socket.getaddrinfo, allow_fake_ip: bool = False
-) -> tuple[str, str, int, str]:
-    clean = (url or "").strip()
-    if not clean or any(ch in clean for ch in ("\x00", "\r", "\n")):
-        raise ValueError("URL 不能为空且不能包含换行符。")
-    parsed = urlparse(clean)
-    scheme = parsed.scheme.lower()
-    if scheme not in {"http", "https"}:
-        raise ValueError(f"只允许 http 或 https 协议，已拒绝：{parsed.scheme or '空协议'}")
-    host = unicodedata.normalize("NFKC", (parsed.hostname or "").strip()).lower()
-    if not host:
-        raise ValueError("URL 缺少有效主机名。")
-    clean_host = host.rstrip(".")
-    if not clean_host or clean_host == "localhost" or clean_host.endswith(LOCAL_HOST_SUFFIXES):
-        raise ValueError(f"禁止访问本机或内网域名：{host}")
-    try:
-        port = parsed.port or (443 if scheme == "https" else 80)
-    except ValueError as error:
-        raise ValueError(f"URL 端口无效：{error}") from error
-
-    ips: list[str] = []
-    is_literal_ip = False
-    try:
-        ips.append(str(ipaddress.ip_address(host.split("%", 1)[0])))
-        is_literal_ip = True
-    except ValueError:
-        try:
-            infos = resolve_dns(host, port)
-        except OSError as error:
-            raise ValueError(f"域名解析失败（{host}）：{error}") from error
-        for info in infos:
-            sockaddr = info[4]
-            if isinstance(sockaddr, tuple) and sockaddr:
-                raw_addr = str(sockaddr[0]).split("%", 1)[0]
-                if raw_addr not in ips:
-                    ips.append(raw_addr)
-
-    if not ips:
-        raise ValueError(f"未能解析出有效 IP 地址：{host}")
-    normalized_ips: list[str] = []
-    for raw_ip in ips:
-        ip_obj = ipaddress.ip_address(raw_ip)
-        if not _is_public_ip(ip_obj, is_literal_ip=is_literal_ip, allow_fake_ip=allow_fake_ip):
-            raise ValueError(f"禁止访问非公网地址（SSRF 防护）：{host} -> {ip_obj}")
-        normalized_ips.append(str(ip_obj))
-    return clean, host, port, normalized_ips[0]
-
-
-# 严格校验目标 URL 仅限公开 http/https 地址，防止私网或云元数据 SSRF
-def validate_public_url(
-    url: str, *, resolve_dns: DnsResolver = socket.getaddrinfo, allow_fake_ip: bool = False
-) -> str:
-    return resolve_and_validate_public_url(url, resolve_dns=resolve_dns, allow_fake_ip=allow_fake_ip)[0]
 
 
 # 基于标准库 HTMLParser 的轻量网页标题与可见正文提取器
@@ -214,52 +139,13 @@ def _extract_charset(content_type: str) -> str:
     return info.name if getattr(info, "_is_text_encoding", True) else "utf-8"
 
 
-# 将 URL 路径与查询串编码为 ASCII 安全请求行（支持含中文等非 ASCII 字符的公开网页地址）
-def _encode_request_target(path: str, query: str) -> str:
-    safe_path = quote(path or "/", safe="/:@!$&'()*+,;=-._~%")
-    if not query:
-        return safe_path
-    safe_query = quote(query, safe="=&/:@!$'()*+,;?-._~%")
-    return f"{safe_path}?{safe_query}"
-
-
-# 将可能包含非 ASCII 字符的主机名转换为 IDNA ASCII 形式（ASCII 主机名原样返回）
-def _ascii_hostname(host: str) -> str:
-    return host if host.isascii() else host.encode("idna").decode("ascii")
-
-
-# 按剩余总截止时间刷新底层套接字超时，防止慢速滴水响应拖延超过上限（已关闭套接字安全跳过）
-def _refresh_socket_timeout(sock: Any, deadline: float, message: str) -> None:
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise TimeoutError(message)
-    if sock is not None and hasattr(sock, "settimeout"):
-        fileno = getattr(sock, "fileno", None)
-        if not callable(fileno) or fileno() != -1:
-            sock.settimeout(remaining)
-
-
 # 若协同取消信号已触发，立即抛出 StreamAbortedError 终止网页/搜索请求
 def _raise_if_web_aborted(abort_signal: AbortSignal | None) -> None:
     if abort_signal is not None and abort_signal.aborted:
         raise StreamAbortedError(abort_signal.reason or "请求已取消")
 
 
-# 取消回调：仅关停阻塞中的底层套接字以唤醒读线程（fd 关闭留给持有线程 finally，无 socket 时回退关连接）
-def _abort_http_connection(sock: Any, conn: Any) -> None:
-    if sock is not None:
-        try:
-            sock.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
-        return
-    try:
-        conn.close()
-    except OSError:
-        pass
-
-
-# 在总截止时间与最大字节数约束内分块读取响应体，并在每次阻塞读前刷新套接字剩余超时与响应协同取消
+# 委托共享底座在总截止时间与字节上限内读取响应体，取消时映射为 StreamAbortedError
 def _read_body_with_deadline(
     resp: object,
     max_bytes: int,
@@ -268,48 +154,17 @@ def _read_body_with_deadline(
     sock: Any = None,
     abort_signal: AbortSignal | None = None,
 ) -> bytes:
-    chunks: list[bytes] = []
-    total, target = 0, max_bytes + 1
-    read1 = getattr(resp, "read1", None)
-    reader = read1 if callable(read1) else getattr(resp, "read")
-    while total < target:
-        _raise_if_web_aborted(abort_signal)
-        _refresh_socket_timeout(sock, deadline, "响应读取超过总时长限制。")
-        chunk = reader(min(16384, target - total))
-        _raise_if_web_aborted(abort_signal)
-        if not chunk:
-            break
-        chunks.append(chunk)
-        total += len(chunk)
-    _raise_if_web_aborted(abort_signal)
-    if time.monotonic() > deadline:
-        raise TimeoutError("响应读取超过总时长限制。")
-    return b"".join(chunks)
+    return read_body_with_deadline(
+        resp,
+        max_bytes,
+        deadline,
+        sock=sock,
+        abort_signal=abort_signal,
+        abort_exc_factory=StreamAbortedError,
+    )
 
 
-# 直连已校验的 pinned_ip 套接字并构造 HTTP/HTTPS 连接（忽略系统代理、消除二次 DNS 解析并复用 TLS 上下文）
-def _connect_pinned(
-    scheme: str, host: str, port: int, pinned_ip: str, timeout: float, ssl_context: Any = None
-) -> http.client.HTTPConnection:
-    ascii_host = _ascii_hostname(host)
-    sock = socket.create_connection((pinned_ip, port), timeout=timeout)
-    try:
-        if scheme == "https":
-            ctx = ssl_context if ssl_context is not None else ssl.create_default_context()
-            sock = ctx.wrap_socket(sock, server_hostname=ascii_host)
-            conn: http.client.HTTPConnection = http.client.HTTPSConnection(
-                ascii_host, port, timeout=timeout, context=ctx if isinstance(ctx, ssl.SSLContext) else None
-            )
-        else:
-            conn = http.client.HTTPConnection(ascii_host, port, timeout=timeout)
-        conn.sock = sock
-        return conn
-    except BaseException:
-        sock.close()
-        raise
-
-
-# 基于 http.client 直连钉住 IP 发起安全 GET 请求（逐跳校验重定向、跨源剥离敏感头并支持即时协同取消）
+# 委托共享安全网络底座发起 DNS Pinning GET 请求（保留 web_tools.resolve_and_validate_public_url 解析口）
 def _default_http_get(
     url: str,
     headers: dict[str, str],
@@ -321,78 +176,17 @@ def _default_http_get(
     ssl_context: Any = None,
     abort_signal: AbortSignal | None = None,
 ) -> tuple[str, str, bytes]:
-    deadline = time.monotonic() + timeout
-    req_headers = {"User-Agent": DEFAULT_USER_AGENT, **headers}
-    current_url = url
-    prev_origin: tuple[str, str, int] | None = None
-
-    for hop in range(MAX_REDIRECTS + 1):
-        _raise_if_web_aborted(abort_signal)
-        step_timeout = deadline - time.monotonic()
-        if step_timeout <= 0:
-            raise TimeoutError("网页请求超过总时长限制。")
-        clean_url, host, port, pinned_ip = resolve_and_validate_public_url(
-            current_url, resolve_dns=resolve_dns, allow_fake_ip=allow_fake_ip
-        )
-        _raise_if_web_aborted(abort_signal)
-        parts = urlsplit(clean_url)
-        scheme = parts.scheme.lower()
-        origin = (scheme, host, port)
-        if prev_origin is not None and origin != prev_origin:
-            req_headers = {k: v for k, v in req_headers.items() if k.lower() not in SENSITIVE_REDIRECT_HEADERS}
-        prev_origin = origin
-
-        target_path = _encode_request_target(parts.path, parts.query)
-        conn = _connect_pinned(scheme, host, port, pinned_ip, step_timeout, ssl_context=ssl_context)
-        raw_sock = conn.sock
-        unsub = (
-            abort_signal.subscribe(lambda s=raw_sock, c=conn: _abort_http_connection(s, c))
-            if abort_signal is not None
-            else None
-        )
-        resp: http.client.HTTPResponse | None = None
-        try:
-            _raise_if_web_aborted(abort_signal)
-            _refresh_socket_timeout(raw_sock, deadline, "网页请求超过总时长限制。")
-            conn.request("GET", target_path, headers=req_headers)
-            _raise_if_web_aborted(abort_signal)
-            _refresh_socket_timeout(raw_sock, deadline, "网页请求超过总时长限制。")
-            resp = conn.getresponse()
-            _raise_if_web_aborted(abort_signal)
-            if resp.status in REDIRECT_STATUSES:
-                loc = (resp.getheader("Location") or "").strip()
-                if not loc:
-                    raise ValueError("重定向响应缺少 Location 头。")
-                if hop >= MAX_REDIRECTS:
-                    raise ValueError(f"重定向次数超过上限（{MAX_REDIRECTS}）。")
-                current_url = urljoin(clean_url, loc)
-                continue
-            if resp.status >= 400:
-                raise HTTPError(clean_url, resp.status, resp.reason, resp.headers, None)
-            return (
-                clean_url,
-                resp.getheader("Content-Type") or "text/plain",
-                _read_body_with_deadline(
-                    resp,
-                    max_bytes,
-                    deadline,
-                    sock=conn.sock or raw_sock,
-                    abort_signal=abort_signal,
-                ),
-            )
-        except StreamAbortedError:
-            raise
-        except Exception:
-            if abort_signal is not None and abort_signal.aborted:
-                raise StreamAbortedError(abort_signal.reason or "请求已取消") from None
-            raise
-        finally:
-            if unsub is not None:
-                unsub()
-            if resp is not None:
-                resp.close()
-            conn.close()
-    raise ValueError(f"重定向次数超过上限（{MAX_REDIRECTS}）。")
+    return pinned_http_get(
+        url,
+        headers,
+        timeout,
+        max_bytes,
+        user_agent=DEFAULT_USER_AGENT,
+        resolve_url=lambda u: resolve_and_validate_public_url(u, resolve_dns=resolve_dns, allow_fake_ip=allow_fake_ip),
+        ssl_context=ssl_context,
+        abort_signal=abort_signal,
+        abort_exc_factory=StreamAbortedError,
+    )
 
 
 # 尝试将压缩 JSON 响应格式化为多行缩进文本，便于分页阅读
