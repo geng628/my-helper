@@ -1,14 +1,17 @@
 """Layer 3 通用后台会话任务调度器：提供同会话互斥、按会话指数退避、状态查询与 TaskEvent 广播。"""
 from __future__ import annotations
 
+import sys
 import threading
 import time
 from collections.abc import Callable
 from time import perf_counter
-from typing import Generic, TypeVar
+from typing import Generic, TextIO, TypeVar
 
 from personal_assistant.agent.plugins import TaskEvent
-from personal_assistant.ai import TokenUsage
+from personal_assistant.ai import AbortController, TokenUsage
+from personal_assistant.ai.providers.http import redact_error_tokens
+from personal_assistant.shared.primitives import require_non_negative_float
 
 TResult = TypeVar("TResult")
 
@@ -151,3 +154,68 @@ class BackgroundSessionRunner(Generic[TResult]):
                 "last_result": self.last_result,
                 "last_error": self.last_error,
             }
+
+
+# 通用周期性后台守护基类：统一承载轮询间隔校验、幂等启停、协同取消与脱敏异常日志（供定时与值班守护复用）
+class PeriodicDaemon:
+    # 初始化轮询间隔、线程名、日志前缀、停机原因与底层同步原语
+    def __init__(
+        self,
+        *,
+        poll_interval: float,
+        thread_name: str,
+        log_prefix: str,
+        stop_reason: str,
+        log_stream: TextIO | None = None,
+    ) -> None:
+        interval = require_non_negative_float(poll_interval, "poll_interval")
+        if interval <= 0:
+            raise ValueError("poll_interval 必须大于 0。")
+        self._poll_interval = interval
+        self._thread_name = thread_name
+        self._log_prefix = log_prefix
+        self._stop_reason = stop_reason
+        self._log_stream = log_stream if log_stream is not None else sys.stderr
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._abort = AbortController()
+        self._thread: threading.Thread | None = None
+        self._stopped = False
+
+    # 子类覆写单轮巡检逻辑（由 _loop 周期调用）
+    def _run_iteration(self) -> None:
+        raise NotImplementedError
+
+    # 幂等启动后台巡检线程；已停机后拒绝再次启动
+    def start(self) -> None:
+        with self._lock:
+            if self._stopped or (self._thread is not None and self._thread.is_alive()):
+                return
+            thread = threading.Thread(target=self._loop, name=self._thread_name, daemon=True)
+            self._thread = thread
+            thread.start()
+
+    # 后台巡检主循环：每间隔执行单轮巡检，异常脱敏记日志绝不拖垮守护进程
+    def _loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                self._run_iteration()
+            except Exception as exc:  # noqa: BLE001
+                safe = redact_error_tokens(f"{type(exc).__name__}: {exc}")
+                print(f"[{self._log_prefix}] 巡检异常：{safe}", file=self._log_stream, flush=True)
+            self._stop_event.wait(timeout=self._poll_interval)
+
+    # 非阻塞广播停机信号并中止在途任务（供多守护并发停机优先调用）
+    def request_stop(self) -> None:
+        with self._lock:
+            self._stopped = True
+            self._stop_event.set()
+        self._abort.abort(self._stop_reason)
+
+    # 优雅停机：通知循环退出、中止在途任务并回收后台线程
+    def stop(self, *, timeout: float = 5.0) -> None:
+        self.request_stop()
+        with self._lock:
+            thread = self._thread
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=timeout)

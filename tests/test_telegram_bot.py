@@ -562,7 +562,10 @@ def test_telegram_runner_interruptible_long_poll_stop_race_and_script_parser(
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    parsed = mod._build_parser().parse_args(
+    parser = mod._build_parser()
+    assert "data/workspace/watch/sources/" in parser.format_help()
+    assert "sources/probes/" not in parser.format_help()
+    parsed = parser.parse_args(
         [
             "--allowed-chat-id",
             "123",
@@ -1080,17 +1083,30 @@ def test_telegram_watch_commands_watch_daemon_e2e_and_script_watch_flags(
             assert any("evt-000001" in t and "值班模型" in t for t in after_texts)
             assert any("值班：未消费事件 0 条｜今日唤醒 1 次" in t for t in after_texts)
 
-            # 4) 软链接篡改 inbox.md 时 /inbox 友好报错且绝不崩守护进程；state.json 损坏时 /status 展示值班异常
+            # 4) 超长日志/待看有界截断防 429 与全角数字日期拒绝；软链接篡改 inbox.md 友好报错；事件损坏时 /status 展示异常
+            (app.watch_store.log_dir / "2026-12-04.md").write_text("L" * 9500 + "\nTAIL_MARKER\n", encoding="utf-8")
+            mock.updates.extend(
+                [
+                    {"update_id": 11, "message": {"chat": {"id": 777}, "text": "/log 2026-12-04"}},
+                    {"update_id": 12, "message": {"chat": {"id": 777}, "text": "/log ２０２６-１２-０５"}},
+                ]
+            )
+            before_trunc = len(mock.sent_messages)
+            assert runner.poll_once() == 2
+            trunc_joined = "\n".join(str(m["text"]) for m in mock.sent_messages[before_trunc:])
+            assert "日志较长，仅展示最近部分" in trunc_joined and "TAIL_MARKER" in trunc_joined
+            assert "用法：/log [YYYY-MM-DD]" in trunc_joined
+
             decoy = tmp_path / "decoy.md"
             decoy.write_text("secret", encoding="utf-8")
             app.watch_store.inbox_file.unlink()
             app.watch_store.inbox_file.symlink_to(decoy)
-            mock.updates.append({"update_id": 11, "message": {"chat": {"id": 777}, "text": "/inbox"}})
+            mock.updates.append({"update_id": 13, "message": {"chat": {"id": 777}, "text": "/inbox"}})
             assert runner.poll_once() == 1
             assert "读取值班文件失败" in str(mock.sent_messages[-1]["text"])
 
             (app.watch_store.events_dir / "2026-12-05.jsonl").write_text("{broken\n", encoding="utf-8")
-            mock.updates.append({"update_id": 12, "message": {"chat": {"id": 777}, "text": "/status"}})
+            mock.updates.append({"update_id": 14, "message": {"chat": {"id": 777}, "text": "/status"}})
             assert runner.poll_once() == 1
             assert "值班状态异常" in str(mock.sent_messages[-1]["text"])
         finally:
@@ -1105,7 +1121,10 @@ def test_telegram_watch_commands_watch_daemon_e2e_and_script_watch_flags(
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    parsed = mod._build_parser().parse_args(
+    parser = mod._build_parser()
+    assert "data/workspace/watch/sources/" in parser.format_help()
+    assert "sources/probes/" not in parser.format_help()
+    parsed = parser.parse_args(
         [
             "--watch-interval",
             "120",
@@ -1166,5 +1185,30 @@ def test_telegram_watch_commands_watch_daemon_e2e_and_script_watch_flags(
         killer.join(timeout=2.0)
         assert rc == 0
         assert (time.monotonic() - started) < 3.0
+
+        # 7) 实测 --watch-interval 0 显式关闭 WatchDaemon 时同样正常启停
+        live_mock.get_updates_entered.clear()
+        killer2 = threading.Thread(target=_trigger_sigterm, daemon=True)
+        killer2.start()
+        rc_off = mod.main(
+            [
+                "--allowed-chat-id",
+                "777",
+                "--api-base",
+                live_mock.base_url,
+                "--poll-timeout",
+                "10",
+                "--scheduler-interval",
+                "0.5",
+                "--watch-interval",
+                "0",
+                "--data-dir",
+                str(tmp_path / "live_no_watch_data"),
+                "--config-dir",
+                str(tmp_path / "live_three_empty_cfg"),
+            ]
+        )
+        killer2.join(timeout=2.0)
+        assert rc_off == 0
     finally:
         live_mock.close()

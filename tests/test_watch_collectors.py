@@ -581,7 +581,7 @@ def test_assistant_app_watch_store_and_collect_watch_events_e2e(tmp_path: Path) 
 
         events = app.watch_store.read_unconsumed_events()
         assert {e.source for e in events} == {"jsonl:ci", "local:study_due", "local:memory_deadline"}
-        assert app.watch_store.advance_event_cursor(events[-1].seq) == 3
+        assert app.watch_store.commit_watch_batch(cursor_seq=events[-1].seq)[0] == 3
         assert app.status()["watch"] == {
             "event_cursor": 3,
             "next_event_seq": 4,

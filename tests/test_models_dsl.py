@@ -779,3 +779,110 @@ def test_tools_config_and_app_dual_model_consolidator_slot_and_reload(
         compile_models_dsl('model m {\n  base_url "https://api.example.com/v1"\n  model ""\n  api_key "sk-1"\n}\n')
     with pytest.raises(DSLCompileError, match="api 名称不能为空"):
         compile_models_dsl('model m {\n  api ""\n  base_url "https://api.example.com/v1"\n  model "m1"\n  api_key "sk-1"\n}\n')
+
+
+# 验证 watch 值班模型角色优先级、AssistantApp 默认复用/显式覆盖、reload_llm 热切换与 configure_model 清空防裂脑
+def test_watch_model_role_wiring_reload_and_configure_model_reset(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from personal_assistant.ai import ModelClient, NoopModelClient
+    from personal_assistant.assistant.app import AssistantApp
+    from personal_assistant.assistant.commands import ToolsConfig
+
+    cfg_dir = tmp_path / "config"
+    cfg_dir.mkdir()
+    tools_json = cfg_dir / "tools.json"
+    tools_json.write_text(
+        json.dumps(
+            {
+                "enabled_tools": ["list_files"],
+                "plugins": ["plugins"],
+                "files": {"read_roots": ["data/memory"], "write_root": "data/workspace"},
+                "commands": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (cfg_dir / "models.dsl").write_text(
+        "use deepseek-reasoner sk-r1\nadd deepseek sk-ds\nadd qwen sk-qw\nconsolidator deepseek\n",
+        encoding="utf-8",
+    )
+
+    tc = ToolsConfig.load(tools_json, REPO_ROOT)
+    fallback_llm = tc.build_consolidator_llm(cfg_dir, fallback_llm=tc.build_llm(cfg_dir))
+    assert isinstance(fallback_llm, ModelClient) and fallback_llm.profile.model == "deepseek-chat"
+
+    # 1) build_watch_llm 优先级：explicit > roles["watch"] > 纯环境变量 LLM_WATCH_MODEL > fallback_llm
+    w_default = tc.build_watch_llm(cfg_dir, fallback_llm=fallback_llm)
+    assert w_default is fallback_llm
+
+    # 存在 models.dsl（未声明 watch）时，残留 LLM_WATCH_MODEL 环境变量不会污染或炸崩配置，默认复用 fallback_llm
+    monkeypatch.setenv("LLM_WATCH_MODEL", "nonexistent_env_watch")
+    assert tc.build_watch_llm(cfg_dir, fallback_llm=fallback_llm) is fallback_llm
+    monkeypatch.delenv("LLM_WATCH_MODEL")
+
+    # 无 models.dsl 的纯环境变量模式下，LLM_WATCH_MODEL 正常生效
+    env_only_dir = tmp_path / "env_only_watch_cfg"
+    env_only_dir.mkdir()
+    monkeypatch.setenv("LLM_MODE", "on")
+    monkeypatch.setenv("LLM_API_KEY", "sk-env-watch")
+    monkeypatch.setenv("LLM_WATCH_MODEL", "qwen")
+    w_env = tc.build_watch_llm(env_only_dir, fallback_llm=fallback_llm)
+    assert isinstance(w_env, ModelClient) and "qwen" in w_env.profile.model
+    monkeypatch.delenv("LLM_MODE")
+    monkeypatch.delenv("LLM_API_KEY")
+    monkeypatch.delenv("LLM_WATCH_MODEL")
+
+    # 写入 roles["watch"] = qwen，优先级高于环境变量与 fallback
+    (cfg_dir / "models.dsl").write_text(
+        "use deepseek-reasoner sk-r1\nadd deepseek sk-ds\nadd qwen sk-qw\nconsolidator deepseek\nwatch qwen\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("LLM_WATCH_MODEL", "deepseek")
+    w_dsl = tc.build_watch_llm(cfg_dir, fallback_llm=fallback_llm)
+    assert isinstance(w_dsl, ModelClient) and "qwen" in w_dsl.profile.model
+    w_explicit = tc.build_watch_llm(cfg_dir, fallback_llm=fallback_llm, model_name="deepseek")
+    assert isinstance(w_explicit, ModelClient) and w_explicit.profile.model == "deepseek-chat"
+    monkeypatch.delenv("LLM_WATCH_MODEL")
+
+    # 2) AssistantApp 初始化与 reload_llm 热切换，以及 configure_model 覆盖单模型时清空 _watch_model 不报错、不裂脑
+    app = AssistantApp(
+        data_root=tmp_path / "data",
+        config_path=tools_json,
+        project_root=REPO_ROOT,
+        watch_model="qwen",
+        auto_consolidate=False,
+        auto_compact=False,
+    )
+    try:
+        assert isinstance(app.watch_llm, ModelClient) and "qwen" in app.watch_llm.profile.model
+        app.reload_llm(model_name="deepseek", watch_model="deepseek")
+        assert isinstance(app.watch_llm, ModelClient) and app.watch_llm.profile.model == "deepseek-chat"
+
+        # 切回 watch_model="qwen" 后调用 configure_model 重写单模型 deepseek：必须原子重置 _watch_model 并成功生效
+        app.reload_llm(watch_model="qwen")
+        assert isinstance(app.watch_llm, ModelClient) and "qwen" in app.watch_llm.profile.model
+        app.configure_model(preset="deepseek", api_key="sk-new-only")
+        assert isinstance(app.llm, ModelClient) and app.llm.profile.model == "deepseek-chat"
+        assert isinstance(app.watch_llm, ModelClient) and app.watch_llm.profile.model == "deepseek-chat"
+        assert app._watch_model is None
+    finally:
+        app.close()
+
+    # 3) 当自定义 consolidator_llm 且未自定义 watch_llm 时，reload_llm 保持 watch_llm 回退到自定义 consolidator_llm
+    custom_cons = NoopModelClient()
+    app2 = AssistantApp(
+        data_root=tmp_path / "data2",
+        config_path=tools_json,
+        project_root=REPO_ROOT,
+        consolidator_llm=custom_cons,
+        auto_consolidate=False,
+        auto_compact=False,
+    )
+    try:
+        assert app2.watch_llm is custom_cons
+        app2.reload_llm(model_name="deepseek")
+        assert app2.watch_llm is custom_cons
+    finally:
+        app2.close()

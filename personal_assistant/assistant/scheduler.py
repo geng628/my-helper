@@ -1,7 +1,6 @@
 """Layer 3 定时调度执行引擎、非阻塞守护线程与聊天工具集（schedule_job / list_jobs / cancel_job）。"""
 from __future__ import annotations
 
-import sys
 import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -9,9 +8,10 @@ from datetime import datetime, timedelta
 from typing import Literal, TextIO
 
 from personal_assistant.agent.tools import Tool, ToolExecutionResult, ToolsetProvider
-from personal_assistant.ai import AbortController, AbortSignal
+from personal_assistant.ai import AbortSignal
 from personal_assistant.ai.providers.http import redact_error_tokens
 from personal_assistant.assistant.background_turn import BackgroundTurnResult
+from personal_assistant.assistant.bg_runner import PeriodicDaemon
 from personal_assistant.assistant.schedule_store import (
     JobKind,
     ScheduleStore,
@@ -256,7 +256,7 @@ class SchedulerEngine:
 
 
 # 独立非阻塞定时调度守护线程：与 Telegram 长轮询彻底解耦，stop() 后绝不产生新 tick（SCH-002）
-class SchedulerDaemon:
+class SchedulerDaemon(PeriodicDaemon):
     # 绑定 SchedulerEngine、轮询间隔秒数与可选日志输出流
     def __init__(
         self,
@@ -266,50 +266,17 @@ class SchedulerDaemon:
         log_stream: TextIO | None = None,
     ) -> None:
         self.engine = engine
-        interval = require_non_negative_float(poll_interval, "poll_interval")
-        if interval <= 0:
-            raise ValueError("poll_interval 必须大于 0。")
-        self._poll_interval = interval
-        self._log_stream = log_stream if log_stream is not None else sys.stderr
-        self._lock = threading.Lock()
-        self._stop_event = threading.Event()
-        self._abort = AbortController()
-        self._thread: threading.Thread | None = None
-        self._stopped = False
+        super().__init__(
+            poll_interval=poll_interval,
+            thread_name="my-helper-scheduler-daemon",
+            log_prefix="scheduler",
+            stop_reason="定时调度守护进程正在关闭",
+            log_stream=log_stream,
+        )
 
-    # 幂等启动后台定时调度线程；已停机后拒绝再次启动
-    def start(self) -> None:
-        with self._lock:
-            if self._stopped or (self._thread is not None and self._thread.is_alive()):
-                return
-            thread = threading.Thread(target=self._loop, name="my-helper-scheduler-daemon", daemon=True)
-            self._thread = thread
-            thread.start()
-
-    # 后台巡检主循环：每间隔唤醒一次执行 tick，捕获异常写脱敏日志而不崩溃
-    def _loop(self) -> None:
-        while not self._stop_event.is_set():
-            try:
-                self.engine.tick(abort_signal=self._abort.signal)
-            except Exception as exc:  # noqa: BLE001
-                safe = redact_error_tokens(f"{type(exc).__name__}: {exc}")
-                print(f"[scheduler] 巡检异常：{safe}", file=self._log_stream, flush=True)
-            self._stop_event.wait(timeout=self._poll_interval)
-
-    # 非阻塞广播停机信号并中止在途 run 回合（便于多守护并发停机时零串行等待）
-    def request_stop(self) -> None:
-        with self._lock:
-            self._stopped = True
-            self._stop_event.set()
-        self._abort.abort("定时调度守护进程正在关闭")
-
-    # 优雅停机：通知循环退出、中止在途 run 回合并回收后台线程
-    def stop(self, *, timeout: float = 5.0) -> None:
-        self.request_stop()
-        with self._lock:
-            thread = self._thread
-        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
-            thread.join(timeout=timeout)
+    # 单轮定时调度巡检：将共享取消信号透传给 SchedulerEngine.tick
+    def _run_iteration(self) -> None:
+        self.engine.tick(abort_signal=self._abort.signal)
 
 
 # Layer 3 定时调度工具集提供方（与 MemoryToolsetProvider 同级，chat_id 由执行期 turn_ctx 注入防越权）

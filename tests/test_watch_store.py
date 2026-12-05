@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from personal_assistant.assistant.watch_store import (
+    InboxItemDraft,
     WatchEventDraft,
     WatchStore,
     WatchStoreError,
@@ -121,15 +122,21 @@ def test_watch_store_dedupe_state_fail_loud_and_candidate_commit_rollback(
     assert ev4 is not None and ev4.seq == 4
     assert store.emit(WatchEventDraft(source="probe:disk", title="磁盘仍 92%", state="warn")) is None
 
-    # 3) 游标读取与单调推进（拒绝回退与越界）
+    # 3) 游标读取与单调推进（拒绝回退、越界与非法增量）
     unconsumed = store.read_unconsumed_events()
     assert [e.seq for e in unconsumed] == [1, 2, 3, 4]
-    assert store.advance_event_cursor(2) == 2
+    assert store.commit_watch_batch(cursor_seq=2) == (2, 0)
     assert [e.seq for e in store.read_unconsumed_events()] == [3, 4]
     with pytest.raises(ValueError, match="不允许回退"):
-        store.advance_event_cursor(1)
+        store.commit_watch_batch(cursor_seq=1)
     with pytest.raises(ValueError, match="超出"):
-        store.advance_event_cursor(5)
+        store.commit_watch_batch(cursor_seq=5)
+    with pytest.raises(ValueError, match="cursor_seq"):
+        store.commit_watch_batch(cursor_seq=True)
+    with pytest.raises(ValueError, match="wake_increment"):
+        store.commit_watch_batch(cursor_seq=2, wake_increment=-1)
+    with pytest.raises(ValueError, match="wake_increment"):
+        store.commit_watch_batch(cursor_seq=2, wake_increment=True)
 
     # 4) JSONL 偏移游标持久化与非法参数拦截
     store.set_jsonl_offset("alerts.jsonl", offset=128, inode=9001)
@@ -137,13 +144,13 @@ def test_watch_store_dedupe_state_fail_loud_and_candidate_commit_rollback(
     with pytest.raises(ValueError):
         store.set_jsonl_offset("../escape.jsonl", offset=0, inode=0)
 
-    # 5) 候选提交回滚：advance_event_cursor 与 emit_many 写状态盘失败均零脏写、零孤儿事件、零游标死锁
+    # 5) 候选提交回滚：commit_watch_batch 与 emit_many 写状态盘失败均零脏写、零孤儿事件、零游标死锁
     monkeypatch.setattr(
         "personal_assistant.assistant.watch_store.atomic_write_text",
         lambda _p, _t: (_ for _ in ()).throw(OSError("disk full")),
     )
     with pytest.raises(OSError, match="disk full"):
-        store.advance_event_cursor(4)
+        store.commit_watch_batch(cursor_seq=4)
     assert store.event_cursor == 2
     with pytest.raises(OSError, match="disk full"):
         store.emit(WatchEventDraft(source="rss:hn", title="满盘应回滚的草稿A", key="rollback-a"))
@@ -153,7 +160,7 @@ def test_watch_store_dedupe_state_fail_loud_and_candidate_commit_rollback(
     ev_b = store.emit(WatchEventDraft(source="rss:hn", title="恢复后的草稿B", key="rollback-b"))
     assert ev_b is not None and ev_b.seq == 5
     assert [e.title for e in store.read_unconsumed_events() if e.seq == 5] == ["恢复后的草稿B"]
-    assert store.advance_event_cursor(5) == 5
+    assert store.commit_watch_batch(cursor_seq=5) == (5, 0)
 
     # 5b) 含 \u2028/\u2029/\x85 Unicode 行分隔符的正文往返落盘零破坏
     ls_ev = store.emit(WatchEventDraft(source="rss:hn", title="特殊换行测试", text="行A\u2028行B\u2029行C\x85行D"))
@@ -180,7 +187,7 @@ def test_watch_store_dedupe_state_fail_loud_and_candidate_commit_rollback(
         fh.write(orphan_line + "\n")
     reconciled = WatchStore(tmp_path / "data", now_fn=lambda: clock["now"])
     assert reconciled.next_event_seq == 8
-    assert reconciled.advance_event_cursor(7) == 7
+    assert reconciled.commit_watch_batch(cursor_seq=7) == (7, 0)
     assert reconciled.emit(WatchEventDraft(source="probe:sigkill", title="去重验证", key="sigkill-key")) is None
     assert reconciled.emit(WatchEventDraft(source="probe:sigkill", title="状态未变验证", state="degraded")) is None
     store = reconciled
@@ -201,16 +208,43 @@ def test_watch_store_dedupe_state_fail_loud_and_candidate_commit_rollback(
     with pytest.raises(WatchStoreError, match="符号链接"):
         WatchStore(dangling_root)
 
-    # 5e) 原子 commit_watch_batch（游标 + 当日唤醒计数）与 mark_daily_review_done 单调落盘及重启恢复
-    c_seq, w_cnt = store.commit_watch_batch(cursor_seq=7, wake_day=date(2026, 12, 5), wake_increment=2)
+    # 5e) 原子 commit_watch_batch（含单锁批量 inbox 写入、失败回滚、当日唤醒计数、超 14 天剪枝）与 mark_daily_review_done 单调落盘
+    c_seq, w_cnt = store.commit_watch_batch(
+        cursor_seq=7,
+        wake_day=date(2026, 12, 5),
+        wake_increment=2,
+        inbox_items=[InboxItemDraft(title="批量待看项", detail="理由", source="rss:hn")],
+        now=clock["now"],
+    )
     assert (c_seq, w_cnt) == (7, 2)
+    assert "批量待看项" in store.read_inbox()
     assert store.get_daily_wake_count(date(2026, 12, 5)) == 2
+
+    # 模拟提交状态失败：单锁回滚刚写入的 inbox_items，inbox.md 逐字节复原
+    inbox_before_fail = store.read_inbox()
+    with monkeypatch.context() as mp:
+        mp.setattr(store, "_commit_state_locked", lambda _cand: (_ for _ in ()).throw(OSError("state write fail")))
+        with pytest.raises(OSError, match="state write fail"):
+            store.commit_watch_batch(
+                cursor_seq=7,
+                wake_day=date(2026, 12, 5),
+                wake_increment=1,
+                inbox_items=[InboxItemDraft(title="应回滚待看项", detail="失败")],
+                now=clock["now"],
+            )
+    assert store.read_inbox() == inbox_before_fail
+    assert store.get_daily_wake_count(date(2026, 12, 5)) == 2
+
     assert store.mark_daily_review_done(date(2026, 12, 5)) == "2026-12-05"
     with pytest.raises(ValueError, match="不允许回退"):
         store.mark_daily_review_done(date(2026, 12, 4))
     restarted = WatchStore(tmp_path / "data", now_fn=lambda: clock["now"])
     assert restarted.get_daily_wake_count(date(2026, 12, 5)) == 2
     assert restarted.last_daily_review_date == "2026-12-05"
+    # 推进 20 天后提交新批次，旧的 2026-12-05 唤醒计数按 14 天窗口自动剪枝
+    assert restarted.commit_watch_batch(cursor_seq=7, wake_day=date(2026, 12, 26), wake_increment=1) == (7, 1)
+    assert restarted.get_daily_wake_count(date(2026, 12, 5)) == 0
+    assert restarted.get_daily_wake_count(date(2026, 12, 26)) == 1
     store = restarted
 
     # 6) 过期事件文件清理（保留刚入库文件，删除超期文件）
@@ -231,8 +265,12 @@ def test_watch_store_dedupe_state_fail_loud_and_candidate_commit_rollback(
         {"version": 1, "next_event_seq": 2, "event_cursor": 0, "last_state_by_source": {"a": 123}},
         {"version": 1, "next_event_seq": 2, "event_cursor": 0, "jsonl_offsets": {"f.jsonl": {"offset": True, "inode": 1}}},
         {"version": 1, "next_event_seq": 2, "event_cursor": 0, "daily_wakes": {"bad-date": 1}},
+        {"version": 1, "next_event_seq": 2, "event_cursor": 0, "daily_wakes": {"20261205": 1}},
+        {"version": 1, "next_event_seq": 2, "event_cursor": 0, "daily_wakes": {"2026-W49-6": 1}},
         {"version": 1, "next_event_seq": 2, "event_cursor": 0, "daily_wakes": {"2026-12-05": True}},
         {"version": 1, "next_event_seq": 2, "event_cursor": 0, "last_daily_review_date": "not-a-date"},
+        {"version": 1, "next_event_seq": 2, "event_cursor": 0, "last_daily_review_date": "20261205"},
+        {"version": 1, "next_event_seq": 2, "event_cursor": 0, "seen_keys": {"a": "2026-12-05T12:00:00"}},
     ]
     for bad in bad_states:
         store.state_path.write_text(json.dumps(bad), encoding="utf-8")
@@ -351,7 +389,7 @@ def test_watch_store_200_step_shadow_oracle_difftest(
             ]
             if pending:
                 target = rng.choice(sorted(pending))
-                assert store.advance_event_cursor(target) == target
+                assert store.commit_watch_batch(cursor_seq=target)[0] == target
                 oracle_cursor = target
                 total_advances += 1
 

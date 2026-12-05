@@ -39,7 +39,7 @@ from personal_assistant.ai import (
     StreamOptions,
     TextDelta,
     ThinkingDelta,
-    TrackingModelClient,
+    unwrap_invoker,
 )
 from personal_assistant.assistant.background_turn import (
     DEFAULT_BACKGROUND_MAX_PUSHES,
@@ -99,9 +99,7 @@ from personal_assistant.assistant.watchman import WatchmanEngine, WatchmanPolicy
 
 # 从前端 ModelInvoker 剥离 TrackingModelClient 监控包装并提取底层 ModelProfile（非标准客户端返回 None）
 def _resolve_model_profile(invoker: ModelInvoker) -> ModelProfile | None:
-    current: object = invoker
-    while isinstance(current, TrackingModelClient):
-        current = current.inner
+    current = unwrap_invoker(invoker)
     return current.profile if isinstance(current, ModelClient) else None
 
 
@@ -325,12 +323,13 @@ class AssistantApp:
             "llm_configured": not isinstance(self.llm, NoopModelClient),
         }
 
-    # 按最新 models.dsl / models.json 原子热切换当前运行中的主模型与后台沉淀 ModelInvoker（单次编译，失败零污染）
+    # 按最新 models.dsl / models.json 原子热切换当前运行中的主模型、后台沉淀与值班 ModelInvoker（单次编译，失败零污染）
     def reload_llm(
         self,
         model_name: str | None = None,
         *,
         consolidator_model: str | None = None,
+        watch_model: str | None = None,
         models_cfg: ModelsConfig | None = None,
     ) -> None:
         with self._llm_lock:
@@ -338,6 +337,11 @@ class AssistantApp:
                 self._consolidator_model
                 if consolidator_model is None
                 else (consolidator_model.strip() or None)
+            )
+            next_watch_model = (
+                self._watch_model
+                if watch_model is None
+                else (watch_model.strip() or None)
             )
             cfg_dir = self.config_path.parent if self.config_path is not None else None
             resolved_cfg = (
@@ -350,27 +354,34 @@ class AssistantApp:
                 model_name=model_name,
                 models_cfg=resolved_cfg,
             )
+            need_bg_llm = not self._custom_consolidator_llm or not self._custom_compactor_llm
             resolved_bg_llm = (
-                None
-                if (self._custom_consolidator_llm and self._custom_compactor_llm and self._custom_watch_llm)
-                else self.tools_config.build_consolidator_llm(
+                self.tools_config.build_consolidator_llm(
                     cfg_dir,
                     fallback_llm=new_llm,
                     model_name=next_cons_model,
                     models_cfg=resolved_cfg,
                 )
+                if need_bg_llm
+                else None
+            )
+            watch_fallback = (
+                self.consolidator.llm
+                if self._custom_consolidator_llm
+                else (resolved_bg_llm if resolved_bg_llm is not None else new_llm)
             )
             resolved_watch_llm = (
                 None
                 if self._custom_watch_llm
                 else self.tools_config.build_watch_llm(
                     cfg_dir,
-                    fallback_llm=resolved_bg_llm if resolved_bg_llm is not None else new_llm,
-                    model_name=self._watch_model,
+                    fallback_llm=watch_fallback,
+                    model_name=next_watch_model,
                     models_cfg=resolved_cfg,
                 )
             )
             self._consolidator_model = next_cons_model
+            self._watch_model = next_watch_model
             self.llm = new_llm
             self.compactor.set_model_profile(_resolve_model_profile(new_llm))
             if not self._custom_consolidator_llm and resolved_bg_llm is not None:
@@ -406,6 +417,7 @@ class AssistantApp:
             self.reload_llm(
                 model_name=models_cfg.default,
                 consolidator_model="",
+                watch_model="",
                 models_cfg=models_cfg,
             )
             return models_cfg.redacted_dict()
