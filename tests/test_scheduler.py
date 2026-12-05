@@ -499,3 +499,176 @@ def test_scheduler_200_step_shadow_oracle_difftest(tmp_path: Path) -> None:
         # 每步核对全量状态集合与影子模型 100% 吻合
         actual_status = {j.job_id: j.status for j in store.list_jobs()}
         assert actual_status == oracle_status
+
+
+# 端到端集成测试：AssistantApp 前台聊天调用定时工具 + create_scheduler_engine 触发 notify/run 并隔离会话
+def test_assistant_app_scheduler_chat_and_engine_e2e(tmp_path: Path) -> None:
+    from collections.abc import Iterator
+    from datetime import date
+
+    from personal_assistant.ai import (
+        AssistantMessage,
+        AssistantMessageEvent,
+        Context,
+        StreamDone,
+        StreamOptions,
+        StreamStart,
+        TextBlock,
+        TextDelta,
+        TextEnd,
+        TextStart,
+        TokenUsage,
+        ToolCall,
+        ToolCallEnd,
+        ToolCallStart,
+    )
+    from personal_assistant.assistant.app import AssistantApp
+
+    # 脚本化假模型：依次驱动前台建任务/查任务与后台 run 回合推送消息
+    class _AppScriptedLLM:
+        # 初始化预设回复序列
+        def __init__(self, turns: list[tuple[str, list[ToolCall]]]) -> None:
+            self._turns = list(turns)
+
+        # 按序返回流式工具调用或文本回复
+        def stream(
+            self,
+            context: Context,
+            options: StreamOptions | None = None,
+        ) -> Iterator[AssistantMessageEvent]:
+            del context, options
+            text, calls = self._turns.pop(0) if self._turns else ("好的", [])
+            yield StreamStart()
+            if text:
+                yield TextStart(content_index=0)
+                yield TextDelta(content_index=0, text=text)
+                yield TextEnd(content_index=0, text=text)
+            for idx, call in enumerate(calls):
+                yield ToolCallStart(content_index=idx, call_id=call.id, name=call.name)
+                yield ToolCallEnd(content_index=idx, tool_call=call)
+            blocks = ([TextBlock(text=text)] if text else []) + list(calls)
+            yield StreamDone(
+                message=AssistantMessage(blocks=tuple(blocks)),
+                reason="toolUse" if calls else "stop",
+                usage=TokenUsage(prompt_tokens=80, completion_tokens=20),
+            )
+
+    repo_root = Path(__file__).resolve().parent.parent
+    llm = _AppScriptedLLM(
+        [
+            # 第 1 轮前台对话：创建一个 notify 和一个 run，同时验证试图伪造 chat_id 被 schema 拒绝
+            (
+                "",
+                [
+                    ToolCall(
+                        id="s1",
+                        name="schedule_job",
+                        arguments=json.dumps(
+                            {
+                                "kind": "notify",
+                                "schedule_type": "once",
+                                "spec": "2026-12-05 15:00",
+                                "payload": "下午三点开会",
+                            }
+                        ),
+                    ),
+                    ToolCall(
+                        id="s2",
+                        name="schedule_job",
+                        arguments=json.dumps(
+                            {
+                                "kind": "run",
+                                "schedule_type": "daily",
+                                "spec": "15:00",
+                                "payload": "检查进度并汇报",
+                            }
+                        ),
+                    ),
+                    ToolCall(
+                        id="s3",
+                        name="schedule_job",
+                        arguments=json.dumps(
+                            {
+                                "kind": "notify",
+                                "schedule_type": "daily",
+                                "spec": "09:00",
+                                "payload": "跨会话越权尝试",
+                                "chat_id": "tg:victim",
+                            }
+                        ),
+                    ),
+                ],
+            ),
+            ("", [ToolCall(id="s4", name="list_jobs", arguments="{}")]),
+            ("已经帮你安排好两个定时任务。", []),
+            # 后台 run 回合：尝试调 schedule_job 应被剥离拦截，正常调用 push_message 送达
+            (
+                "",
+                [
+                    ToolCall(
+                        id="bg1",
+                        name="schedule_job",
+                        arguments=json.dumps(
+                            {
+                                "kind": "notify",
+                                "schedule_type": "daily",
+                                "spec": "07:00",
+                                "payload": "后台非法建任务",
+                            }
+                        ),
+                    ),
+                    ToolCall(
+                        id="bg2",
+                        name="push_message",
+                        arguments=json.dumps({"text": "今日后台巡检一切正常"}),
+                    ),
+                ],
+            ),
+            ("后台完成", []),
+        ]
+    )
+
+    app = AssistantApp(
+        data_root=tmp_path / "data",
+        config_path=repo_root / "config" / "tools.json",
+        project_root=repo_root,
+        llm=llm,
+        auto_consolidate=False,
+        auto_compact=False,
+        today_fn=lambda: date(2026, 12, 5),
+    )
+    try:
+        # 系统提示词自动包含 schedule_job 指引
+        assert "schedule_job" in app.build_system_prompt(app.tools)
+        res = app.chat("帮我定两个下午三点的提醒和任务", chat_id="tg:777")
+        assert res["reply"] == "已经帮你安排好两个定时任务。"
+        # 伪造 chat_id 的工具调用被参数白名单拒绝
+        forge_step = next(tc for tc in res["tool_calls"] if tc["call_id"] == "s3")
+        assert forge_step["is_error"] is True
+        assert app.status()["scheduled_jobs"] == 2
+        jobs = app.schedule_store.list_jobs(chat_id="tg:777", active_only=True)
+        assert len(jobs) == 2
+
+        delivered: list[tuple[str, str]] = []
+        engine = app.create_scheduler_engine(
+            deliver=lambda cid, text: delivered.append((cid, text)),
+            now_fn=lambda: _sh(2026, 12, 5, 15, 0),
+        )
+        outcomes = engine.tick()
+        assert len(outcomes) == 2
+        assert all(o.action == "fired" for o in outcomes)
+        assert ("tg:777", "下午三点开会") in delivered
+        assert ("tg:777", "今日后台巡检一切正常") in delivered
+
+        # 两条推送均作为 source='proactive' 投影到 tg:777 会话历史
+        proactive_msgs = [m for m in app.state.active_messages("tg:777") if m["source"] == "proactive"]
+        assert {m["content"] for m in proactive_msgs} == {"下午三点开会", "今日后台巡检一切正常"}
+
+        # once 完成、daily 留存并推到明天，且后台未能非法建新任务
+        assert app.status()["scheduled_jobs"] == 1
+        remaining = app.schedule_store.list_jobs(chat_id="tg:777", active_only=True)
+        assert len(remaining) == 1
+        assert remaining[0].kind == "run"
+        assert remaining[0].next_run_at == "2026-12-06T15:00:00+08:00"
+    finally:
+        app.close()

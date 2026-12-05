@@ -10,6 +10,7 @@ import pytest
 
 from personal_assistant.assistant.builtin_tools import MemoryToolsetProvider
 from personal_assistant.assistant.commands import ToolsConfig
+from personal_assistant.assistant.scheduler import ScheduleStore, SchedulerToolsetProvider
 from personal_assistant.ai import AssistantMessage, Context, StreamDone, ToolCall, UserMessage
 from personal_assistant.assistant.memory import MemoryStore
 from personal_assistant.shared.files_policy import FilesPolicy
@@ -140,7 +141,12 @@ def test_memory_tools_and_react_integration(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    registry = cfg.build_registry(providers=[MemoryToolsetProvider(memory)])
+    registry = cfg.build_registry(
+        providers=[
+            MemoryToolsetProvider(memory),
+            SchedulerToolsetProvider(ScheduleStore(data_root / "state" / "schedules.json")),
+        ]
+    )
     assert set(cfg.enabled_tools).issubset(set(registry.names))
 
     llm = ScriptedLLM(

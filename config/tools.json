@@ -10,6 +10,9 @@
     "get_current_time",
     "save_study_card",
     "list_due_reviews",
+    "schedule_job",
+    "list_jobs",
+    "cancel_job",
     "run_command",
     "web_search",
     "fetch_webpage"

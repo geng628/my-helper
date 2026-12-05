@@ -301,9 +301,14 @@ def test_background_turn_default_clock_study_card_blocked_midturn_busy_and_bound
 ) -> None:
     from personal_assistant.assistant.background_turn import run_isolated_background_turn
 
-    # 挂载完整 config/tools.json 插件（含 study_tools.py）验证 save_study_card 被剥离
+    # 挂载完整 config/tools.json 插件（含 study_tools.py）验证 save_study_card 与写调度工具被剥离
     repo_root = Path(__file__).resolve().parent.parent
-    llm = _ScriptedLLM([("检查完毕", [])])
+    llm = _ScriptedLLM(
+        [
+            ("", [ToolCall(id="lj-1", name="list_jobs", arguments="{}")]),
+            ("检查完毕", []),
+        ]
+    )
     app = AssistantApp(
         data_root=tmp_path / "data",
         config_path=repo_root / "config" / "tools.json",
@@ -315,6 +320,21 @@ def test_background_turn_default_clock_study_card_blocked_midturn_busy_and_bound
     )
     try:
         assert "save_study_card" in app._tool_registry.names
+        assert {"schedule_job", "list_jobs", "cancel_job"} <= set(app._tool_registry.names)
+        app.schedule_store.add_job(
+            chat_id="tg:99",
+            kind="notify",
+            schedule_type="daily",
+            spec="09:00",
+            payload="tg99 专属提醒",
+        )
+        app.schedule_store.add_job(
+            chat_id="default",
+            kind="notify",
+            schedule_type="daily",
+            spec="08:00",
+            payload="default 会话隔离提醒",
+        )
         ctrl = AbortController()
         res = run_isolated_background_turn(
             prompt="静默检查",
@@ -338,9 +358,17 @@ def test_background_turn_default_clock_study_card_blocked_midturn_busy_and_bound
         assert "save_study_card" not in seen_tools
         assert "remember_fact" not in seen_tools
         assert "save_rule" not in seen_tools
+        assert "schedule_job" not in seen_tools
+        assert "cancel_job" not in seen_tools
+        assert "list_jobs" in seen_tools
         assert "list_due_reviews" in seen_tools
+        # list_jobs 收到 target_chat_id 注入，仅能看见 tg:99 自身任务而看不见 default 会话任务
+        list_step = next(tc for tc in res.tool_calls if tc["tool"] == "list_jobs")
+        assert list_step["is_error"] is False
+        assert "tg99 专属提醒" in str(list_step["observation"])
+        assert "default 会话隔离提醒" not in str(list_step["observation"])
         # 缓存跟踪键使用稳定有界 bg:<purpose>，不产生随机 UUID 污染主会话 LRU
-        assert app.cache_monitor.summary(session_key="bg:watch_wake")["llm_calls"] == 1
+        assert app.cache_monitor.summary(session_key="bg:watch_wake")["llm_calls"] == 2
 
         # 验证轮中 TOCTOU：后台回合启动后、调用 push_message 前用户占住主会话锁时，推送让位且零送达
         delivered: list[str] = []
