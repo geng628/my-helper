@@ -93,7 +93,7 @@ class WatchEvent:
         }
 
 
-# 持久化运行连续性快照（独立于诊断日志，承载游标、去重表、状态快照与 JSONL 文件偏移）
+# 持久化运行连续性快照（独立于诊断日志，承载游标、去重表、状态快照、JSONL 偏移与值班唤醒/复盘配额）
 @dataclass(frozen=True)
 class _WatchState:
     next_event_seq: int = 1
@@ -101,6 +101,8 @@ class _WatchState:
     last_state_by_source: dict[str, str] = field(default_factory=dict)
     seen_keys: dict[str, str] = field(default_factory=dict)
     jsonl_offsets: dict[str, tuple[int, int]] = field(default_factory=dict)
+    daily_wakes: dict[str, int] = field(default_factory=dict)
+    last_daily_review_date: str = ""
 
 
 # 按纯 LF（\n）切分 JSONL 文本，避免 str.splitlines() 将合法 JSON 字符串内的 \u2028/\u2029/\x85 撕断
@@ -331,12 +333,32 @@ class WatchStore:
             ino = _require_int(entry, "inode", f"{ctx}.jsonl_offsets[{fname}]", min_value=0)
             offsets[fname] = (off, ino)
 
+        raw_wakes = decoded.get("daily_wakes", {})
+        if not isinstance(raw_wakes, dict):
+            raise WatchStoreError(f"观察状态文件损坏（{ctx}）：daily_wakes 必须为对象。")
+        wakes: dict[str, int] = {}
+        for day_k, cnt in raw_wakes.items():
+            if not isinstance(day_k, str) or parse_iso_date(day_k) is None:
+                raise WatchStoreError(f"观察状态文件损坏（{ctx}）：daily_wakes 日期键非法：{day_k!r}。")
+            if isinstance(cnt, bool) or not isinstance(cnt, int) or cnt < 0:
+                raise WatchStoreError(f"观察状态文件损坏（{ctx}）：daily_wakes[{day_k!r}] 必须为非负整数：{cnt!r}。")
+            wakes[day_k] = cnt
+
+        raw_review_day = decoded.get("last_daily_review_date", "")
+        if not isinstance(raw_review_day, str):
+            raise WatchStoreError(f"观察状态文件损坏（{ctx}）：last_daily_review_date 必须为字符串。")
+        clean_review_day = raw_review_day.strip()
+        if clean_review_day and parse_iso_date(clean_review_day) is None:
+            raise WatchStoreError(f"观察状态文件损坏（{ctx}）：last_daily_review_date 日期非法：{clean_review_day!r}。")
+
         return _WatchState(
             next_event_seq=next_seq,
             event_cursor=cursor,
             last_state_by_source=states,
             seen_keys=seen,
             jsonl_offsets=offsets,
+            daily_wakes=wakes,
+            last_daily_review_date=clean_review_day,
         )
 
     # 读取并严格校验 events/*.jsonl 全部事件（重复 seq 或非目录/符号链接均 fail-loud），返回 (day_str, WatchEvent) 升序列表
@@ -413,6 +435,8 @@ class WatchStore:
                 fname: {"offset": off, "inode": ino}
                 for fname, (off, ino) in sorted(candidate.jsonl_offsets.items())
             },
+            "daily_wakes": dict(sorted(candidate.daily_wakes.items())),
+            "last_daily_review_date": candidate.last_daily_review_date,
         }
         atomic_write_text(self.state_path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
         self._state = candidate
@@ -426,6 +450,74 @@ class WatchStore:
             if parsed is not None and parsed >= cutoff:
                 kept[comp_key] = day_str
         return kept
+
+    # 剔除早于保留期截止日的 daily_wakes 历史计数，保持连续性状态文件体量有界
+    def _prune_daily_wakes_map(self, daily_wakes: dict[str, int], *, ref_day: date) -> dict[str, int]:
+        cutoff = ref_day - timedelta(days=self.event_retention_days)
+        kept: dict[str, int] = {}
+        for day_str, cnt in daily_wakes.items():
+            parsed = parse_iso_date(day_str)
+            if parsed is not None and parsed >= cutoff:
+                kept[day_str] = cnt
+        return kept
+
+    # 返回指定自然日（默认今日北京时间）已经消耗的值班唤醒次数
+    def get_daily_wake_count(self, day: date | None = None) -> int:
+        ref_day = day if day is not None else to_shanghai_datetime(self._now_fn()).date()
+        with self._lock:
+            return self._state.daily_wakes.get(ref_day.isoformat(), 0)
+
+    # 返回最近一次成功完成每日晚间复盘的自然日（YYYY-MM-DD 或空串）
+    @property
+    def last_daily_review_date(self) -> str:
+        with self._lock:
+            return self._state.last_daily_review_date
+
+    # 原子提交单批值班结算：同一次落盘同步推进 event_cursor 与当日唤醒计数，杜绝游标与配额割裂
+    def commit_watch_batch(
+        self,
+        *,
+        cursor_seq: int,
+        wake_day: date | None = None,
+        wake_increment: int = 0,
+    ) -> tuple[int, int]:
+        if isinstance(cursor_seq, bool) or not isinstance(cursor_seq, int) or cursor_seq < 0:
+            raise ValueError(f"cursor_seq 必须为非负整数：{cursor_seq!r}")
+        if isinstance(wake_increment, bool) or not isinstance(wake_increment, int) or wake_increment < 0:
+            raise ValueError(f"wake_increment 必须为非负整数：{wake_increment!r}")
+        ref_day = wake_day if wake_day is not None else to_shanghai_datetime(self._now_fn()).date()
+        day_str = ref_day.isoformat()
+        with self._lock:
+            if cursor_seq < self._state.event_cursor:
+                raise ValueError(f"event_cursor 不允许回退：{cursor_seq} < {self._state.event_cursor}")
+            if cursor_seq >= self._state.next_event_seq:
+                raise ValueError(f"event_cursor 超出已产生事件上界：{cursor_seq} >= {self._state.next_event_seq}")
+            pruned_wakes = self._prune_daily_wakes_map(self._state.daily_wakes, ref_day=ref_day)
+            new_count = pruned_wakes.get(day_str, 0) + wake_increment
+            if wake_increment > 0:
+                pruned_wakes[day_str] = new_count
+            if cursor_seq == self._state.event_cursor and pruned_wakes == self._state.daily_wakes:
+                return cursor_seq, new_count
+            candidate = replace(
+                self._state,
+                event_cursor=cursor_seq,
+                daily_wakes=pruned_wakes,
+            )
+            self._commit_state_locked(candidate)
+            return cursor_seq, new_count
+
+    # 单调记录每日晚间复盘已完成日期（防止同日重复触发与跨日倒退）
+    def mark_daily_review_done(self, day: date) -> str:
+        day_str = day.isoformat()
+        with self._lock:
+            if self._state.last_daily_review_date and day_str < self._state.last_daily_review_date:
+                raise ValueError(
+                    f"last_daily_review_date 不允许回退：{day_str} < {self._state.last_daily_review_date}"
+                )
+            if self._state.last_daily_review_date == day_str:
+                return day_str
+            self._commit_state_locked(replace(self._state, last_daily_review_date=day_str))
+            return day_str
 
     # 返回当前观察存储使用的规范化北京时间
     def now(self) -> datetime:
@@ -445,18 +537,29 @@ class WatchStore:
 
     # 返回单锁一致的只读状态摘要（供 /status 使用；若事件日志损坏则汇报 error 字段而不拖垮服务）
     def status_summary(self) -> dict[str, object]:
+        today_str = to_shanghai_datetime(self._now_fn()).date().isoformat()
         with self._lock:
             cursor = self._state.event_cursor
             next_seq = self._state.next_event_seq
+            today_wakes = self._state.daily_wakes.get(today_str, 0)
+            last_review = self._state.last_daily_review_date
             try:
                 all_events = self._scan_all_events_locked()
             except WatchStoreError as exc:
-                return {"event_cursor": cursor, "next_event_seq": next_seq, "error": str(exc)}
+                return {
+                    "event_cursor": cursor,
+                    "next_event_seq": next_seq,
+                    "today_wakes": today_wakes,
+                    "last_daily_review_date": last_review,
+                    "error": str(exc),
+                }
             unconsumed = sum(1 for _, ev in all_events if ev.seq > cursor)
             return {
                 "event_cursor": cursor,
                 "next_event_seq": next_seq,
                 "unconsumed_events": unconsumed,
+                "today_wakes": today_wakes,
+                "last_daily_review_date": last_review,
             }
 
     # 提交单条事件草稿，若被 (source, key) 去重或 state 未变抑制则返回 None

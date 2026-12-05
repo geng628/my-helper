@@ -288,12 +288,13 @@ class ModelDecl:
     col: int
 
 
-# 顶层 DSL 程序 AST 节点（可选 default / consolidator 声明 + 全部 model 块）
+# 顶层 DSL 程序 AST 节点（可选 default / consolidator / watch 声明 + 全部 model 块）
 @dataclass(frozen=True)
 class ModelsDSLProgram:
     default_model: tuple[str, int, int] | None
     models: tuple[ModelDecl, ...]
     consolidator_model: tuple[str, int, int] | None = None
+    watch_model: tuple[str, int, int] | None = None
 
 
 # 词法分析器：支持 # 注释、单双引号字符串、免引号裸值（URL/密钥/数字）与花括号块
@@ -432,6 +433,7 @@ class _DSLParser:
     def parse(self) -> ModelsDSLProgram:
         default_decl: tuple[str, int, int] | None = None
         consolidator_decl: tuple[str, int, int] | None = None
+        watch_decl: tuple[str, int, int] | None = None
         models: list[ModelDecl] = []
 
         self._skip_newlines()
@@ -439,7 +441,7 @@ class _DSLParser:
             tok = self._peek()
             if tok.kind != "WORD":
                 raise DSLCompileError(
-                    f"顶层期望 use、add、default、consolidator 或 model 声明，实际遇到 {tok.value!r}。",
+                    f"顶层期望 use、add、default、consolidator、watch 或 model 声明，实际遇到 {tok.value!r}。",
                     source=self._source,
                     line=tok.line,
                     col=tok.col,
@@ -458,6 +460,13 @@ class _DSLParser:
                     raise DSLCompileError("不允许重复声明 consolidator。", source=self._source, line=tok.line, col=tok.col)
                 consolidator_decl = (target.value, target.line, target.col)
                 self._expect_line_end()
+            elif tok.value == "watch":
+                self._advance()
+                target = self._expect("WORD", "watch 后必须指定值班模型名称。")
+                if watch_decl is not None:
+                    raise DSLCompileError("不允许重复声明 watch。", source=self._source, line=tok.line, col=tok.col)
+                watch_decl = (target.value, target.line, target.col)
+                self._expect_line_end()
             elif tok.value in {"use", "add"}:
                 decl, is_default = self._parse_preset_line()
                 models.append(decl)
@@ -474,7 +483,7 @@ class _DSLParser:
                 models.append(self._parse_model_block())
             else:
                 raise DSLCompileError(
-                    f"未知顶层指令 {tok.value!r}（支持 use、add、default、consolidator 与 model）。",
+                    f"未知顶层指令 {tok.value!r}（支持 use、add、default、consolidator、watch 与 model）。",
                     source=self._source,
                     line=tok.line,
                     col=tok.col,
@@ -485,6 +494,7 @@ class _DSLParser:
             default_model=default_decl,
             models=tuple(models),
             consolidator_model=consolidator_decl,
+            watch_model=watch_decl,
         )
 
     # 解析极简一行预设语句：`use/add <厂商> [模型名] [api_key]`，自动展开为完整 ModelDecl AST
@@ -778,15 +788,23 @@ def compile_models_dsl(text: str, source: str = "models.dsl") -> dict[str, objec
         "default": default_name,
         "models": emitted_models,
     }
+    roles: dict[str, str] = {}
     if program.consolidator_model is not None:
-        compiled["roles"] = {
-            "consolidator": _resolve_target_model(
-                program.consolidator_model,
-                emitted_models,
-                directive="consolidator",
-                source=source,
-            )
-        }
+        roles["consolidator"] = _resolve_target_model(
+            program.consolidator_model,
+            emitted_models,
+            directive="consolidator",
+            source=source,
+        )
+    if program.watch_model is not None:
+        roles["watch"] = _resolve_target_model(
+            program.watch_model,
+            emitted_models,
+            directive="watch",
+            source=source,
+        )
+    if roles:
+        compiled["roles"] = roles
     return compiled
 
 
