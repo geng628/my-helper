@@ -10,7 +10,7 @@
 # 1. 安装开发环境（仅安装开发测试依赖 pytest）
 uv sync
 
-# 2. 运行确定性单测与架构/安全守卫（303 passed，零外部 API 调用）
+# 2. 运行确定性单测与架构/安全守卫（312 passed，零外部 API 调用）
 uv run pytest -v
 
 # 3. 配置模型并启动对话（CLI 终端、本地网页端或 Linux Telegram 守护三选一）
@@ -27,8 +27,8 @@ uv run python scripts/telegram_bot.py
 
 - **多厂商流式对话与思考视图**
   原生支持 OpenAI、DeepSeek（含 Reasoner 思考流）、Anthropic Claude、Google Gemini、通义千问、Kimi、GLM 与 Ollama；支持同一会话中途热切换模型，以及「前台思考模型 + 后台整理模型」双槽分工，可实时折叠推理过程并随时停止生成。
-- **透明可控的 Markdown 长期记忆**
-  长期记忆以纯文本存储在 `data/memory/`，可用任意编辑器查看或修改；后台自动沉淀新事实、替换冲突旧值并归档过期日程，配合内置 SQLite FTS5 双语全文检索按需召回。
+- **透明可控的 Markdown 长期记忆与观察工作区**
+  长期记忆以纯文本存储在 `data/memory/`，可用任意编辑器查看或修改；后台自动沉淀新事实、替换冲突旧值并归档过期日程，配合内置 SQLite FTS5 双语全文检索按需召回。统一事件观察工作区位于 `data/workspace/watch/`（`WATCH.md` 嘱托、`inbox.md` 待看、`notes.md` 便签、`events/` 事件流与 `log/` 流水），支持 `sources/*.jsonl`、受控可执行脚本探针、纯标准库 RSS/Atom 订阅与本地复习/截止日期扫描。
 - **开箱即用的工具、定时调度与学习插件**
   内置 **6 个文件/记忆工具**（`list_files`、`search_markdown`、`read_markdown`、`write_file`、`remember_fact`、`save_rule`）、**3 个持久化定时工具**（`schedule_job`、`list_jobs`、`cancel_job`，支持 `once`/`daily`/`weekly`/`interval` 与 `notify`/`run`）及 **8 个插件工具**（时间、计算示例、跨会话历史检索、受控只读命令行、联网搜索与抓取、间隔复习卡片 `save_study_card`/`list_due_reviews`）；默认按 [config/tools.json](config/tools.json) 白名单启用 16 个工具与 2 个只读快捷命令（`cmd_git_status`、`cmd_disk_usage`）。
 - **默认开启的安全护栏**
@@ -85,7 +85,7 @@ uv run python -m evals --mode memory --model deepseek --workers 3 --output /tmp/
 
 ## 测试基线与评测结果
 
-- **当前质量基线**：确定性单测 **`303 passed`**，多线程语句覆盖率 **`93.12%`**（CI 门禁 `>= 90%`），离线检索 `fts5_bm25` 回归 **`38/40 (95.0%)`**。
+- **当前质量基线**：确定性单测 **`312 passed`**，多线程语句覆盖率 **`92.53%`**（CI 门禁 `>= 90%`），离线检索 `fts5_bm25` 回归 **`38/40 (95.0%)`**。
 - **评测方法与局限说明**（逐轮明细见 [docs/dev-log.md](docs/dev-log.md)）：
   1. [evals/sample_cases.jsonl](evals/sample_cases.jsonl)（40 题）与 [evals/memory_scenarios.jsonl](evals/memory_scenarios.jsonl)（16 场景）为**仓库内开发回归集**，外部泛化请重点参考公开集。
   2. `LongMemEval_oracle` 为仅含证据会话的官方 Oracle 子集分层抽样（`70/500`，每类 10 题），衡量多轮提炼、更新与时序问答准确率，**非全库噪声检索召回率**。
@@ -116,7 +116,7 @@ my_helper_v2/
 ├── scripts/                   # 离线演示（demo.py）、本地网页端（web_chat.py）、Telegram 守护（telegram_bot.py）与覆盖率脚本
 ├── deploy/                    # Linux systemd 托管服务模板（my-helper-telegram.service）
 ├── evals/                     # 顶层离线与实模评测套件（search / agent / memory / download）
-├── tests/                     # 确定性单测、宿主隔离、跨协议契约、模糊/差分与架构守卫（303 passed）
+├── tests/                     # 确定性单测、宿主隔离、跨协议契约、模糊/差分与架构守卫（312 passed）
 ├── docs/
 │   ├── architecture.md        # 完整架构剖析、插件主板、KV Cache、动态压缩与纵深安全详解
 │   ├── mvp-design.md          # 系统设计图、模块职责与工程权衡
