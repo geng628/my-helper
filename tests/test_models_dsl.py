@@ -729,10 +729,14 @@ def test_tools_config_and_app_dual_model_consolidator_slot_and_reload(
 
     # 捕获 Web 启动调用 build_app 的参数
     def fake_web_build_app(**kwargs):
+        from personal_assistant.assistant.session_runtime import SessionRuntime
+
         captured_web.update(kwargs)
 
-        # 仅含 close 空方法的轻量应用替身
+        # 仅含 close 与 session_runtime 的轻量应用替身
         class _DummyApp:
+            session_runtime = SessionRuntime()
+
             # 清理占位
             def close(self):
                 return None

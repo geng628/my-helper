@@ -21,6 +21,7 @@ from personal_assistant.ai import (
     AssistantMessageEvent,
     Context,
     ModelInvoker,
+    StreamAbortedError,
     StreamDone,
     StreamOptions,
     TextDelta,
@@ -1610,4 +1611,290 @@ console.log("TICKET_PARSE_OK");
         probe_run = subprocess.run(["node", "-e", probe_script], capture_output=True, text=True, check=False)
         assert probe_run.returncode == 0, f"票据提取函数校验失败：{probe_run.stderr}"
         assert "TICKET_PARSE_OK" in probe_run.stdout
+
+
+# 回归测试：Latin-1 上标/超长时间戳 Cookie 绝不触发 500、host=0.0.0.0+public_port 边界、--require-auth 与 --auth-token 共存、错误脱敏、503 与 SIGTERM 打断在途流式请求
+def test_web_chat_security_hardening_and_sigterm_inflight_stream_regression(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import signal
+    import time
+
+    from personal_assistant.assistant.proactive_runtime import (
+        ProactiveRuntime,
+        TelegramStoredConfig,
+        save_telegram_config,
+    )
+    from personal_assistant.assistant.web_auth import SESSION_COOKIE_NAME, WebAuthStore
+    from scripts.web_chat import _resolve_public_port, main as web_main
+
+    # 1. 端口校验拒绝 <=0 与 >65535，并由单一 _resolve_public_port 统一处理
+    for bad_port in (0, -1, 65536, 99999):
+        with pytest.raises(ValueError):
+            _resolve_public_port(bad_port)
+    monkeypatch.setenv("MY_HELPER_PUBLIC_PORT", "70000")
+    with pytest.raises(ValueError):
+        _resolve_public_port(None)
+    monkeypatch.delenv("MY_HELPER_PUBLIC_PORT", raising=False)
+
+    # 2. host="0.0.0.0" + public_port + auth_store + auth_token 联合安全边界（含异常 Cookie 零 500）
+    data_root = tmp_path / "hard_data"
+    user_cfg = data_root / "config"
+    app = AssistantApp(data_root=data_root, user_config_dir=user_cfg, llm=WebTestLLM([]))
+    auth_store = WebAuthStore(data_root)
+    runtime = ProactiveRuntime(app)
+    server = create_web_server(
+        app,
+        host="0.0.0.0",
+        port=0,
+        auth_token="explicit-bearer-token",
+        auth_store=auth_store,
+        proactive_runtime=runtime,
+        public_port=9123,
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base_url = f"http://127.0.0.1:{server.server_port}"
+    try:
+        # 2a. Latin-1 上标 (\xb2) 与 >4300 位数字 Cookie 绝不触发 HTTP 500
+        mac_dummy = "a" * 64
+        for evil_cookie in (
+            f"{SESSION_COOKIE_NAME}=\xb2.{mac_dummy}",
+            f"{SESSION_COOKIE_NAME}=\xb3.{mac_dummy}",
+            f"{SESSION_COOKIE_NAME}={'9' * 5000}.{mac_dummy}",
+        ):
+            st_auth, _h, body_auth = _raw_http_request_with_headers(
+                base_url, "/api/auth/status", headers={"Cookie": evil_cookie}
+            )
+            assert st_auth == 200 and json.loads(body_auth) == {"auth_required": True, "authenticated": False}
+            st_api, _h, _b = _raw_http_request_with_headers(
+                base_url, "/api/status", headers={"Cookie": evil_cookie}
+            )
+            assert st_api == 401
+
+        # 2b. 同时支持一次性票据 Cookie 与显式 --auth-token Bearer
+        ticket = auth_store.issue_ticket()
+        st_tkt, hdrs, _ = _raw_http_request_with_headers(
+            base_url,
+            "/api/auth/ticket",
+            method="POST",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"ticket": ticket}).encode("utf-8"),
+        )
+        assert st_tkt == 200
+        cookie_pair = [v for k, v in hdrs if k.lower() == "set-cookie"][0].split(";", 1)[0]
+
+        for ok_headers in (
+            {"Host": "127.0.0.1:9123", "Origin": "http://127.0.0.1:9123", "Cookie": cookie_pair},
+            {"Host": "localhost:9123", "Origin": "http://localhost:9123", "Cookie": cookie_pair},
+            {"Host": f"127.0.0.1:{server.server_port}", "Authorization": "Bearer explicit-bearer-token"},
+        ):
+            st_ok, _h, _b = _raw_http_request_with_headers(base_url, "/api/status", headers=ok_headers)
+            assert st_ok == 200, f"预期 200，实际 {st_ok}，headers={ok_headers}"
+
+        for bad_headers in (
+            {"Host": "evil.example:9123", "Cookie": cookie_pair},
+            {"Host": "127.0.0.1:9123", "Origin": "https://evil.example", "Cookie": cookie_pair},
+            {"Host": "127.0.0.1:9123", "Sec-Fetch-Site": "cross-site", "Cookie": cookie_pair},
+        ):
+            st_bad, _h, _b = _raw_http_request_with_headers(base_url, "/api/status", headers=bad_headers)
+            assert st_bad == 403, f"预期 403，实际 {st_bad}，headers={bad_headers}"
+
+        # 2c. 留空 bot_token 触发错误与留空 proxy_url 保留带鉴权代理凭据、已关闭 runtime 返回 503 且全程脱敏
+        saved_tok = "987654:SAVED-BOT-SECRET-TOKEN"
+        saved_proxy = "http://user:proxy-pass-999@127.0.0.1:7890"
+        save_telegram_config(
+            runtime.config_path,
+            TelegramStoredConfig(
+                bot_token=saved_tok,
+                allowed_chat_id="55555",
+                proxy_url=saved_proxy,
+                enabled=False,
+            ),
+        )
+        # 留空 bot_token 且不传 proxy_url 修改 daily_review_time，代理账密原样保留
+        st_keep, _h, body_keep = _raw_http_request_with_headers(
+            base_url,
+            "/api/telegram/setup",
+            method="POST",
+            headers={"Content-Type": "application/json", "Cookie": cookie_pair},
+            body=json.dumps({"bot_token": "", "enabled": False, "daily_review_time": "22:30"}).encode("utf-8"),
+        )
+        assert st_keep == 200 and saved_tok not in body_keep and "proxy-pass-999" not in body_keep
+        disk_cfg = json.loads(runtime.config_path.read_text(encoding="utf-8"))
+        assert disk_cfg["bot_token"] == saved_tok and disk_cfg["proxy_url"] == saved_proxy
+
+        # 留空 bot_token 但触发校验错误时，响应绝不泄漏已存 bot_token 或代理密码
+        st_err, _h, body_err = _raw_http_request_with_headers(
+            base_url,
+            "/api/telegram/setup",
+            method="POST",
+            headers={"Content-Type": "application/json", "Cookie": cookie_pair},
+            body=json.dumps({"bot_token": "", "daily_review_time": "99:99"}).encode("utf-8"),
+        )
+        assert st_err == 400 and saved_tok not in body_err and "proxy-pass-999" not in body_err
+
+        # 关闭 runtime 后再调用 /api/telegram/setup 应返回干净 503 JSON
+        runtime.close()
+        st_closed, _h, body_closed = _raw_http_request_with_headers(
+            base_url,
+            "/api/telegram/setup",
+            method="POST",
+            headers={"Content-Type": "application/json", "Cookie": cookie_pair},
+            body=json.dumps({"bot_token": "", "enabled": False}).encode("utf-8"),
+        )
+        assert st_closed == 503 and saved_tok not in body_closed and "error" in json.loads(body_closed)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=3.0)
+        runtime.close()
+        app.close()
+
+    # 2d. 损坏 telegram.json 含疑似令牌时，start_from_saved_or_env 抛出的 ValueError 亦必须已脱敏
+    bad_data = tmp_path / "bad_tg_data"
+    bad_cfg = bad_data / "config"
+    bad_cfg.mkdir(parents=True)
+    leaked_probe = "11223344:AAHsecretLeakToken1234567890"
+    (bad_cfg / "telegram.json").write_text(
+        json.dumps(
+            {
+                "bot_token": leaked_probe,
+                "allowed_chat_id": "123",
+                "proxy_url": "ftp://u:p@127.0.0.1:7890",
+            }
+        ),
+        encoding="utf-8",
+    )
+    bad_app = AssistantApp(data_root=bad_data, user_config_dir=bad_cfg, llm=WebTestLLM([]))
+    bad_rt = ProactiveRuntime(bad_app)
+    try:
+        with pytest.raises(ValueError) as exc_info:
+            bad_rt.start_from_saved_or_env()
+        assert "u:p@" not in str(exc_info.value) and leaked_probe not in str(exc_info.value)
+    finally:
+        bad_rt.close()
+        bad_app.close()
+
+    # 3. --open --require-auth 自动打开携带 #t= 的登录链接，且 --require-auth + --auth-token 同时启用 auth_store
+    opened_urls: list[str] = []
+    captured_auth_store: list[object] = []
+
+    # 空 HTTP 服务替身，立即结束 serve_forever
+    class _InstantServer:
+        server_port = 8765
+
+        # 立即返回
+        def serve_forever(self) -> None:
+            return None
+
+        # 空停机
+        def shutdown(self) -> None:
+            return None
+
+        # 空关闭
+        def server_close(self) -> None:
+            return None
+
+    open_app = AssistantApp(data_root=tmp_path / "open_data", llm=WebTestLLM([]))
+    try:
+        monkeypatch.setattr("scripts.web_chat.build_app", lambda **_kw: open_app)
+        monkeypatch.setattr("scripts.web_chat.webbrowser.open", lambda u: opened_urls.append(u))
+
+        # 捕获 auth_store 与 auth_token 参数
+        def _capture_srv(_app, **_kw):
+            captured_auth_store.append((_kw.get("auth_store"), _kw.get("auth_token")))
+            return _InstantServer()
+
+        monkeypatch.setattr("scripts.web_chat.create_web_server", _capture_srv)
+        monkeypatch.setattr(open_app, "close", lambda: None)
+        rc_open = web_main(["--require-auth", "--auth-token", "coexist-tok", "--open"])
+        assert rc_open == 0
+        assert len(captured_auth_store) == 1
+        assert captured_auth_store[0][0] is not None and captured_auth_store[0][1] == "coexist-tok"
+        assert len(opened_urls) == 1 and opened_urls[0].startswith("http://127.0.0.1:8765/#t=")
+    finally:
+        AssistantApp.close(open_app)
+
+    # 4. 真 SIGTERM 打断在途阻塞 /api/chat/stream 请求：验证 abort_all 先于 server_close 执行、绝不死锁且 4s 内返回 0
+    stream_entered = threading.Event()
+    stream_aborted = threading.Event()
+
+    # 模拟长时间阻塞直到收到 AbortSignal 的流式模型
+    class _BlockingStreamLLM:
+        last_usage: TokenUsage | None = None
+
+        # 阻塞等待 abort_signal 触发后立即抛 StreamAbortedError 退出
+        def stream(self, context: Context, options: StreamOptions | None = None) -> Iterator[AssistantMessageEvent]:
+            del context
+            stream_entered.set()
+            sig = options.abort_signal if options is not None else None
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                if sig is not None and sig.aborted:
+                    stream_aborted.set()
+                    raise StreamAbortedError(sig.reason or "aborted")
+                time.sleep(0.02)
+            yield StreamDone(reason="stop", message=AssistantMessage.from_text("timeout", stop_reason="stop"))
+
+        # 同步回退
+        def complete(self, context: Context, options: StreamOptions | None = None) -> AssistantMessage:
+            del context, options
+            return AssistantMessage.from_text("ok", stop_reason="stop")
+
+    sig_app = AssistantApp(data_root=tmp_path / "sig_stream_data", llm=_BlockingStreamLLM())
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    probe.bind(("127.0.0.1", 0))
+    sig_port = probe.getsockname()[1]
+    probe.close()
+
+    # 在主线程运行 web_main，后台线程发流式请求并在进入阻塞后发 SIGTERM
+    monkeypatch.setattr("scripts.web_chat.build_app", lambda **_kw: sig_app)
+    monkeypatch.setattr("scripts.web_chat.create_web_server", create_web_server)
+
+    req_errors: list[BaseException] = []
+
+    # 后台发起在途流式请求并向当前进程发送 SIGTERM
+    def _client_and_sigterm() -> None:
+        try:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                try:
+                    st_chk, _ = _http_request(f"http://127.0.0.1:{sig_port}/api/auth/status")
+                    if st_chk == 200:
+                        break
+                except OSError:
+                    time.sleep(0.02)
+
+            # 发起阻塞流式请求，待进入模型阻塞后再发 SIGTERM
+            def _open_stream() -> None:
+                try:
+                    _raw_http_request(
+                        f"http://127.0.0.1:{sig_port}",
+                        "/api/chat/stream",
+                        method="POST",
+                        headers={"Content-Type": "application/json"},
+                        body=json.dumps({"message": "阻塞测试", "chat_id": "sig-chat"}).encode("utf-8"),
+                    )
+                except OSError:
+                    pass
+
+            st_th = threading.Thread(target=_open_stream, daemon=True)
+            st_th.start()
+            assert stream_entered.wait(timeout=4.0), "未进入流式请求阻塞点"
+            os.kill(os.getpid(), signal.SIGTERM)
+            st_th.join(timeout=4.0)
+        except BaseException as exc:  # noqa: BLE001
+            req_errors.append(exc)
+
+    driver = threading.Thread(target=_client_and_sigterm, daemon=True)
+    driver.start()
+    t0 = time.monotonic()
+    rc_sig = web_main(["--host", "127.0.0.1", "--port", str(sig_port)])
+    elapsed = time.monotonic() - t0
+    driver.join(timeout=4.0)
+    assert not req_errors, f"SIGTERM 测试驱动异常：{req_errors}"
+    assert rc_sig == 0
+    assert stream_aborted.is_set(), "SIGTERM 必须通过 abort_all 主动打断在途流式请求"
+    assert elapsed < 4.0, f"SIGTERM 停机耗时过长：{elapsed:.2f}s"
 

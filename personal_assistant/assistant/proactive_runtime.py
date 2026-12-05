@@ -599,7 +599,7 @@ class ProactiveRuntime:
                     self._state = "error"
                     self._bot_username = ""
                     self._last_error = safe_err
-                raise
+                raise ValueError(safe_err) from None
 
             if saved is not None:
                 if not saved.enabled:
