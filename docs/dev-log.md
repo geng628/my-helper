@@ -293,6 +293,22 @@
   - 离线检索（`fts5_bm25`）：保持 `38/40 (95.0%)`；五树 AST 中文 `#` 注释缺失 **`0`**，四树 `# type: ignore` 为 **`0`**，全仓 17 份受管 Markdown 相对链接断链 **`0`**，`git diff --check` 零告警。
 - **已知边界与下一步**：本 PR 聚焦底层凭据隔离与 `ProactiveRuntime` 内核，未改动 `scripts/telegram_bot.py` 与 `scripts/web_chat.py`；后续 PR 可直接基于 `MY_HELPER_USER_CONFIG` 与 `ProactiveRuntime` 接入统一 Web 控制台设置页与容器一体化入口。
 
+### [2026-12-05] 零手写配置网页引导、2 分钟一次性登录链接、主动控制面板与 Docker 命名卷统一入口（Issue `#145`，分支 `feat/issue-145-foolproof-onboarding-and-docker-entry`）
+- **背景与目标**：承接 Issue `#143` 的只读/可写配置分离与 `ProactiveRuntime`，彻底消除新手首次部署需要手写 `.env`/`models.dsl`、提前 `mkdir -p data` 与手动对齐 UID 权限的门槛，保留原有 Web Chat 完整流式对话能力，补齐 Akashic 风格 2 分钟一次性 `#t=` 登录链路、网页主动值班设置面板与 Docker 命名卷统一只读沙箱入口。
+- **核心改动**：
+  - **Commit 1（`e19b891`）— 一次性登录票据与 HttpOnly Cookie 会话原语（[../personal_assistant/assistant/web_auth.py](../personal_assistant/assistant/web_auth.py)、[../tests/test_web_auth.py](../tests/test_web_auth.py)）**：纯标准库实现 `WebAuthStore`（`0700` `data/state/` + `0600` `web_auth.token` / `web_tickets.json`、进程内互斥锁 + POSIX 目录级 `flock` 跨进程同步、全路径拒软链含悬空软链、磁盘仅存 SHA-256 哈希、首次兑换原子销毁防并发重放、HMAC-SHA256 签名 `<exp>.<hex_mac>` 会话 Cookie 及 `verify_bearer_header` 共享恒定时间校验）；单测覆盖 8 线程并发抢兑 1 票仅 1 胜、过期清理与 32 上限、伪造篡改拦截与跨实例互通。
+  - **Commit 2（`b0bcc06`）— Web 鉴权握手、Telegram 热启停与 WATCH/jobs 管理接口（[../scripts/web_chat.py](../scripts/web_chat.py)、[../personal_assistant/assistant/watch_store.py](../personal_assistant/assistant/watch_store.py)、[../personal_assistant/assistant/proactive_runtime.py](../personal_assistant/assistant/proactive_runtime.py)、[../scripts/telegram_bot.py](../scripts/telegram_bot.py)、[../tests/conftest.py](../tests/conftest.py)、[../tests/test_web_chat.py](../tests/test_web_chat.py)、[../tests/test_models_dsl.py](../tests/test_models_dsl.py)）**：在 `WatchStore` 新增单锁防软链 64KB 上限 `write_watch_instructions()`；将异步信号安全管道停机逻辑抽离为共享 `install_graceful_shutdown` 供 `scripts/telegram_bot.py` 与 `scripts/web_chat.py` 复用（零跨文件重复）；`scripts/web_chat.py` 接入 `/api/auth/status`、`/api/auth/ticket`、`/api/auth/logout`、`/api/telegram`、`/api/telegram/test`、`/api/telegram/setup`（留空自动保留已存 Token）、`/api/watch`、`/api/watch/instructions`、`/api/jobs`、`/api/jobs/cancel` 及 `--require-auth` / `--enable-proactive` / `--login-url` / `--public-port`（自动将对外映射端口并入 `Host`/`Origin` 白名单），并验证真实子进程零配置启动与 `SIGTERM` 优雅退出。
+  - **Commit 3（`54598e1`）— 网页端 `#t=` 自动登录、首次零配置填 Key 引导与三标签主动面板（[../scripts/web_ui.html](../scripts/web_ui.html)、[../tests/test_web_chat.py](../tests/test_web_chat.py)）**：纯原生 HTML/CSS/JS（零外部 CDN、零 `window.prompt`），启动自动解析 `#t=` 并立即 `history.replaceState` 清历史换取 `HttpOnly` Cookie、未认证展示含 `--login-url` 命令提示的中文登录卡片、未配置模型时自动弹出「欢迎使用：只需填一个模型 API Key 即可开聊」弹窗，顶栏新增「主动值班与设置」三标签面板（模型配置 / Telegram 主动值班 / 嘱托与待看）并通过 Node 全脚本语法与票据解析校验。
+  - **Commit 4（`569a760`）— Docker 命名卷零权限坑统一入口与 Linux 实容器全链路 CI（[../Dockerfile](../Dockerfile)、[../compose.yaml](../compose.yaml)、[../.env.example](../.env.example)、[../.github/workflows/test.yml](../.github/workflows/test.yml)、[../tests/test_docker_deploy.py](../tests/test_docker_deploy.py)）**：`Dockerfile` 配置 `MY_HELPER_USER_CONFIG=/app/data/config`、`EXPOSE 8765`、免代理直探 `/api/auth/status` 的 `HEALTHCHECK` 与默认 Web+主动统一 `ENTRYPOINT`；`compose.yaml` 切换为命名卷 `data:/app/data`、仅映射 `127.0.0.1:${MY_HELPER_PORT:-8765}:8765`、保留全部内核硬隔离并注释宿主机挂载与 `host.docker.internal` 代理；升级 `docker-sandbox` CI 在 `--network=none` 只读非 root 实容器内验真零配置启动、`--login-url` 换 Cookie、网页填 Key 写 `0600 /app/data/config/models.dsl`、编辑 `WATCH.md` 与 `SIGTERM` 退场，并在单测中对 CI 内嵌 Python 做 AST 语法守卫。
+  - **Commit 5（本次文档提交）— 同步 README 三步上手指南、架构文档与交接日志（[../README.md](../README.md)、[architecture.md](architecture.md)、[dev-log.md](dev-log.md)）**。
+- **验证与同口径对比（`58d402b` → 本次提交）**：
+  - 单元测试：`333 passed → 345 passed`（`uv run pytest -v`，零失败、零跳过）；
+  - 多线程语句覆盖率（`uv run python scripts/coverage_report.py --fail-under 90`）：`92.96% → 92.94%`（`covered=11432/12301, miss=869`；新增 `web_auth.py` `95.36%`、`proactive_runtime.py` `92.17%`、`watch_store.py` `92.24%`）；
+  - 离线检索（`fts5_bm25`）：保持 `38/40 (95.0%)`（recall `0.9483` / MRR `0.9483` / `negative_clean_rate=1.0`）；
+  - 静态守卫：五树 AST 中文 `#` 注释缺失 **`0`**（`2130` 个定义），四树 `# type: ignore` 为 **`0`**，全仓 `17` 份受管 Markdown 相对链接断链 **`0`**，`docker compose config -q` 通过，`git diff --check` 零告警；
+  - 实模评测口径：本次仅涉及 Web 鉴权、控制面 UI、观察存储写接口与 Docker 容器入口，未改动检索/记忆/提示词/上下文，沿用既有实模基线。
+- **已知边界与下一步**：Docker 默认仅映射 `127.0.0.1:${MY_HELPER_PORT:-8765}:8765`；如需经宿主机代理访问 Telegram，需取消 `compose.yaml` 中 `extra_hosts` 注释并在网页端填写 `http://host.docker.internal:<端口>`；后续推送 PR 后由 GitHub Actions `ubuntu-latest` 的 `verify` 与 `docker-sandbox` 双任务完成实容器端到端验收。
+
 ---
 
 ## 六、后续迭代追加记录模板
