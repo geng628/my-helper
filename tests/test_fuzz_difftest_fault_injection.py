@@ -150,10 +150,24 @@ def test_dual_cursor_state_machine_oracle_difftest(tmp_path: Path) -> None:
                 u_id, a_id = state.append_turn(cid, user_text, asst_text, created_at=stamp)
                 assert (u_id, a_id) == (next_id, next_id + 1)
                 oracle_msgs[cid].append(
-                    {"id": u_id, "chat_id": cid, "role": "user", "content": user_text, "created_at": stamp}
+                    {
+                        "id": u_id,
+                        "chat_id": cid,
+                        "role": "user",
+                        "content": user_text,
+                        "created_at": stamp,
+                        "source": "chat",
+                    }
                 )
                 oracle_msgs[cid].append(
-                    {"id": a_id, "chat_id": cid, "role": "assistant", "content": asst_text, "created_at": stamp}
+                    {
+                        "id": a_id,
+                        "chat_id": cid,
+                        "role": "assistant",
+                        "content": asst_text,
+                        "created_at": stamp,
+                        "source": "chat",
+                    }
                 )
                 next_id += 2
 

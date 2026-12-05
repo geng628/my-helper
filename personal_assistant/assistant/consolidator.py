@@ -105,7 +105,18 @@ class MemoryConsolidator:
         value = getattr(self._usage_local, "value", None)
         return value if isinstance(value, TokenUsage) else None
 
-    # 仅读取未沉淀原始消息，按强刷/空闲或条数字符阈值选出待沉淀原始消息批次
+    # 裁剪批次末尾尚未被用户接话的主动推送，避免将主动消息与紧随其后的用户回复劈开
+    @staticmethod
+    def _trim_trailing_proactive(messages: list[dict[str, object]]) -> list[dict[str, object]]:
+        last_chat_idx = -1
+        for idx, msg in enumerate(messages):
+            if msg.get("source", "chat") == "chat":
+                last_chat_idx = idx
+        if last_chat_idx < 0:
+            return []
+        return messages[: last_chat_idx + 1]
+
+    # 仅读取未沉淀原始消息，剥离尾部未接话的主动推送后按强刷/空闲或阈值选出含真实用户对话的待沉淀批次
     def select_batch(
         self,
         chat_id: str,
@@ -113,23 +124,56 @@ class MemoryConsolidator:
         force: bool = False,
         is_idle: bool = False,
     ) -> list[dict[str, object]] | None:
-        messages = self.state.unconsolidated_messages(chat_id)
-        if not messages:
+        raw_messages = self.state.unconsolidated_messages(chat_id)
+        if not raw_messages:
             return None
+        messages = self._trim_trailing_proactive(raw_messages)
+        if not messages or not any(msg.get("role") == "user" for msg in messages):
+            return None
+
         if force or is_idle:
             if len(messages) < self.policy.min_idle_messages:
                 return None
-            return select_turn_aligned_batch(
-                messages, len(messages), self.policy.max_batch_messages
+            eligible_end = len(messages)
+            batch: list[dict[str, object]] | None = select_turn_aligned_batch(
+                messages, eligible_end, self.policy.max_batch_messages
             )
-        return select_threshold_batch(
-            messages,
-            max_messages=self.policy.max_unconsolidated_messages,
-            max_chars=self.policy.max_unconsolidated_chars,
-            keep_recent=self.policy.keep_recent_messages,
-            min_batch=self.policy.min_batch_messages,
-            max_batch=self.policy.max_batch_messages,
+        else:
+            eligible_end = len(messages) - max(0, self.policy.keep_recent_messages)
+            batch = select_threshold_batch(
+                messages,
+                max_messages=self.policy.max_unconsolidated_messages,
+                max_chars=self.policy.max_unconsolidated_chars,
+                keep_recent=self.policy.keep_recent_messages,
+                min_batch=self.policy.min_batch_messages,
+                max_batch=self.policy.max_batch_messages,
+            )
+        if not batch:
+            return None
+
+        trimmed = self._trim_trailing_proactive(batch)
+        if any(msg.get("role") == "user" for msg in trimmed):
+            return trimmed
+
+        # 若可沉淀前缀内确实存在真实用户对话，仅因前置未接话主动消息超过 max_batch_messages 导致首窗未覆盖到用户，
+        # 则丢弃过旧前置主动消息（仅保留紧邻首条用户消息的至多 2 条上下文）防止游标活锁
+        eligible = messages[: max(0, eligible_end)]
+        first_user_idx = next(
+            (idx for idx, msg in enumerate(eligible) if msg.get("role") == "user"),
+            None,
         )
+        if first_user_idx is None:
+            return None
+        start_idx = max(0, first_user_idx - 2)
+        shifted = select_turn_aligned_batch(
+            eligible[start_idx:],
+            len(eligible) - start_idx,
+            self.policy.max_batch_messages,
+        )
+        final_batch = self._trim_trailing_proactive(shifted)
+        if not final_batch or not any(msg.get("role") == "user" for msg in final_batch):
+            return None
+        return final_batch
 
     # 对指定会话执行一次完整沉淀：归档过期记忆、读旧改旧消冲突并落盘，最后单调推进沉淀游标
     def consolidate_once(

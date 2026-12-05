@@ -41,7 +41,12 @@ def parse_json_object(raw: str) -> dict[str, object]:
 def format_message_transcript(batch: list[dict[str, object]], max_item_chars: int = 1000) -> str:
     lines: list[str] = []
     for msg in batch:
-        role = "用户" if msg.get("role") == "user" else "助手"
+        if msg.get("role") == "user":
+            role = "用户"
+        elif msg.get("source") == "proactive":
+            role = "助手·主动"
+        else:
+            role = "助手"
         content = str(msg.get("content") or "").strip()
         if len(content) > max_item_chars:
             content = content[:max_item_chars] + "…"

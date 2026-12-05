@@ -104,7 +104,11 @@ def select_chunked_history(
 
     total_chars = sum(min(len(str(msg.get("content") or "")), MAX_HISTORY_ITEM_CHARS) for msg in eligible)
     if len(eligible) <= max_messages and total_chars <= max_chars:
-        while len(eligible) > 1 and eligible[0].get("role") == "assistant":
+        while (
+            len(eligible) > 1
+            and eligible[0].get("role") == "assistant"
+            and eligible[0].get("source", "chat") != "proactive"
+        ):
             eligible.pop(0)
         return eligible, floor_id
 
@@ -118,7 +122,11 @@ def select_chunked_history(
             break
         selected_rev.append(msg)
         used_chars += item_len
-    while len(selected_rev) > 1 and selected_rev[-1].get("role") == "assistant":
+    while (
+        len(selected_rev) > 1
+        and selected_rev[-1].get("role") == "assistant"
+        and selected_rev[-1].get("source", "chat") != "proactive"
+    ):
         selected_rev.pop()
     selected_rev.reverse()
 
@@ -454,6 +462,17 @@ class ContextAssembler:
             messages.append(UserMessage(content=rendered_summary))
         for msg in build_history_messages(history):
             append_alternating_message(messages, msg)
+        if messages and isinstance(messages[0], AssistantMessage):
+            messages.insert(
+                0,
+                UserMessage(
+                    content=(
+                        "<system-reminder>\n"
+                        "以下为助手此前主动发送的消息记录，供续聊参考。\n"
+                        "</system-reminder>"
+                    )
+                ),
+            )
         envelope = format_user_envelope(user_text, today=today or today_shanghai())
         append_alternating_message(messages, UserMessage(content=envelope))
         return Context(
