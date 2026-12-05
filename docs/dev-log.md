@@ -310,6 +310,20 @@
   - 实模评测口径：本次仅涉及 Web 鉴权、控制面 UI、观察存储写接口与 Docker 容器入口，未改动检索/记忆/提示词/上下文，沿用既有实模基线。
 - **已知边界与下一步**：Docker 默认仅映射 `127.0.0.1:${MY_HELPER_PORT:-8765}:8765`；如需经宿主机代理访问 Telegram，需取消 `compose.yaml` 中 `extra_hosts` 注释并在网页端填写 `http://host.docker.internal:<端口>`；后续推送 PR 后由 GitHub Actions `ubuntu-latest` 的 `verify` 与 `docker-sandbox` 双任务完成实容器端到端验收。
 
+### [2026-12-05] 发布 GHCR 多架构预构建镜像与零克隆三步傻瓜式部署（Issue `#147`，分支 `feat/issue-147-ghcr-multiarch-and-quickstart`）
+- **背景与目标**：PR `#146` 虽已实现零手写配置网页引导、2 分钟一次性登录与 Docker 命名卷统一入口，但 `compose.yaml` 仍绑定本地 `build:` 段且缺少官方多架构预构建镜像，导致非技术用户仍需克隆仓库与本地构建。本阶段补齐 GHCR `linux/amd64` + `linux/arm64` 自动构建发布流、零克隆单文件 `compose.yaml` + 极简 `compose.dev.yaml` 本地源码叠加配置，以及面向 Windows / macOS / Linux 新手的三步傻瓜式上手指南。
+- **核心改动**：
+  - **Commit 1（`4854e9a`）— GHCR 多架构自动构建与发布工作流（[../.github/workflows/docker-publish.yml](../.github/workflows/docker-publish.yml)、[../Dockerfile](../Dockerfile)）**：新增 `Docker Publish` 工作流，在 `push` `main` / `v*` 标签、`pull_request`（按容器相关源码与编排路径过滤）与 `workflow_dispatch` 时经 `docker/setup-qemu-action@v3` + `docker/setup-buildx-action@v3` + `docker/metadata-action@v5` + `docker/build-push-action@v6` 构建 `linux/amd64,linux/arm64` 双架构镜像并发布至 `ghcr.io/geng628/my-helper`（`main` 打 `latest` + `sha-*`，`v*` 打语义化版本）；遵循最小权限（顶层仅 `contents: read`，作业级 `contents: read` + `packages: write`），PR 阶段严格跳过登录、`push: false` 与关闭 `cache-to` 执行真实双架构 dry-run 验真；同步在 `Dockerfile` 补齐标准 OCI `org.opencontainers.image.*` 标签（关联源码仓库与 MIT 许可）。
+  - **Commit 2（`a74cb8f`）— 零克隆单文件 `compose.yaml`、极简 `compose.dev.yaml` 与契约/CI 守卫（[../compose.yaml](../compose.yaml)、[../compose.dev.yaml](../compose.dev.yaml)、[../.github/workflows/test.yml](../.github/workflows/test.yml)、[../tests/test_docker_deploy.py](../tests/test_docker_deploy.py)）**：`compose.yaml` 移除本地 `build:` 段并默认拉取 `${MY_HELPER_IMAGE:-ghcr.io/geng628/my-helper:latest}`，完整保留全部只读内核沙箱、命名卷与回环端口映射作为唯一安全信源；新增 9 行极简 `compose.dev.yaml` 仅叠加本地 `build:` 与 `image: "${MY_HELPER_IMAGE:-my-helper-v2:local}"`（零重复安全字段，避免本地开发构建污染官方 `:latest` 标签）；升级 `docker-sandbox` CI 校验无 `Dockerfile`/`.env` 的空目录独立解析 `compose.yaml` 与 `compose.yaml + compose.dev.yaml` 叠加解析；按 TDD 在 `tests/test_docker_deploy.py` 补齐 `compose.yaml`、`compose.dev.yaml`、`docker-publish.yml`、`Dockerfile` OCI 标签与 `test.yml` 契约守卫。
+  - **Commit 3（本次提交）— 重写 README 零克隆三步傻瓜式 Docker 上手指南并同步架构与开发日志（[../README.md](../README.md)、[architecture.md](architecture.md)、[dev-log.md](dev-log.md)）**：补充 macOS/Linux `curl` 与 Windows PowerShell `irm` 单行下载 `compose.yaml` 命令、一行升级、切勿 `down -v` 数据持久化提醒、全平台 `.env` 换端口方案与贡献者源码构建指令。
+- **验证与同口径对比（`232281e` → 本次提交）**：
+  - 单元测试：`346 passed → 348 passed`（`uv run pytest -v`，含 `tests/test_architecture.py` 与 `tests/test_docker_deploy.py` 全绿）；
+  - 多线程语句覆盖率（`uv run python scripts/coverage_report.py --fail-under 90`）：**`92.97%` (`covered=11436/12301, miss=865`)**；
+  - 离线检索（`fts5_bm25`）：保持 **`38/40 (95.0%)`**（recall `0.9483` / MRR `0.9483` / `negative_clean_rate=1.0`）；
+  - 静态与容器编排守卫：五树 AST 中文 `#` 注释缺失 **`0`**（`2145` 个定义），四树 `# type: ignore` 为 **`0`**，4 份 YAML 语法校验全过，空目录孤立 `docker compose -f compose.yaml config` 与 `compose.yaml + compose.dev.yaml` 叠加解析全过，全仓 Markdown 相对链接断链 **`0`**，`git diff --check` 零告警；
+  - 实模评测口径：本次仅涉及镜像构建工作流、Docker Compose 编排、部署契约单测与文档，零改动核心业务/检索/提示词代码，沿用既有实模基线。
+- **已知边界与下一步**：首次合入 `main` 后 `Docker Publish` 工作流将自动向 GHCR 推送 `ghcr.io/geng628/my-helper:latest`（若 GHCR 包首次发布默认为私有，需在 GitHub Package Settings 中将包可见性切为 Public 供匿名用户免登录拉取）；PR 阶段将通过 `Docker Publish` 自动执行真实 `linux/amd64,linux/arm64` 双架构 dry-run 构建验真。
+
 ---
 
 ## 六、后续迭代追加记录模板
