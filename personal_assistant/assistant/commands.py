@@ -35,6 +35,9 @@ from personal_assistant.shared.output_truncation import truncate_or_offload
 from personal_assistant.shared.primitives import (
     REPO_ROOT,
     atomic_write_text,
+    ensure_private_dir,
+    normalize_unfollowed_path,
+    reject_symlink,
     require_positive_int,
 )
 
@@ -404,11 +407,14 @@ class ToolsConfig:
         if config_dir is None:
             if self.config_path is None:
                 return None
-            cfg_dir = self.config_path.parent.resolve()
+            cfg_dir = normalize_unfollowed_path(self.config_path.parent)
         else:
-            cfg_dir = config_dir.resolve()
+            cfg_dir = normalize_unfollowed_path(config_dir)
+        reject_symlink(cfg_dir, "配置目录")
         dsl_path = cfg_dir / "models.dsl"
         json_path = cfg_dir / "models.json"
+        reject_symlink(dsl_path, "模型配置文件 models.dsl")
+        reject_symlink(json_path, "模型配置文件 models.json")
         if dsl_path.is_file():
             compiler = self.plugin_manager.compilers.get("models_dsl")
             if compiler is None:
@@ -416,6 +422,7 @@ class ToolsConfig:
             compiled = compiler.compile(dsl_path.read_text(encoding="utf-8"), dsl_path.name)
             models_cfg = ModelsConfig.from_dict(compiled)
             if write_json:
+                ensure_private_dir(cfg_dir, label="配置目录")
                 _atomic_write_private_json(json_path, compiled)
             return models_cfg
         if json_path.is_file():
@@ -451,12 +458,16 @@ class ToolsConfig:
             name=name,
             temperature=temperature,
         )
-        # 先在内存中编译校验，确认无任何语法或语义错误后再原子落盘
+        # 先在内存中编译校验，确认无任何语法或语义错误后再校验目录/文件非软链并以 0700/0600 权限原子落盘
         compiled = compiler.compile(dsl_text, "models.dsl")
         models_cfg = ModelsConfig.from_dict(compiled)
-        cfg_dir = config_dir.resolve()
-        atomic_write_text(cfg_dir / "models.dsl", dsl_text, mode=0o600)
-        _atomic_write_private_json(cfg_dir / "models.json", compiled)
+        cfg_dir = ensure_private_dir(config_dir, label="用户配置目录")
+        dsl_path = cfg_dir / "models.dsl"
+        json_path = cfg_dir / "models.json"
+        reject_symlink(dsl_path, "模型配置文件 models.dsl")
+        reject_symlink(json_path, "模型配置文件 models.json")
+        atomic_write_text(dsl_path, dsl_text, mode=0o600)
+        _atomic_write_private_json(json_path, compiled)
         return models_cfg
 
     # 按预设 ID、别名或默认模型名查找已加载编译插件暴露的厂商预设

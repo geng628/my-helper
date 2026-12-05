@@ -151,3 +151,49 @@ def test_app_runs_cleanly_with_readonly_config_dir(tmp_path: Path) -> None:
         # 恢复目录与文件可写权限，确保 pytest tmp_path 清理顺利
         os.chmod(cfg_dir, stat.S_IRWXU)
         os.chmod(dsl_path, stat.S_IRUSR | stat.S_IWUSR)
+
+
+# 模拟只读 /app/config:ro（0555）+ 可写 MY_HELPER_USER_CONFIG=/app/data/config，验证完整配置/热重载/脱敏视图零写 config/
+def test_readonly_config_dir_with_writable_user_config_dir_full_lifecycle(
+    tmp_path: Path, monkeypatch
+) -> None:
+    cfg_dir = tmp_path / "config"
+    data_dir = tmp_path / "data"
+    user_cfg_dir = data_dir / "config"
+    cfg_dir.mkdir()
+    data_dir.mkdir()
+    (cfg_dir / "tools.json").write_text(
+        (REPO_ROOT / "config" / "tools.json").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+
+    os.chmod(cfg_dir, 0o555)
+    monkeypatch.setenv("MY_HELPER_USER_CONFIG", str(user_cfg_dir))
+    try:
+        app = build_app(
+            data_root=data_dir,
+            config_root=cfg_dir,
+            project_root=REPO_ROOT,
+            auto_consolidate=False,
+            auto_compact=False,
+        )
+        try:
+            saved = app.configure_model(preset="deepseek", api_key="sk-docker-user-cfg")
+            assert saved["default"] == "deepseek"
+            assert isinstance(app.llm, ModelClient) and app.llm.profile.model == "deepseek-chat"
+            # 只读 config/ 目录保持绝对零写入，凭据以 0700 目录 + 0600 文件落盘至 data/config/
+            assert sorted(p.name for p in cfg_dir.iterdir()) == ["tools.json"]
+            assert stat.S_IMODE(user_cfg_dir.stat().st_mode) == 0o700
+            assert stat.S_IMODE((user_cfg_dir / "models.dsl").stat().st_mode) == 0o600
+            assert stat.S_IMODE((user_cfg_dir / "models.json").stat().st_mode) == 0o600
+
+            app.reload_llm()
+            assert isinstance(app.llm, ModelClient) and app.llm.profile.model == "deepseek-chat"
+            overview = app.models_overview()
+            assert overview["llm_configured"] is True
+            assert isinstance(overview["configured"], dict)
+            assert overview["configured"]["default"] == "deepseek"
+        finally:
+            app.close()
+    finally:
+        os.chmod(cfg_dir, stat.S_IRWXU)

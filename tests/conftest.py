@@ -24,11 +24,13 @@ _HOST_ENV_VARS = (
     "LLM_REASONING",
     "LLM_CACHE_RETENTION",
     "LLM_CONSOLIDATOR_MODEL",
+    "LLM_WATCH_MODEL",
     "TAVILY_API_KEY",
     "BRAVE_API_KEY",
     "BRAVE_SEARCH_API_KEY",
     "MY_HELPER_DATA",
     "MY_HELPER_CONFIG",
+    "MY_HELPER_USER_CONFIG",
     "MY_HELPER_WEB_TOKEN",
     "TELEGRAM_BOT_TOKEN",
     "TELEGRAM_ALLOWED_CHAT_ID",
@@ -88,7 +90,7 @@ def isolate_host_environment(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
         )
         if resolved_dir is None or resolved_dir == _REPO_CONFIG_DIR:
             return None
-        return _ORIG_LOAD_MODELS_CONFIG(self, resolved_dir, write_json=write_json)
+        return _ORIG_LOAD_MODELS_CONFIG(self, config_dir, write_json=write_json)
 
     monkeypatch.setattr(commands_mod.ToolsConfig, "load_models_config", _guarded_load_models_config)
 
