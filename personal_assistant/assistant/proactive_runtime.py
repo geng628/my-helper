@@ -326,42 +326,64 @@ class ProactiveRuntime:
         self._last_error = ""
         self._active: _ActiveDaemons | None = None
         self._startup_abort: AbortController | None = None
+        self._stop_epoch = 0
         self._closed = False
 
-    # 校验运行时尚未关闭（需在持有 _op_lock 时调用）
-    def _ensure_open(self) -> None:
+    # 校验运行时尚未关闭并采样当前停机纪元（需在持有 _op_lock 时调用）
+    def _ensure_open_and_epoch(self) -> int:
         with self._state_lock:
             if self._closed:
                 raise RuntimeError("ProactiveRuntime 已关闭。")
+            return self._stop_epoch
 
-    # 在后台守护线程运行 Telegram 长轮询，捕获意外致命异常并记录脱敏 error 状态
+    # 在后台守护线程运行 Telegram 长轮询，捕获意外致命异常后回收同批定时/值班守护并记录脱敏 error 状态
     def _run_poll_loop(self, runner: TelegramBotRunner, bot_token: str) -> None:
         try:
             runner.serve_forever()
         except Exception as exc:  # noqa: BLE001
             safe_err = redact_telegram_token(f"{type(exc).__name__}: {exc}", bot_token)
+            failed_active: _ActiveDaemons | None = None
             with self._state_lock:
                 if self._active is not None and self._active.runner is runner and not self._closed:
+                    failed_active = self._active
+                    self._active = None
                     self._state = "error"
+                    self._bot_username = ""
                     self._last_error = safe_err
+            if failed_active is not None:
+                failed_active.join_all(timeout=5.0)
 
-    # 持有 _op_lock 时停止并回收当前全部活跃守护线程
+    # 持有 _op_lock 时停止并回收当前全部活跃守护线程，同时清理 running 状态与 bot_username 防止慢重载期间状态失真
     def _stop_active_locked(self, *, timeout: float = 5.0) -> None:
         with self._state_lock:
             active = self._active
             self._active = None
             startup_abort = self._startup_abort
+            self._bot_username = ""
+            if self._state == "running":
+                self._state = "disabled" if self._config is not None else "not_configured"
         if startup_abort is not None:
             startup_abort.abort("ProactiveRuntime 正在停止或重载")
         if active is not None:
             active.join_all(timeout=timeout)
 
-    # 持有 _op_lock 时校验远端连通并拉起 Telegram 轮询、定时与可选值班守护，失败零泄漏线程
-    def _start_with_config_locked(self, cfg: TelegramStoredConfig) -> dict[str, object]:
+    # 持有 _op_lock 时校验停机纪元与远端连通，拉起 Telegram 轮询、定时与可选值班守护，局部失败自动回滚零泄漏线程
+    def _start_with_config_locked(
+        self,
+        cfg: TelegramStoredConfig,
+        *,
+        entry_epoch: int,
+    ) -> dict[str, object]:
         startup_abort = AbortController()
         with self._state_lock:
             if self._closed:
                 raise RuntimeError("ProactiveRuntime 已关闭。")
+            if self._stop_epoch != entry_epoch:
+                self._config = cfg
+                self._state = "disabled"
+                self._bot_username = ""
+                self._last_error = ""
+                return self._snapshot_locked()
             self._startup_abort = startup_abort
 
         bot_cfg = cfg.to_bot_config()
@@ -390,82 +412,102 @@ class ProactiveRuntime:
                     self._last_error = safe_err
                 return self.status()
 
+            runner: TelegramBotRunner | None = None
+            scheduler_daemon: SchedulerDaemon | None = None
+            watch_daemon: WatchDaemon | None = None
+            active: _ActiveDaemons | None = None
             try:
-                runner = TelegramBotRunner(
+                bound_runner = TelegramBotRunner(
                     app=self.app,
                     client=client,
                     config=bot_cfg,
                     log_stream=self._log_stream,
                 )
-            except ValueError as exc:
-                safe_err = redact_telegram_token(str(exc), cfg.bot_token)
+                runner = bound_runner
+
+                # 严格校验目标会话归属后再向唯一授权 Telegram chat_id 外发定时消息
+                def _deliver_scheduled(target_chat_id: str, text: str) -> None:
+                    if target_chat_id != bot_cfg.chat_id:
+                        raise ValueError(f"拒绝跨会话投递：{target_chat_id!r} != {bot_cfg.chat_id!r}")
+                    bound_runner.deliver(text)
+
+                scheduler_engine = self.app.create_scheduler_engine(
+                    deliver=_deliver_scheduled,
+                    chat_id=bot_cfg.chat_id,
+                )
+                scheduler_daemon = SchedulerDaemon(
+                    scheduler_engine,
+                    poll_interval=cfg.scheduler_interval,
+                    log_stream=self._log_stream,
+                )
+                if cfg.watch_interval > 0.0:
+                    watch_engine = self.app.create_watchman_engine(
+                        target_chat_id=bot_cfg.chat_id,
+                        deliver=runner.deliver,
+                        policy=watch_policy,
+                    )
+                    watch_daemon = WatchDaemon(
+                        watch_engine,
+                        poll_interval=cfg.watch_interval,
+                        enable_probes=cfg.enable_watch_probes,
+                        log_stream=self._log_stream,
+                    )
+
+                poll_thread = threading.Thread(
+                    target=self._run_poll_loop,
+                    args=(runner, cfg.bot_token),
+                    name="my-helper-telegram-poll",
+                    daemon=True,
+                )
+                active = _ActiveDaemons(
+                    runner=runner,
+                    poll_thread=poll_thread,
+                    scheduler_daemon=scheduler_daemon,
+                    watch_daemon=watch_daemon,
+                )
+                username = str(me.get("username") or me.get("id") or "")
                 with self._state_lock:
+                    if self._closed or startup_abort.signal.aborted or self._stop_epoch != entry_epoch:
+                        self._config = cfg
+                        self._state = "disabled"
+                        self._bot_username = ""
+                        self._last_error = ""
+                        return self._snapshot_locked()
+                    self._active = active
+                    self._config = cfg
+                    self._state = "running"
+                    self._bot_username = username
+                    self._last_error = ""
+
+                scheduler_daemon.start()
+                if watch_daemon is not None:
+                    watch_daemon.start()
+                poll_thread.start()
+                return self.status()
+            except Exception as exc:  # noqa: BLE001
+                if active is not None:
+                    active.join_all(timeout=5.0)
+                else:
+                    if watch_daemon is not None:
+                        watch_daemon.request_stop()
+                    if scheduler_daemon is not None:
+                        scheduler_daemon.request_stop()
+                    if runner is not None:
+                        runner.request_stop()
+                    if watch_daemon is not None:
+                        watch_daemon.stop(timeout=5.0)
+                    if scheduler_daemon is not None:
+                        scheduler_daemon.stop(timeout=5.0)
+                    if runner is not None:
+                        runner.stop(timeout=5.0)
+                safe_err = redact_telegram_token(f"{type(exc).__name__}: {exc}", cfg.bot_token)
+                with self._state_lock:
+                    self._active = None
                     self._config = cfg
                     self._state = "error"
                     self._bot_username = ""
                     self._last_error = safe_err
                 raise
-
-            # 严格校验目标会话归属后再向唯一授权 Telegram chat_id 外发定时消息
-            def _deliver_scheduled(target_chat_id: str, text: str) -> None:
-                if target_chat_id != bot_cfg.chat_id:
-                    raise ValueError(f"拒绝跨会话投递：{target_chat_id!r} != {bot_cfg.chat_id!r}")
-                runner.deliver(text)
-
-            scheduler_engine = self.app.create_scheduler_engine(
-                deliver=_deliver_scheduled,
-                chat_id=bot_cfg.chat_id,
-            )
-            scheduler_daemon = SchedulerDaemon(
-                scheduler_engine,
-                poll_interval=cfg.scheduler_interval,
-                log_stream=self._log_stream,
-            )
-            watch_daemon: WatchDaemon | None = None
-            if cfg.watch_interval > 0.0:
-                watch_engine = self.app.create_watchman_engine(
-                    target_chat_id=bot_cfg.chat_id,
-                    deliver=runner.deliver,
-                    policy=watch_policy,
-                )
-                watch_daemon = WatchDaemon(
-                    watch_engine,
-                    poll_interval=cfg.watch_interval,
-                    enable_probes=cfg.enable_watch_probes,
-                    log_stream=self._log_stream,
-                )
-
-            poll_thread = threading.Thread(
-                target=self._run_poll_loop,
-                args=(runner, cfg.bot_token),
-                name="my-helper-telegram-poll",
-                daemon=True,
-            )
-            active = _ActiveDaemons(
-                runner=runner,
-                poll_thread=poll_thread,
-                scheduler_daemon=scheduler_daemon,
-                watch_daemon=watch_daemon,
-            )
-            username = str(me.get("username") or me.get("id") or "")
-            with self._state_lock:
-                if self._closed or startup_abort.signal.aborted:
-                    self._config = cfg
-                    self._state = "disabled"
-                    self._bot_username = ""
-                    self._last_error = ""
-                    return self.status()
-                self._active = active
-                self._config = cfg
-                self._state = "running"
-                self._bot_username = username
-                self._last_error = ""
-
-            scheduler_daemon.start()
-            if watch_daemon is not None:
-                watch_daemon.start()
-            poll_thread.start()
-            return self.status()
         finally:
             with self._state_lock:
                 if self._startup_abort is startup_abort:
@@ -474,7 +516,7 @@ class ProactiveRuntime:
     # 优先加载持久化 telegram.json，缺省再读环境变量；未配置或已禁用时保持静默空闲，损坏文件严格 fail-loud
     def start_from_saved_or_env(self) -> dict[str, object]:
         with self._op_lock:
-            self._ensure_open()
+            entry_epoch = self._ensure_open_and_epoch()
             self._stop_active_locked()
             try:
                 saved = load_telegram_config(self.config_path)
@@ -495,7 +537,7 @@ class ProactiveRuntime:
                         self._bot_username = ""
                         self._last_error = ""
                     return self.status()
-                return self._start_with_config_locked(saved)
+                return self._start_with_config_locked(saved, entry_epoch=entry_epoch)
 
             raw_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
             raw_chat = os.getenv("TELEGRAM_ALLOWED_CHAT_ID", "").strip()
@@ -517,14 +559,14 @@ class ProactiveRuntime:
                     self._bot_username = ""
                     self._last_error = safe_err
                 return self.status()
-            return self._start_with_config_locked(env_cfg)
+            return self._start_with_config_locked(env_cfg, entry_epoch=entry_epoch)
 
     # 原子持久化 0600 telegram.json 并并发热停旧守护后按新配置热启或停用
     def configure_and_apply(self, cfg: TelegramStoredConfig) -> dict[str, object]:
         if not isinstance(cfg, TelegramStoredConfig):
             raise TypeError("cfg 必须是 TelegramStoredConfig 实例。")
         with self._op_lock:
-            self._ensure_open()
+            entry_epoch = self._ensure_open_and_epoch()
             save_telegram_config(self.config_path, cfg)
             self._stop_active_locked()
             if not cfg.enabled:
@@ -534,7 +576,7 @@ class ProactiveRuntime:
                     self._bot_username = ""
                     self._last_error = ""
                 return self.status()
-            return self._start_with_config_locked(cfg)
+            return self._start_with_config_locked(cfg, entry_epoch=entry_epoch)
 
     # 非侵入连通测试：调用 getMe（可选发送测试消息），全链路异常与账密严格脱敏
     def test_connection(
@@ -593,30 +635,35 @@ class ProactiveRuntime:
                 "error": safe_err,
             }
 
+    # 持有 _state_lock 时构造结构化非机密运行状态快照（避免锁内重入）
+    def _snapshot_locked(self) -> dict[str, object]:
+        cfg = self._config
+        return {
+            "state": self._state,
+            "bot_username": self._bot_username,
+            "allowed_chat_id": cfg.allowed_chat_id if cfg is not None else "",
+            "proxy_configured": bool(cfg.proxy_url) if cfg is not None else False,
+            "watch_interval": (
+                cfg.watch_interval if cfg is not None else DEFAULT_WATCH_INTERVAL_SECONDS
+            ),
+            "daily_review_time": (
+                cfg.daily_review_time if cfg is not None else DEFAULT_DAILY_REVIEW_TIME
+            ),
+            "last_error": self._last_error,
+            "config_redacted": cfg.redacted_dict() if cfg is not None else None,
+        }
+
     # 返回结构化非机密运行状态快照（O(1) 无阻塞读取，绝不泄漏任何凭据）
     def status(self) -> dict[str, object]:
         with self._state_lock:
-            cfg = self._config
-            return {
-                "state": self._state,
-                "bot_username": self._bot_username,
-                "allowed_chat_id": cfg.allowed_chat_id if cfg is not None else "",
-                "proxy_configured": bool(cfg.proxy_url) if cfg is not None else False,
-                "watch_interval": (
-                    cfg.watch_interval if cfg is not None else DEFAULT_WATCH_INTERVAL_SECONDS
-                ),
-                "daily_review_time": (
-                    cfg.daily_review_time if cfg is not None else DEFAULT_DAILY_REVIEW_TIME
-                ),
-                "last_error": self._last_error,
-                "config_redacted": cfg.redacted_dict() if cfg is not None else None,
-            }
+            return self._snapshot_locked()
 
     # 统一执行非阻塞停机广播与限时线程回收（mark_closed=True 时永久禁止后续启停）
     def _shutdown(self, *, mark_closed: bool, timeout: float) -> None:
         with self._state_lock:
             if mark_closed:
                 self._closed = True
+            self._stop_epoch += 1
             active = self._active
             startup_abort = self._startup_abort
         reason = "ProactiveRuntime 正在关闭" if mark_closed else "ProactiveRuntime 正在停止"
@@ -626,10 +673,6 @@ class ProactiveRuntime:
             active.request_stop_all()
         with self._op_lock:
             self._stop_active_locked(timeout=timeout)
-            with self._state_lock:
-                self._bot_username = ""
-                if self._state == "running":
-                    self._state = "disabled" if self._config is not None else "not_configured"
 
     # 并发广播停机信号给全部活跃守护（及启动期 getMe）后等待线程退出（允许后续重新启动）
     def stop(self, timeout: float = 5.0) -> None:
