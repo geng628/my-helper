@@ -1,7 +1,9 @@
-"""只读 Docker 内核沙箱配置契约守卫与只读 config 目录实测（零 Docker 守护依赖，全平台确定性运行）。"""
+"""只读 Docker 内核沙箱配置契约守卫、CI 内嵌实容器脚本语法校验与只读 config 目录实测（全平台确定性运行）。"""
 from __future__ import annotations
 
+import ast
 import os
+import re
 import stat
 from pathlib import Path
 
@@ -36,8 +38,8 @@ def test_dockerignore_blocks_secrets_and_personal_data() -> None:
     assert required_blocks.issubset(entries)
 
 
-# 验证 Dockerfile 遵循零第三方 Python 包、非 root、只读代码权限、tzdata/证书与显式非敏感 COPY 红线
-def test_dockerfile_enforces_non_root_readonly_zero_pip_and_explicit_copy() -> None:
+# 验证 Dockerfile 遵循零第三方包、非 root、只读代码、分离用户凭据目录、健康探测 /api/auth/status 与统一 Web+主动入口
+def test_dockerfile_enforces_non_root_readonly_zero_pip_and_unified_web_entry() -> None:
     dockerfile = REPO_ROOT / "Dockerfile"
     assert dockerfile.is_file()
     raw = dockerfile.read_text(encoding="utf-8")
@@ -53,17 +55,24 @@ def test_dockerfile_enforces_non_root_readonly_zero_pip_and_explicit_copy() -> N
     assert "COPY . " not in non_comment
     assert "COPY config/ " not in non_comment
     assert "COPY config/tools.json config/models.example.dsl /app/config/" in non_comment
-    # 强制非 root 运行、只读代码权限、无 pyc 写入、HOME 指向 tmpfs、含健康检查与明确入口
+    # 强制非 root、只读代码权限、无 pyc 写入、HOME 指向 tmpfs、分离可写凭据目录与 Web 健康检查
     assert "chmod -R a=rX" in non_comment
     assert "PYTHONDONTWRITEBYTECODE=1" in non_comment
     assert "HOME=/tmp" in non_comment
+    assert "MY_HELPER_USER_CONFIG=/app/data/config" in non_comment
     assert "USER 1000:1000" in non_comment
+    assert "EXPOSE 8765" in non_comment
     assert "HEALTHCHECK " in non_comment
-    assert 'ENTRYPOINT ["python", "scripts/telegram_bot.py"]' in non_comment
+    assert "http://127.0.0.1:8765/api/auth/status" in non_comment
+    assert "/app/data" in non_comment
+    assert (
+        'ENTRYPOINT ["python", "scripts/web_chat.py", "--host", "0.0.0.0", "--port", "8765", "--require-auth", "--enable-proactive"]'
+        in non_comment
+    )
 
 
-# 验证 compose.yaml 启用全套内核硬隔离（只读根文件系统、零能力、禁提权、noexec tmpfs、资源上限与零端口）
-def test_compose_yaml_enforces_kernel_sandbox_and_zero_exposed_ports() -> None:
+# 验证 compose.yaml 启用命名卷零权限坑、仅回环端口映射、全套内核硬隔离与宿主机挂载/代理清晰注释
+def test_compose_yaml_enforces_kernel_sandbox_named_volume_and_loopback_port() -> None:
     compose = REPO_ROOT / "compose.yaml"
     assert compose.is_file()
     raw = compose.read_text(encoding="utf-8")
@@ -72,7 +81,7 @@ def test_compose_yaml_enforces_kernel_sandbox_and_zero_exposed_ports() -> None:
     ]
     body = "\n".join(non_comment_lines)
 
-    # 关键内核硬隔离项必须全部声明
+    # 关键内核硬隔离、命名卷持久化、分离用户凭据与仅回环端口映射必须全部声明
     for required in (
         "read_only: true",
         "init: true",
@@ -83,16 +92,23 @@ def test_compose_yaml_enforces_kernel_sandbox_and_zero_exposed_ports() -> None:
         "/tmp:rw,noexec,nosuid,nodev,size=64m",
         "mem_limit: 512m",
         "pids_limit: 64",
-        "./data:/app/data",
-        "./config:/app/config:ro",
+        '"127.0.0.1:${MY_HELPER_PORT:-8765}:8765"',
+        'MY_HELPER_PUBLIC_PORT: "${MY_HELPER_PORT:-8765}"',
         "MY_HELPER_DATA: /app/data",
         "MY_HELPER_CONFIG: /app/config",
+        "MY_HELPER_USER_CONFIG: /app/data/config",
         "HOME: /tmp",
+        "- data:/app/data",
     ):
-        assert required in body, f"compose.yaml 缺少安全配置：{required}"
+        assert required in body, f"compose.yaml 缺少安全或入口配置：{required}"
 
-    # 严禁暴露端口、严禁特权模式/额外能力/宿主机网络、严禁把 .env 或宿主机根目录挂载进容器
-    assert "ports:" not in body
+    # 必须声明顶级命名卷 volumes: data:，且默认不再要求宿主机绑定 ./config 或 ./data
+    assert re.search(r"^volumes:\s*\n\s+data:\s*$", body, flags=re.MULTILINE) is not None
+    assert "./config:/app/config:ro" not in body
+    assert "./data:/app/data" not in body
+    # 严禁将端口暴露到 0.0.0.0 或无主机前缀的裸端口，严禁特权模式/额外能力/宿主机网络或挂载 .env
+    assert "0.0.0.0:" not in body
+    assert re.search(r'^\s*-\s*["\']?\d+:\d+', body, flags=re.MULTILINE) is None
     assert "privileged:" not in body
     assert "cap_add:" not in body
     assert "network_mode:" not in body
@@ -100,12 +116,46 @@ def test_compose_yaml_enforces_kernel_sandbox_and_zero_exposed_ports() -> None:
     assert ":/app/.env" not in body
     assert 'user: "${MY_HELPER_UID:-1000}:${MY_HELPER_GID:-1000}"' in body
 
-    # 校验 .env.example 与 systemd 模板补齐 Telegram/UID 与开机自启 linger 关键说明
+    # 保留宿主机编辑器目录挂载与 host.docker.internal 代理的清晰注释说明
+    assert "# - ./data:/app/data" in raw
+    assert "host.docker.internal:host-gateway" in raw
+
+    # 校验 .env.example 与 systemd 模板关键说明保持完整
     env_example = (REPO_ROOT / ".env.example").read_text(encoding="utf-8")
     assert "TELEGRAM_BOT_TOKEN" in env_example and "TELEGRAM_ALLOWED_CHAT_ID" in env_example
     assert "MY_HELPER_UID" in env_example
     svc_text = (REPO_ROOT / "deploy" / "my-helper-telegram.service").read_text(encoding="utf-8")
     assert "loginctl enable-linger" in svc_text and "KillSignal=SIGTERM" in svc_text
+
+
+# 验证 GitHub Actions docker-sandbox CI 任务内嵌 Python 脚本语法合法且覆盖全部内核与 Web 全链路断言
+def test_ci_docker_sandbox_workflow_script_ast_and_contracts() -> None:
+    wf_text = (REPO_ROOT / ".github" / "workflows" / "test.yml").read_text(encoding="utf-8")
+    match = re.search(r"<<'PY'[^\n]*\n([\s\S]*?)\n\s*PY\b", wf_text)
+    assert match is not None, "未在 .github/workflows/test.yml 中找到 docker-sandbox 内嵌 Python 脚本"
+    raw_block = match.group(1)
+    # 剥离 YAML 公共缩进后用 ast.parse 校验语法合法性
+    lines = raw_block.splitlines()
+    non_empty = [ln for ln in lines if ln.strip()]
+    indent = min(len(ln) - len(ln.lstrip(" ")) for ln in non_empty)
+    dedented = "\n".join(ln[indent:] if len(ln) >= indent else "" for ln in lines)
+    ast.parse(dedented, filename=".github/workflows/test.yml:docker-sandbox")
+
+    for required in (
+        "CapInh",
+        "NoNewPrivs",
+        "errno.EROFS",
+        "Asia/Shanghai",
+        "--require-auth",
+        "--enable-proactive",
+        "--login-url",
+        "/api/auth/ticket",
+        "/api/models/setup",
+        "/api/watch/instructions",
+        "WATCH.md",
+        "SIGTERM",
+    ):
+        assert required in dedented, f"CI docker-sandbox 脚本缺少关键验证项：{required!r}"
 
 
 # 模拟容器内 /app/config:ro（0555 只读目录 + 0400 models.dsl），验证 build_app 与值班/定时全链路零写配置目录
