@@ -7,7 +7,19 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
-DEFAULT_REJECT_SEGMENTS = (".env", ".git", "state", ".ssh", "uploads", "models.dsl", "models.json")
+DEFAULT_REJECT_SEGMENTS = (
+    ".env",
+    ".git",
+    "state",
+    ".ssh",
+    "uploads",
+    "models.dsl",
+    "models.json",
+    "telegram.json",
+    "web_auth.token",
+    "web_tickets.json",
+)
+DEFAULT_REJECT_PATHS: tuple[tuple[str, ...], ...] = (("data", "config"),)
 
 
 # 剥离零宽等格式控制字符后执行 NFKC 规范化与 casefold，防御 APFS 字符折叠绕过
@@ -27,6 +39,44 @@ def is_sensitive_segment(part: str, reject_segments: tuple[str, ...] = DEFAULT_R
     return folded in rejected or folded.startswith((".env.", ".tmp-"))
 
 
+# 判断路径段序列是否命中受保护单段名称或多段敏感子路径（如 data/config），命中时返回可读路径标签
+def is_sensitive_path(
+    parts: Iterable[str],
+    reject_segments: tuple[str, ...] = DEFAULT_REJECT_SEGMENTS,
+    reject_paths: tuple[tuple[str, ...], ...] = DEFAULT_REJECT_PATHS,
+) -> str | None:
+    clean_parts = [part for part in parts if part not in {"", "."}]
+    for part in clean_parts:
+        if is_sensitive_segment(part, reject_segments):
+            return part
+    if not reject_paths or not clean_parts:
+        return None
+    folded_parts = tuple(normalize_segment(part) for part in clean_parts)
+    for seq in reject_paths:
+        norm_seq = tuple(normalize_segment(seg) for seg in seq if seg)
+        seq_len = len(norm_seq)
+        if seq_len == 0 or seq_len > len(folded_parts):
+            continue
+        for idx in range(len(folded_parts) - seq_len + 1):
+            if folded_parts[idx : idx + seq_len] == norm_seq:
+                return "/".join(clean_parts[idx : idx + seq_len])
+    return None
+
+
+# 从多段敏感路径规则中提取挂在各数据根目录下的受保护子目录路径列表（如 <data_root>/config）
+def protected_data_subdirs(
+    data_roots: Iterable[Path],
+    reject_paths: tuple[tuple[str, ...], ...] = DEFAULT_REJECT_PATHS,
+) -> list[Path]:
+    subdirs: list[Path] = []
+    for seq in reject_paths:
+        if len(seq) >= 2 and normalize_segment(seq[0]) == "data":
+            sub = Path(*seq[1:])
+            for root in data_roots:
+                subdirs.append(Path(root) / sub)
+    return subdirs
+
+
 # 安全记录路径自身（lstat）与解引用目标（stat）的设备号与 Inode 元组
 def _record_path_inodes(path: Path, inodes: set[tuple[int, int]]) -> None:
     for stat_fn in (os.lstat, os.stat):
@@ -37,35 +87,95 @@ def _record_path_inodes(path: Path, inodes: set[tuple[int, int]]) -> None:
             pass
 
 
-# 扫描基础目录单层子项及敏感目录直接子文件，收集受保护 (st_dev, st_ino) 集合
+# 安全记录目录自身及子树条目（对 .git 仅扫描单层防大仓库开销，全程不跟随软链接防环）
+def _record_tree_inodes(root_dir: Path, inodes: set[tuple[int, int]], *, recursive: bool = True) -> None:
+    _record_path_inodes(root_dir, inodes)
+    try:
+        if not os.path.isdir(root_dir) or os.path.islink(root_dir):
+            return
+    except OSError:
+        return
+    stack: list[Path] = [root_dir]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    entry_path = Path(entry.path)
+                    _record_path_inodes(entry_path, inodes)
+                    if (
+                        recursive
+                        and entry.is_dir(follow_symlinks=False)
+                        and normalize_segment(entry.name) != ".git"
+                    ):
+                        stack.append(entry_path)
+        except OSError:
+            pass
+
+
+# 扫描基础目录单层子项、受保护多段子目录树（如 data/config）及敏感目录子树，收集受保护 (st_dev, st_ino) 集合
 def collect_protected_inodes(
-    roots: Iterable[Path], reject_segments: tuple[str, ...] = DEFAULT_REJECT_SEGMENTS
+    roots: Iterable[Path],
+    reject_segments: tuple[str, ...] = DEFAULT_REJECT_SEGMENTS,
+    *,
+    reject_paths: tuple[tuple[str, ...], ...] = DEFAULT_REJECT_PATHS,
+    protected_dirs: Iterable[Path] = (),
 ) -> set[tuple[int, int]]:
     inodes: set[tuple[int, int]] = set()
     seen: set[Path] = set()
+    seen_dirs: set[Path] = set()
+    sub_map: dict[str, set[str]] = {}
+    for seq in reject_paths:
+        norm_seq = tuple(normalize_segment(seg) for seg in seq if seg)
+        if len(norm_seq) == 2:
+            sub_map.setdefault(norm_seq[0], set()).add(norm_seq[1])
+
+    # 幂等收集单个受保护目录及其 Unicode/大小写等价兄弟目录的整棵子树 Inode
+    def _collect_protected_dir(target_dir: Path) -> None:
+        key = Path(os.path.abspath(target_dir))
+        if key in seen_dirs:
+            return
+        seen_dirs.add(key)
+        _record_tree_inodes(target_dir, inodes, recursive=True)
+        norm_name = normalize_segment(target_dir.name)
+        try:
+            with os.scandir(target_dir.parent) as siblings:
+                for entry in siblings:
+                    if normalize_segment(entry.name) == norm_name:
+                        _record_tree_inodes(Path(entry.path), inodes, recursive=True)
+        except OSError:
+            pass
+
+    for pdir in protected_dirs:
+        _collect_protected_dir(Path(pdir))
+
     for raw_root in roots:
         root = Path(raw_root)
         if is_sensitive_segment(root.name, reject_segments):
-            _record_path_inodes(root, inodes)
+            _record_tree_inodes(root, inodes, recursive=(normalize_segment(root.name) != ".git"))
         key = root.resolve(strict=False)
         if key in seen:
             continue
         seen.add(key)
         for seg in reject_segments:
             _record_path_inodes(root / seg, inodes)
+        protected_children = sub_map.get(normalize_segment(root.name), set())
+        for child_name in protected_children:
+            _collect_protected_dir(root / child_name)
         try:
             with os.scandir(root) as entries:
                 for entry in entries:
+                    norm_entry = normalize_segment(entry.name)
+                    if norm_entry in protected_children:
+                        _record_tree_inodes(Path(entry.path), inodes, recursive=True)
+                        continue
                     if not is_sensitive_segment(entry.name, reject_segments):
                         continue
-                    _record_path_inodes(Path(entry.path), inodes)
-                    if entry.is_dir(follow_symlinks=False):
-                        try:
-                            with os.scandir(entry.path) as sub_it:
-                                for sub in sub_it:
-                                    _record_path_inodes(Path(sub.path), inodes)
-                        except OSError:
-                            pass
+                    _record_tree_inodes(
+                        Path(entry.path),
+                        inodes,
+                        recursive=(norm_entry != ".git"),
+                    )
         except OSError:
             pass
     return inodes
@@ -132,6 +242,7 @@ class FilesPolicy:
     max_lines: int = 400
     max_results: int = 100
     reject_segments: tuple[str, ...] = DEFAULT_REJECT_SEGMENTS
+    reject_paths: tuple[tuple[str, ...], ...] = DEFAULT_REJECT_PATHS
 
     # 从 tools.json 的 files 字段字典构造并校验 FilesPolicy
     @classmethod
@@ -193,19 +304,32 @@ class FilesPolicy:
             return ("data" / resolved.relative_to(data_resolved)).as_posix()
         return resolved.name
 
-    # 检查路径段是否包含受保护敏感名称（含 Unicode 折叠等价类拦截）
+    # 检查路径段序列是否包含受保护敏感名称或多段敏感子路径（含 Unicode 折叠等价类拦截）
     def check_segments(self, parts: tuple[str, ...]) -> None:
-        for part in parts:
-            if is_sensitive_segment(part, self.reject_segments):
-                raise ValueError(f"禁止访问受保护路径：{part}")
+        bad = is_sensitive_path(parts, self.reject_segments, self.reject_paths)
+        if bad is not None:
+            raise ValueError(f"禁止访问受保护路径：{bad}")
 
-    # 收集当前策略与数据目录下的停止边界及受保护 Inode 集合
+    # 校验落在 data_root 内的磁盘路径未命中 data/config 等受保护数据子路径（兼容非 "data" 命名的自定义数据根目录）
+    def _check_data_subpath(self, path: Path, data_resolved: Path) -> None:
+        if path.is_relative_to(data_resolved):
+            rel_data = path.relative_to(data_resolved)
+            if rel_data.parts:
+                self.check_segments(("data", *rel_data.parts))
+
+    # 收集当前策略与数据目录下的停止边界及受保护 Inode 集合（自动覆盖 data_root/config 等多段受保护目录树）
     def _protected_context(self, data_root: Path) -> tuple[list[Path], set[tuple[int, int]]]:
         proj, data = self.project_root.resolve(strict=False), data_root.resolve(strict=False)
         all_roots = [r.resolve(strict=False) for r in (*self.read_roots, self.write_root)]
         scan_roots = [proj, proj / "config", proj / "data", data, *all_roots, *(r.parent for r in all_roots)]
         stop_roots = [proj, data, *(r.parent for r in all_roots)]
-        return stop_roots, collect_protected_inodes(scan_roots, self.reject_segments)
+        protected_dirs = protected_data_subdirs((data, proj / "data"), self.reject_paths)
+        return stop_roots, collect_protected_inodes(
+            scan_roots,
+            self.reject_segments,
+            reject_paths=self.reject_paths,
+            protected_dirs=protected_dirs,
+        )
 
     # 返回当前策略与数据目录下的受保护文件 (st_dev, st_ino) 集合，供目录列举与全文检索防硬链接绕过
     def protected_inodes(self, data_root: Path) -> set[tuple[int, int]]:
@@ -241,10 +365,12 @@ class FilesPolicy:
         protected_inodes: set[tuple[int, int]],
     ) -> Path:
         candidate = self._map_read_candidate(rel, data_root, roots)
+        data_resolved = data_root.resolve()
+        self._check_data_subpath(candidate, data_resolved)
         if hits_protected_inode(candidate, stop_roots, protected_inodes):
             raise ValueError("禁止访问受保护路径。")
         read_roots = tuple(r.resolve() for r in self.read_roots)
-        bases = (*self.read_roots, data_root.resolve(), self.project_root.resolve())
+        bases = (*self.read_roots, data_resolved, self.project_root.resolve())
         base = next((b for b in bases if candidate.is_relative_to(b)), None)
         if base is not None:
             cur = base
@@ -253,6 +379,7 @@ class FilesPolicy:
                 cur = cur / part
                 if cur.is_symlink():
                     target = cur.resolve(strict=False)
+                    self._check_data_subpath(target, data_resolved)
                     if hits_protected_inode(target, stop_roots, protected_inodes):
                         raise ValueError(f"读取路径符号链接指向受保护目标：{part}")
                     owner = next((rr for rr in read_roots if target.is_relative_to(rr)), None)
@@ -261,6 +388,7 @@ class FilesPolicy:
                     self.check_segments(target.relative_to(owner).parts)
 
         resolved = candidate.resolve(strict=False)
+        self._check_data_subpath(resolved, data_resolved)
         if hits_protected_inode(resolved, stop_roots, protected_inodes):
             raise ValueError("禁止访问受保护路径。")
         owner = next((rr for rr in read_roots if resolved.is_relative_to(rr)), None)
@@ -294,6 +422,7 @@ class FilesPolicy:
             if cur.is_symlink():
                 raise ValueError("写入路径不能包含符号链接。")
         resolved = unresolved.resolve(strict=False)
+        self._check_data_subpath(resolved, data_root.resolve())
         if hits_protected_inode(unresolved, stop_roots, protected_inodes) or hits_protected_inode(
             resolved, stop_roots, protected_inodes
         ):

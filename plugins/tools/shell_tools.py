@@ -19,11 +19,14 @@ from typing import IO
 from personal_assistant.agent.tools import ToolExecutionResult, tool
 from personal_assistant.ai.protocol import AbortSignal
 from personal_assistant.shared.files_policy import (
+    DEFAULT_REJECT_PATHS,
     DEFAULT_REJECT_SEGMENTS,
     collect_protected_inodes,
     hits_protected_inode,
+    is_sensitive_path,
     is_sensitive_segment,
     normalize_segment,
+    protected_data_subdirs,
 )
 from personal_assistant.shared.output_truncation import truncate_or_offload
 from personal_assistant.shared.primitives import REPO_ROOT
@@ -101,6 +104,7 @@ class ShellPolicy:
     allowed_executables: tuple[str, ...] = DEFAULT_ALLOWED_EXECUTABLES
     allowed_git_subcommands: tuple[str, ...] = DEFAULT_GIT_SUBCOMMANDS
     reject_segments: tuple[str, ...] = DEFAULT_REJECT_SEGMENTS
+    reject_paths: tuple[tuple[str, ...], ...] = DEFAULT_REJECT_PATHS
     timeout: float = 10.0
     max_output_bytes: int = 8192
     offload_dir: Path | None = None
@@ -172,31 +176,46 @@ def _parse_single_command(command: str) -> list[str]:
     return tokens
 
 
-# 检查通配符表达式是否可能经 Unicode 折叠后命中敏感路径段、.env.* 或 .tmp-* 暂存文件
-def _matches_sensitive_glob(glob_expr: str, reject_segments: tuple[str, ...]) -> bool:
+# 检查通配符表达式是否可能经 Unicode 折叠后命中敏感路径段、多段受保护路径、.env.* 或 .tmp-* 暂存文件
+def _matches_sensitive_glob(
+    glob_expr: str,
+    reject_segments: tuple[str, ...],
+    reject_paths: tuple[tuple[str, ...], ...] = DEFAULT_REJECT_PATHS,
+) -> bool:
     if not any(ch in glob_expr for ch in "*?["):
         return False
-    samples = {normalize_segment(seg) for seg in reject_segments} | {
-        ".env", ".env.local", ".env.production", ".env.staging", ".env.development", ".tmp-x",
-    }
+    samples = (
+        {normalize_segment(seg) for seg in reject_segments}
+        | {"/".join(normalize_segment(seg) for seg in seq if seg) for seq in reject_paths}
+        | {".env", ".env.local", ".env.production", ".env.staging", ".env.development", ".tmp-x"}
+    )
     norm = normalize_segment(glob_expr.replace("\\", "/"))
     cands = {norm, *(p for p in Path(norm).parts if any(ch in p for ch in "*?["))}
     return any(fnmatch.fnmatchcase(sample, cand) for cand in cands for sample in samples)
 
 
-# 收集当前 ShellPolicy 对应的停止边界目录与受保护内核 Inode 集合
+# 收集当前 ShellPolicy 对应的停止边界目录与受保护内核 Inode 集合（覆盖项目与自定义数据目录下的受保护子树）
 def _protected_inode_context(policy: ShellPolicy) -> ProtectedCtx:
     root_res = policy.project_root.resolve(strict=False)
     scan_roots: list[Path] = [root_res, root_res / "config", root_res / "data"]
     stop_roots: list[Path] = [root_res]
+    data_roots: list[Path] = [root_res / "data"]
     if policy.offload_dir is not None:
         off_res = policy.offload_dir.resolve(strict=False)
-        scan_roots.extend([off_res, off_res.parent, off_res.parent.parent])
-        stop_roots.extend([off_res.parent, off_res.parent.parent])
-    return stop_roots, collect_protected_inodes(scan_roots, policy.reject_segments)
+        data_guess = off_res.parent.parent
+        scan_roots.extend([off_res, off_res.parent, data_guess])
+        stop_roots.extend([off_res.parent, data_guess])
+        data_roots.append(data_guess)
+    protected_dirs = protected_data_subdirs(data_roots, policy.reject_paths)
+    return stop_roots, collect_protected_inodes(
+        scan_roots,
+        policy.reject_segments,
+        reject_paths=policy.reject_paths,
+        protected_dirs=protected_dirs,
+    )
 
 
-# 校验单个路径参数：拒绝绝对路径、.. 穿越、Unicode 敏感段、受保护 Inode 与越界软链
+# 校验单个路径参数：拒绝绝对路径、.. 穿越、Unicode 敏感段/多段路径、受保护 Inode 与越界软链
 def _validate_path_candidate(raw_value: str, policy: ShellPolicy, *, protected_ctx: ProtectedCtx | None = None) -> None:
     if not raw_value:
         return
@@ -205,13 +224,18 @@ def _validate_path_candidate(raw_value: str, policy: ShellPolicy, *, protected_c
     rel = Path(raw_value.replace("\\", "/"))
     if ".." in rel.parts:
         raise ValueError(f"禁止路径穿越（..）：{raw_value}")
-    for part in rel.parts:
-        if is_sensitive_segment(part, policy.reject_segments):
-            raise ValueError(f"禁止访问受保护路径：{part}")
+    bad = is_sensitive_path(rel.parts, policy.reject_segments, policy.reject_paths)
+    if bad is not None:
+        raise ValueError(f"禁止访问受保护路径：{bad}")
 
     stop_roots, protected_inodes = protected_ctx or _protected_inode_context(policy)
     root_res = policy.project_root.resolve(strict=False)
     candidate = policy.cwd / rel
+    cand_abs = Path(os.path.abspath(candidate))
+    if cand_abs.is_relative_to(root_res):
+        bad_abs = is_sensitive_path(cand_abs.relative_to(root_res).parts, policy.reject_segments, policy.reject_paths)
+        if bad_abs is not None:
+            raise ValueError(f"禁止访问受保护路径：{bad_abs}")
     if hits_protected_inode(candidate, stop_roots, protected_inodes):
         raise ValueError(f"禁止访问受保护路径：{raw_value}")
 
@@ -226,9 +250,9 @@ def _validate_path_candidate(raw_value: str, policy: ShellPolicy, *, protected_c
     for target in targets:
         if not target.is_relative_to(root_res):
             raise ValueError(f"目标路径超出项目根目录：{raw_value}")
-        for part in target.relative_to(root_res).parts:
-            if is_sensitive_segment(part, policy.reject_segments):
-                raise ValueError(f"禁止访问受保护目标：{part}")
+        bad_target = is_sensitive_path(target.relative_to(root_res).parts, policy.reject_segments, policy.reject_paths)
+        if bad_target is not None:
+            raise ValueError(f"禁止访问受保护目标：{bad_target}")
         if hits_protected_inode(target, stop_roots, protected_inodes):
             raise ValueError(f"禁止访问受保护目标：{raw_value}")
 
@@ -247,7 +271,9 @@ def _validate_safe_glob(raw_glob: str, policy: ShellPolicy, *, protected_ctx: Pr
         norm.startswith(".") or "/." in norm or any(p.startswith(".") for p in Path(norm).parts)
     ):
         raise ValueError(f"禁止通过 glob 正向匹配隐藏路径：{raw_glob}")
-    if _matches_sensitive_glob(cleaned, policy.reject_segments) or (".env" in norm and cleaned != ".env.example"):
+    if _matches_sensitive_glob(cleaned, policy.reject_segments, policy.reject_paths) or (
+        ".env" in norm and cleaned != ".env.example"
+    ):
         raise ValueError(f"禁止通过 glob 匹配受保护路径：{raw_glob}")
 
 
@@ -338,12 +364,12 @@ def _validate_git_pathspec(
     if sub in {"show", "diff"} and not after_dd and any(ch in arg for ch in "*?["):
         raise ValueError(f"git {sub} 通配符路径必须位于 -- 之后：{arg}")
     _validate_path_candidate(arg, policy, protected_ctx=protected_ctx)
-    if _matches_sensitive_glob(arg, policy.reject_segments):
+    if _matches_sensitive_glob(arg, policy.reject_segments, policy.reject_paths):
         raise ValueError(f"git 禁止通配符匹配受保护路径：{arg}")
     for ep in re.split(r"\.{2,3}", arg):
         if ep:
             _validate_path_candidate(ep, policy, protected_ctx=protected_ctx)
-            if _matches_sensitive_glob(ep, policy.reject_segments):
+            if _matches_sensitive_glob(ep, policy.reject_segments, policy.reject_paths):
                 raise ValueError(f"git 禁止通配符匹配受保护路径：{ep}")
             if sub in {"show", "diff"} and re.fullmatch(r"(?:.*-\d+-g)?[0-9a-fA-F]{4,64}(?:[~^].*)?", ep):
                 raise ValueError(f"git {sub} 禁止直接传入裸对象哈希引用：{arg}")
@@ -501,14 +527,15 @@ def _validate_find_args(args: list[str], policy: ShellPolicy, *, protected_ctx: 
                 raise ValueError(f"find 选项缺少参数值：{tok}")
             val = args[idx + 1]
             if tok in FIND_PATTERN_PRIMARIES:
-                if _matches_sensitive_glob(val, policy.reject_segments):
+                if _matches_sensitive_glob(val, policy.reject_segments, policy.reject_paths):
                     raise ValueError(f"find 禁止匹配受保护路径模式：{val}")
                 rel_pat = Path(val.replace("\\", "/"))
                 if ".." in rel_pat.parts:
                     raise ValueError(f"find 禁止路径穿越模式：{val}")
-                for part in rel_pat.parts:
-                    if not any(ch in part for ch in "*?[") and is_sensitive_segment(part, policy.reject_segments):
-                        raise ValueError(f"find 禁止匹配受保护路径：{part}")
+                literal_parts = tuple(p for p in rel_pat.parts if not any(ch in p for ch in "*?["))
+                bad_pat = is_sensitive_path(literal_parts, policy.reject_segments, policy.reject_paths)
+                if bad_pat is not None:
+                    raise ValueError(f"find 禁止匹配受保护路径：{bad_pat}")
             elif tok == "-newer":
                 _validate_path_candidate(val, policy, protected_ctx=protected_ctx)
             idx += 2
@@ -576,8 +603,18 @@ def _augment_safe_argv(argv: list[str], policy: ShellPolicy) -> list[str]:
             *((".git",) if ".git" not in policy.reject_segments else ()),
             *((".env.*",) if add_env else ()),
         )
-        fmts = ("--exclude={}", "--exclude-dir={}") if exe == "grep" else ("--iglob=!{}", "--iglob=!**/{}/**")
-        return [exe, *args[:insert_at], *(fmt.format(seg) for seg in pats for fmt in fmts), *args[insert_at:]]
+        if exe == "grep":
+            extra = [f"--exclude={seg}" for seg in pats] + [f"--exclude-dir={seg}" for seg in pats]
+            for seq in policy.reject_paths:
+                if seq:
+                    extra.append(f"--exclude-dir={seq[-1]}")
+        else:
+            extra = [fmt.format(seg) for seg in pats for fmt in ("--iglob=!{}", "--iglob=!**/{}/**")]
+            for seq in policy.reject_paths:
+                joined = "/".join(seq)
+                if joined:
+                    extra.extend((f"--iglob=!{joined}", f"--iglob=!**/{joined}/**"))
+        return [exe, *args[:insert_at], *extra, *args[insert_at:]]
 
     if exe == "pytest":
         has_target = _parse_pytest_args(args, policy)
@@ -607,7 +644,8 @@ def _augment_safe_argv(argv: list[str], policy: ShellPolicy) -> list[str]:
                 return [exe, *args[:insert_pos], "--stat", *args[insert_pos:]]
             if any(not (policy.cwd / p).is_file() for p in explicit_files):
                 pats = (s for s in (*policy.reject_segments, ".env.*", ".tmp-*") if s != ".git")
-                neg = [f":(exclude,glob,icase){p}" for s in pats for p in (s, f"**/{s}", f"**/{s}/**")]
+                sub_pats = ("/".join(seq) for seq in policy.reject_paths if seq)
+                neg = [f":(exclude,glob,icase){p}" for s in (*pats, *sub_pats) for p in (s, f"**/{s}", f"**/{s}/**")]
                 return [*argv, *neg]
         return argv
 
