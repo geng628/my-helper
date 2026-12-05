@@ -1,10 +1,9 @@
-# My Helper v2 只读内核硬隔离 Docker Compose 部署模板（零端口暴露，断电重启自动拉起）
-# 快速启动：
-#   1. cp .env.example .env && 编辑填入 TELEGRAM_BOT_TOKEN 与 TELEGRAM_ALLOWED_CHAT_ID
-#   2. cp config/models.example.dsl config/models.dsl && 编辑填入你的模型密钥
-#   3. mkdir -p data  # 先由当前用户建目录，避免 Docker 自动以 root 建目录导致非 root 写入失败
-#   4. docker compose up -d
-#   若宿主机当前用户 UID/GID 不是 1000，可在 .env 或命令行设置 MY_HELPER_UID=$(id -u) MY_HELPER_GID=$(id -g)
+# My Helper v2 零手写配置只读内核硬隔离 Docker Compose 统一入口（网页对话 + 主动值班一体化）
+# 三步上手（无需提前建目录，无需手写 .env 或 models.dsl）：
+#   1. docker compose up -d
+#   2. docker compose exec my-helper python scripts/web_chat.py --login-url
+#   3. 浏览器打开上一步输出的 2 分钟一次性登录链接，按弹窗填入任意模型 API Key 即可开聊！
+# 如需更换本机端口：MY_HELPER_PORT=9000 docker compose up -d
 
 services:
   my-helper:
@@ -25,16 +24,30 @@ services:
       - /tmp:rw,noexec,nosuid,nodev,size=64m
     mem_limit: 512m
     pids_limit: 64
+    ports:
+      # 严格仅绑定宿主机回环 127.0.0.1，绝不暴露到 0.0.0.0 或公网
+      - "127.0.0.1:${MY_HELPER_PORT:-8765}:8765"
+    # 如需在容器内访问宿主机本机代理（如 http://host.docker.internal:7890），取消下方两行注释：
+    # extra_hosts:
+    #   - "host.docker.internal:host-gateway"
     env_file:
       - path: .env
         required: false
     environment:
       MY_HELPER_DATA: /app/data
       MY_HELPER_CONFIG: /app/config
+      MY_HELPER_USER_CONFIG: /app/data/config
+      MY_HELPER_PUBLIC_PORT: "${MY_HELPER_PORT:-8765}"
       HOME: /tmp
       PYTHONDONTWRITEBYTECODE: "1"
       PYTHONUNBUFFERED: "1"
     volumes:
-      # 仅将透明数据目录设为可写，配置目录严格只读；宿主机 $HOME / ~/.ssh / .env 文件绝不挂载进容器
-      - ./data:/app/data
-      - ./config:/app/config:ro
+      # 默认使用命名卷自动对齐非 root 权限（Windows/macOS/Linux 零 mkdir、零权限坑）；
+      # 所有模型密钥与 Telegram 配置均以 0600 落盘于卷内 /app/data/config，只读 /app/config 内置于镜像层。
+      - data:/app/data
+      # 如希望直接在宿主机用 Obsidian / VS Code 编辑记忆与工作区 Markdown，可改为下方绑定挂载
+      # （Linux 下先 mkdir -p data，并在需要时设置 MY_HELPER_UID=$(id -u) MY_HELPER_GID=$(id -g)）：
+      # - ./data:/app/data
+
+volumes:
+  data:

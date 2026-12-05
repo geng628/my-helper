@@ -1,4 +1,4 @@
-# My Helper v2 零第三方依赖只读沙箱镜像（纯 Python 3.12 标准库，非 root 运行）
+# My Helper v2 零第三方依赖只读沙箱镜像（纯 Python 3.12 标准库，非 root 运行，Web + 主动值班统一入口）
 FROM python:3.12-slim-bookworm
 
 # 仅安装 HTTPS 证书与 IANA 时区数据（保障 ZoneInfo("Asia/Shanghai") 与 TLS 校验），零额外构建工具或第三方 Python 包
@@ -27,11 +27,14 @@ ENV TZ=Asia/Shanghai \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     MY_HELPER_DATA=/app/data \
-    MY_HELPER_CONFIG=/app/config
+    MY_HELPER_CONFIG=/app/config \
+    MY_HELPER_USER_CONFIG=/app/data/config
 
 USER 1000:1000
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-    CMD ["python", "-c", "import os, pathlib; assert pathlib.Path('/app/data').is_dir() and os.access('/app/data', os.W_OK) and pathlib.Path('/app/config/tools.json').is_file()"]
+EXPOSE 8765
 
-ENTRYPOINT ["python", "scripts/telegram_bot.py"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD ["python", "-c", "import os, pathlib, urllib.request; assert pathlib.Path('/app/data').is_dir() and os.access('/app/data', os.W_OK) and pathlib.Path('/app/config/tools.json').is_file(); r = urllib.request.build_opener(urllib.request.ProxyHandler({})).open('http://127.0.0.1:8765/api/auth/status', timeout=3); assert r.status == 200"]
+
+ENTRYPOINT ["python", "scripts/web_chat.py", "--host", "0.0.0.0", "--port", "8765", "--require-auth", "--enable-proactive"]
