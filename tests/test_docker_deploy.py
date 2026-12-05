@@ -93,7 +93,14 @@ def test_compose_yaml_enforces_kernel_sandbox_and_zero_exposed_ports() -> None:
     assert "privileged:" not in body
     assert ".env:/" not in body
     assert ":/app/.env" not in body
-    assert "user: \"${MY_HELPER_UID:-1000}:${MY_HELPER_GID:-1000}\"" in body
+    assert 'user: "${MY_HELPER_UID:-1000}:${MY_HELPER_GID:-1000}"' in body
+
+    # 校验 .env.example 与 systemd 模板补齐 Telegram/UID 与开机自启 linger 关键说明
+    env_example = (REPO_ROOT / ".env.example").read_text(encoding="utf-8")
+    assert "TELEGRAM_BOT_TOKEN" in env_example and "TELEGRAM_ALLOWED_CHAT_ID" in env_example
+    assert "MY_HELPER_UID" in env_example
+    svc_text = (REPO_ROOT / "deploy" / "my-helper-telegram.service").read_text(encoding="utf-8")
+    assert "loginctl enable-linger" in svc_text and "KillSignal=SIGTERM" in svc_text
 
 
 # 模拟容器内 /app/config:ro（0555 只读目录 + 0400 models.dsl），验证 build_app 与值班/定时全链路零写配置目录

@@ -1,10 +1,13 @@
-# My Helper v2 Telegram 双向常驻服务 systemd 单元模板（Linux）
+# My Helper v2 Telegram 双向常驻服务 systemd 单元模板（Linux 无 Docker 轻量托管）
+# 如需内核级只读文件系统 + 零 Linux 能力硬隔离，推荐优先使用根目录 compose.yaml（Docker 只读沙箱）。
 # 用法示例（用户级 systemd，无需 root）：
 #   mkdir -p ~/.config/systemd/user
 #   cp deploy/my-helper-telegram.service ~/.config/systemd/user/
 #   # 按实际仓库路径修改 WorkingDirectory / ExecStart / EnvironmentFile
 #   systemctl --user daemon-reload
 #   systemctl --user enable --now my-helper-telegram.service
+#   # 关键：开启 linger 后，Linux 断电重启且未登录 SSH 时才会自动拉起，退出 SSH 也不会停服
+#   sudo loginctl enable-linger $USER
 #   journalctl --user -u my-helper-telegram.service -f
 
 [Unit]

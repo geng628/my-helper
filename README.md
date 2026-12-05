@@ -10,15 +10,16 @@
 # 1. 安装开发环境（仅安装开发测试依赖 pytest）
 uv sync
 
-# 2. 运行确定性单测与架构/安全守卫（318 passed，零外部 API 调用）
+# 2. 运行确定性单测与架构/安全守卫（322 passed，零外部 API 调用）
 uv run pytest -v
 
-# 3. 配置模型并启动对话（CLI 终端、本地网页端或 Linux Telegram 守护三选一）
+# 3. 配置模型并启动对话（CLI 终端、本地网页端或推荐的只读 Docker 沙箱三选一）
 uv run python -m personal_assistant setup && uv run python -m personal_assistant chat
 # 或打开本地流式网页界面（默认监听 http://127.0.0.1:8765）
 uv run python scripts/web_chat.py --open
-# 或在 Linux 常开主机启动零依赖 Telegram 双向守护（需配置 TELEGRAM_BOT_TOKEN 与 TELEGRAM_ALLOWED_CHAT_ID）
-uv run python scripts/telegram_bot.py
+# 或用只读内核硬隔离 Docker 容器常驻运行 Telegram 双向与主动值班（推荐，Linux/macOS/Windows 通用，断电重启自动恢复）
+cp .env.example .env && cp config/models.example.dsl config/models.dsl
+mkdir -p data && docker compose up -d
 ```
 
 ---
@@ -31,10 +32,10 @@ uv run python scripts/telegram_bot.py
   长期记忆以纯文本存储在 `data/memory/`，可用任意编辑器查看或修改；后台自动沉淀新事实、替换冲突旧值并归档过期日程，配合内置 SQLite FTS5 双语全文检索按需召回。统一事件观察工作区位于 `data/workspace/watch/`（`WATCH.md` 嘱托、`inbox.md` 待看、`notes.md` 便签、`events/` 事件流与 `log/` 流水），支持 `sources/*.jsonl`、受控可执行脚本探针、纯标准库 RSS/Atom 订阅与本地复习/截止日期扫描；内置轻量只读值班员（`wake`/`inbox`/`log`，每日最多主动唤醒 5 次、北京时间 23:00–08:00 静默时段自动转待看）与每日 21:30 晚间复盘。
 - **开箱即用的工具、定时调度与学习插件**
   内置 **6 个文件/记忆工具**（`list_files`、`search_markdown`、`read_markdown`、`write_file`、`remember_fact`、`save_rule`）、**3 个持久化定时工具**（`schedule_job`、`list_jobs`、`cancel_job`，支持 `once`/`daily`/`weekly`/`interval` 与 `notify`/`run`）及 **8 个插件工具**（时间、计算示例、跨会话历史检索、受控只读命令行、联网搜索与抓取、间隔复习卡片 `save_study_card`/`list_due_reviews`）；默认按 [config/tools.json](config/tools.json) 白名单启用 16 个工具与 2 个只读快捷命令（`cmd_git_status`、`cmd_disk_usage`）。
-- **默认开启的安全护栏**
-  写文件严格限定在 `data/workspace/` 且覆盖自动备份；命令行工具仅放行只读白名单；联网工具默认拦截内网地址并在同轮联网后锁死全局规则写入；密钥以 `0600` 权限落盘且受 `.gitignore` 与沙箱屏蔽。
+- **默认开启的纵深安全护栏与只读 Docker 沙箱**
+  应用层写文件严格限定在 `data/workspace/` 且覆盖自动备份、命令行仅放行只读白名单、联网工具直连公网 IP 防 SSRF 并在同轮联网后锁死全局规则写入、密钥 `0600` 落盘且受 `.gitignore`/`.dockerignore` 与沙箱屏蔽；部署层提供 [Dockerfile](Dockerfile) 与 [compose.yaml](compose.yaml) 只读内核硬隔离容器（非 root、`read_only: true`、`cap_drop: [ALL]`、`no-new-privileges`、`noexec /tmp`、仅挂载读写 `data/` 与只读 `config/`、零端口暴露）。
 - **本地 CLI、原生网页端与零依赖 Telegram 双向守护**
-  终端、网页与 Telegram 共享同一套会话、记忆与工具编排；网页端为单文件原生 HTML/JS（[scripts/web_ui.html](scripts/web_ui.html)）；Telegram 通道（[scripts/telegram_bot.py](scripts/telegram_bot.py)）基于纯标准库长轮询，同进程协同运行定时调度守护（`SchedulerDaemon`）与值班巡检守护（`WatchDaemon`），提供 `/jobs`、`/inbox`、`/watches`、`/log [YYYY-MM-DD]`、`/status`、`/model`、`/memory`、`/stop` 命令，支持单人白名单、`TELEGRAM_PROXY` 代理、`TELEGRAM_API_BASE` 反代与 Linux `systemd` 常驻（模板见 [deploy/my-helper-telegram.service](deploy/my-helper-telegram.service)），零端口暴露。
+  终端、网页与 Telegram 共享同一套会话、记忆与工具编排；网页端为单文件原生 HTML/JS（[scripts/web_ui.html](scripts/web_ui.html)）；Telegram 通道（[scripts/telegram_bot.py](scripts/telegram_bot.py)）基于纯标准库长轮询，同进程协同运行定时调度守护（`SchedulerDaemon`）与值班巡检守护（`WatchDaemon`），提供 `/jobs`、`/inbox`、`/watches`、`/log [YYYY-MM-DD]`、`/status`、`/model`、`/memory`、`/stop` 命令，支持单人白名单、`TELEGRAM_PROXY` 代理、`TELEGRAM_API_BASE` 反代，推荐通过 [compose.yaml](compose.yaml) 只读 Docker 容器或 Linux `systemd`（模板见 [deploy/my-helper-telegram.service](deploy/my-helper-telegram.service)，需开启 `loginctl enable-linger`）常驻运行，零端口暴露。
 
 ---
 
@@ -86,7 +87,7 @@ uv run python -m evals --mode memory --model deepseek --workers 3 --output /tmp/
 
 ## 测试基线与评测结果
 
-- **当前质量基线**：确定性单测 **`318 passed`**，多线程语句覆盖率 **`92.73%`**（CI 门禁 `>= 90%`），离线检索 `fts5_bm25` 回归 **`38/40 (95.0%)`**。
+- **当前质量基线**：确定性单测 **`322 passed`**，多线程语句覆盖率 **`92.73%`**（CI 门禁 `>= 90%`），离线检索 `fts5_bm25` 回归 **`38/40 (95.0%)`**，GitHub Actions Linux CI 同步实跑只读 Docker 沙箱容器内核验真。
 - **评测方法与局限说明**（逐轮明细见 [docs/dev-log.md](docs/dev-log.md)）：
   1. [evals/sample_cases.jsonl](evals/sample_cases.jsonl)（40 题）与 [evals/memory_scenarios.jsonl](evals/memory_scenarios.jsonl)（16 场景）为**仓库内开发回归集**，外部泛化请重点参考公开集。
   2. `LongMemEval_oracle` 为仅含证据会话的官方 Oracle 子集分层抽样（`70/500`，每类 10 题），衡量多轮提炼、更新与时序问答准确率，**非全库噪声检索召回率**。
@@ -115,9 +116,10 @@ my_helper_v2/
 │   └── assistant/             # Layer 3：Markdown 记忆、双游标 SQLite、上下文装配、回合护栏、双后台与 CLI
 ├── plugins/                   # 可插拔工具（plugins/tools/*.py）、FTS5 检索、DSL 编译与遥测插件
 ├── scripts/                   # 离线演示（demo.py）、本地网页端（web_chat.py）、Telegram 守护（telegram_bot.py）与覆盖率脚本
+├── Dockerfile / compose.yaml  # 零依赖非 root 只读内核硬隔离 Docker 沙箱部署模板
 ├── deploy/                    # Linux systemd 托管服务模板（my-helper-telegram.service）
 ├── evals/                     # 顶层离线与实模评测套件（search / agent / memory / download）
-├── tests/                     # 确定性单测、宿主隔离、跨协议契约、模糊/差分与架构守卫（318 passed）
+├── tests/                     # 确定性单测、宿主隔离、跨协议契约、模糊/差分与架构守卫（322 passed）
 ├── docs/
 │   ├── architecture.md        # 完整架构剖析、插件主板、KV Cache、动态压缩与纵深安全详解
 │   ├── mvp-design.md          # 系统设计图、模块职责与工程权衡
