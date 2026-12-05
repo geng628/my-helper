@@ -812,7 +812,7 @@ def test_web_ui_fetch_headers_and_allowed_targets_rules() -> None:
 
     html = (Path(__file__).resolve().parent.parent / "scripts" / "web_ui.html").read_text(encoding="utf-8")
     post_fetches = re.findall(r'fetch\([^)]+method:\s*"POST"[^}]+\}', html, flags=re.DOTALL)
-    assert len(post_fetches) == 4
+    assert len(post_fetches) >= 10
     for snippet in post_fetches:
         assert "application/json" in snippet, f"POST fetch 缺少 application/json 请求头：{snippet}"
     assert "auth_fetch(" in html and "Authorization" in html
@@ -1539,4 +1539,75 @@ def test_web_chat_cli_login_url_and_sigterm_graceful_shutdown(
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=2.0)
+
+
+# 测试 web_ui.html 前端契约：零外部 CDN、无 window.prompt、#t= 自动登录与清 hash、首次零配置填 Key 引导、三标签主动面板与 JS 语法校验
+def test_web_ui_onboarding_ticket_login_and_proactive_panel_contracts() -> None:
+    import re
+    import shutil
+    import subprocess
+
+    html = (Path(__file__).resolve().parent.parent / "scripts" / "web_ui.html").read_text(encoding="utf-8")
+
+    # 1. 零外部 CDN 与远程脚本/样式引用，零 window.prompt
+    assert re.search(r"<(?:script|link)\b[^>]*(?:src|href)\s*=\s*[\"']https?://", html, flags=re.IGNORECASE) is None
+    assert "@import" not in html
+    for bad_cdn in ("cdn.jsdelivr.net", "unpkg.com", "cdnjs.cloudflare.com", "fonts.googleapis.com", "window.prompt"):
+        assert bad_cdn not in html, f"web_ui.html 禁止出现 {bad_cdn!r}"
+
+    # 2. #t= 自动登录、history.replaceState 立即清 hash、登录卡片与命令行提示、登出与 Cookie 接口
+    for required in (
+        "history.replaceState",
+        "/api/auth/status",
+        "/api/auth/ticket",
+        "/api/auth/logout",
+        "docker compose exec my-helper python scripts/web_chat.py --login-url",
+        "欢迎使用：只需填一个模型 API Key 即可开聊",
+        "主动值班与设置",
+        "模型配置",
+        "Telegram 主动值班",
+        "嘱托与待看",
+        "/api/telegram",
+        "/api/telegram/test",
+        "/api/telegram/setup",
+        "host.docker.internal",
+        "/api/watch",
+        "/api/watch/instructions",
+        "/api/jobs",
+        "/api/jobs/cancel",
+    ):
+        assert required in html, f"web_ui.html 缺少预期前端能力锚点：{required!r}"
+
+    # 3. 若本机安装 node，校验完整内联脚本无语法错误并验证票据提取纯函数行为
+    if shutil.which("node") is not None:
+        match = re.search(r"<script>([\s\S]*)</script>", html)
+        assert match is not None
+        js_code = match.group(1)
+        syntax_check = subprocess.run(
+            ["node", "-e", "new Function(require('fs').readFileSync(0, 'utf8')); console.log('JS_SYNTAX_OK');"],
+            input=js_code,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert syntax_check.returncode == 0, f"web_ui.html JS 语法校验失败：{syntax_check.stderr}"
+        assert "JS_SYNTAX_OK" in syntax_check.stdout
+
+        # 验证票据提取函数对 #t= 与完整登录链接的解析
+        fn_start = js_code.index("function extractTicketFromHash(")
+        fn_end = js_code.index("async function redeemTicket(")
+        probe_script = f"""
+const assert = require("node:assert/strict");
+{js_code[fn_start:fn_end]}
+assert.equal(extractTicketFromHash("#t=abc_123-XYZ"), "abc_123-XYZ");
+assert.equal(extractTicketFromHash("#foo=1&t=tok%2B9"), "tok+9");
+assert.equal(extractTicketFromHash("#other=1"), "");
+assert.equal(extractTicketFromInput("http://127.0.0.1:8765/#t=url_ticket_42"), "url_ticket_42");
+assert.equal(extractTicketFromInput("#t=hash_only_99"), "hash_only_99");
+assert.equal(extractTicketFromInput("plain-token"), "");
+console.log("TICKET_PARSE_OK");
+"""
+        probe_run = subprocess.run(["node", "-e", probe_script], capture_output=True, text=True, check=False)
+        assert probe_run.returncode == 0, f"票据提取函数校验失败：{probe_run.stderr}"
+        assert "TICKET_PARSE_OK" in probe_run.stdout
 
