@@ -31,8 +31,9 @@ MAX_EVENT_KEY_CHARS = 256
 MAX_EVENT_STATE_CHARS = 256
 MAX_EVENT_URL_CHARS = 2048
 
-_INBOX_DATE_RE = re.compile(r"^-\s*\[(\d{4}-\d{2}-\d{2})(?:\s+\d{2}:\d{2})?\]")
-_EVENT_FILE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})\.jsonl$")
+_INBOX_DATE_RE = re.compile(r"^-\s*\[(\d{4}-\d{2}-\d{2})(?:\s+\d{2}:\d{2})?\]", re.ASCII)
+_EVENT_FILE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})\.jsonl$", re.ASCII)
+_CANONICAL_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$", re.ASCII)
 _WATCH_STARTER = "# 嘱托清单（WATCH.md）\n\n<!-- 每条建议附带到期日，如：- 留意某论文更新 (until: 2026-12-31) -->\n"
 _INBOX_STARTER = "# 待看列表（inbox.md）\n"
 _NOTES_STARTER = "# 值班便签（notes.md）\n"
@@ -40,12 +41,60 @@ _NOTES_STARTER = "# 值班便签（notes.md）\n"
 __all__ = [
     "DEFAULT_EVENT_RETENTION_DAYS",
     "DEFAULT_INBOX_RETENTION_DAYS",
+    "InboxItemDraft",
     "WatchEvent",
     "WatchEventDraft",
     "WatchStore",
     "WatchStoreError",
     "normalize_event_url",
 ]
+
+
+# 严格校验标准 YYYY-MM-DD 自然日字符串（拒绝 20261205、周历或含时间后缀，确保字典序比较与键名精确一致）
+def _parse_canonical_iso_date(raw: object) -> date | None:
+    if not isinstance(raw, str) or _CANONICAL_ISO_DATE_RE.fullmatch(raw) is None:
+        return None
+    try:
+        parsed = date.fromisoformat(raw)
+    except ValueError:
+        return None
+    return parsed if parsed.isoformat() == raw else None
+
+
+# 将可选 date/datetime 统一归一化为北京时间 date，防止误传 datetime 产出带时间后缀的键
+def _coerce_day(day: date | None, default_now_fn: Callable[[], datetime]) -> date:
+    if day is None:
+        return to_shanghai_datetime(default_now_fn()).date()
+    if isinstance(day, datetime):
+        return to_shanghai_datetime(day).date()
+    return day
+
+
+# 待写入 inbox.md 的单条待看条目草稿（供单次批处理与原子回滚共用）
+@dataclass(frozen=True)
+class InboxItemDraft:
+    title: str
+    detail: str = ""
+    source: str = ""
+    url: str = ""
+
+
+# 将单条待看草稿规范化并格式化为标准 inbox.md 列表行
+def _format_inbox_line(item: InboxItemDraft, *, ref_now: datetime) -> str:
+    clean_title = " ".join(str(item.title or "").split())[:MAX_EVENT_TITLE_CHARS]
+    if not clean_title:
+        raise ValueError("待看条目标题不能为空。")
+    clean_detail = " ".join(str(item.detail or "").split())[:600]
+    clean_source = " ".join(str(item.source or "").split())[:MAX_EVENT_SOURCE_CHARS]
+    clean_url = normalize_event_url(str(item.url or ""))
+    stamp = ref_now.strftime("%Y-%m-%d %H:%M")
+    prefix = f"- [{stamp}]" + (f" [{clean_source}]" if clean_source else "")
+    line = f"{prefix} {clean_title}"
+    if clean_detail:
+        line += f" — {clean_detail}"
+    if clean_url:
+        line += f" ({clean_url})"
+    return line
 
 
 # 观察状态文件或事件日志损坏异常（严格遵循 fail-loud，绝不将损坏伪装成空集）
@@ -318,7 +367,7 @@ class WatchStore:
             raise WatchStoreError(f"观察状态文件损坏（{ctx}）：seen_keys 必须为对象。")
         seen: dict[str, str] = {}
         for k, v in raw_seen.items():
-            if not isinstance(k, str) or not isinstance(v, str) or parse_iso_date(v) is None:
+            if not isinstance(k, str) or _parse_canonical_iso_date(v) is None:
                 raise WatchStoreError(f"观察状态文件损坏（{ctx}）：seen_keys[{k!r}] 日期非法：{v!r}。")
             seen[k] = v
 
@@ -338,7 +387,7 @@ class WatchStore:
             raise WatchStoreError(f"观察状态文件损坏（{ctx}）：daily_wakes 必须为对象。")
         wakes: dict[str, int] = {}
         for day_k, cnt in raw_wakes.items():
-            if not isinstance(day_k, str) or parse_iso_date(day_k) is None:
+            if _parse_canonical_iso_date(day_k) is None:
                 raise WatchStoreError(f"观察状态文件损坏（{ctx}）：daily_wakes 日期键非法：{day_k!r}。")
             if isinstance(cnt, bool) or not isinstance(cnt, int) or cnt < 0:
                 raise WatchStoreError(f"观察状态文件损坏（{ctx}）：daily_wakes[{day_k!r}] 必须为非负整数：{cnt!r}。")
@@ -348,7 +397,7 @@ class WatchStore:
         if not isinstance(raw_review_day, str):
             raise WatchStoreError(f"观察状态文件损坏（{ctx}）：last_daily_review_date 必须为字符串。")
         clean_review_day = raw_review_day.strip()
-        if clean_review_day and parse_iso_date(clean_review_day) is None:
+        if clean_review_day and _parse_canonical_iso_date(clean_review_day) is None:
             raise WatchStoreError(f"观察状态文件损坏（{ctx}）：last_daily_review_date 日期非法：{clean_review_day!r}。")
 
         return _WatchState(
@@ -463,7 +512,7 @@ class WatchStore:
 
     # 返回指定自然日（默认今日北京时间）已经消耗的值班唤醒次数
     def get_daily_wake_count(self, day: date | None = None) -> int:
-        ref_day = day if day is not None else to_shanghai_datetime(self._now_fn()).date()
+        ref_day = _coerce_day(day, self._now_fn)
         with self._lock:
             return self._state.daily_wakes.get(ref_day.isoformat(), 0)
 
@@ -473,20 +522,29 @@ class WatchStore:
         with self._lock:
             return self._state.last_daily_review_date
 
-    # 原子提交单批值班结算：同一次落盘同步推进 event_cursor 与当日唤醒计数，杜绝游标与配额割裂
+    # 单锁预检 inbox.md 与祖先路径安全性（不含符号链接），供值班唤醒前预判防止先推送后写待看失败
+    def validate_inbox_writable(self) -> None:
+        with self._lock:
+            self._assert_safe_watch_path(self.inbox_file)
+
+    # 单锁原子提交单批值班结算：同步批量追加 inbox.md、推进 event_cursor 与当日唤醒计数，状态提交失败自动回滚 inbox.md
     def commit_watch_batch(
         self,
         *,
         cursor_seq: int,
         wake_day: date | None = None,
         wake_increment: int = 0,
+        inbox_items: Sequence[InboxItemDraft] = (),
+        now: datetime | None = None,
     ) -> tuple[int, int]:
         if isinstance(cursor_seq, bool) or not isinstance(cursor_seq, int) or cursor_seq < 0:
             raise ValueError(f"cursor_seq 必须为非负整数：{cursor_seq!r}")
         if isinstance(wake_increment, bool) or not isinstance(wake_increment, int) or wake_increment < 0:
             raise ValueError(f"wake_increment 必须为非负整数：{wake_increment!r}")
-        ref_day = wake_day if wake_day is not None else to_shanghai_datetime(self._now_fn()).date()
+        ref_now = to_shanghai_datetime(now if now is not None else self._now_fn())
+        ref_day = _coerce_day(wake_day, lambda: ref_now)
         day_str = ref_day.isoformat()
+        formatted_lines = [_format_inbox_line(item, ref_now=ref_now) for item in inbox_items]
         with self._lock:
             if cursor_seq < self._state.event_cursor:
                 raise ValueError(f"event_cursor 不允许回退：{cursor_seq} < {self._state.event_cursor}")
@@ -496,19 +554,45 @@ class WatchStore:
             new_count = pruned_wakes.get(day_str, 0) + wake_increment
             if wake_increment > 0:
                 pruned_wakes[day_str] = new_count
-            if cursor_seq == self._state.event_cursor and pruned_wakes == self._state.daily_wakes:
+            state_changed = cursor_seq != self._state.event_cursor or pruned_wakes != self._state.daily_wakes
+            if not formatted_lines and not state_changed:
                 return cursor_seq, new_count
-            candidate = replace(
-                self._state,
-                event_cursor=cursor_seq,
-                daily_wakes=pruned_wakes,
-            )
-            self._commit_state_locked(candidate)
+
+            had_inbox = False
+            prev_inbox = ""
+            wrote_inbox = False
+            if formatted_lines:
+                self._assert_safe_watch_path(self.inbox_file)
+                had_inbox = self.inbox_file.exists()
+                prev_inbox = self.inbox_file.read_text(encoding="utf-8") if had_inbox else ""
+                base_text = prev_inbox if had_inbox else _INBOX_STARTER
+                body = base_text.rstrip("\n") + "\n" + "\n".join(formatted_lines) + "\n"
+                atomic_write_text(self.inbox_file, body)
+                wrote_inbox = True
+            try:
+                if state_changed:
+                    candidate = replace(
+                        self._state,
+                        event_cursor=cursor_seq,
+                        daily_wakes=pruned_wakes,
+                    )
+                    self._commit_state_locked(candidate)
+            except BaseException:
+                if wrote_inbox:
+                    try:
+                        self._assert_safe_watch_path(self.inbox_file)
+                        if had_inbox:
+                            atomic_write_text(self.inbox_file, prev_inbox)
+                        elif self.inbox_file.exists():
+                            self.inbox_file.unlink()
+                    except (OSError, WatchStoreError):
+                        pass
+                raise
             return cursor_seq, new_count
 
     # 单调记录每日晚间复盘已完成日期（防止同日重复触发与跨日倒退）
     def mark_daily_review_done(self, day: date) -> str:
-        day_str = day.isoformat()
+        day_str = _coerce_day(day, self._now_fn).isoformat()
         with self._lock:
             if self._state.last_daily_review_date and day_str < self._state.last_daily_review_date:
                 raise ValueError(
@@ -669,21 +753,6 @@ class WatchStore:
             all_events = self._scan_all_events_locked()
             return [ev for _, ev in all_events if ev.seq > cursor][:max_items]
 
-    # 单调推进已消费事件游标并候选落盘（仅供值班判断成功后调用，失败绝不前进）
-    def advance_event_cursor(self, seq: int) -> int:
-        if isinstance(seq, bool) or not isinstance(seq, int) or seq < 0:
-            raise ValueError(f"event_cursor 必须为非负整数：{seq!r}")
-        with self._lock:
-            if seq < self._state.event_cursor:
-                raise ValueError(f"event_cursor 不允许回退：{seq} < {self._state.event_cursor}")
-            if seq >= self._state.next_event_seq:
-                raise ValueError(f"event_cursor 超出已产生事件上界：{seq} >= {self._state.next_event_seq}")
-            if seq == self._state.event_cursor:
-                return seq
-            candidate = replace(self._state, event_cursor=seq)
-            self._commit_state_locked(candidate)
-            return seq
-
     # 校验 JSONL 文件名与 (offset, inode) 参数合法性
     @staticmethod
     def _validate_jsonl_offset_args(filename: str, offset: int, inode: int) -> str:
@@ -733,7 +802,7 @@ class WatchStore:
 
     # 读取指定日期（默认当日）的值班流水日志 log/YYYY-MM-DD.md
     def read_day_log(self, day: date | None = None) -> str:
-        target_day = day if day is not None else to_shanghai_datetime(self._now_fn()).date()
+        target_day = _coerce_day(day, self._now_fn)
         return self._read_markdown_file(self.log_dir / f"{target_day.isoformat()}.md")
 
     # 向 inbox.md 追加一条带时间戳的待看条目（超上限唤醒或暂缓事项落盘于此，供 /inbox 查阅）
@@ -746,21 +815,11 @@ class WatchStore:
         url: str = "",
         now: datetime | None = None,
     ) -> str:
-        clean_title = " ".join(str(title or "").split())[:MAX_EVENT_TITLE_CHARS]
-        if not clean_title:
-            raise ValueError("待看条目标题不能为空。")
-        clean_detail = " ".join(str(detail or "").split())[:600]
-        clean_source = " ".join(str(source or "").split())[:MAX_EVENT_SOURCE_CHARS]
-        clean_url = normalize_event_url(str(url or ""))
         ref_now = to_shanghai_datetime(now if now is not None else self._now_fn())
-        stamp = ref_now.strftime("%Y-%m-%d %H:%M")
-        prefix = f"- [{stamp}]" + (f" [{clean_source}]" if clean_source else "")
-        line = f"{prefix} {clean_title}"
-        if clean_detail:
-            line += f" — {clean_detail}"
-        if clean_url:
-            line += f" ({clean_url})"
-
+        line = _format_inbox_line(
+            InboxItemDraft(title=title, detail=detail, source=source, url=url),
+            ref_now=ref_now,
+        )
         with self._lock:
             self._assert_safe_watch_path(self.inbox_file)
             existing = self.inbox_file.read_text(encoding="utf-8") if self.inbox_file.exists() else _INBOX_STARTER

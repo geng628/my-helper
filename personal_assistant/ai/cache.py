@@ -524,3 +524,11 @@ class TrackingModelClient:
             composition=composition,
         )
         return reply
+
+
+# 剥离多层 TrackingModelClient 包装，返回最底层原始 ModelInvoker
+def unwrap_invoker(invoker: ModelInvoker) -> ModelInvoker:
+    current: ModelInvoker = invoker
+    while isinstance(current, TrackingModelClient):
+        current = current.inner
+    return current

@@ -9,6 +9,7 @@ from personal_assistant.ai.cache import (
     format_cache_summary,
     serialize_context,
     summarize_records,
+    unwrap_invoker,
 )
 from personal_assistant.ai.protocol import (
     CACHE_RETENTIONS,
@@ -157,4 +158,5 @@ __all__ = [
     "stream",
     "stream_simple",
     "summarize_records",
+    "unwrap_invoker",
 ]

@@ -49,7 +49,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--enable-watch-probes",
         action="store_true",
-        help="允许执行 data/workspace/watch/sources/probes/ 下的可控探针脚本（默认关闭）",
+        help="允许执行 data/workspace/watch/sources/ 下的可控探针脚本（*.py/*.sh，需 chmod +x，默认关闭）",
     )
     parser.add_argument(
         "--watch-max-wakes",

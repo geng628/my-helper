@@ -33,8 +33,9 @@ __all__ = [
     "save_update_offset",
 ]
 
-_CHAT_ID_RE = re.compile(r"-?\d+")
-_ISO_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+_CHAT_ID_RE = re.compile(r"-?\d+", re.ASCII)
+_ISO_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}", re.ASCII)
+_MAX_WATCH_VIEW_CHARS = 8000
 _HELP_TEXT = (
     "可用命令：\n"
     "/help - 查看命令说明\n"
@@ -328,15 +329,29 @@ class TelegramBotRunner:
             return f"已取消定时任务 `{cancelled.job_id}`（原内容：{cancelled.payload}）。"
         return "用法：/jobs [all | cancel <job_id>]"
 
-    # 处理 /inbox、/watches 与 /log [YYYY-MM-DD] 值班透明查看命令（读取失败统一脱敏反馈）
+    # 处理 /inbox、/watches 与 /log [YYYY-MM-DD] 值班透明查看命令（有界截断防 429 阻塞主轮询，报错统一脱敏）
     def _handle_watch_view_command(self, cmd: str, arg: str) -> str:
         try:
             if cmd == "/inbox":
                 body = self.app.watch_store.read_inbox().strip()
-                return body or "当前待看列表（inbox.md）为空。"
+                if not body:
+                    return "当前待看列表（inbox.md）为空。"
+                if len(body) > _MAX_WATCH_VIEW_CHARS:
+                    return (
+                        "（待看列表较长，仅展示最近部分；完整内容见 data/workspace/watch/inbox.md）\n\n"
+                        + body[-_MAX_WATCH_VIEW_CHARS:]
+                    )
+                return body
             if cmd == "/watches":
                 body = self.app.watch_store.read_watch_instructions().strip()
-                return body or "当前嘱托清单（WATCH.md）为空。"
+                if not body:
+                    return "当前嘱托清单（WATCH.md）为空。"
+                if len(body) > _MAX_WATCH_VIEW_CHARS:
+                    return (
+                        body[:_MAX_WATCH_VIEW_CHARS]
+                        + "\n\n（嘱托清单较长已截断；完整内容见 data/workspace/watch/WATCH.md）"
+                    )
+                return body
             clean_arg = arg.strip()
             if not clean_arg:
                 target_day = self.app.watch_store.now().date()
@@ -348,7 +363,14 @@ class TelegramBotRunner:
                 except ValueError:
                     return f"日期无效：{clean_arg!r}，请使用 YYYY-MM-DD 格式。"
             body = self.app.watch_store.read_day_log(target_day).strip()
-            return body or f"{target_day.isoformat()} 暂无值班流水记录。"
+            if not body:
+                return f"{target_day.isoformat()} 暂无值班流水记录。"
+            if len(body) > _MAX_WATCH_VIEW_CHARS:
+                return (
+                    f"（{target_day.isoformat()} 日志较长，仅展示最近部分；完整内容见 data/workspace/watch/log/{target_day.isoformat()}.md）\n\n"
+                    + body[-_MAX_WATCH_VIEW_CHARS:]
+                )
+            return body
         except Exception as exc:  # noqa: BLE001
             safe_err = redact_telegram_token(f"{type(exc).__name__}: {exc}", self.config.bot_token)
             return f"读取值班文件失败：{safe_err}"
