@@ -17,7 +17,8 @@ DEFAULT_TELEGRAM_API_BASE = "https://api.telegram.org"
 TELEGRAM_MAX_MESSAGE_LEN = 4096
 MAX_TELEGRAM_ERROR_BODY_BYTES = 65536
 MAX_TELEGRAM_RETRY_AFTER_SECONDS = 300.0
-_URL_USERINFO_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@]+)@")
+_BOT_PATH_TOKEN_RE = re.compile(r"(/bot)[^\s/?#]+")
+_TELEGRAM_TOKEN_RE = re.compile(r"\b\d{5,}(?::|%3[aA])[A-Za-z0-9_-]{12,}\b")
 
 __all__ = [
     "DEFAULT_TELEGRAM_API_BASE",
@@ -29,10 +30,11 @@ __all__ = [
 ]
 
 
-# 脱敏错误与日志中的 bot_token（含 URL 编码形式）、代理/URL 账密及模型 API 密钥
+# 脱敏错误与日志中的 bot_token（含 URL 编码、/bot<token> 与通用令牌形态）、代理/URL 账密及模型 API 密钥
 def redact_telegram_token(text: str, bot_token: str = "") -> str:
     masked = redact_error_tokens(text)
-    masked = _URL_USERINFO_RE.sub(r"\1***@", masked)
+    masked = _BOT_PATH_TOKEN_RE.sub(r"\1***", masked)
+    masked = _TELEGRAM_TOKEN_RE.sub("***", masked)
     if bot_token:
         masked = masked.replace(bot_token, "***")
         encoded = quote(bot_token, safe="")

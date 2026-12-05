@@ -202,7 +202,16 @@ class AssistantApp:
             now_fn=self._scheduler_now,
         )
         if user_config_dir is not None:
-            resolved_user_cfg = normalize_unfollowed_path(user_config_dir)
+            if isinstance(user_config_dir, str):
+                cleaned_user_cfg = user_config_dir.strip()
+                if not cleaned_user_cfg:
+                    raise ValueError("user_config_dir 不能为空白字符串。")
+                raw_user_cfg: Path | str = cleaned_user_cfg
+            else:
+                if not str(user_config_dir).strip():
+                    raise ValueError("user_config_dir 不能为空白字符串。")
+                raw_user_cfg = user_config_dir
+            resolved_user_cfg = normalize_unfollowed_path(raw_user_cfg)
             reject_symlink(resolved_user_cfg, "用户配置目录")
             self.user_config_dir: Path | None = resolved_user_cfg
         elif self.config_path is not None:

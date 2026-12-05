@@ -194,18 +194,56 @@ def _matches_sensitive_glob(
     return any(fnmatch.fnmatchcase(sample, cand) for cand in cands for sample in samples)
 
 
+# 提取当前 ShellPolicy 关联的全部数据根目录（项目内 data/ 及自定义 offload_dir 所属数据根目录）
+def _policy_data_roots(policy: ShellPolicy) -> list[Path]:
+    root_res = policy.project_root.resolve(strict=False)
+    roots: list[Path] = [root_res / "data"]
+    if policy.offload_dir is not None:
+        data_guess = policy.offload_dir.resolve(strict=False).parent.parent
+        if data_guess not in roots:
+            roots.append(data_guess)
+    return roots
+
+
+# 将 ASCII 字母转换为 [aA] 字符类通配符，供大小写敏感的 BSD/GNU grep 过滤大小写变体
+def _case_insensitive_glob(name: str) -> str:
+    return "".join(f"[{ch.lower()}{ch.upper()}]" if ch.isascii() and ch.isalpha() else ch for ch in name)
+
+
+# 收集受保护数据子目录及其父目录下 Unicode/大小写等价兄弟目录的实际磁盘路径（不跟随软链）
+def _protected_dir_variants(policy: ShellPolicy) -> list[Path]:
+    variants: list[Path] = []
+    seen: set[Path] = set()
+    for pdir in protected_data_subdirs(_policy_data_roots(policy), policy.reject_paths):
+        for cand in (pdir,):
+            if cand not in seen:
+                seen.add(cand)
+                variants.append(cand)
+        norm_name = normalize_segment(pdir.name)
+        try:
+            with os.scandir(pdir.parent) as entries:
+                for entry in entries:
+                    if normalize_segment(entry.name) == norm_name:
+                        sibling = pdir.parent / entry.name
+                        if sibling not in seen:
+                            seen.add(sibling)
+                            variants.append(sibling)
+        except OSError:
+            pass
+    return variants
+
+
 # 收集当前 ShellPolicy 对应的停止边界目录与受保护内核 Inode 集合（覆盖项目与自定义数据目录下的受保护子树）
 def _protected_inode_context(policy: ShellPolicy) -> ProtectedCtx:
     root_res = policy.project_root.resolve(strict=False)
-    scan_roots: list[Path] = [root_res, root_res / "config", root_res / "data"]
+    data_roots = _policy_data_roots(policy)
+    scan_roots: list[Path] = [root_res, root_res / "config", *data_roots]
     stop_roots: list[Path] = [root_res]
-    data_roots: list[Path] = [root_res / "data"]
     if policy.offload_dir is not None:
         off_res = policy.offload_dir.resolve(strict=False)
         data_guess = off_res.parent.parent
-        scan_roots.extend([off_res, off_res.parent, data_guess])
+        scan_roots.extend([off_res, off_res.parent])
         stop_roots.extend([off_res.parent, data_guess])
-        data_roots.append(data_guess)
     protected_dirs = protected_data_subdirs(data_roots, policy.reject_paths)
     return stop_roots, collect_protected_inodes(
         scan_roots,
@@ -230,12 +268,20 @@ def _validate_path_candidate(raw_value: str, policy: ShellPolicy, *, protected_c
 
     stop_roots, protected_inodes = protected_ctx or _protected_inode_context(policy)
     root_res = policy.project_root.resolve(strict=False)
+    data_roots = _policy_data_roots(policy)
     candidate = policy.cwd / rel
     cand_abs = Path(os.path.abspath(candidate))
     if cand_abs.is_relative_to(root_res):
         bad_abs = is_sensitive_path(cand_abs.relative_to(root_res).parts, policy.reject_segments, policy.reject_paths)
         if bad_abs is not None:
             raise ValueError(f"禁止访问受保护路径：{bad_abs}")
+    for droot in data_roots:
+        if cand_abs.is_relative_to(droot):
+            rel_data = cand_abs.relative_to(droot)
+            if rel_data.parts:
+                bad_data = is_sensitive_path(("data", *rel_data.parts), policy.reject_segments, policy.reject_paths)
+                if bad_data is not None:
+                    raise ValueError(f"禁止访问受保护路径：{bad_data}")
     if hits_protected_inode(candidate, stop_roots, protected_inodes):
         raise ValueError(f"禁止访问受保护路径：{raw_value}")
 
@@ -603,17 +649,51 @@ def _augment_safe_argv(argv: list[str], policy: ShellPolicy) -> list[str]:
             *((".git",) if ".git" not in policy.reject_segments else ()),
             *((".env.*",) if add_env else ()),
         )
+        cwd_res = policy.cwd.resolve(strict=False)
+        protected_variants = _protected_dir_variants(policy)
         if exe == "grep":
-            extra = [f"--exclude={seg}" for seg in pats] + [f"--exclude-dir={seg}" for seg in pats]
+            extra: list[str] = []
+            seen_flags: set[str] = set()
+
+            # 按序去重追加 grep 排除参数（兼顾精确名、ASCII 大小写通配与磁盘 Unicode 等价目录名）
+            def _add_flag(flag: str) -> None:
+                if flag not in seen_flags:
+                    seen_flags.add(flag)
+                    extra.append(flag)
+
+            for seg in pats:
+                _add_flag(f"--exclude={seg}")
+                ci = _case_insensitive_glob(seg)
+                if ci != seg:
+                    _add_flag(f"--exclude={ci}")
+            for seg in pats:
+                _add_flag(f"--exclude-dir={seg}")
+                ci = _case_insensitive_glob(seg)
+                if ci != seg:
+                    _add_flag(f"--exclude-dir={ci}")
             for seq in policy.reject_paths:
                 if seq:
-                    extra.append(f"--exclude-dir={seq[-1]}")
+                    leaf = seq[-1]
+                    _add_flag(f"--exclude-dir={leaf}")
+                    ci_leaf = _case_insensitive_glob(leaf)
+                    if ci_leaf != leaf:
+                        _add_flag(f"--exclude-dir={ci_leaf}")
+            for pdir in protected_variants:
+                _add_flag(f"--exclude-dir={pdir.name}")
         else:
             extra = [fmt.format(seg) for seg in pats for fmt in ("--iglob=!{}", "--iglob=!**/{}/**")]
-            for seq in policy.reject_paths:
-                joined = "/".join(seq)
-                if joined:
-                    extra.extend((f"--iglob=!{joined}", f"--iglob=!**/{joined}/**"))
+            seen_rg = set(extra)
+            rel_targets: list[str] = [joined for seq in policy.reject_paths if (joined := "/".join(seq))]
+            for pdir in protected_variants:
+                if pdir.is_relative_to(cwd_res):
+                    rel_p = pdir.relative_to(cwd_res).as_posix()
+                    if rel_p and rel_p != ".":
+                        rel_targets.append(rel_p)
+            for rel_p in rel_targets:
+                for flag in (f"--iglob=!{rel_p}", f"--iglob=!{rel_p}/**", f"--iglob=!**/{rel_p}/**"):
+                    if flag not in seen_rg:
+                        seen_rg.add(flag)
+                        extra.append(flag)
         return [exe, *args[:insert_at], *extra, *args[insert_at:]]
 
     if exe == "pytest":
@@ -643,8 +723,14 @@ def _augment_safe_argv(argv: list[str], policy: ShellPolicy) -> list[str]:
             if not explicit_files or any((policy.cwd / p).is_dir() for p in explicit_files):
                 return [exe, *args[:insert_pos], "--stat", *args[insert_pos:]]
             if any(not (policy.cwd / p).is_file() for p in explicit_files):
+                cwd_res = policy.cwd.resolve(strict=False)
                 pats = (s for s in (*policy.reject_segments, ".env.*", ".tmp-*") if s != ".git")
-                sub_pats = ("/".join(seq) for seq in policy.reject_paths if seq)
+                sub_pats = [joined for seq in policy.reject_paths if (joined := "/".join(seq))]
+                for pdir in _protected_dir_variants(policy):
+                    if pdir.is_relative_to(cwd_res):
+                        rel_p = pdir.relative_to(cwd_res).as_posix()
+                        if rel_p and rel_p != "." and rel_p not in sub_pats:
+                            sub_pats.append(rel_p)
                 neg = [f":(exclude,glob,icase){p}" for s in (*pats, *sub_pats) for p in (s, f"**/{s}", f"**/{s}/**")]
                 return [*argv, *neg]
         return argv

@@ -294,3 +294,70 @@ def test_shell_sandbox_blocks_data_config_and_web_auth_across_commands_and_links
     # 正常只读命令仍放行
     ok_res = execute_safe_command("cat docs/ok.md", policy)
     assert ok_res.is_error is False and "PUBLIC_DOC_OK" in ok_res.content
+
+
+# 回归测试：Shell rg 自定义 data_root / cwd=data 排除、以及 BSD/GNU grep 对大写 data/CONFIG 的大小写无关排除
+def test_shell_sandbox_rg_custom_data_root_cwd_data_and_grep_uppercase_config(tmp_path: Path) -> None:
+    import shutil
+
+    # 1) 大写 data/CONFIG：大小写敏感的 grep --exclude-dir 必须经字符类通配符与兄弟目录扫描彻底屏蔽
+    upper_dir = tmp_path / "upper_case_repo"
+    (upper_dir / "data" / "CONFIG").mkdir(parents=True)
+    (upper_dir / "data" / "CONFIG" / "cred.txt").write_text("UPPER_CFG_SECRET=1\n", encoding="utf-8")
+    (upper_dir / "docs").mkdir(parents=True)
+    (upper_dir / "docs" / "pub.md").write_text("UPPER_PUBLIC_OK\n", encoding="utf-8")
+    upper_policy = ShellPolicy(
+        project_root=upper_dir,
+        cwd=upper_dir,
+        allowed_executables=("grep", "rg", "cat"),
+        offload_dir=upper_dir / "data" / "workspace" / "tool_outputs",
+    )
+    aug_upper_grep = _augment_safe_argv(["grep", "-r", "UPPER_", "."], upper_policy)
+    assert "--exclude-dir=[cC][oO][nN][fF][iI][gG]" in aug_upper_grep
+    for grep_cmd in ("grep -r UPPER_ .", "grep -r UPPER_ data"):
+        res = execute_safe_command(grep_cmd, upper_policy)
+        assert "UPPER_CFG_SECRET" not in res.content
+
+    # 2) 自定义 data_root 位于项目内（offload_dir = <root>/custom_data/workspace/tool_outputs）与 cwd = <root>/data
+    custom_repo = tmp_path / "custom_repo"
+    (custom_repo / "custom_data" / "config").mkdir(parents=True)
+    (custom_repo / "custom_data" / "config" / "cred.txt").write_text("CUSTOM_DATA_CFG_SECRET=1\n", encoding="utf-8")
+    (custom_repo / "data" / "config").mkdir(parents=True)
+    (custom_repo / "data" / "config" / "inner.txt").write_text("CWD_DATA_CFG_SECRET=1\n", encoding="utf-8")
+    (custom_repo / "data" / "workspace").mkdir(parents=True)
+    (custom_repo / "data" / "workspace" / "ok.md").write_text("SAFE_WS_MARKER\n", encoding="utf-8")
+
+    custom_policy = ShellPolicy(
+        project_root=custom_repo,
+        cwd=custom_repo,
+        allowed_executables=("rg", "grep", "cat"),
+        offload_dir=custom_repo / "custom_data" / "workspace" / "tool_outputs",
+    )
+    aug_custom_rg = _augment_safe_argv(["rg", "CUSTOM_DATA_CFG_SECRET", "."], custom_policy)
+    assert "--iglob=!custom_data/config" in aug_custom_rg
+    assert "--iglob=!custom_data/config/**" in aug_custom_rg
+    assert "--iglob=!**/custom_data/config/**" in aug_custom_rg
+    # 即使目标文件尚不存在，访问自定义数据目录下的 config 路径也必须被拦截
+    cat_uncreated = execute_safe_command("cat custom_data/config/uncreated.txt", custom_policy)
+    assert cat_uncreated.is_error is True and cat_uncreated.content.startswith("错误：")
+
+    cwd_data_policy = ShellPolicy(
+        project_root=custom_repo,
+        cwd=custom_repo / "data",
+        allowed_executables=("rg", "grep", "cat"),
+        offload_dir=custom_repo / "data" / "workspace" / "tool_outputs",
+    )
+    aug_cwd_rg = _augment_safe_argv(["rg", "CWD_DATA_CFG_SECRET", "."], cwd_data_policy)
+    assert "--iglob=!config" in aug_cwd_rg
+    assert "--iglob=!config/**" in aug_cwd_rg
+    assert "--iglob=!**/config/**" in aug_cwd_rg
+
+    # 若本机安装了真实 rg 二进制，顺带实跑验证零泄漏
+    if shutil.which("rg", path="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"):
+        for cmd, pol, secret in (
+            ("rg CUSTOM_DATA_CFG_SECRET .", custom_policy, "CUSTOM_DATA_CFG_SECRET"),
+            ("rg CUSTOM_DATA_CFG_SECRET custom_data", custom_policy, "CUSTOM_DATA_CFG_SECRET"),
+            ("rg CWD_DATA_CFG_SECRET .", cwd_data_policy, "CWD_DATA_CFG_SECRET"),
+        ):
+            r = execute_safe_command(cmd, pol)
+            assert secret not in r.content
