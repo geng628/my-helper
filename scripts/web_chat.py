@@ -1,15 +1,15 @@
-"""零第三方依赖的本地网页对话脚本：用标准库 ThreadingHTTPServer 接入 AssistantApp。"""
+"""零第三方依赖的本地网页对话与主动值班控制台脚本：用标准库 ThreadingHTTPServer 接入 AssistantApp。"""
 from __future__ import annotations
 
 import argparse
 import contextlib
-import hmac
 import ipaddress
 import json
 import os
 import socket
 import sys
 import webbrowser
+from collections.abc import Sequence
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -22,7 +22,29 @@ if str(REPO_ROOT) not in sys.path:
 
 from personal_assistant.ai import LLMNotConfigured, StreamAbortedError
 from personal_assistant.assistant.app import AssistantApp, build_app
-from personal_assistant.shared.primitives import load_dotenv
+from personal_assistant.assistant.proactive_runtime import (
+    ProactiveRuntime,
+    TelegramStoredConfig,
+    install_graceful_shutdown,
+    load_telegram_config,
+)
+from personal_assistant.assistant.telegram_client import (
+    DEFAULT_TELEGRAM_API_BASE,
+    redact_telegram_token,
+)
+from personal_assistant.assistant.watch_store import WatchStoreError
+from personal_assistant.assistant.watchman import (
+    DEFAULT_DAILY_REVIEW_TIME,
+    DEFAULT_MAX_WAKES_PER_DAY,
+    DEFAULT_WATCH_INTERVAL_SECONDS,
+)
+from personal_assistant.assistant.web_auth import (
+    WebAuthStore,
+    format_clear_cookie_header,
+    format_set_cookie_header,
+    verify_bearer_header,
+)
+from personal_assistant.shared.primitives import load_dotenv, require_positive_int
 
 UI_HTML_PATH = Path(__file__).resolve().parent / "web_ui.html"
 MAX_REQUEST_BYTES = 256 * 1024
@@ -60,25 +82,26 @@ def _is_loopback_host(host: str) -> bool:
         return False
 
 
-# 当绑定非回环地址时向 stderr 打印醒目安全警告，提示开启令牌鉴权
+# 当绑定非回环地址时向 stderr 打印醒目安全警告，提示开启令牌或一次性登录鉴权
 def _warn_if_non_loopback(host: str, stream: TextIO | None = None) -> bool:
     if _is_loopback_host(host):
         return False
     target = stream if stream is not None else sys.stderr
     print(
         f"[安全警告] 本地网页服务正在监听非回环地址 {host!r}，可能暴露到局域网或外部网络；"
-        "请设置环境变量 MY_HELPER_WEB_TOKEN 或传入 --auth-token 开启 Bearer 鉴权。",
+        "请设置环境变量 MY_HELPER_WEB_TOKEN、传入 --auth-token 或启用 --require-auth 开启鉴权。",
         file=target,
     )
     return True
 
 
-# 基于绑定地址与实际监听端口构造允许的 Host 与同源 Origin 白名单（支持补充通配绑定下的落地地址）
+# 基于绑定地址、监听端口与可选对外映射端口构造允许的 Host 与同源 Origin 白名单
 def _allowed_hosts_and_origins(
     host: str,
     port: int,
     *,
     extra_host: str | None = None,
+    extra_ports: Sequence[int] = (),
 ) -> tuple[frozenset[str], frozenset[str]]:
     clean, is_ipv6 = _parse_bind_host(host)
     is_loopback = _is_loopback_host(host)
@@ -98,25 +121,181 @@ def _allowed_hosts_and_origins(
     if extra_host:
         base_hosts.add(extra_host)
 
+    ports = {port}
+    for extra in extra_ports:
+        if extra > 0:
+            ports.add(extra)
+
     allowed_hosts: set[str] = set()
     allowed_origins: set[str] = set()
     for item in base_hosts:
-        host_port = f"{item}:{port}"
-        allowed_hosts.add(host_port)
-        allowed_origins.add(f"http://{host_port}")
-        if port == 80:
-            allowed_hosts.add(item)
-            allowed_origins.add(f"http://{item}")
+        for item_port in ports:
+            host_port = f"{item}:{item_port}"
+            allowed_hosts.add(host_port)
+            allowed_origins.add(f"http://{host_port}")
+            if item_port == 80:
+                allowed_hosts.add(item)
+                allowed_origins.add(f"http://{item}")
     return frozenset(allowed_hosts), frozenset(allowed_origins)
 
 
-# 创建绑定了 AssistantApp 的本地多线程 HTTP 服务（不依赖任何第三方 Web 框架）
+# 从 JSON 请求体读取可选字符串字段（拒绝非字符串类型）
+def _opt_str(body: dict[str, object], key: str) -> str | None:
+    if key not in body or body[key] is None:
+        return None
+    val = body[key]
+    if not isinstance(val, str):
+        raise ValueError(f"字段 {key} 必须是字符串。")
+    return val
+
+
+# 从 JSON 请求体读取可选布尔字段（拒绝非布尔类型）
+def _opt_bool(body: dict[str, object], key: str) -> bool | None:
+    if key not in body or body[key] is None:
+        return None
+    val = body[key]
+    if not isinstance(val, bool):
+        raise ValueError(f"字段 {key} 必须是布尔值。")
+    return val
+
+
+# 从 JSON 请求体读取可选整数字段（显式拒绝 bool）
+def _opt_int(body: dict[str, object], key: str) -> int | None:
+    if key not in body or body[key] is None:
+        return None
+    val = body[key]
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"字段 {key} 必须是整数。")
+    return val
+
+
+# 从 JSON 请求体读取可选数字字段（显式拒绝 bool）
+def _opt_float(body: dict[str, object], key: str) -> float | None:
+    if key not in body or body[key] is None:
+        return None
+    val = body[key]
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"字段 {key} 必须是数字。")
+    return float(val)
+
+
+# 将 /api/telegram/setup 请求体与既有持久化配置合并为单源校验的 TelegramStoredConfig（留空 bot_token 时保留原令牌）
+def _build_telegram_config_from_body(
+    body: dict[str, object],
+    saved: TelegramStoredConfig | None,
+) -> TelegramStoredConfig:
+    raw_token = _opt_str(body, "bot_token")
+    token = (raw_token or "").strip() or (saved.bot_token if saved is not None else "")
+
+    raw_chat = _opt_str(body, "allowed_chat_id")
+    chat_id = (raw_chat or "").strip() or (saved.allowed_chat_id if saved is not None else "")
+
+    if "proxy_url" in body and body["proxy_url"] is not None:
+        proxy_val = _opt_str(body, "proxy_url")
+        proxy_url = proxy_val if proxy_val is not None else ""
+    else:
+        proxy_url = saved.proxy_url if saved is not None else ""
+
+    raw_api_base = _opt_str(body, "api_base")
+    api_base = (
+        raw_api_base.strip()
+        if raw_api_base is not None and raw_api_base.strip()
+        else (saved.api_base if saved is not None else DEFAULT_TELEGRAM_API_BASE)
+    )
+
+    enabled_opt = _opt_bool(body, "enabled")
+    poll_opt = _opt_int(body, "poll_timeout")
+    sched_opt = _opt_float(body, "scheduler_interval")
+    watch_opt = _opt_float(body, "watch_interval")
+    wakes_opt = _opt_int(body, "watch_max_wakes")
+    probes_opt = _opt_bool(body, "enable_watch_probes")
+
+    if "daily_review_time" in body and body["daily_review_time"] is not None:
+        review_opt = _opt_str(body, "daily_review_time")
+        daily_review_time = review_opt if review_opt is not None else ""
+    else:
+        daily_review_time = saved.daily_review_time if saved is not None else DEFAULT_DAILY_REVIEW_TIME
+
+    return TelegramStoredConfig(
+        bot_token=token,
+        allowed_chat_id=chat_id,
+        proxy_url=proxy_url,
+        api_base=api_base,
+        enabled=enabled_opt if enabled_opt is not None else (saved.enabled if saved is not None else True),
+        poll_timeout=poll_opt if poll_opt is not None else (saved.poll_timeout if saved is not None else 30),
+        scheduler_interval=(
+            sched_opt if sched_opt is not None else (saved.scheduler_interval if saved is not None else 5.0)
+        ),
+        watch_interval=(
+            watch_opt
+            if watch_opt is not None
+            else (saved.watch_interval if saved is not None else DEFAULT_WATCH_INTERVAL_SECONDS)
+        ),
+        watch_max_wakes=(
+            wakes_opt
+            if wakes_opt is not None
+            else (saved.watch_max_wakes if saved is not None else DEFAULT_MAX_WAKES_PER_DAY)
+        ),
+        daily_review_time=daily_review_time,
+        enable_watch_probes=(
+            probes_opt if probes_opt is not None else (saved.enable_watch_probes if saved is not None else False)
+        ),
+    )
+
+
+# 构造未启用主动运行时时的只读 Telegram 默认状态字典
+def _unavailable_telegram_status() -> dict[str, object]:
+    return {
+        "available": False,
+        "state": "not_configured",
+        "bot_username": "",
+        "allowed_chat_id": "",
+        "proxy_configured": False,
+        "watch_interval": DEFAULT_WATCH_INTERVAL_SECONDS,
+        "daily_review_time": DEFAULT_DAILY_REVIEW_TIME,
+        "last_error": "",
+        "config_redacted": None,
+    }
+
+
+# 解析对外公开端口（优先显式参数，其次 MY_HELPER_PUBLIC_PORT，最后回退指定端口）
+def _resolve_public_port(explicit_port: int | None, fallback_port: int) -> int:
+    if explicit_port is not None:
+        return require_positive_int(explicit_port, "--public-port")
+    raw_env = os.getenv("MY_HELPER_PUBLIC_PORT", "").strip()
+    if raw_env:
+        try:
+            parsed = int(raw_env)
+        except ValueError as exc:
+            raise ValueError(f"MY_HELPER_PUBLIC_PORT 必须是正整数：{raw_env!r}") from exc
+        return require_positive_int(parsed, "MY_HELPER_PUBLIC_PORT")
+    return require_positive_int(fallback_port, "--port")
+
+
+# 解析可选对外公开端口覆盖（未设置时返回 None，仅在显式配置时纳入 Host/Origin 白名单）
+def _resolve_optional_public_port(explicit_port: int | None) -> int | None:
+    if explicit_port is not None:
+        return require_positive_int(explicit_port, "--public-port")
+    raw_env = os.getenv("MY_HELPER_PUBLIC_PORT", "").strip()
+    if not raw_env:
+        return None
+    try:
+        parsed = int(raw_env)
+    except ValueError as exc:
+        raise ValueError(f"MY_HELPER_PUBLIC_PORT 必须是正整数：{raw_env!r}") from exc
+    return require_positive_int(parsed, "MY_HELPER_PUBLIC_PORT")
+
+
+# 创建绑定了 AssistantApp、可选一次性登录鉴权与主动值班运行时的本地多线程 HTTP 服务
 def create_web_server(
     app: AssistantApp,
     host: str = "127.0.0.1",
     port: int = 8765,
     *,
     auth_token: str | None = None,
+    auth_store: WebAuthStore | None = None,
+    proactive_runtime: ProactiveRuntime | None = None,
+    public_port: int | None = None,
 ) -> ThreadingHTTPServer:
     ui_html = UI_HTML_PATH.read_text(encoding="utf-8")
     clean_bind_host, is_ipv6 = _parse_bind_host(host)
@@ -124,6 +303,10 @@ def create_web_server(
     effective_token = (
         auth_token if auth_token is not None else os.getenv("MY_HELPER_WEB_TOKEN", "")
     ).strip()
+    auth_required = bool(effective_token) or auth_store is not None
+    extra_ports: tuple[int, ...] = (
+        (require_positive_int(public_port, "public_port"),) if public_port is not None else ()
+    )
 
     # 本地网页与 JSON API 请求处理器
     class WebChatHandler(BaseHTTPRequestHandler):
@@ -131,7 +314,7 @@ def create_web_server(
 
         # 屏蔽默认每条请求的嘈杂 stderr 访问日志
         def log_message(self, format: str, *args: object) -> None:
-            return
+            del format, args
 
         # 统一写入防点击劫持与防 MIME 嗅探安全响应头
         def _send_security_headers(self) -> None:
@@ -184,35 +367,49 @@ def create_web_server(
             except (AttributeError, OSError, IndexError, ValueError):
                 return None
 
-        # 当开启访问令牌时校验唯一 Authorization: Bearer <token> 请求头（恒定时间比对）
-        def _check_bearer_auth(self) -> bool:
-            if not effective_token:
+        # 判断当前请求是否已通过 HttpOnly 会话 Cookie 或 Bearer Token 鉴权
+        def _is_authenticated(self) -> bool:
+            if not auth_required:
                 return True
             auth_headers = self._get_header_values("Authorization")
-            if len(auth_headers) != 1:
-                self._send_json(
-                    HTTPStatus.UNAUTHORIZED,
-                    {"error": "未授权访问，请提供有效的 Bearer Token。"},
-                    extra_headers={"WWW-Authenticate": "Bearer"},
-                )
+            if len(auth_headers) == 1:
+                if auth_store is not None:
+                    if auth_store.verify_bearer(auth_headers[0], extra_token=effective_token):
+                        return True
+                elif verify_bearer_header(auth_headers[0], (effective_token,)):
+                    return True
+            if auth_store is not None:
+                cookie_values = self._get_header_values("Cookie")
+                if cookie_values and auth_store.verify_session_cookie("; ".join(cookie_values)):
+                    return True
+            return False
+
+        # 校验受保护接口的 Cookie/Bearer 鉴权状态，未授权返回 401
+        def _check_auth(self) -> bool:
+            if not auth_required:
+                return True
+            try:
+                ok = self._is_authenticated()
+            except ValueError as error:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"鉴权存储异常：{error}"})
                 return False
-            scheme, _, token_val = auth_headers[0].strip().partition(" ")
-            provided_bytes = token_val.strip().encode("utf-8", errors="surrogateescape")
-            expected_bytes = effective_token.encode("utf-8", errors="surrogateescape")
-            if scheme.lower() != "bearer" or not hmac.compare_digest(provided_bytes, expected_bytes):
+            if not ok:
                 self._send_json(
                     HTTPStatus.UNAUTHORIZED,
-                    {"error": "无效的 Bearer Token。"},
+                    {"error": "未授权访问，请通过登录链接登录或提供有效的 Bearer Token。"},
                     extra_headers={"WWW-Authenticate": "Bearer"},
                 )
                 return False
             return True
 
-        # 校验 Host、可选 Bearer 令牌及同源 Origin / Sec-Fetch-Site，拦截 DNS Rebinding、未授权访问与 CSRF
+        # 校验 Host、可选鉴权及同源 Origin / Sec-Fetch-Site，拦截 DNS Rebinding、未授权访问与 CSRF
         def _check_request_boundary(self, *, check_origin: bool, check_auth: bool = True) -> bool:
             sock_host = self._socket_local_host() if is_wildcard_bind else None
             allowed_hosts, allowed_origins = _allowed_hosts_and_origins(
-                host, self.server.server_port, extra_host=sock_host
+                host,
+                self.server.server_port,
+                extra_host=sock_host,
+                extra_ports=extra_ports,
             )
 
             host_headers = self._get_header_values("Host")
@@ -220,23 +417,23 @@ def create_web_server(
                 self._send_json(HTTPStatus.FORBIDDEN, {"error": "非法的 Host 请求头。"})
                 return False
 
-            if check_auth and not self._check_bearer_auth():
-                return False
+            if check_origin:
+                sec_fetch_sites = [v.strip().lower() for v in self._get_header_values("Sec-Fetch-Site")]
+                if len(sec_fetch_sites) > 1 or (
+                    sec_fetch_sites and sec_fetch_sites[0] not in ALLOWED_SEC_FETCH_SITES
+                ):
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "禁止跨站访问本地接口。"})
+                    return False
 
-            if not check_origin:
-                return True
+                origin_headers = self._get_header_values("Origin")
+                if len(origin_headers) > 1:
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "非法的 Origin 请求头。"})
+                    return False
+                if origin_headers and origin_headers[0].strip().lower() not in allowed_origins:
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "禁止跨源访问本地接口。"})
+                    return False
 
-            sec_fetch_sites = [v.strip().lower() for v in self._get_header_values("Sec-Fetch-Site")]
-            if len(sec_fetch_sites) > 1 or (sec_fetch_sites and sec_fetch_sites[0] not in ALLOWED_SEC_FETCH_SITES):
-                self._send_json(HTTPStatus.FORBIDDEN, {"error": "禁止跨站访问本地接口。"})
-                return False
-
-            origin_headers = self._get_header_values("Origin")
-            if len(origin_headers) > 1:
-                self._send_json(HTTPStatus.FORBIDDEN, {"error": "非法的 Origin 请求头。"})
-                return False
-            if origin_headers and origin_headers[0].strip().lower() not in allowed_origins:
-                self._send_json(HTTPStatus.FORBIDDEN, {"error": "禁止跨源访问本地接口。"})
+            if check_auth and not self._check_auth():
                 return False
 
             return True
@@ -266,12 +463,16 @@ def create_web_server(
                 raise ValueError("请求体必须是 JSON 对象。")
             return parsed
 
-        # 处理页面加载与只读查询接口（/、/api/status、/api/history、/api/memory）
+        # 处理页面加载与只读查询接口（/、/api/auth/status、/api/status、/api/history、/api/memory、/api/telegram、/api/watch、/api/jobs）
         def do_GET(self) -> None:
             parsed = urlparse(self.path)
             is_static_shell = parsed.path in {"/", "/index.html"}
+            is_auth_status = parsed.path == "/api/auth/status"
             is_api = parsed.path == "/api" or parsed.path.startswith("/api/")
-            if not self._check_request_boundary(check_origin=is_api, check_auth=not is_static_shell):
+            if not self._check_request_boundary(
+                check_origin=is_api,
+                check_auth=not (is_static_shell or is_auth_status),
+            ):
                 return
             if is_static_shell:
                 data = ui_html.encode("utf-8")
@@ -281,6 +482,17 @@ def create_web_server(
                 self._send_security_headers()
                 self.end_headers()
                 self.wfile.write(data)
+                return
+            if is_auth_status:
+                try:
+                    authenticated = self._is_authenticated()
+                except ValueError as error:
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"鉴权存储异常：{error}"})
+                    return
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"auth_required": auth_required, "authenticated": authenticated},
+                )
                 return
             if parsed.path == "/api/status":
                 self._send_json(HTTPStatus.OK, app.status())
@@ -304,13 +516,43 @@ def create_web_server(
                     },
                 )
                 return
+            if parsed.path == "/api/telegram":
+                if proactive_runtime is None:
+                    self._send_json(HTTPStatus.OK, _unavailable_telegram_status())
+                else:
+                    self._send_json(HTTPStatus.OK, {"available": True, **proactive_runtime.status()})
+                return
+            if parsed.path == "/api/watch":
+                try:
+                    payload: dict[str, object] = {
+                        "watch_md": app.watch_store.read_watch_instructions(),
+                        "inbox_md": app.watch_store.read_inbox(),
+                        "day_log": app.watch_store.read_day_log(),
+                        "today": app.watch_store.now().date().isoformat(),
+                        "summary": app.watch_store.status_summary(),
+                    }
+                except (ValueError, WatchStoreError) as error:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
+                    return
+                self._send_json(HTTPStatus.OK, payload)
+                return
+            if parsed.path == "/api/jobs":
+                qs = parse_qs(parsed.query)
+                active_only = (qs.get("active_only") or ["0"])[0].strip().lower() in {"1", "true", "yes"}
+                jobs = sorted(
+                    app.schedule_store.list_jobs(active_only=active_only),
+                    key=lambda j: (j.status != "active", j.next_run_at, j.job_id),
+                )
+                self._send_json(HTTPStatus.OK, {"jobs": [j.to_dict() for j in jobs]})
+                return
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"未知接口：{parsed.path}"})
 
-        # 处理对话发送与提示词缓存刷新接口（/api/chat、/api/refresh）
+        # 处理对话、一次性登录换 Cookie、模型/Telegram 配置、嘱托写盘与任务取消等写接口
         def do_POST(self) -> None:
-            if not self._check_request_boundary(check_origin=True):
-                return
             parsed = urlparse(self.path)
+            is_unauth_post = parsed.path in {"/api/auth/ticket", "/api/auth/logout"}
+            if not self._check_request_boundary(check_origin=True, check_auth=not is_unauth_post):
+                return
             try:
                 body = self._read_json_body()
             except _UnsupportedMediaTypeError as error:
@@ -318,6 +560,44 @@ def create_web_server(
                 return
             except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as error:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
+                return
+
+            if parsed.path == "/api/auth/ticket":
+                if auth_store is None:
+                    self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "当前服务未启用一次性登录票据。"})
+                    return
+                raw_ticket = body.get("ticket")
+                if not isinstance(raw_ticket, str) or not raw_ticket.strip():
+                    self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "登录票据无效或为空。"})
+                    return
+                try:
+                    session_token = auth_store.redeem_ticket(raw_ticket)
+                except ValueError as error:
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"鉴权存储异常：{error}"})
+                    return
+                if session_token is None:
+                    self._send_json(
+                        HTTPStatus.UNAUTHORIZED,
+                        {"error": "登录链接无效、已过期或已被使用，请重新生成。"},
+                    )
+                    return
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"ok": True},
+                    extra_headers={
+                        "Set-Cookie": format_set_cookie_header(
+                            session_token, max_age=auth_store.session_ttl_seconds
+                        )
+                    },
+                )
+                return
+
+            if parsed.path == "/api/auth/logout":
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"ok": True},
+                    extra_headers={"Set-Cookie": format_clear_cookie_header()},
+                )
                 return
 
             if parsed.path == "/api/chat":
@@ -405,6 +685,118 @@ def create_web_server(
                 )
                 return
 
+            if parsed.path == "/api/telegram/test":
+                if proactive_runtime is None:
+                    self._send_json(
+                        HTTPStatus.SERVICE_UNAVAILABLE,
+                        {"error": "当前未启用主动值班运行时（请使用 --enable-proactive 启动）。"},
+                    )
+                    return
+                try:
+                    raw_token = (_opt_str(body, "bot_token") or "").strip()
+                    saved: TelegramStoredConfig | None = None
+                    if not raw_token or "proxy_url" not in body or "api_base" not in body:
+                        with contextlib.suppress(ValueError):
+                            saved = load_telegram_config(proactive_runtime.config_path)
+                    effective_bot_token = raw_token or (saved.bot_token if saved is not None else "")
+                    chat_id = (_opt_str(body, "allowed_chat_id") or "").strip() or (
+                        saved.allowed_chat_id if saved is not None else ""
+                    )
+                    if "proxy_url" in body and body["proxy_url"] is not None:
+                        proxy_url = _opt_str(body, "proxy_url") or ""
+                    else:
+                        proxy_url = saved.proxy_url if saved is not None else ""
+                    raw_api = (_opt_str(body, "api_base") or "").strip()
+                    api_base = raw_api or (saved.api_base if saved is not None else DEFAULT_TELEGRAM_API_BASE)
+                    send_msg = _opt_bool(body, "send_test_message")
+                    result = proactive_runtime.test_connection(
+                        bot_token=effective_bot_token,
+                        allowed_chat_id=chat_id,
+                        proxy_url=proxy_url,
+                        api_base=api_base,
+                        send_test_message=bool(send_msg) if send_msg is not None else False,
+                    )
+                except ValueError as error:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"error": redact_telegram_token(str(error), str(body.get("bot_token") or ""))},
+                    )
+                    return
+                self._send_json(HTTPStatus.OK, result)
+                return
+
+            if parsed.path == "/api/telegram/setup":
+                if proactive_runtime is None:
+                    self._send_json(
+                        HTTPStatus.SERVICE_UNAVAILABLE,
+                        {"error": "当前未启用主动值班运行时（请使用 --enable-proactive 启动）。"},
+                    )
+                    return
+                raw_token_for_redact = str(body.get("bot_token") or "")
+                try:
+                    saved = None
+                    try:
+                        saved = load_telegram_config(proactive_runtime.config_path)
+                    except ValueError:
+                        if not raw_token_for_redact.strip():
+                            raise
+                    cfg = _build_telegram_config_from_body(body, saved)
+                    tg_status = proactive_runtime.configure_and_apply(cfg)
+                except ValueError as error:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"error": redact_telegram_token(str(error), raw_token_for_redact)},
+                    )
+                    return
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"ok": True, "telegram": {"available": True, **tg_status}},
+                )
+                return
+
+            if parsed.path == "/api/watch/instructions":
+                content = body.get("content")
+                if not isinstance(content, str):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "content 必须是字符串。"})
+                    return
+                try:
+                    saved_md = app.watch_store.write_watch_instructions(content)
+                except (ValueError, WatchStoreError) as error:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
+                    return
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "watch_md": saved_md,
+                        "summary": app.watch_store.status_summary(),
+                    },
+                )
+                return
+
+            if parsed.path == "/api/jobs/cancel":
+                raw_job_id = body.get("job_id")
+                job_id = raw_job_id.strip() if isinstance(raw_job_id, str) else ""
+                if not job_id:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "job_id 不能为空。"})
+                    return
+                try:
+                    existing_job = app.schedule_store.get_job(job_id)
+                except KeyError as error:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": str(error)})
+                    return
+                raw_chat = body.get("chat_id")
+                target_chat_id = (
+                    raw_chat.strip() if isinstance(raw_chat, str) and raw_chat.strip() else existing_job.chat_id
+                )
+                try:
+                    cancelled = app.schedule_store.cancel_job(job_id, chat_id=target_chat_id)
+                except ValueError as error:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
+                    return
+                self._send_json(HTTPStatus.OK, {"ok": True, "job": cancelled.to_dict()})
+                return
+
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"未知接口：{parsed.path}"})
 
     if is_ipv6:
@@ -417,36 +809,108 @@ def create_web_server(
     return ThreadingHTTPServer((clean_bind_host or host.strip(), port), WebChatHandler)
 
 
-# 命令行启动入口：加载 .env、启动本地网页服务并在 Ctrl+C 时优雅收尾后台沉淀任务
-def main(argv: list[str] | None = None) -> None:
+# 命令行启动入口：支持 --login-url 即时出链、一次性登录鉴权、主动值班运行时与异步信号安全优雅停机
+def main(argv: list[str] | None = None) -> int:
     load_dotenv()
-    parser = argparse.ArgumentParser(description="启动 My Helper 本地网页对话界面（纯标准库，无需额外插件）")
+    parser = argparse.ArgumentParser(description="启动 My Helper 本地网页对话与主动值班控制台（纯标准库）")
+    parser.add_argument("--data-dir", type=Path, default=None, help="数据目录路径（默认读取 MY_HELPER_DATA 或 data/）")
+    parser.add_argument("--config-dir", type=Path, default=None, help="配置目录路径（默认读取 MY_HELPER_CONFIG 或 config/）")
     parser.add_argument("--host", default="127.0.0.1", help="监听地址（默认仅本机 127.0.0.1）")
     parser.add_argument("--port", type=int, default=8765, help="监听端口（默认 8765）")
-    parser.add_argument("--model", default=None, help="指定 config/models.dsl 或 models.json 中的模型名称")
+    parser.add_argument(
+        "--public-port",
+        type=int,
+        default=None,
+        help="对外映射端口（默认读取 MY_HELPER_PUBLIC_PORT，否则沿用 --port）",
+    )
+    parser.add_argument("--model", default=None, help="指定 models.dsl 或 models.json 中的模型名称")
     parser.add_argument("--consolidator-model", default=None, help="指定后台记忆沉淀专用模型名称")
     parser.add_argument("--auth-token", default=None, help="设置 Bearer 访问令牌（默认读取 MY_HELPER_WEB_TOKEN）")
+    parser.add_argument(
+        "--require-auth",
+        action="store_true",
+        help="启用 2 分钟一次性登录链接与 HttpOnly Cookie 鉴权（未显式设置 --auth-token 时自动生效）",
+    )
+    parser.add_argument(
+        "--enable-proactive",
+        action="store_true",
+        help="同时托管 Telegram 轮询、定时调度与值班守护运行时（未配置时安全空闲待命）",
+    )
+    parser.add_argument(
+        "--login-url",
+        action="store_true",
+        help="仅签发一条 2 分钟一次性登录链接并立即退出（无需启动完整应用）",
+    )
     parser.add_argument("--open", action="store_true", help="启动后自动打开系统默认浏览器")
     args = parser.parse_args(argv)
 
+    if args.login_url:
+        data_dir = args.data_dir if args.data_dir is not None else Path(os.getenv("MY_HELPER_DATA", "data"))
+        pub_port = _resolve_public_port(args.public_port, args.port)
+        store = WebAuthStore(data_dir)
+        print(store.build_login_url(f"http://127.0.0.1:{pub_port}"), flush=True)
+        return 0
+
     _warn_if_non_loopback(args.host)
-    app = build_app(model_name=args.model, consolidator_model=args.consolidator_model)
-    server = create_web_server(app, host=args.host, port=args.port, auth_token=args.auth_token)
-    clean_host, is_ipv6 = _parse_bind_host(args.host)
-    url_host = f"[{clean_host}]" if is_ipv6 else (clean_host or args.host)
-    url = f"http://{url_host}:{server.server_port}"
-    print(f"My Helper 本地网页对话已启动：{url}")
-    print("按 Ctrl+C 停止服务（退出前会自动等待后台记忆沉淀完成）。")
-    if args.open:
-        webbrowser.open(url)
+    explicit_public_port = _resolve_optional_public_port(args.public_port)
+    app = build_app(
+        data_root=args.data_dir,
+        config_root=args.config_dir,
+        model_name=args.model,
+        consolidator_model=args.consolidator_model,
+    )
+    effective_token = (
+        args.auth_token if args.auth_token is not None else os.getenv("MY_HELPER_WEB_TOKEN", "")
+    ).strip()
+    auth_store = WebAuthStore(app.data_root) if (args.require_auth and not effective_token) else None
+    proactive_runtime = ProactiveRuntime(app) if args.enable_proactive else None
+
+    server: ThreadingHTTPServer | None = None
     try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        print("\n正在收尾并关闭服务…")
+        if proactive_runtime is not None:
+            try:
+                proactive_runtime.start_from_saved_or_env()
+            except ValueError as error:
+                print(
+                    f"[proactive] 已存 Telegram 配置异常，将在网页设置页展示错误：{error}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+        server = create_web_server(
+            app,
+            host=args.host,
+            port=args.port,
+            auth_token=args.auth_token,
+            auth_store=auth_store,
+            proactive_runtime=proactive_runtime,
+            public_port=explicit_public_port,
+        )
+        clean_host, is_ipv6 = _parse_bind_host(args.host)
+        url_host = f"[{clean_host}]" if is_ipv6 else (clean_host or args.host)
+        display_port = explicit_public_port if explicit_public_port is not None else server.server_port
+        url = f"http://{url_host}:{server.server_port}"
+        print(f"My Helper 本地网页对话已启动：{url}", flush=True)
+        if auth_store is not None:
+            login_url = auth_store.build_login_url(f"http://127.0.0.1:{display_port}")
+            print(f"[auth] 2 分钟一次性登录链接（用后即失效）：{login_url}", file=sys.stderr, flush=True)
+        print("按 Ctrl+C 停止服务（退出前会自动等待后台记忆沉淀完成）。", flush=True)
+        if args.open:
+            webbrowser.open(url)
+        bound_server = server
+        with install_graceful_shutdown(bound_server.shutdown, label="web"):
+            try:
+                bound_server.serve_forever()
+            except KeyboardInterrupt:
+                print("\n正在收尾并关闭服务…", flush=True)
     finally:
-        server.server_close()
+        if proactive_runtime is not None:
+            proactive_runtime.close(timeout=5.0)
+        if server is not None:
+            server.server_close()
         app.close()
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

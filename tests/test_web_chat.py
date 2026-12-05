@@ -5,6 +5,7 @@ from collections.abc import Iterator, Sequence
 import http.client
 import io
 import json
+import os
 import socket
 import threading
 from pathlib import Path
@@ -1074,8 +1075,22 @@ def test_web_chat_security_headers_sse_closing_non_loopback_warn_and_bearer_auth
         def server_close(self) -> None:
             return None
 
+        # 空停机通知方法
+        def shutdown(self) -> None:
+            return None
+
     # 记录 create_web_server 入参
-    def _fake_create_server(app_obj, host: str = "127.0.0.1", port: int = 8765, *, auth_token: str | None = None):
+    def _fake_create_server(
+        app_obj,
+        host: str = "127.0.0.1",
+        port: int = 8765,
+        *,
+        auth_token: str | None = None,
+        auth_store: object = None,
+        proactive_runtime: object = None,
+        public_port: int | None = None,
+    ):
+        del app_obj, auth_store, proactive_runtime, public_port
         captured_srv["host"] = host
         captured_srv["auth_token"] = auth_token
         return _FakeServer()
@@ -1087,4 +1102,441 @@ def test_web_chat_security_headers_sse_closing_non_loopback_warn_and_bearer_auth
     cli_err = capsys.readouterr().err
     assert "警告" in cli_err and "0.0.0.0" in cli_err
     assert captured_srv == {"host": "0.0.0.0", "auth_token": "cli-secret-999"}
+
+
+# 发送原始 HTTP 请求并返回 (状态码, 响应头列表, 响应正文) 以校验 Set-Cookie 等精确响应头
+def _raw_http_request_with_headers(
+    base_url: str,
+    path: str,
+    *,
+    method: str = "GET",
+    headers: dict[str, str] | Sequence[tuple[str, str]] | None = None,
+    body: bytes | None = None,
+) -> tuple[int, list[tuple[str, str]], str]:
+    parsed = urlparse(base_url)
+    assert parsed.hostname is not None and parsed.port is not None
+    header_items = list(headers.items()) if isinstance(headers, dict) else list(headers or ())
+    conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=5)
+    try:
+        skip_host = any(k.lower() == "host" for k, _ in header_items)
+        conn.putrequest(method, path, skip_host=skip_host)
+        for key, value in header_items:
+            conn.putheader(key, value)
+        if body is not None and not any(k.lower() == "content-length" for k, _ in header_items):
+            conn.putheader("Content-Length", str(len(body)))
+        conn.endheaders(body)
+        resp = conn.getresponse()
+        return resp.status, list(resp.getheaders()), resp.read().decode("utf-8")
+    finally:
+        conn.close()
+
+
+# 测试一次性登录票据换 HttpOnly Cookie、重放 401、未授权拦截、Bearer 互通、退出清 Cookie 与 public_port 放行
+def test_web_chat_ticket_cookie_auth_handshake_logout_and_public_port(tmp_path: Path) -> None:
+    from personal_assistant.assistant.web_auth import SESSION_COOKIE_NAME, WebAuthStore
+
+    data_root = tmp_path / "data"
+    app = AssistantApp(data_root=data_root, llm=WebTestLLM([]))
+    auth_store = WebAuthStore(data_root)
+    server = create_web_server(
+        app,
+        host="127.0.0.1",
+        port=0,
+        auth_store=auth_store,
+        public_port=9123,
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base_url = f"http://127.0.0.1:{server.server_port}"
+    try:
+        # 1. /api/auth/status 免认证可读且绝不泄漏模型/记忆/密钥信息
+        status, _hdrs, body = _raw_http_request_with_headers(base_url, "/api/auth/status")
+        assert status == 200
+        auth_state = json.loads(body)
+        assert auth_state == {"auth_required": True, "authenticated": False}
+
+        # 2. 受保护接口未认证均返回 401
+        for protected_get in ("/api/status", "/api/telegram", "/api/watch", "/api/jobs"):
+            st_code, _h, _b = _raw_http_request_with_headers(base_url, protected_get)
+            assert st_code == 401, f"{protected_get} expected 401, got {st_code}"
+
+        # 3. 签发一次性票据并换取 HttpOnly Cookie，重放必须 401
+        ticket = auth_store.issue_ticket()
+        st_code, hdrs, body = _raw_http_request_with_headers(
+            base_url,
+            "/api/auth/ticket",
+            method="POST",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"ticket": ticket}).encode("utf-8"),
+        )
+        assert st_code == 200
+        assert json.loads(body) == {"ok": True}
+        set_cookies = [v for k, v in hdrs if k.lower() == "set-cookie"]
+        assert len(set_cookies) == 1
+        assert f"{SESSION_COOKIE_NAME}=" in set_cookies[0]
+        assert "HttpOnly" in set_cookies[0] and "SameSite=Lax" in set_cookies[0] and "Path=/" in set_cookies[0]
+        cookie_pair = set_cookies[0].split(";", 1)[0]
+
+        # 重放同一票据必返回 401
+        replay_status, _h, _b = _raw_http_request_with_headers(
+            base_url,
+            "/api/auth/ticket",
+            method="POST",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"ticket": ticket}).encode("utf-8"),
+        )
+        assert replay_status == 401
+
+        # 跨站换票被 403 拦截
+        csrf_status, _h, _b = _raw_http_request_with_headers(
+            base_url,
+            "/api/auth/ticket",
+            method="POST",
+            headers={"Content-Type": "application/json", "Origin": "https://evil.example"},
+            body=json.dumps({"ticket": auth_store.issue_ticket()}).encode("utf-8"),
+        )
+        assert csrf_status == 403
+
+        # 4. 携带 Cookie 访问 /api/auth/status 与 /api/status 全部成功
+        st_code, _h, body = _raw_http_request_with_headers(
+            base_url,
+            "/api/auth/status",
+            headers={"Cookie": cookie_pair},
+        )
+        assert st_code == 200 and json.loads(body) == {"auth_required": True, "authenticated": True}
+
+        st_code, _h, body = _raw_http_request_with_headers(
+            base_url,
+            "/api/status",
+            headers={"Cookie": cookie_pair},
+        )
+        assert st_code == 200 and json.loads(body)["status"] == "ok"
+
+        # 5. public_port=9123 对应的宿主机映射 Host/Origin 放行，其它未声明端口仍 403
+        st_pub, _h, _b = _raw_http_request_with_headers(
+            base_url,
+            "/api/status",
+            headers={
+                "Host": "127.0.0.1:9123",
+                "Origin": "http://127.0.0.1:9123",
+                "Cookie": cookie_pair,
+            },
+        )
+        assert st_pub == 200
+        st_bad_port, _h, _b = _raw_http_request_with_headers(
+            base_url,
+            "/api/status",
+            headers={"Host": "127.0.0.1:9999", "Cookie": cookie_pair},
+        )
+        assert st_bad_port == 403
+
+        # 6. 携带主密钥 Bearer Token 同样通过鉴权
+        master_secret = (data_root / "state" / "web_auth.token").read_text(encoding="utf-8").strip()
+        st_bearer, _h, _b = _raw_http_request_with_headers(
+            base_url,
+            "/api/status",
+            headers={"Authorization": f"Bearer {master_secret}"},
+        )
+        assert st_bearer == 200
+
+        # 7. POST /api/auth/logout 下发 Max-Age=0 清空 Cookie
+        st_out, out_hdrs, out_body = _raw_http_request_with_headers(
+            base_url,
+            "/api/auth/logout",
+            method="POST",
+            headers={"Content-Type": "application/json", "Cookie": cookie_pair},
+            body=b"{}",
+        )
+        assert st_out == 200 and json.loads(out_body) == {"ok": True}
+        clear_cookies = [v for k, v in out_hdrs if k.lower() == "set-cookie"]
+        assert len(clear_cookies) == 1 and "Max-Age=0" in clear_cookies[0]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=3.0)
+        app.close()
+
+
+# 测试 Telegram 连通测试/热启停/留空保留已存 Token、WATCH.md 编辑与防软链以及 /api/jobs 查询取消
+def test_web_chat_telegram_hot_reload_watch_and_jobs_endpoints(tmp_path: Path) -> None:
+    import http.server
+    import os
+    import stat
+
+    from personal_assistant.assistant.proactive_runtime import ProactiveRuntime
+
+    sent_messages: list[dict[str, object]] = []
+
+    # 模拟回环 Telegram Bot API（支持 getMe、sendMessage 与非阻塞 getUpdates）
+    class _MockTgHandler(http.server.BaseHTTPRequestHandler):
+        # 静音测试日志
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+        # 处理回环 Bot API POST 请求
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if length else b"{}"
+            payload = json.loads(raw.decode("utf-8")) if raw else {}
+            if self.path.endswith("/getMe"):
+                resp_obj: dict[str, object] = {
+                    "ok": True,
+                    "result": {"id": 42, "username": "mock_web_bot", "first_name": "Mock"},
+                }
+            elif self.path.endswith("/sendMessage"):
+                sent_messages.append(payload)
+                resp_obj = {"ok": True, "result": {"message_id": 1}}
+            else:
+                resp_obj = {"ok": True, "result": []}
+            encoded = json.dumps(resp_obj).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
+    tg_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockTgHandler)
+    tg_thread = threading.Thread(target=tg_srv.serve_forever, daemon=True)
+    tg_thread.start()
+    tg_api_base = f"http://127.0.0.1:{tg_srv.server_port}"
+
+    data_root = tmp_path / "data"
+    user_cfg_dir = data_root / "config"
+    app = AssistantApp(data_root=data_root, user_config_dir=user_cfg_dir, llm=WebTestLLM([]))
+    runtime = ProactiveRuntime(app)
+    server = create_web_server(app, host="127.0.0.1", port=0, proactive_runtime=runtime)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base_url = f"http://127.0.0.1:{server.server_port}"
+
+    try:
+        # 1. 初始 Telegram 状态为 not_configured
+        st, body = _http_request(f"{base_url}/api/telegram")
+        assert st == 200
+        tg_info = json.loads(body)
+        assert tg_info["available"] is True and tg_info["state"] == "not_configured"
+
+        # 2. 测试连通（含发送测试消息），响应绝不回显明文 Token
+        secret_tok = "123456:WEB-TEST-TOKEN-SECRET"
+        st, body = _http_request(
+            f"{base_url}/api/telegram/test",
+            method="POST",
+            body={
+                "bot_token": secret_tok,
+                "allowed_chat_id": "88888",
+                "api_base": tg_api_base,
+                "send_test_message": True,
+            },
+        )
+        assert st == 200
+        assert secret_tok not in body
+        test_res = json.loads(body)
+        assert test_res["ok"] is True and test_res["bot_username"] == "mock_web_bot"
+        assert test_res["test_message_sent"] is True
+        assert len(sent_messages) == 1
+
+        # 3. 保存并热启动主动值班守护，确认 0600 落盘且无明文回显
+        st, body = _http_request(
+            f"{base_url}/api/telegram/setup",
+            method="POST",
+            body={
+                "bot_token": secret_tok,
+                "allowed_chat_id": "88888",
+                "api_base": tg_api_base,
+                "enabled": True,
+                "poll_timeout": 1,
+                "watch_interval": 0,
+                "daily_review_time": "",
+            },
+        )
+        assert st == 200
+        assert secret_tok not in body
+        setup_res = json.loads(body)
+        assert setup_res["ok"] is True and setup_res["telegram"]["state"] == "running"
+        assert setup_res["telegram"]["bot_username"] == "mock_web_bot"
+        assert stat.S_IMODE((user_cfg_dir / "telegram.json").stat().st_mode) == 0o600
+
+        # 4. 留空 bot_token 切换停用与修改 daily_review_time，自动保留已存 Token
+        st, body = _http_request(
+            f"{base_url}/api/telegram/setup",
+            method="POST",
+            body={
+                "bot_token": "",
+                "enabled": False,
+                "daily_review_time": "22:15",
+            },
+        )
+        assert st == 200
+        assert secret_tok not in body
+        paused = json.loads(body)["telegram"]
+        assert paused["state"] == "disabled"
+        assert paused["daily_review_time"] == "22:15"
+        assert paused["config_redacted"]["token_configured"] is True
+
+        # 留空 bot_token 调用 /api/telegram/test 亦自动复用已存 Token
+        st, body = _http_request(
+            f"{base_url}/api/telegram/test",
+            method="POST",
+            body={"api_base": tg_api_base},
+        )
+        assert st == 200 and json.loads(body)["ok"] is True
+
+        # 5. WATCH.md 读写、64KB 上限与防软链校验
+        st, body = _http_request(f"{base_url}/api/watch")
+        assert st == 200
+        watch_data = json.loads(body)
+        assert set(watch_data) >= {"watch_md", "inbox_md", "day_log", "today", "summary"}
+
+        st, body = _http_request(
+            f"{base_url}/api/watch/instructions",
+            method="POST",
+            body={"content": "# 嘱托清单\n- 留意论文截止日 (until: 2026-12-31)\n"},
+        )
+        assert st == 200
+        assert "留意论文截止日" in json.loads(body)["watch_md"]
+        assert "留意论文截止日" in app.watch_store.read_watch_instructions()
+
+        # 超过 64KB 拒绝写入
+        st, _body = _http_request(
+            f"{base_url}/api/watch/instructions",
+            method="POST",
+            body={"content": "x" * (64 * 1024 + 1)},
+        )
+        assert st == 400
+
+        # 符号链接替换 WATCH.md 时严格拒绝且绝不篡改目标文件
+        outside_target = tmp_path / "outside.md"
+        outside_target.write_text("do-not-touch", encoding="utf-8")
+        app.watch_store.watch_file.unlink()
+        os.symlink(outside_target, app.watch_store.watch_file)
+        st, _body = _http_request(
+            f"{base_url}/api/watch/instructions",
+            method="POST",
+            body={"content": "pwned"},
+        )
+        assert st == 400
+        assert outside_target.read_text(encoding="utf-8") == "do-not-touch"
+        app.watch_store.watch_file.unlink()
+
+        # 6. /api/jobs 查询与取消
+        job = app.schedule_store.add_job(
+            chat_id="telegram:88888",
+            kind="notify",
+            schedule_type="daily",
+            spec="09:00",
+            payload="晨间复习提醒",
+        )
+        st, body = _http_request(f"{base_url}/api/jobs")
+        assert st == 200
+        jobs = json.loads(body)["jobs"]
+        assert len(jobs) == 1 and jobs[0]["job_id"] == job.job_id and jobs[0]["status"] == "active"
+
+        st, body = _http_request(
+            f"{base_url}/api/jobs/cancel",
+            method="POST",
+            body={"job_id": job.job_id},
+        )
+        assert st == 200 and json.loads(body)["job"]["status"] == "cancelled"
+
+        # 重复取消返回 400，未知任务返回 404
+        st, _ = _http_request(f"{base_url}/api/jobs/cancel", method="POST", body={"job_id": job.job_id})
+        assert st == 400
+        st, _ = _http_request(f"{base_url}/api/jobs/cancel", method="POST", body={"job_id": "job-missing"})
+        assert st == 404
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=3.0)
+        runtime.close()
+        app.close()
+        tg_srv.shutdown()
+        tg_srv.server_close()
+        tg_thread.join(timeout=3.0)
+
+
+# 测试 --login-url 免启动全应用即时出链，以及 --require-auth + --enable-proactive 零配置启动与 SIGTERM 优雅退场
+def test_web_chat_cli_login_url_and_sigterm_graceful_shutdown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import signal
+    import subprocess
+    import sys
+    import time
+
+    from personal_assistant.assistant.web_auth import WebAuthStore
+    from scripts.web_chat import main as web_main
+
+    data_dir = tmp_path / "cli_data"
+
+    # 1. --login-url 绝不触发 build_app，直接按 --public-port 打印 2 分钟一次性登录链接并返回 0
+    monkeypatch.setattr(
+        "scripts.web_chat.build_app",
+        lambda **_kw: (_ for _ in ()).throw(AssertionError("--login-url 不应触发 build_app")),
+    )
+    rc = web_main(["--data-dir", str(data_dir), "--login-url", "--public-port", "9001"])
+    assert rc == 0
+    out = capsys.readouterr().out.strip()
+    assert out.startswith("http://127.0.0.1:9001/#t=")
+    ticket = out.split("#t=", 1)[1]
+    assert WebAuthStore(data_dir).redeem_ticket(ticket) is not None
+
+    # 2. 真实子进程运行 --require-auth --enable-proactive（零配置不崩、打印登录链接、SIGTERM 优雅 0 退出）
+    repo_root = Path(__file__).resolve().parent.parent
+    probe_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    probe_sock.bind(("127.0.0.1", 0))
+    free_port = probe_sock.getsockname()[1]
+    probe_sock.close()
+
+    env = dict(os.environ)
+    env["MY_HELPER_DATA"] = str(data_dir)
+    env["MY_HELPER_CONFIG"] = str(repo_root / "config")
+    env["MY_HELPER_USER_CONFIG"] = str(data_dir / "config")
+    env["MY_HELPER_WEB_TOKEN"] = ""
+    env["TELEGRAM_BOT_TOKEN"] = ""
+    env["TELEGRAM_ALLOWED_CHAT_ID"] = ""
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            str(repo_root / "scripts" / "web_chat.py"),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(free_port),
+            "--require-auth",
+            "--enable-proactive",
+        ],
+        cwd=repo_root,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 8.0
+        ready = False
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                break
+            try:
+                st, body = _http_request(f"http://127.0.0.1:{free_port}/api/auth/status")
+                if st == 200 and json.loads(body) == {"auth_required": True, "authenticated": False}:
+                    ready = True
+                    break
+            except OSError:
+                time.sleep(0.05)
+        if not ready:
+            out_err = proc.stderr.read() if proc.stderr else ""
+            raise AssertionError(f"子进程未就绪，returncode={proc.poll()}\nstderr={out_err}")
+        t0 = time.monotonic()
+        proc.send_signal(signal.SIGTERM)
+        stdout_text, stderr_text = proc.communicate(timeout=5.0)
+        elapsed = time.monotonic() - t0
+        assert proc.returncode == 0, f"SIGTERM 退出码非 0：{proc.returncode}\nstderr={stderr_text}"
+        assert elapsed < 4.0
+        assert f"http://127.0.0.1:{free_port}/#t=" in stderr_text
+        assert "My Helper" in stdout_text
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=2.0)
 
