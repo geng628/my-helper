@@ -1,4 +1,4 @@
-"""纯标准库本地 Web 鉴权原语：2 分钟一次性登录票据（SHA-256 落盘）与 HttpOnly HMAC Cookie 会话。"""
+"""纯标准库本地 Web 鉴权原语：10 分钟一次性登录票据（SHA-256 落盘）与 HttpOnly HMAC Cookie 会话。"""
 from __future__ import annotations
 
 import contextlib
@@ -31,7 +31,7 @@ except ImportError:  # pragma: no cover
     _FCNTL = None
 
 SESSION_COOKIE_NAME = "my_helper_session"
-DEFAULT_TICKET_TTL_SECONDS = 120
+DEFAULT_TICKET_TTL_SECONDS = 600
 DEFAULT_SESSION_TTL_SECONDS = 30 * 86400
 MAX_ACTIVE_TICKETS = 32
 _SESSION_MAC_DOMAIN = "my_helper_session:v1:"
@@ -231,7 +231,7 @@ class WebAuthStore:
         msg = f"{_SESSION_MAC_DOMAIN}{exp_unix}".encode("ascii")
         return hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
 
-    # 签发一张 2 分钟一次性随机登录票据：仅将 SHA-256 摘要落盘（0600）、清理过期票据并按上限截断
+    # 签发一张一次性随机登录票据（默认 10 分钟）：仅将 SHA-256 摘要落盘（0600）、清理过期票据并按上限截断
     def issue_ticket(self, ttl_seconds: int | None = None) -> str:
         ttl = (
             self.ticket_ttl_seconds

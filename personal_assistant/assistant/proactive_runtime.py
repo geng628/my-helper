@@ -400,6 +400,7 @@ class ProactiveRuntime:
         self._startup_abort: AbortController | None = None
         self._stop_epoch = 0
         self._closed = False
+        self.app.bind_proactive_status(self.status)
 
     # 校验运行时尚未关闭并采样当前停机纪元（需在持有 _op_lock 时调用）
     def _ensure_open_and_epoch(self) -> int:

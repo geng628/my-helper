@@ -319,7 +319,7 @@ class TurnContextProjector:
 
 # Layer 3 统一上下文装配器：单一持有会话前缀 TTL 冻结、每日过期归档失效、粘性历史切块与三层动静分离组装
 class ContextAssembler:
-    # 初始化记忆库引用、前缀空闲 TTL、轮内折叠高水位阈值、会话缓存上限、单调时钟与工具展示目录
+    # 初始化记忆库引用、前缀空闲 TTL、轮内折叠高水位阈值、会话缓存上限、单调时钟、工具展示目录与静态运行身份回调
     def __init__(
         self,
         memory: MemoryStore,
@@ -329,6 +329,7 @@ class ContextAssembler:
         max_sessions: int | None = None,
         clock: Callable[[], float] | None = None,
         tool_catalog: ToolPresentationCatalog | None = None,
+        runtime_identity_provider: Callable[[], str] | None = None,
     ) -> None:
         self._memory = memory
         self.prompt_cache_ttl_seconds = require_non_negative_float(
@@ -342,6 +343,7 @@ class ContextAssembler:
         )
         self._clock: Callable[[], float] = clock or time.monotonic
         self.tool_catalog = tool_catalog
+        self._runtime_identity_provider = runtime_identity_provider
         self._lock = threading.Lock()
         self._session_prompts: dict[str, tuple[str, float]] = {}
         self._history_trim_floors: dict[str, int] = {}
@@ -358,10 +360,16 @@ class ContextAssembler:
             if self.tool_catalog is not None
             else None
         )
+        identity = (
+            self._runtime_identity_provider().strip()
+            if self._runtime_identity_provider is not None
+            else ""
+        )
         return format_system_prompt(
             self._memory,
             tool_names=registry.names,
             tool_snippets=snippets or None,
+            runtime_identity=identity or None,
         )
 
     # 获取指定会话冻结的系统提示词：热聊期（空闲 < TTL）死锁复用，空闲超时后零代价刷新最新记忆索引

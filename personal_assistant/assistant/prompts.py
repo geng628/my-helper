@@ -31,14 +31,18 @@ _MEMORY_INDEX_FRESHNESS_NOTE = (
 )
 
 
-# 组装纯静态/低频系统提示词（指令、白名单工具、静态指引、规则与记忆索引），不含逐日变化日期以守护跨天 KV Cache
+# 组装纯静态/低频系统提示词（指令、静态运行身份、白名单工具、静态指引、规则与记忆索引），不含逐日变化日期以守护跨天 KV Cache
 def format_system_prompt(
     memory: "MemoryStore",
     *,
     tool_names: list[str] | None = None,
     tool_snippets: list[str] | None = None,
+    runtime_identity: str | None = None,
 ) -> str:
     parts = [f"{SYSTEM_PROMPT}\n{_MEMORY_INDEX_FRESHNESS_NOTE}"]
+    clean_identity = (runtime_identity or "").strip()
+    if clean_identity:
+        parts.append(f"【当前运行环境】\n{clean_identity}")
     if tool_names is not None:
         tool_list = "、".join(tool_names) or "（无）"
         parts.append(f"【可用白名单工具】\n{tool_list}")

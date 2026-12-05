@@ -1469,7 +1469,7 @@ def test_web_chat_cli_login_url_and_sigterm_graceful_shutdown(
 
     data_dir = tmp_path / "cli_data"
 
-    # 1. --login-url 绝不触发 build_app，直接按 --public-port 打印 2 分钟一次性登录链接并返回 0
+    # 1. --login-url 绝不触发 build_app，直接按 --public-port 打印 10 分钟一次性登录链接并返回 0
     monkeypatch.setattr(
         "scripts.web_chat.build_app",
         lambda **_kw: (_ for _ in ()).throw(AssertionError("--login-url 不应触发 build_app")),

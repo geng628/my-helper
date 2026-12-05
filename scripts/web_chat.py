@@ -40,6 +40,7 @@ from personal_assistant.assistant.watchman import (
     DEFAULT_WATCH_INTERVAL_SECONDS,
 )
 from personal_assistant.assistant.web_auth import (
+    DEFAULT_TICKET_TTL_SECONDS,
     WebAuthStore,
     format_clear_cookie_header,
     format_set_cookie_header,
@@ -849,7 +850,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--require-auth",
         action="store_true",
-        help="启用 2 分钟一次性登录链接与 HttpOnly Cookie 鉴权（同时兼容 --auth-token / MY_HELPER_WEB_TOKEN 的 Bearer 鉴权）",
+        help="启用一次性登录链接（默认 10 分钟）与 HttpOnly Cookie 鉴权（同时兼容 --auth-token / MY_HELPER_WEB_TOKEN 的 Bearer 鉴权）",
     )
     parser.add_argument(
         "--enable-proactive",
@@ -859,17 +860,29 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--login-url",
         action="store_true",
-        help="仅签发一条 2 分钟一次性登录链接并立即退出（无需启动完整应用）",
+        help="仅签发一条一次性登录链接（默认 10 分钟）并立即退出（无需启动完整应用）",
+    )
+    parser.add_argument(
+        "--ticket-ttl",
+        type=int,
+        default=None,
+        help=f"一次性登录链接有效期（秒，正整数，默认 {DEFAULT_TICKET_TTL_SECONDS} 秒即 10 分钟）",
     )
     parser.add_argument("--open", action="store_true", help="启动后自动打开系统默认浏览器")
     args = parser.parse_args(argv)
+
+    ticket_ttl = (
+        require_positive_int(args.ticket_ttl, "--ticket-ttl")
+        if args.ticket_ttl is not None
+        else DEFAULT_TICKET_TTL_SECONDS
+    )
 
     if args.login_url:
         data_dir = args.data_dir if args.data_dir is not None else Path(os.getenv("MY_HELPER_DATA", "data"))
         pub_port = _resolve_public_port(args.public_port, fallback_port=args.port)
         assert pub_port is not None
-        store = WebAuthStore(data_dir)
-        print(store.build_login_url(f"http://127.0.0.1:{pub_port}"), flush=True)
+        store = WebAuthStore(data_dir, ticket_ttl_seconds=ticket_ttl)
+        print(store.build_login_url(f"http://127.0.0.1:{pub_port}", ttl_seconds=ticket_ttl), flush=True)
         return 0
 
     _warn_if_non_loopback(args.host)
@@ -880,7 +893,7 @@ def main(argv: list[str] | None = None) -> int:
         model_name=args.model,
         consolidator_model=args.consolidator_model,
     )
-    auth_store = WebAuthStore(app.data_root) if args.require_auth else None
+    auth_store = WebAuthStore(app.data_root, ticket_ttl_seconds=ticket_ttl) if args.require_auth else None
     proactive_runtime = ProactiveRuntime(app) if args.enable_proactive else None
 
     shutdown_lock = threading.Lock()
@@ -938,9 +951,10 @@ def main(argv: list[str] | None = None) -> int:
             print(f"My Helper 本地网页对话已启动：{url}", flush=True)
             open_url = url
             if auth_store is not None:
-                login_url = auth_store.build_login_url(f"http://127.0.0.1:{display_port}")
+                login_url = auth_store.build_login_url(f"http://127.0.0.1:{display_port}", ttl_seconds=ticket_ttl)
                 open_url = login_url
-                print(f"[auth] 2 分钟一次性登录链接（用后即失效）：{login_url}", file=sys.stderr, flush=True)
+                ttl_label = f"{ticket_ttl // 60} 分钟" if ticket_ttl % 60 == 0 else f"{ticket_ttl} 秒"
+                print(f"[auth] {ttl_label}一次性登录链接（用后即失效）：{login_url}", file=sys.stderr, flush=True)
             print("按 Ctrl+C 停止服务（退出前会自动等待后台记忆沉淀完成）。", flush=True)
             if args.open:
                 webbrowser.open(open_url)

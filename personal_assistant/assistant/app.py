@@ -5,7 +5,7 @@ import os
 import threading
 import time
 import uuid
-from collections.abc import Callable, Generator, Iterable
+from collections.abc import Callable, Generator, Iterable, Mapping
 from contextlib import closing
 from datetime import date, datetime
 from pathlib import Path
@@ -41,6 +41,7 @@ from personal_assistant.ai import (
     ThinkingDelta,
     unwrap_invoker,
 )
+from personal_assistant.assistant.telegram_client import redact_telegram_token
 from personal_assistant.assistant.background_turn import (
     DEFAULT_BACKGROUND_MAX_PUSHES,
     DEFAULT_BACKGROUND_MAX_SECONDS,
@@ -53,6 +54,7 @@ from personal_assistant.assistant.builtin_tools import MemoryToolsetProvider
 from personal_assistant.assistant.commands import ToolsConfig
 from personal_assistant.shared.primitives import (
     SHANGHAI_TZ,
+    is_sandbox_shell_enabled,
     normalize_unfollowed_path,
     now_shanghai,
     reject_symlink,
@@ -95,7 +97,7 @@ from personal_assistant.assistant.watch_collectors import (
     SourceCollectReport,
     collect_all_sources,
 )
-from personal_assistant.assistant.watch_store import WatchStore
+from personal_assistant.assistant.watch_store import WatchStore, WatchStoreError
 from personal_assistant.assistant.watchman import WatchmanEngine, WatchmanPolicy
 
 
@@ -103,6 +105,20 @@ from personal_assistant.assistant.watchman import WatchmanEngine, WatchmanPolicy
 def _resolve_model_profile(invoker: ModelInvoker) -> ModelProfile | None:
     current = unwrap_invoker(invoker)
     return current.profile if isinstance(current, ModelClient) else None
+
+
+# 将 ModelProfile 转换为纯脱敏摘要字典（绝不包含 api_key 或带凭据的 base_url）
+def _redacted_profile_summary(profile: ModelProfile | None) -> dict[str, object] | None:
+    if profile is None:
+        return None
+    return {
+        "alias": profile.name,
+        "model": profile.model,
+        "api": profile.api,
+        "reasoning": profile.reasoning,
+        "context_window": profile.context_window,
+        "max_tokens": profile.max_tokens,
+    }
 
 
 # 统一编排层：供终端 CLI 与本地 HTTP 接口共同调用
@@ -237,7 +253,11 @@ class AssistantApp:
             else self.tools_config.build_llm(cfg_dir, model_name=model_name, models_cfg=models_cfg)
         )
         self._llm_lock = threading.RLock()
-        self._memory_provider = MemoryToolsetProvider(self.memory)
+        self._proactive_status_provider: Callable[[], Mapping[str, object]] | None = None
+        self._memory_provider = MemoryToolsetProvider(
+            self.memory,
+            runtime_status=self.runtime_status_snapshot,
+        )
         self._scheduler_provider = SchedulerToolsetProvider(self.schedule_store)
         self._tool_catalog = ToolPresentationCatalog(
             [*self._memory_provider.definitions(), *self._scheduler_provider.definitions()]
@@ -248,6 +268,7 @@ class AssistantApp:
             max_turn_context_chars=validated_fold_chars,
             clock=self._clock,
             tool_catalog=self._tool_catalog,
+            runtime_identity_provider=self.runtime_identity,
         )
         self.session_runtime = SessionRuntime(max_locks=max_session_locks)
         self.cache_monitor = CacheMonitor()
@@ -410,6 +431,7 @@ class AssistantApp:
                 self.compactor.llm = resolved_bg_llm
             if not self._custom_watch_llm and resolved_watch_llm is not None:
                 self.watch_llm = resolved_watch_llm
+            self.context_assembler.reset_session()
 
     # 零代码自动生成 models.dsl 与 models.json（0700 目录 + 0600 文件）并立即热生效，返回脱敏摘要
     def configure_model(
@@ -1034,18 +1056,127 @@ class AssistantApp:
             f"【事实备忘 (facts.md，按需检索不注入 Prompt)】\n{facts}"
         )
 
-    # 返回系统运行状态摘要（LLM 配置状态、记忆文件数、消息数、工具、插件与观测快照）
+    # 绑定或解绑外部主动值班运行时的只读脱敏状态快照回调（供 /status 与 get_runtime_status 共享）
+    def bind_proactive_status(
+        self, provider: Callable[[], Mapping[str, object]] | None
+    ) -> None:
+        with self._llm_lock:
+            self._proactive_status_provider = provider
+
+    # 返回当前 Shell 执行模式（docker-sandbox 或 host-readonly，单源复用 shared.primitives）
+    def execution_mode(self) -> str:
+        raw_shell = self.tools_config.raw_config.get("shell")
+        shell_cfg = raw_shell if isinstance(raw_shell, Mapping) else None
+        return "docker-sandbox" if is_sandbox_shell_enabled(shell_cfg) else "host-readonly"
+
+    # 拼装低频静态运行身份文本（仅含激活模型、执行模式与工作区路径，热聊期随系统提示词冻结守护 KV Cache）
+    def runtime_identity(self) -> str:
+        with self._llm_lock:
+            active_llm = self.llm
+        profile = _resolve_model_profile(active_llm)
+        if isinstance(active_llm, NoopModelClient):
+            model_line = "未配置"
+        elif profile is not None:
+            model_line = (
+                f"{profile.name}（model={profile.model}，api={profile.api}，"
+                f"reasoning={profile.reasoning}）"
+            )
+        else:
+            model_line = type(unwrap_invoker(active_llm)).__name__
+        mode = self.execution_mode()
+        mode_desc = (
+            "docker-sandbox（容器内核沙箱，支持完整 bash/管道/后台任务）"
+            if mode == "docker-sandbox"
+            else "host-readonly（宿主机只读命令白名单）"
+        )
+        return (
+            f"- 激活模型：{model_line}\n"
+            f"- 执行模式：{mode_desc}\n"
+            f"- 工作区路径：{self.memory.workspace_dir}"
+        )
+
+    # 收集已绑定的主动值班运行时脱敏摘要（仅拷贝安全非机密字段，绝不暴露 Bot Token 或代理密码）
+    def _collect_proactive_status(self) -> dict[str, object]:
+        with self._llm_lock:
+            provider = self._proactive_status_provider
+        if provider is None:
+            return {"wired": False, "state": "not_wired"}
+        try:
+            raw = provider()
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "wired": True,
+                "state": "error",
+                "last_error": redact_telegram_token(f"{type(exc).__name__}: {exc}"),
+            }
+        return {
+            "wired": True,
+            "state": str(raw.get("state") or "unknown"),
+            "bot_username": str(raw.get("bot_username") or ""),
+            "allowed_chat_id": str(raw.get("allowed_chat_id") or ""),
+            "proxy_configured": bool(raw.get("proxy_configured", False)),
+            "watch_interval": raw.get("watch_interval"),
+            "daily_review_time": str(raw.get("daily_review_time") or ""),
+            "last_error": redact_telegram_token(str(raw.get("last_error") or "")),
+        }
+
+    # 返回单一真相源的只读脱敏运行时状态快照（供 /status 与 get_runtime_status 共用，绝不泄漏任何密钥/令牌）
+    def runtime_status_snapshot(self) -> dict[str, object]:
+        with self._llm_lock:
+            active_llm = self.llm
+            cons_llm = self.consolidator.llm
+            watch_llm = self.watch_llm
+        active_profile = _resolve_model_profile(active_llm)
+        cons_profile = _resolve_model_profile(cons_llm)
+        watch_profile = _resolve_model_profile(watch_llm)
+        try:
+            models_cfg = self.tools_config.load_models_config(self.user_config_dir)
+        except ValueError:
+            models_cfg = None
+        configured_aliases = (
+            sorted(models_cfg.models.keys())
+            if models_cfg is not None
+            else ([active_profile.name] if active_profile is not None else [])
+        )
+        default_role = (
+            models_cfg.default
+            if models_cfg is not None
+            else (active_profile.name if active_profile is not None else None)
+        )
+        try:
+            pending_inbox = self.watch_store.pending_inbox_count()
+        except WatchStoreError:
+            pending_inbox = 0
+        mem_index = self.memory.index_stats()
+        return {
+            "llm_configured": not isinstance(active_llm, NoopModelClient),
+            "active_model": _redacted_profile_summary(active_profile),
+            "configured_models": configured_aliases,
+            "model_roles": {
+                "default": default_role,
+                "consolidator": _redacted_profile_summary(cons_profile),
+                "watch": _redacted_profile_summary(watch_profile),
+            },
+            "execution_mode": self.execution_mode(),
+            "workspace_path": str(self.memory.workspace_dir),
+            "proactive": self._collect_proactive_status(),
+            "watch": self.watch_store.status_summary(),
+            "scheduled_jobs": len(self.schedule_store.list_jobs(active_only=True)),
+            "pending_inbox": pending_inbox,
+            "memory_files": mem_index["files"],
+            "memory_index": mem_index,
+            "messages": self.state.count_messages(),
+            "retriever": self.memory.retriever.name,
+            "tools": self._tool_registry.names,
+        }
+
+    # 返回系统运行状态摘要（复用 runtime_status_snapshot 单一信源，并补充插件、观测与双后台状态）
     def status(self) -> dict[str, object]:
+        snapshot = self.runtime_status_snapshot()
         return {
             "status": "ok",
-            "llm_configured": not isinstance(self.llm, NoopModelClient),
-            "memory_files": self.memory.count_files(),
-            "messages": self.state.count_messages(),
-            "scheduled_jobs": len(self.schedule_store.list_jobs(active_only=True)),
-            "watch": self.watch_store.status_summary(),
-            "tools": self._tool_registry.names,
+            **snapshot,
             "plugins": list(self.tools_config.plugins),
-            "retriever": self.memory.retriever.name,
             "observers": [obs.name for obs in self.observers],
             "telemetry": self._collect_telemetry(),
             "cache": self.cache_monitor.summary(),

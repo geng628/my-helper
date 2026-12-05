@@ -818,6 +818,13 @@ class WatchStore:
     def read_inbox(self) -> str:
         return self._read_markdown_file(self.inbox_file)
 
+    # 统计 inbox.md 中当前待看条目的数量（仅计以 '- ' 开头的有效列表项，防软链）
+    def pending_inbox_count(self) -> int:
+        text = self._read_markdown_file(self.inbox_file)
+        if not text:
+            return 0
+        return sum(1 for ln in _split_jsonl_lines(text) if ln.lstrip().startswith("- "))
+
     # 读取 notes.md 便签正文
     def read_notes(self) -> str:
         return self._read_markdown_file(self.notes_file)

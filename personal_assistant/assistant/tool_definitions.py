@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import functools
 import inspect
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -16,10 +16,11 @@ from personal_assistant.agent.tools import (
 )
 
 
-# Layer 3 工具扩展上下文：向业务层工具执行函数按需注入记忆库依赖，绝不泄漏进 Layer 2 Tool
+# Layer 3 工具扩展上下文：向业务层工具执行函数按需注入记忆库与脱敏运行时状态快照回调，绝不泄漏进 Layer 2 Tool
 @dataclass(frozen=True)
 class ToolExtensionContext:
     memory: Any = None
+    runtime_status: Callable[[], Mapping[str, object]] | None = None
 
 
 # Layer 3 业务工具完整定义：在纯净 ToolSchema 之外承载中文展示标签、提示片段与终端渲染钩子
