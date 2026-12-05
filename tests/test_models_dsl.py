@@ -723,6 +723,10 @@ def test_tools_config_and_app_dual_model_consolidator_slot_and_reload(
         def server_close(self):
             return None
 
+        # 空停机通知
+        def shutdown(self):
+            return None
+
     # 捕获 Web 启动调用 build_app 的参数
     def fake_web_build_app(**kwargs):
         captured_web.update(kwargs)
@@ -739,7 +743,7 @@ def test_tools_config_and_app_dual_model_consolidator_slot_and_reload(
     monkeypatch.setattr(
         web_mod,
         "create_web_server",
-        lambda _app, host="127.0.0.1", port=8765, *, auth_token=None: _DummyServer(),
+        lambda _app, host="127.0.0.1", port=8765, **_kwargs: _DummyServer(),
     )
     web_mod.main(["--model", "reasoner", "--consolidator-model", "qwen"])
     assert captured_web["model_name"] == "reasoner"

@@ -3,9 +3,12 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import sys
 import threading
 import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, TextIO
@@ -40,9 +43,78 @@ __all__ = [
     "ProactiveRuntime",
     "ProactiveState",
     "TelegramStoredConfig",
+    "install_graceful_shutdown",
     "load_telegram_config",
     "save_telegram_config",
 ]
+
+
+# 通过异步信号安全管道将 SIGINT/SIGTERM 转交后台线程触发停机回调，彻底规避信号处理器内锁/stderr 重入死锁
+@contextmanager
+def install_graceful_shutdown(
+    on_shutdown: Callable[[], None],
+    *,
+    label: str = "service",
+    log_stream: TextIO | None = None,
+) -> Iterator[None]:
+    read_fd, write_fd = os.pipe()
+    os.set_blocking(write_fd, False)
+    target_stream = log_stream if log_stream is not None else sys.stderr
+    prev_int = signal.getsignal(signal.SIGINT)
+    prev_term = signal.getsignal(signal.SIGTERM)
+    triggered = False
+
+    # 在后台线程阻塞读管道，收到停机标记后安全调用停机回调打断阻塞服务与守护线程
+    def _watch_pipe() -> None:
+        try:
+            while True:
+                try:
+                    chunk = os.read(read_fd, 16)
+                except InterruptedError:
+                    continue
+                except OSError:
+                    break
+                if not chunk or b"Q" in chunk:
+                    break
+                if b"S" in chunk:
+                    print(f"\n[{label}] 收到停机信号，正在优雅停机…", file=target_stream, flush=True)
+                    on_shutdown()
+                    break
+        finally:
+            try:
+                os.close(read_fd)
+            except OSError:
+                pass
+
+    # 信号处理器仅做异步信号安全的非阻塞管道写入，严禁获取任何锁或写 stderr
+    def _handle_signal(_signum: int, _frame: object) -> None:
+        nonlocal triggered
+        if triggered:
+            return
+        triggered = True
+        try:
+            os.write(write_fd, b"S")
+        except OSError:
+            pass
+
+    watcher = threading.Thread(target=_watch_pipe, name=f"{label}-signal-watcher", daemon=True)
+    watcher.start()
+    signal.signal(signal.SIGINT, _handle_signal)
+    signal.signal(signal.SIGTERM, _handle_signal)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, prev_int)
+        signal.signal(signal.SIGTERM, prev_term)
+        try:
+            os.write(write_fd, b"Q")
+        except OSError:
+            pass
+        try:
+            os.close(write_fd)
+        except OSError:
+            pass
+        watcher.join(timeout=2.0)
 
 
 # 校验 JSON 字典中的字符串字段类型（拒绝非字符串与隐式强转）

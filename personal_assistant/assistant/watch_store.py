@@ -30,6 +30,7 @@ MAX_EVENT_TEXT_CHARS = 4000
 MAX_EVENT_KEY_CHARS = 256
 MAX_EVENT_STATE_CHARS = 256
 MAX_EVENT_URL_CHARS = 2048
+MAX_WATCH_INSTRUCTIONS_BYTES = 64 * 1024
 
 _INBOX_DATE_RE = re.compile(r"^-\s*\[(\d{4}-\d{2}-\d{2})(?:\s+\d{2}:\d{2})?\]", re.ASCII)
 _EVENT_FILE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})\.jsonl$", re.ASCII)
@@ -41,6 +42,7 @@ _NOTES_STARTER = "# 值班便签（notes.md）\n"
 __all__ = [
     "DEFAULT_EVENT_RETENTION_DAYS",
     "DEFAULT_INBOX_RETENTION_DAYS",
+    "MAX_WATCH_INSTRUCTIONS_BYTES",
     "InboxItemDraft",
     "WatchEvent",
     "WatchEventDraft",
@@ -791,6 +793,26 @@ class WatchStore:
     # 读取 WATCH.md 嘱托正文
     def read_watch_instructions(self) -> str:
         return self._read_markdown_file(self.watch_file)
+
+    # 单锁校验防软链与 64KB 大小上限后原子覆盖写入 WATCH.md 嘱托正文
+    def write_watch_instructions(self, content: str) -> str:
+        if not isinstance(content, str):
+            raise ValueError("WATCH.md 内容必须是字符串。")
+        if "\x00" in content:
+            raise ValueError("WATCH.md 内容不能包含 NUL 字符。")
+        normalized = content.replace("\r\n", "\n").replace("\r", "\n")
+        if normalized and not normalized.endswith("\n"):
+            normalized += "\n"
+        if len(normalized.encode("utf-8")) > MAX_WATCH_INSTRUCTIONS_BYTES:
+            raise ValueError(f"WATCH.md 内容大小超过上限（{MAX_WATCH_INSTRUCTIONS_BYTES} 字节）。")
+        with self._lock:
+            self._assert_safe_watch_path(self.watch_dir)
+            self.watch_dir.mkdir(parents=True, exist_ok=True)
+            self._assert_safe_watch_path(self.watch_file)
+            if self.watch_file.exists() and not self.watch_file.is_file():
+                raise WatchStoreError(f"WATCH.md 不是普通文件：{self.watch_file}")
+            atomic_write_text(self.watch_file, normalized)
+        return normalized
 
     # 读取 inbox.md 待看正文
     def read_inbox(self) -> str:

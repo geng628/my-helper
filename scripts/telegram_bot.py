@@ -2,12 +2,7 @@
 from __future__ import annotations
 
 import argparse
-import os
-import signal
 import sys
-import threading
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -16,6 +11,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from personal_assistant.ai import StreamAbortedError
 from personal_assistant.assistant.app import build_app
+from personal_assistant.assistant.proactive_runtime import install_graceful_shutdown
 from personal_assistant.assistant.scheduler import SchedulerDaemon
 from personal_assistant.assistant.telegram_bot import TelegramBotConfig, TelegramBotRunner
 from personal_assistant.assistant.telegram_client import TelegramClient
@@ -64,68 +60,6 @@ def _build_parser() -> argparse.ArgumentParser:
         help="每日晚间复盘北京时间 HH:MM（默认 21:30；设为空串关闭）",
     )
     return parser
-
-
-# 通过异步信号安全管道将 SIGINT/SIGTERM 转交后台线程触发停机回调，彻底规避信号处理器内锁/stderr 重入死锁
-@contextmanager
-def _install_graceful_shutdown(on_shutdown: Callable[[], None]) -> Iterator[None]:
-    read_fd, write_fd = os.pipe()
-    os.set_blocking(write_fd, False)
-    prev_int = signal.getsignal(signal.SIGINT)
-    prev_term = signal.getsignal(signal.SIGTERM)
-    triggered = False
-
-    # 在后台线程阻塞读管道，收到停机标记后安全调用停机回调打断定时巡检、长轮询套接字与在途回合
-    def _watch_pipe() -> None:
-        try:
-            while True:
-                try:
-                    chunk = os.read(read_fd, 16)
-                except InterruptedError:
-                    continue
-                except OSError:
-                    break
-                if not chunk or b"Q" in chunk:
-                    break
-                if b"S" in chunk:
-                    print("\n[telegram] 收到停机信号，正在优雅停机…", file=sys.stderr, flush=True)
-                    on_shutdown()
-                    break
-        finally:
-            try:
-                os.close(read_fd)
-            except OSError:
-                pass
-
-    # 信号处理器仅做异步信号安全的非阻塞管道写入，严禁获取任何锁或写 stderr
-    def _handle_signal(_signum: int, _frame: object) -> None:
-        nonlocal triggered
-        if triggered:
-            return
-        triggered = True
-        try:
-            os.write(write_fd, b"S")
-        except OSError:
-            pass
-
-    watcher = threading.Thread(target=_watch_pipe, name="telegram-signal-watcher", daemon=True)
-    watcher.start()
-    signal.signal(signal.SIGINT, _handle_signal)
-    signal.signal(signal.SIGTERM, _handle_signal)
-    try:
-        yield
-    finally:
-        signal.signal(signal.SIGINT, prev_int)
-        signal.signal(signal.SIGTERM, prev_term)
-        try:
-            os.write(write_fd, b"Q")
-        except OSError:
-            pass
-        try:
-            os.close(write_fd)
-        except OSError:
-            pass
-        watcher.join(timeout=2.0)
 
 
 # 启动 Telegram 双向守护主流程并在异步信号安全上下文中常驻服务
@@ -202,7 +136,7 @@ def main(argv: list[str] | None = None) -> int:
                 enable_probes=args.enable_watch_probes,
             )
 
-        with _install_graceful_shutdown(_stop_all):
+        with install_graceful_shutdown(_stop_all, label="telegram"):
             try:
                 me = client.get_me(abort_signal=runner.poll_abort_signal)
             except StreamAbortedError:
