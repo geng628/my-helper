@@ -16,6 +16,8 @@
     "list_jobs",
     "cancel_job",
     "run_command",
+    "read_task_output",
+    "stop_task",
     "web_search",
     "fetch_webpage"
   ],

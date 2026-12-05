@@ -919,3 +919,65 @@ def test_proactive_runtime_fault_injection_save_failure_partial_start_poll_crash
         app.close()
         server.close()
     assert _live_proactive_threads() == []
+
+
+# 测试 ProactiveRuntime 后台命令完成推送：活跃期脱敏送达、停机后守卫拦截陈旧回调与 close() 解绑状态提供器
+def test_proactive_runtime_bg_task_push_guard_and_close_unbind(tmp_path: Path) -> None:
+    tok = "123456789:AAHbgPushGuardToken0123456789"
+    server = _LoopbackTelegramServer({tok: "bg_guard_bot"})
+    cfg_dir = tmp_path / "user_cfg"
+    app = AssistantApp(
+        data_root=tmp_path / "data",
+        config_path=Path(__file__).resolve().parent.parent / "config" / "tools.json",
+        user_config_dir=cfg_dir,
+        auto_consolidate=False,
+        auto_compact=False,
+    )
+    log_buf = io.StringIO()
+    runtime = ProactiveRuntime(app, log_stream=log_buf)
+    try:
+        cfg = TelegramStoredConfig(
+            enabled=True,
+            bot_token=tok,
+            allowed_chat_id="10001",
+            api_base=server.base_url,
+            watch_interval=0,
+        )
+        runtime.configure_and_apply(cfg)
+        assert runtime.status()["state"] == "running"
+        notifier = app._bg_task_notifier
+        assert callable(notifier)
+
+        # 1. 运行期送达脱敏简报
+        notifier(
+            {
+                "execution_id": 7,
+                "status": "completed",
+                "exit_code": 0,
+                "duration_ms": 200.0,
+                "command": f"echo {tok}",
+                "output_tail": "done",
+            }
+        )
+        assert len(server.sent_messages) == 1
+        sent_text = str(server.sent_messages[0].get("text", ""))
+        assert "[后台命令完成] #7" in sent_text
+        assert tok not in sent_text
+
+        # 2. 发送失败时仅记录脱敏日志不抛出
+        server.fail_send_message = True
+        notifier({"execution_id": 8, "status": "failed", "exit_code": 1, "duration_ms": 50.0, "command": "false", "output_tail": ""})
+        assert tok not in log_buf.getvalue()
+        server.fail_send_message = False
+
+        # 3. stop() 后旧回调必须被 _state_lock 守卫静默拦截（零二次送达），close() 必须解绑 proactive 状态提供器
+        runtime.stop(timeout=3.0)
+        notifier({"execution_id": 9, "status": "completed", "exit_code": 0, "duration_ms": 10.0, "command": "echo late", "output_tail": ""})
+        assert len(server.sent_messages) == 1
+        runtime.close(timeout=3.0)
+        assert app.runtime_status_snapshot()["proactive"] == {"wired": False, "state": "not_wired"}
+    finally:
+        runtime.close(timeout=3.0)
+        app.close()
+        server.close()
+    assert _live_proactive_threads() == []

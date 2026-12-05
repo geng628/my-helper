@@ -7,7 +7,7 @@ import signal
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -336,6 +336,25 @@ def save_telegram_config(path: Path, cfg: TelegramStoredConfig) -> None:
     )
 
 
+# 将后台沙箱命令完成事件格式化为简洁脱敏的 Telegram 主动通知文本
+def _format_background_task_notice(result: Mapping[str, object], bot_token: str) -> str:
+    exec_id = result.get("execution_id", "?")
+    status = str(result.get("status") or "completed")
+    exit_code = result.get("exit_code")
+    duration_ms = result.get("duration_ms")
+    cmd_preview = " ".join(str(result.get("command") or "").split())[:100]
+    tail = str(result.get("output_tail") or "").strip()
+    if len(tail) > 600:
+        tail = "…" + tail[-600:]
+    dur_str = f"{float(duration_ms) / 1000.0:.1f}s" if isinstance(duration_ms, (int, float)) else "-"
+    lines = [
+        f"[后台命令完成] #{exec_id}（状态：{status}，退出码：{exit_code}，耗时：{dur_str}）",
+        f"命令：{cmd_preview}" if cmd_preview else "",
+        f"输出尾部：\n{tail}" if tail else "",
+    ]
+    return redact_telegram_token("\n".join(line for line in lines if line), bot_token)
+
+
 # 当前活跃的 Telegram 轮询、定时与可选值班三守护句柄集合，统一执行并发停机广播与共享限时线程回收
 @dataclass(frozen=True)
 class _ActiveDaemons:
@@ -428,6 +447,7 @@ class ProactiveRuntime:
 
     # 持有 _op_lock 时停止并回收当前全部活跃守护线程，同时清理 running 状态与 bot_username 防止慢重载期间状态失真
     def _stop_active_locked(self, *, timeout: float = 5.0) -> None:
+        self.app.set_background_task_notifier(None)
         with self._state_lock:
             active = self._active
             self._active = None
@@ -556,6 +576,21 @@ class ProactiveRuntime:
                 if watch_daemon is not None:
                     watch_daemon.start()
                 poll_thread.start()
+
+                # 后台沙箱命令完成时主动经活跃 Telegram 通道推送脱敏简报并记录主动消息来源
+                def _push_bg_task_summary(result: Mapping[str, object]) -> None:
+                    with self._state_lock:
+                        if self._closed or self._active is None or self._active.runner is not bound_runner:
+                            return
+                    notice = _format_background_task_notice(result, cfg.bot_token)
+                    try:
+                        bound_runner.deliver(notice)
+                        self.app.state.append_proactive_message(bot_cfg.chat_id, notice)
+                    except (TelegramAPIError, StreamAbortedError) as exc:
+                        safe_err = redact_telegram_token(str(exc), cfg.bot_token)
+                        print(f"[proactive] 后台命令完成通知发送失败：{safe_err}", file=self._log_stream, flush=True)
+
+                self.app.set_background_task_notifier(_push_bg_task_summary)
                 return self.status()
             except Exception as exc:  # noqa: BLE001
                 if active is not None:
@@ -731,8 +766,10 @@ class ProactiveRuntime:
         with self._state_lock:
             return self._snapshot_locked()
 
-    # 统一执行非阻塞停机广播与限时线程回收（mark_closed=True 时永久禁止后续启停）
+    # 统一执行非阻塞停机广播与限时线程回收（mark_closed=True 时永久禁止后续启停并解绑应用状态提供器）
     def _shutdown(self, *, mark_closed: bool, timeout: float) -> None:
+        if mark_closed:
+            self.app.bind_proactive_status(None)
         with self._state_lock:
             if mark_closed:
                 self._closed = True
