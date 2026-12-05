@@ -437,3 +437,63 @@ def test_default_fetch_feed_real_loopback_redirect_size_cap_and_abort(
         server.shutdown()
         server.server_close()
         thread.join(timeout=2.0)
+
+
+# 端到端集成测试：AssistantApp 串联真实 study_tools 卡片、MemoryStore 截止记忆与 JSONL 观察源进入统一事件流
+def test_assistant_app_watch_store_and_collect_watch_events_e2e(tmp_path: Path) -> None:
+    from personal_assistant.assistant.app import AssistantApp
+
+    repo_root = Path(__file__).resolve().parent.parent
+    app = AssistantApp(
+        data_root=tmp_path / "data",
+        config_path=repo_root / "config" / "tools.json",
+        project_root=repo_root,
+        auto_consolidate=False,
+        auto_compact=False,
+        today_fn=lambda: date(2026, 12, 5),
+    )
+    try:
+        # 通过真实 save_study_card 工具创建一张今天到期的复习卡片（again -> 次日，前一天保存则今天到期）
+        save_res = app.tools.execute(
+            "save_study_card",
+            json.dumps(
+                {
+                    "topic": "操作系统",
+                    "concept": "页表与 TLB",
+                    "summary": "切换地址空间会刷新非全局 TLB 项",
+                    "grade": "again",
+                },
+                ensure_ascii=False,
+            ),
+            context={"today": date(2026, 12, 4)},
+        )
+        assert save_res.is_error is False
+
+        # 写入真实记忆主题截止日期
+        (app.memory.memory_dir / "plan.md").write_text(
+            "# 计划\n- [2026-12-01] [v1] (until: 2026-12-06) 明天完成数据库实验报告\n",
+            encoding="utf-8",
+        )
+        # 写入 JSONL 外部信号
+        app.watch_store.ensure_workspace()
+        (app.watch_store.sources_dir / "ci.jsonl").write_text(
+            json.dumps({"title": "CI 构建通过", "key": "build-42"}, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+
+        reports = {r.source: r for r in app.collect_watch_events()}
+        assert reports["jsonl:ci"].status == "ok" and reports["jsonl:ci"].emitted == 1
+        assert reports["local:study_due"].status == "ok" and reports["local:study_due"].emitted == 1
+        assert reports["local:memory_deadline"].status == "ok" and reports["local:memory_deadline"].emitted == 1
+
+        st_watch = app.status()["watch"]
+        assert isinstance(st_watch, dict)
+        assert st_watch["event_cursor"] == 0
+        assert st_watch["unconsumed_events"] == 3
+
+        events = app.watch_store.read_unconsumed_events()
+        assert {e.source for e in events} == {"jsonl:ci", "local:study_due", "local:memory_deadline"}
+        assert app.watch_store.advance_event_cursor(events[-1].seq) == 3
+        assert app.status()["watch"] == {"event_cursor": 3, "unconsumed_events": 0}
+    finally:
+        app.close()

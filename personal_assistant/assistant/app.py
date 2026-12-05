@@ -87,6 +87,13 @@ from personal_assistant.assistant.session_runtime import (
 )
 from personal_assistant.assistant.tool_definitions import ToolPresentationCatalog
 from personal_assistant.assistant.turn_guard import GuardedTurnLLM
+from personal_assistant.assistant.watch_collectors import (
+    DEFAULT_DEADLINE_LOOKAHEAD_DAYS,
+    FeedFetchFn,
+    SourceCollectReport,
+    collect_all_sources,
+)
+from personal_assistant.assistant.watch_store import WatchStore
 
 
 # 从前端 ModelInvoker 剥离 TrackingModelClient 监控包装并提取底层 ModelProfile（非标准客户端返回 None）
@@ -184,6 +191,10 @@ class AssistantApp:
         self.state = state or StateStore(self.data_root / "state" / "chat_history.sqlite3")
         self.schedule_store = ScheduleStore(
             self.data_root / "state" / "schedules.json",
+            now_fn=self._scheduler_now,
+        )
+        self.watch_store = WatchStore(
+            self.data_root,
             now_fn=self._scheduler_now,
         )
         cfg_dir = self.config_path.parent if self.config_path is not None else None
@@ -898,6 +909,23 @@ class AssistantApp:
             now_fn=now_fn if now_fn is not None else self._scheduler_now,
         )
 
+    # 运行统一观察源巡检（JSONL / 可选探针 / RSS-Atom / 本地到期扫描），并维护过期嘱托与待看保留期
+    def collect_watch_events(
+        self,
+        *,
+        enable_probes: bool = False,
+        fetch_fn: FeedFetchFn | None = None,
+        deadline_lookahead_days: int = DEFAULT_DEADLINE_LOOKAHEAD_DAYS,
+        abort_signal: AbortSignal | None = None,
+    ) -> list[SourceCollectReport]:
+        return collect_all_sources(
+            self.watch_store,
+            enable_probes=enable_probes,
+            fetch_fn=fetch_fn,
+            deadline_lookahead_days=deadline_lookahead_days,
+            abort_signal=abort_signal,
+        )
+
     # 不经过模型，直接按关键词搜索本地 Markdown 文件（离线可用）
     def search(self, query: str, root: str = "data/memory", limit: int = 10) -> str:
         return self.memory.search_markdown(query, root=root, limit=limit)
@@ -921,6 +949,10 @@ class AssistantApp:
             "memory_files": self.memory.count_files(),
             "messages": self.state.count_messages(),
             "scheduled_jobs": len(self.schedule_store.list_jobs(active_only=True)),
+            "watch": {
+                "event_cursor": self.watch_store.event_cursor,
+                "unconsumed_events": len(self.watch_store.read_unconsumed_events(limit=500)),
+            },
             "tools": self._tool_registry.names,
             "plugins": list(self.tools_config.plugins),
             "retriever": self.memory.retriever.name,
