@@ -1,10 +1,13 @@
 """持久化 Telegram 配置存储与可热启停 ProactiveRuntime 单元测试（TDD）。"""
 from __future__ import annotations
 
+import io
 import json
 import os
+import random
 import stat
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -19,16 +22,46 @@ from personal_assistant.assistant.proactive_runtime import (
 )
 
 
+_PROACTIVE_THREAD_NAMES = frozenset(
+    {
+        "my-helper-telegram-poll",
+        "my-helper-telegram-turn-worker",
+        "my-helper-scheduler-daemon",
+        "my-helper-watch-daemon",
+    }
+)
+
+
+# 收集当前进程内仍存活的主动守护相关线程列表（用于零线程泄漏断言）
+def _live_proactive_threads() -> list[threading.Thread]:
+    return [t for t in threading.enumerate() if t.is_alive() and t.name in _PROACTIVE_THREAD_NAMES]
+
+
+# 有界轮询等待谓词成立（禁止盲目 sleep）
+def _wait_until(predicate: object, *, timeout: float = 3.0) -> bool:
+    assert callable(predicate)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return bool(predicate())
+
+
 # 本地回环模拟 Telegram Bot API 服务器，支持多令牌切换、长轮询阻塞与请求计数
 class _LoopbackTelegramServer:
     # 启动绑定 127.0.0.1:0 的回环测试服务并初始化可动态调整的令牌与响应钩子
-    def __init__(self, valid_tokens: dict[str, str]) -> None:
+    def __init__(self, valid_tokens: dict[str, str], *, updates_hold_seconds: float = 0.0) -> None:
         self.valid_tokens = dict(valid_tokens)
+        self.updates_hold_seconds = updates_hold_seconds
         self.sent_messages: list[dict[str, object]] = []
         self.get_me_calls: list[str] = []
         self.get_updates_calls: list[str] = []
         self.block_updates_event: threading.Event | None = None
         self.updates_entered = threading.Event()
+        self.block_get_me_event: threading.Event | None = None
+        self.get_me_entered = threading.Event()
+        self._closing = threading.Event()
         self.fail_get_me_token: str | None = None
         self.fail_send_message = False
         self._lock = threading.Lock()
@@ -54,41 +87,56 @@ class _LoopbackTelegramServer:
                     self._reply(404, {"ok": False, "description": "Bad Path"})
                     return
                 block_ev: threading.Event | None = None
+                block_me_ev: threading.Event | None = None
+                hold_sec = 0.0
+                username = ""
                 with parent._lock:
-                    username = parent.valid_tokens.get(token)
-                    if username is None:
+                    found_username = parent.valid_tokens.get(token)
+                    if found_username is None:
                         self._reply(401, {"ok": False, "description": f"Unauthorized token {token}"})
                         return
+                    username = found_username
                     if method == "getMe":
                         parent.get_me_calls.append(token)
-                        if parent.fail_get_me_token == token:
+                        parent.get_me_entered.set()
+                        block_me_ev = parent.block_get_me_event
+                        if block_me_ev is None and parent.fail_get_me_token == token:
                             self._reply(500, {"ok": False, "description": f"Server boom for {token}"})
                             return
-                        self._reply(
-                            200,
-                            {
-                                "ok": True,
-                                "result": {"id": 10001, "username": username, "first_name": f"Bot {username}"},
-                            },
-                        )
-                        return
-                    if method == "sendMessage":
+                    elif method == "sendMessage":
                         if parent.fail_send_message:
                             self._reply(403, {"ok": False, "description": f"Forbidden for {token}"})
                             return
                         parent.sent_messages.append({"token": token, **payload})
                         self._reply(200, {"ok": True, "result": {"message_id": len(parent.sent_messages)}})
                         return
-                    if method == "sendChatAction":
+                    elif method == "sendChatAction":
                         self._reply(200, {"ok": True, "result": True})
                         return
-                    if method == "getUpdates":
+                    elif method == "getUpdates":
                         parent.get_updates_calls.append(token)
                         parent.updates_entered.set()
                         block_ev = parent.block_updates_event
+                        hold_sec = parent.updates_hold_seconds
+                if method == "getMe":
+                    if block_me_ev is not None:
+                        block_me_ev.wait(timeout=15.0)
+                    if parent.fail_get_me_token == token:
+                        self._reply(500, {"ok": False, "description": f"Server boom for {token}"})
+                        return
+                    self._reply(
+                        200,
+                        {
+                            "ok": True,
+                            "result": {"id": 10001, "username": username, "first_name": f"Bot {username}"},
+                        },
+                    )
+                    return
                 if method == "getUpdates":
                     if block_ev is not None:
                         block_ev.wait(timeout=15.0)
+                    elif hold_sec > 0.0:
+                        parent._closing.wait(timeout=hold_sec)
                     self._reply(200, {"ok": True, "result": []})
                     return
                 self._reply(404, {"ok": False, "description": f"Unknown method {method}"})
@@ -112,8 +160,11 @@ class _LoopbackTelegramServer:
 
     # 释放阻塞请求并优雅关闭本地回环测试服务
     def close(self) -> None:
+        self._closing.set()
         if self.block_updates_event is not None:
             self.block_updates_event.set()
+        if self.block_get_me_event is not None:
+            self.block_get_me_event.set()
         self._server.shutdown()
         self._server.server_close()
         self._thread.join(timeout=3.0)
@@ -287,3 +338,400 @@ def test_proactive_runtime_startup_modes_and_test_connection(
     # close 后拒绝再次启停，防止关闭后泄漏僵尸线程
     with pytest.raises(RuntimeError):
         runtime.start_from_saved_or_env()
+
+
+# 测试回环热启停全链路：零配置启动 -> 连通校验 -> 热启三守护 -> 热切换令牌/关闭值班 -> 禁用停机 -> 阻塞长轮询/启动期毫秒级并发停机
+def test_proactive_runtime_loopback_hot_start_reload_disable_and_fast_stop(tmp_path: Path) -> None:
+    tok_a = "101:ALPHA-SECRET-999"
+    tok_b = "202:BETA-SECRET-888"
+    server = _LoopbackTelegramServer(
+        {tok_a: "alpha_bot", tok_b: "beta_bot"},
+        updates_hold_seconds=0.05,
+    )
+    log_buf = io.StringIO()
+    data_dir = tmp_path / "data"
+    app = AssistantApp(
+        data_root=data_dir,
+        user_config_dir=data_dir / "config",
+        auto_consolidate=False,
+        auto_compact=False,
+    )
+    runtime = ProactiveRuntime(app, log_stream=log_buf)
+    try:
+        # 1) 零配置空闲启动 + test_connection（含 send_message 失败时脱敏与保留 bot_username）
+        assert runtime.start_from_saved_or_env()["state"] == "not_configured"
+        assert _live_proactive_threads() == []
+
+        server.fail_send_message = True
+        send_fail = runtime.test_connection(
+            bot_token=tok_a,
+            allowed_chat_id="1001",
+            api_base=server.base_url,
+            send_test_message=True,
+        )
+        assert send_fail["ok"] is False
+        assert send_fail["bot_username"] == "alpha_bot"
+        assert send_fail["test_message_sent"] is False
+        assert tok_a not in str(send_fail["error"])
+        server.fail_send_message = False
+
+        # 2) configure_and_apply 热启动：同时拉起 poll + scheduler + watch 三守护线程并确认落盘 0600
+        cfg_a = TelegramStoredConfig(
+            bot_token=tok_a,
+            allowed_chat_id="1001",
+            api_base=server.base_url,
+            enabled=True,
+            poll_timeout=10,
+            scheduler_interval=0.2,
+            watch_interval=0.2,
+            daily_review_time="",
+        )
+        st_a = runtime.configure_and_apply(cfg_a)
+        assert st_a["state"] == "running"
+        assert st_a["bot_username"] == "alpha_bot"
+        assert st_a["allowed_chat_id"] == "1001"
+        assert tok_a not in json.dumps(st_a, ensure_ascii=False)
+        assert _wait_until(lambda: tok_a in server.get_updates_calls)
+        live_names = sorted(t.name for t in _live_proactive_threads())
+        assert live_names == [
+            "my-helper-scheduler-daemon",
+            "my-helper-telegram-poll",
+            "my-helper-watch-daemon",
+        ]
+
+        # 3) 热切换新令牌与新 chat_id（且关闭 watch_interval=0）：旧守护全回收、新令牌立即接管且零值班线程
+        cfg_b = TelegramStoredConfig(
+            bot_token=tok_b,
+            allowed_chat_id="2002",
+            api_base=server.base_url,
+            enabled=True,
+            poll_timeout=10,
+            scheduler_interval=0.2,
+            watch_interval=0.0,
+            daily_review_time="",
+        )
+        st_b = runtime.configure_and_apply(cfg_b)
+        assert st_b["state"] == "running"
+        assert st_b["bot_username"] == "beta_bot"
+        assert st_b["allowed_chat_id"] == "2002"
+        assert tok_b not in json.dumps(st_b, ensure_ascii=False)
+        assert _wait_until(lambda: tok_b in server.get_updates_calls)
+        live_names_b = sorted(t.name for t in _live_proactive_threads())
+        assert live_names_b == [
+            "my-helper-scheduler-daemon",
+            "my-helper-telegram-poll",
+        ]
+
+        # 4) enabled=False 热停机：全部守护退出、持久化保留 enabled=False
+        cfg_disabled = TelegramStoredConfig(
+            bot_token=tok_b,
+            allowed_chat_id="2002",
+            api_base=server.base_url,
+            enabled=False,
+            daily_review_time="",
+        )
+        st_off = runtime.configure_and_apply(cfg_disabled)
+        assert st_off["state"] == "disabled"
+        assert _live_proactive_threads() == []
+        saved_off = load_telegram_config(runtime.config_path)
+        assert saved_off is not None and saved_off.enabled is False
+
+        # 5) 阻塞在 getUpdates 长轮询期间并发调用 stop()，必须在 < 2s 内毫秒级打断并零线程残留
+        block_ev = threading.Event()
+        server.block_updates_event = block_ev
+        server.updates_entered.clear()
+        st_block = runtime.configure_and_apply(cfg_a)
+        assert st_block["state"] == "running"
+        assert server.updates_entered.wait(timeout=3.0)
+
+        t0 = time.monotonic()
+        stop_thread = threading.Thread(target=runtime.stop, kwargs={"timeout": 3.0}, daemon=True)
+        stop_thread.start()
+        stop_thread.join(timeout=2.5)
+        elapsed = time.monotonic() - t0
+        assert not stop_thread.is_alive()
+        assert elapsed < 2.0, f"阻塞长轮询期间 stop() 耗时过长：{elapsed:.2f}s"
+        assert runtime.status()["state"] == "disabled"
+        assert _live_proactive_threads() == []
+        block_ev.set()
+        server.block_updates_event = None
+
+        # 6) 阻塞在启动期 getMe 时并发调用 stop()，也必须在 < 2s 内立即打断且绝不启动守护线程
+        block_me = threading.Event()
+        server.block_get_me_event = block_me
+        server.get_me_entered.clear()
+        apply_result: list[dict[str, object]] = []
+        apply_thread = threading.Thread(
+            target=lambda: apply_result.append(runtime.configure_and_apply(cfg_a)),
+            daemon=True,
+        )
+        apply_thread.start()
+        assert server.get_me_entered.wait(timeout=3.0)
+        t1 = time.monotonic()
+        runtime.stop(timeout=3.0)
+        apply_thread.join(timeout=2.5)
+        elapsed_me = time.monotonic() - t1
+        assert not apply_thread.is_alive()
+        assert elapsed_me < 2.0, f"阻塞 getMe 期间 stop() 耗时过长：{elapsed_me:.2f}s"
+        assert runtime.status()["state"] == "disabled"
+        assert _live_proactive_threads() == []
+        block_me.set()
+        server.block_get_me_event = None
+    finally:
+        runtime.close()
+        app.close()
+        server.close()
+
+    assert _live_proactive_threads() == []
+    assert tok_a not in log_buf.getvalue()
+    assert tok_b not in log_buf.getvalue()
+
+
+# 100 步确定性种子状态机与影子参考模型差分测试 + 并发读/写压力测试：零线程泄漏、零凭据泄漏、损坏文件 fail-loud
+def test_proactive_runtime_100_step_seeded_state_machine_and_concurrency_stress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tok_1 = "301:SEED-SECRET-ALPHA"
+    tok_2 = "302:SEED-SECRET-BETA"
+    bad_tok = "399:SEED-SECRET-INVALID"
+    all_secrets = (tok_1, tok_2, bad_tok, "proxypass123")
+
+    server = _LoopbackTelegramServer(
+        {tok_1: "seed_alpha_bot", tok_2: "seed_beta_bot"},
+        updates_hold_seconds=0.05,
+    )
+    log_buf = io.StringIO()
+    data_dir = tmp_path / "data"
+    app = AssistantApp(
+        data_root=data_dir,
+        user_config_dir=data_dir / "config",
+        auto_consolidate=False,
+        auto_compact=False,
+    )
+    runtime = ProactiveRuntime(app, log_stream=log_buf)
+    rng = random.Random(20261205)
+
+    # 影子参考模型（Oracle）状态
+    oracle_state = "not_configured"
+    oracle_bot_username = ""
+    oracle_file_kind = "absent"  # absent | valid | corrupt
+    oracle_saved_cfg: TelegramStoredConfig | None = None
+
+    try:
+        # 边界补测：部分环境变量缺失合法 chat_id 时返回 error 且脱敏 token，绝不崩溃
+        monkeypatch.setenv("TELEGRAM_BOT_TOKEN", bad_tok)
+        st_partial = runtime.start_from_saved_or_env()
+        assert st_partial["state"] == "error"
+        assert bad_tok not in json.dumps(st_partial, ensure_ascii=False)
+        monkeypatch.delenv("TELEGRAM_BOT_TOKEN")
+        assert runtime.start_from_saved_or_env()["state"] == "not_configured"
+
+        # 100 步确定性随机状态机差分校验
+        for step in range(100):
+            op = rng.choice(
+                (
+                    "configure_tok1_watch",
+                    "configure_tok2_nowatch",
+                    "configure_bad_tok",
+                    "disable",
+                    "stop",
+                    "restart",
+                    "corrupt_and_restart",
+                    "delete_and_restart",
+                )
+            )
+            if op == "configure_tok1_watch":
+                cfg = TelegramStoredConfig(
+                    bot_token=tok_1,
+                    allowed_chat_id="5001",
+                    api_base=server.base_url,
+                    enabled=True,
+                    poll_timeout=5,
+                    scheduler_interval=0.2,
+                    watch_interval=0.2,
+                    daily_review_time="",
+                )
+                st = runtime.configure_and_apply(cfg)
+                oracle_state = "running"
+                oracle_bot_username = "seed_alpha_bot"
+                oracle_file_kind = "valid"
+                oracle_saved_cfg = cfg
+            elif op == "configure_tok2_nowatch":
+                cfg = TelegramStoredConfig(
+                    bot_token=tok_2,
+                    allowed_chat_id="5002",
+                    api_base=server.base_url,
+                    enabled=True,
+                    poll_timeout=5,
+                    scheduler_interval=0.2,
+                    watch_interval=0.0,
+                    daily_review_time="",
+                )
+                st = runtime.configure_and_apply(cfg)
+                oracle_state = "running"
+                oracle_bot_username = "seed_beta_bot"
+                oracle_file_kind = "valid"
+                oracle_saved_cfg = cfg
+            elif op == "configure_bad_tok":
+                cfg = TelegramStoredConfig(
+                    bot_token=bad_tok,
+                    allowed_chat_id="5003",
+                    api_base=server.base_url,
+                    enabled=True,
+                    poll_timeout=5,
+                    scheduler_interval=0.2,
+                    watch_interval=0.0,
+                    daily_review_time="",
+                )
+                st = runtime.configure_and_apply(cfg)
+                oracle_state = "error"
+                oracle_bot_username = ""
+                oracle_file_kind = "valid"
+                oracle_saved_cfg = cfg
+            elif op == "disable":
+                cfg = TelegramStoredConfig(
+                    bot_token=tok_1,
+                    allowed_chat_id="5001",
+                    api_base=server.base_url,
+                    enabled=False,
+                    daily_review_time="",
+                )
+                st = runtime.configure_and_apply(cfg)
+                oracle_state = "disabled"
+                oracle_bot_username = ""
+                oracle_file_kind = "valid"
+                oracle_saved_cfg = cfg
+            elif op == "stop":
+                runtime.stop(timeout=3.0)
+                st = runtime.status()
+                if oracle_state == "running":
+                    oracle_state = "disabled"
+                oracle_bot_username = ""
+            elif op == "restart":
+                if oracle_file_kind == "corrupt":
+                    with pytest.raises(ValueError):
+                        runtime.start_from_saved_or_env()
+                    oracle_state = "error"
+                    oracle_bot_username = ""
+                else:
+                    st = runtime.start_from_saved_or_env()
+                    if oracle_file_kind == "absent" or oracle_saved_cfg is None:
+                        oracle_state = "not_configured"
+                        oracle_bot_username = ""
+                    elif not oracle_saved_cfg.enabled:
+                        oracle_state = "disabled"
+                        oracle_bot_username = ""
+                    elif oracle_saved_cfg.bot_token == bad_tok:
+                        oracle_state = "error"
+                        oracle_bot_username = ""
+                    else:
+                        oracle_state = "running"
+                        oracle_bot_username = (
+                            "seed_alpha_bot" if oracle_saved_cfg.bot_token == tok_1 else "seed_beta_bot"
+                        )
+                st = runtime.status()
+            elif op == "corrupt_and_restart":
+                runtime.config_path.parent.mkdir(parents=True, exist_ok=True)
+                runtime.config_path.write_text("{corrupt-step-" + str(step), encoding="utf-8")
+                oracle_file_kind = "corrupt"
+                oracle_saved_cfg = None
+                with pytest.raises(ValueError):
+                    runtime.start_from_saved_or_env()
+                oracle_state = "error"
+                oracle_bot_username = ""
+                st = runtime.status()
+            else:  # delete_and_restart
+                runtime.config_path.unlink(missing_ok=True)
+                oracle_file_kind = "absent"
+                oracle_saved_cfg = None
+                st = runtime.start_from_saved_or_env()
+                oracle_state = "not_configured"
+                oracle_bot_username = ""
+
+            assert st["state"] == oracle_state, f"step={step} op={op}: {st!r} != {oracle_state}"
+            assert st["bot_username"] == oracle_bot_username, f"step={step} op={op}: {st!r}"
+            snapshot_json = json.dumps(st, ensure_ascii=False)
+            for secret in all_secrets:
+                assert secret not in snapshot_json, f"step={step} 状态快照泄漏凭据 {secret!r}"
+
+            live = sorted(t.name for t in _live_proactive_threads())
+            if oracle_state == "running":
+                expected_threads = ["my-helper-scheduler-daemon", "my-helper-telegram-poll"]
+                if oracle_saved_cfg is not None and oracle_saved_cfg.watch_interval > 0.0:
+                    expected_threads.append("my-helper-watch-daemon")
+                assert live == sorted(expected_threads), f"step={step} op={op} 线程集合异常：{live}"
+            else:
+                assert live == [], f"step={step} op={op} 非运行态残留线程：{live}"
+
+        # 并发压力测试：多线程同时触发 configure_and_apply / stop / test_connection / status，无死锁、无异常、零泄漏
+        stress_done = threading.Event()
+        errors: list[BaseException] = []
+        cfg_ok_1 = TelegramStoredConfig(
+            bot_token=tok_1,
+            allowed_chat_id="5001",
+            api_base=server.base_url,
+            enabled=True,
+            poll_timeout=5,
+            scheduler_interval=0.2,
+            watch_interval=0.2,
+            daily_review_time="",
+        )
+        cfg_ok_2 = TelegramStoredConfig(
+            bot_token=tok_2,
+            allowed_chat_id="5002",
+            api_base=server.base_url,
+            enabled=False,
+            daily_review_time="",
+        )
+
+        # 持续无阻塞轮询 status() 并校验每个快照绝不泄漏任何凭据
+        def _status_reader() -> None:
+            try:
+                while not stress_done.is_set():
+                    snap = json.dumps(runtime.status(), ensure_ascii=False)
+                    for secret in all_secrets:
+                        assert secret not in snap
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        # 并发切换启用/禁用/停机/连通性测试
+        def _mutator(worker_id: int) -> None:
+            try:
+                for i in range(6):
+                    if (worker_id + i) % 3 == 0:
+                        runtime.configure_and_apply(cfg_ok_1)
+                    elif (worker_id + i) % 3 == 1:
+                        runtime.configure_and_apply(cfg_ok_2)
+                    else:
+                        runtime.stop(timeout=3.0)
+                    res = runtime.test_connection(
+                        bot_token=bad_tok,
+                        proxy_url="socks5://u:proxypass123@127.0.0.1:1080",
+                        api_base=server.base_url,
+                    )
+                    assert res["ok"] is False
+                    for secret in all_secrets:
+                        assert secret not in str(res["error"])
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        reader = threading.Thread(target=_status_reader, daemon=True)
+        workers = [threading.Thread(target=_mutator, args=(wid,), daemon=True) for wid in range(3)]
+        reader.start()
+        for w in workers:
+            w.start()
+        for w in workers:
+            w.join(timeout=15.0)
+            assert not w.is_alive(), "并发压力测试工作线程疑似死锁"
+        stress_done.set()
+        reader.join(timeout=3.0)
+        assert not errors, f"并发压力测试出现异常：{errors!r}"
+    finally:
+        runtime.close()
+        app.close()
+        server.close()
+
+    assert _live_proactive_threads() == []
+    logs = log_buf.getvalue()
+    for secret in all_secrets:
+        assert secret not in logs
