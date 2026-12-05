@@ -1,7 +1,8 @@
 """内核内置工具提供方（记忆读写、工作区落盘与行为规则工具集，零反向依赖 memory.py）。"""
 from __future__ import annotations
 
-from collections.abc import Mapping
+import json
+from collections.abc import Callable, Mapping
 from datetime import date
 from typing import Any
 
@@ -30,13 +31,19 @@ def _prepare_read_markdown_args(raw: Mapping[str, object]) -> Mapping[str, objec
     return cleaned
 
 
-# 记忆与文件内核工具集提供方（ToolsetProvider 子类）：以 ToolDefinition 为单一真相源构建 6 个内置工具
+# 记忆、文件与运行时自省内核工具集提供方（ToolsetProvider 子类）：以 ToolDefinition 为单一真相源构建内置工具
 class MemoryToolsetProvider(ToolsetProvider):
-    # 绑定当前实例的 MemoryStore
-    def __init__(self, memory: Any) -> None:
+    # 绑定当前实例的 MemoryStore 与可选脱敏运行时状态快照回调
+    def __init__(
+        self,
+        memory: Any,
+        *,
+        runtime_status: Callable[[], Mapping[str, object]] | None = None,
+    ) -> None:
         self.memory = memory
+        self._runtime_status = runtime_status
 
-    # 产出 6 个内核工具的完整 Layer 3 ToolDefinition 声明（含展示标签、参数预处理与静态指引）
+    # 产出内置工具的完整 Layer 3 ToolDefinition 声明（含展示标签、参数预处理与静态指引）
     def definitions(self) -> list[ToolDefinition]:
 
         # 适配 list_files 工具：按目录与 glob 列出允许读取的文件路径
@@ -108,6 +115,19 @@ class MemoryToolsetProvider(ToolsetProvider):
         ) -> str:
             path = ctx.memory.save_rule(statement, source="agent")
             return f"已保存行为规则：data/memory/rules/{path.name}"
+
+        # 适配 get_runtime_status 工具：只读返回脱敏运行时状态快照 JSON（绝不包含任何密钥或令牌）
+        def get_runtime_status(
+            *,
+            ctx: ToolExtensionContext,
+        ) -> str | ToolExecutionResult:
+            if ctx.runtime_status is None:
+                return ToolExecutionResult(
+                    content="错误：当前运行上下文未绑定运行时状态快照提供方。",
+                    is_error=True,
+                )
+            snapshot = ctx.runtime_status()
+            return json.dumps(dict(snapshot), ensure_ascii=False, indent=2)
 
         return [
             ToolDefinition(
@@ -182,12 +202,24 @@ class MemoryToolsetProvider(ToolsetProvider):
                 risk="write",
                 parallel=False,
             ),
+            ToolDefinition(
+                name="get_runtime_status",
+                label="运行状态",
+                description=(
+                    "只读查询当前脱敏运行时状态快照（激活模型、角色配置、执行模式、工作区路径、"
+                    "主动值班与定时任务数、待看条数、记忆索引统计；绝不包含任何密钥或令牌）。"
+                ),
+                parameters={},
+                execute=get_runtime_status,
+                risk="read",
+                parallel=True,
+            ),
         ]
 
     # 按统一契约将全部 ToolDefinition 包装为纯净 Layer 2 Tool 值对象列表
     def build_tools(self, context: Mapping[str, object] | None = None) -> list[Tool]:
         del context
-        ext_ctx = ToolExtensionContext(memory=self.memory)
+        ext_ctx = ToolExtensionContext(memory=self.memory, runtime_status=self._runtime_status)
         return [
             wrap_tool_definition(defn, ctx_factory=lambda: ext_ctx)
             for defn in self.definitions()

@@ -8,6 +8,7 @@
     "remember_fact",
     "save_rule",
     "get_current_time",
+    "get_runtime_status",
     "save_study_card",
     "list_due_reviews",
     "schedule_job",

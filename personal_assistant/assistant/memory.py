@@ -145,6 +145,14 @@ class MemoryStore:
             and not any(self._is_ignored_part(part) for part in p.relative_to(self.memory_dir).parts)
         )
 
+    # 返回 MEMORY.md 目录索引与记忆文件统计信息（用于只读运行时自省）
+    def index_stats(self) -> dict[str, object]:
+        files = self.count_files()
+        if not self.memory_file.is_file():
+            return {"exists": False, "lines": 0, "chars": 0, "files": files}
+        text = self.memory_file.read_text(encoding="utf-8")
+        return {"exists": True, "lines": len(text.splitlines()), "chars": len(text), "files": files}
+
     # 读取 data/memory/MEMORY.md 记忆索引（严格限制前 max_lines 行与 max_chars 字符，防止提示词膨胀）
     def read_memory_index(self, max_lines: int = 100, max_chars: int = 4000) -> str:
         if not self.memory_file.is_file():
