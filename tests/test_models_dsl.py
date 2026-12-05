@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import stat
 from collections.abc import Iterator
 from pathlib import Path
@@ -15,6 +16,7 @@ from personal_assistant.ai import (
     Context,
     ModelClient,
     ModelsConfig,
+    NoopModelClient,
     StreamDone,
     StreamOptions,
     TokenUsage,
@@ -886,3 +888,142 @@ def test_watch_model_role_wiring_reload_and_configure_model_reset(
         assert app2.watch_llm is custom_cons
     finally:
         app2.close()
+
+
+# 验证可写用户凭据目录（MY_HELPER_USER_CONFIG / user_config_dir）与 0555 只读 tools.json 分离、0700/0600 权限及符号链接拒绝
+def test_user_config_dir_separation_readonly_tools_json_perms_and_symlink_rejection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg_dir = tmp_path / "ro_config"
+    data_dir = tmp_path / "data"
+    user_cfg_dir = data_dir / "config"
+    cfg_dir.mkdir()
+    data_dir.mkdir()
+    (cfg_dir / "tools.json").write_text(
+        (REPO_ROOT / "config" / "tools.json").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+
+    os.chmod(cfg_dir, 0o555)
+    try:
+        # 1) 未设置 MY_HELPER_USER_CONFIG 时保持向后兼容默认指向 config_path.parent
+        monkeypatch.delenv("MY_HELPER_USER_CONFIG", raising=False)
+        host_app = build_app(
+            data_root=data_dir,
+            config_root=cfg_dir,
+            project_root=REPO_ROOT,
+            auto_consolidate=False,
+            auto_compact=False,
+        )
+        try:
+            assert host_app.user_config_dir == cfg_dir.resolve()
+        finally:
+            host_app.close()
+
+        # 2) 通过 MY_HELPER_USER_CONFIG 指向尚不存在的 data/config：只读 config/ 零写入，configure_model 建 0700 目录与 0600 文件
+        monkeypatch.setenv("MY_HELPER_USER_CONFIG", str(user_cfg_dir))
+        app = build_app(
+            data_root=data_dir,
+            config_root=cfg_dir,
+            project_root=REPO_ROOT,
+            auto_consolidate=False,
+            auto_compact=False,
+        )
+        try:
+            assert app.user_config_dir == user_cfg_dir.resolve()
+            assert isinstance(app.llm, NoopModelClient)
+            assert not user_cfg_dir.exists()
+            assert app.models_overview()["configured"] is None
+
+            redacted = app.configure_model(preset="deepseek", api_key="sk-user-cfg-secret-1")
+            assert redacted["default"] == "deepseek"
+            assert "sk-user-cfg-secret-1" not in json.dumps(redacted, ensure_ascii=False)
+            assert isinstance(app.llm, ModelClient) and app.llm.profile.model == "deepseek-chat"
+            assert stat.S_IMODE(user_cfg_dir.stat().st_mode) == 0o700
+            assert stat.S_IMODE((user_cfg_dir / "models.dsl").stat().st_mode) == 0o600
+            assert stat.S_IMODE((user_cfg_dir / "models.json").stat().st_mode) == 0o600
+            assert not (cfg_dir / "models.dsl").exists()
+            assert not (cfg_dir / "models.json").exists()
+
+            overview = app.models_overview()
+            assert overview["llm_configured"] is True
+            assert isinstance(overview["configured"], dict)
+            assert overview["configured"]["default"] == "deepseek"
+            assert "sk-user-cfg-secret-1" not in json.dumps(overview, ensure_ascii=False)
+
+            # 写入含 consolidator 与 watch 槽位的新 models.dsl，验证 reload_llm 与重启加载均读取 user_config_dir
+            (user_cfg_dir / "models.dsl").write_text(
+                "use deepseek-reasoner sk-r1-sep\nadd deepseek sk-bg-sep\nadd qwen sk-watch-sep\n"
+                "consolidator deepseek\nwatch qwen\n",
+                encoding="utf-8",
+            )
+            app.reload_llm()
+            assert isinstance(app.llm, ModelClient) and app.llm.profile.model == "deepseek-reasoner"
+            assert isinstance(app.consolidator.llm, ModelClient) and app.consolidator.llm.profile.model == "deepseek-chat"
+            assert isinstance(app.watch_llm, ModelClient) and "qwen" in app.watch_llm.profile.model
+        finally:
+            app.close()
+
+        # 3) 显式 user_config_dir 参数优先于环境变量，并支持重启复用已保存凭据
+        monkeypatch.setenv("MY_HELPER_USER_CONFIG", str(tmp_path / "unused_env_cfg"))
+        restarted = build_app(
+            data_root=data_dir,
+            config_root=cfg_dir,
+            user_config_dir=user_cfg_dir,
+            project_root=REPO_ROOT,
+            auto_consolidate=False,
+            auto_compact=False,
+        )
+        try:
+            assert isinstance(restarted.llm, ModelClient) and restarted.llm.profile.model == "deepseek-reasoner"
+            assert isinstance(restarted.watch_llm, ModelClient) and "qwen" in restarted.watch_llm.profile.model
+        finally:
+            restarted.close()
+
+        # 4) 严格拒绝符号链接形式的用户配置目录与模型配置文件（含悬空软链）
+        real_other = tmp_path / "real_other"
+        real_other.mkdir()
+        sym_cfg_dir = tmp_path / "sym_user_cfg"
+        os.symlink(real_other, sym_cfg_dir)
+        with pytest.raises(ValueError, match="符号链接"):
+            build_app(
+                data_root=data_dir,
+                config_root=cfg_dir,
+                user_config_dir=sym_cfg_dir,
+                project_root=REPO_ROOT,
+                auto_consolidate=False,
+                auto_compact=False,
+            )
+
+        # 运行期把 user_config_dir 替换为软链或把 models.dsl/models.json 替换为软链（含悬空软链）时均须拒绝
+        tainted_dir = tmp_path / "tainted_user_cfg"
+        tainted_dir.mkdir()
+        app_sym = build_app(
+            data_root=data_dir,
+            config_root=cfg_dir,
+            user_config_dir=tainted_dir,
+            project_root=REPO_ROOT,
+            auto_consolidate=False,
+            auto_compact=False,
+        )
+        try:
+            os.symlink(tmp_path / "dangling_target.dsl", tainted_dir / "models.dsl")
+            with pytest.raises(ValueError, match="符号链接"):
+                app_sym.models_overview()
+            with pytest.raises(ValueError, match="符号链接"):
+                app_sym.configure_model(preset="deepseek", api_key="sk-should-reject")
+            (tainted_dir / "models.dsl").unlink()
+
+            os.symlink(tmp_path / "dangling_target.json", tainted_dir / "models.json")
+            with pytest.raises(ValueError, match="符号链接"):
+                app_sym.configure_model(preset="deepseek", api_key="sk-should-reject-json")
+            (tainted_dir / "models.json").unlink()
+
+            tainted_dir.rmdir()
+            os.symlink(real_other, tainted_dir)
+            with pytest.raises(ValueError, match="符号链接"):
+                app_sym.configure_model(preset="deepseek", api_key="sk-should-reject-dir")
+        finally:
+            app_sym.close()
+    finally:
+        os.chmod(cfg_dir, stat.S_IRWXU)

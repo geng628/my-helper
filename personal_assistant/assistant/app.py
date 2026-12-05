@@ -53,7 +53,9 @@ from personal_assistant.assistant.builtin_tools import MemoryToolsetProvider
 from personal_assistant.assistant.commands import ToolsConfig
 from personal_assistant.shared.primitives import (
     SHANGHAI_TZ,
+    normalize_unfollowed_path,
     now_shanghai,
+    reject_symlink,
     require_non_negative_float,
     require_positive_int,
     today_shanghai,
@@ -111,6 +113,7 @@ class AssistantApp:
         data_root: Path | str,
         *,
         config_path: Path | None = None,
+        user_config_dir: Path | str | None = None,
         project_root: Path | None = None,
         tools_config: ToolsConfig | None = None,
         llm: ModelInvoker | None = None,
@@ -198,7 +201,15 @@ class AssistantApp:
             self.data_root,
             now_fn=self._scheduler_now,
         )
-        cfg_dir = self.config_path.parent if self.config_path is not None else None
+        if user_config_dir is not None:
+            resolved_user_cfg = normalize_unfollowed_path(user_config_dir)
+            reject_symlink(resolved_user_cfg, "用户配置目录")
+            self.user_config_dir: Path | None = resolved_user_cfg
+        elif self.config_path is not None:
+            self.user_config_dir = self.config_path.parent
+        else:
+            self.user_config_dir = None
+        cfg_dir = self.user_config_dir
         clean_cons_model = (consolidator_model or "").strip() or None
         clean_watch_model = (watch_model or "").strip() or None
         need_models_cfg = cfg_dir is not None and (
@@ -316,7 +327,7 @@ class AssistantApp:
 
     # 返回当前模型预设与已配置模型的脱敏视图（绝不包含明文 api_key）
     def models_overview(self) -> dict[str, object]:
-        cfg = self.tools_config.load_models_config()
+        cfg = self.tools_config.load_models_config(self.user_config_dir)
         return {
             "presets": self.model_presets(),
             "configured": cfg.redacted_dict() if cfg is not None else None,
@@ -343,7 +354,7 @@ class AssistantApp:
                 if watch_model is None
                 else (watch_model.strip() or None)
             )
-            cfg_dir = self.config_path.parent if self.config_path is not None else None
+            cfg_dir = self.user_config_dir
             resolved_cfg = (
                 models_cfg
                 if models_cfg is not None
@@ -391,7 +402,7 @@ class AssistantApp:
             if not self._custom_watch_llm and resolved_watch_llm is not None:
                 self.watch_llm = resolved_watch_llm
 
-    # 零代码自动生成 models.dsl 与 models.json（0600 权限）并立即热生效，返回脱敏摘要
+    # 零代码自动生成 models.dsl 与 models.json（0700 目录 + 0600 文件）并立即热生效，返回脱敏摘要
     def configure_model(
         self,
         *,
@@ -402,11 +413,11 @@ class AssistantApp:
         name: str = "",
         temperature: float = 0.2,
     ) -> dict[str, object]:
-        if self.config_path is None:
-            raise ValueError("当前实例未加载 config/tools.json，无法写入模型配置。")
+        if self.user_config_dir is None:
+            raise ValueError("当前实例未配置用户凭据目录或 config/tools.json，无法写入模型配置。")
         with self._llm_lock:
             models_cfg = self.tools_config.save_model_setup(
-                self.config_path.parent,
+                self.user_config_dir,
                 preset=preset,
                 api_key=api_key,
                 model=model,
@@ -1037,12 +1048,13 @@ class AssistantApp:
         }
 
 
-# 按环境变量或显式路径构建默认 AssistantApp 实例（自动优先加载 models.dsl / models.json）
+# 按环境变量或显式路径构建默认 AssistantApp 实例（自动优先从 user_config_dir / MY_HELPER_USER_CONFIG 加载模型配置）
 def build_app(
     data_root: Path | None = None,
     config_root: Path | None = None,
     llm: ModelInvoker | None = None,
     *,
+    user_config_dir: Path | None = None,
     project_root: Path | None = None,
     model_name: str | None = None,
     consolidator_model: str | None = None,
@@ -1055,6 +1067,11 @@ def build_app(
 ) -> AssistantApp:
     data_dir = (data_root or Path(os.getenv("MY_HELPER_DATA", "data"))).resolve()
     cfg_dir = (config_root or Path(os.getenv("MY_HELPER_CONFIG", "config"))).resolve()
+    raw_user_cfg: Path | str | None = (
+        user_config_dir
+        if user_config_dir is not None
+        else (os.getenv("MY_HELPER_USER_CONFIG", "").strip() or None)
+    )
     tools_json = cfg_dir / "tools.json"
     proj = (
         project_root.resolve()
@@ -1064,6 +1081,7 @@ def build_app(
     return AssistantApp(
         data_root=data_dir,
         config_path=tools_json if tools_json.is_file() else None,
+        user_config_dir=raw_user_cfg,
         project_root=proj,
         llm=llm,
         model_name=model_name,

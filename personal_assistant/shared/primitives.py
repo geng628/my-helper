@@ -16,10 +16,13 @@ __all__ = [
     "REPO_ROOT",
     "SHANGHAI_TZ",
     "atomic_write_text",
+    "ensure_private_dir",
     "format_date_with_weekday",
     "load_dotenv",
+    "normalize_unfollowed_path",
     "now_shanghai",
     "parse_iso_date",
+    "reject_symlink",
     "require_non_negative_float",
     "require_positive_int",
     "today_shanghai",
@@ -64,6 +67,32 @@ def require_non_negative_float(value: object, name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
         raise ValueError(f"{name} 必须是非负有限数字。")
     return float(value)
+
+
+# 规范化绝对路径父级但绝不解引用末段路径（用于保留末段符号链接身份以供安全校验）
+def normalize_unfollowed_path(raw: Path | str) -> Path:
+    expanded = Path(os.path.abspath(Path(raw)))
+    if expanded.parent == expanded:
+        return expanded
+    return expanded.parent.resolve(strict=False) / expanded.name
+
+
+# 拒绝符号链接（先于 exists/is_file 检测，同时拦截有效与悬空软链），防止凭据读写逃逸
+def reject_symlink(path: Path, label: str = "路径") -> None:
+    if path.is_symlink():
+        raise ValueError(f"{label}不能是符号链接：{path}")
+
+
+# 确保私密配置目录存在、非符号链接且权限收紧为仅属主可读写执行（默认 0700）
+def ensure_private_dir(directory: Path, *, mode: int = 0o700, label: str = "配置目录") -> Path:
+    target = normalize_unfollowed_path(directory)
+    reject_symlink(target, label)
+    if target.exists() and not target.is_dir():
+        raise ValueError(f"{label}不是有效目录：{target}")
+    target.mkdir(parents=True, exist_ok=True)
+    reject_symlink(target, label)
+    os.chmod(target, mode)
+    return target
 
 
 # 通过同目录 .tmp- 临时文件与 os.replace 原子落盘 UTF-8 文本（可选在写内容前通过 fchmod 设置权限如 0o600）
