@@ -65,6 +65,10 @@ def test_dockerfile_enforces_non_root_readonly_zero_pip_and_unified_web_entry() 
     assert "HEALTHCHECK " in non_comment
     assert "http://127.0.0.1:8765/api/auth/status" in non_comment
     assert "/app/data" in non_comment
+    assert 'org.opencontainers.image.source="https://github.com/geng628/my-helper"' in non_comment
+    assert 'org.opencontainers.image.title="My Helper v2"' in non_comment
+    assert "org.opencontainers.image.description=" in non_comment
+    assert 'org.opencontainers.image.licenses="MIT"' in non_comment
     assert (
         'ENTRYPOINT ["python", "scripts/web_chat.py", "--host", "0.0.0.0", "--port", "8765", "--require-auth", "--enable-proactive"]'
         in non_comment
@@ -80,6 +84,18 @@ def test_compose_yaml_enforces_kernel_sandbox_named_volume_and_loopback_port() -
         ln for ln in raw.splitlines() if ln.strip() and not ln.strip().startswith("#")
     ]
     body = "\n".join(non_comment_lines)
+
+    # 必须指向 GHCR 预构建镜像且绝不包含本地 build/dockerfile 段（零克隆空目录单文件可用）
+    assert (
+        re.search(
+            r'^\s+image:\s*["\']?\$\{MY_HELPER_IMAGE:-ghcr\.io/geng628/my-helper:latest\}["\']?\s*$',
+            body,
+            flags=re.MULTILINE,
+        )
+        is not None
+    ), "compose.yaml 必须默认拉取 ghcr.io/geng628/my-helper:latest 并支持 MY_HELPER_IMAGE 覆写"
+    assert re.search(r"^\s*build\s*:", body, flags=re.MULTILINE) is None
+    assert re.search(r"^\s*dockerfile\s*:", body, flags=re.MULTILINE) is None
 
     # 关键内核硬隔离、命名卷持久化、分离用户凭据与仅回环端口映射必须全部声明
     for required in (
@@ -128,6 +144,130 @@ def test_compose_yaml_enforces_kernel_sandbox_named_volume_and_loopback_port() -
     assert "loginctl enable-linger" in svc_text and "KillSignal=SIGTERM" in svc_text
 
 
+# 验证 compose.dev.yaml 仅叠加本地源码 build 配置，零重复且零弱化 compose.yaml 安全策略
+def test_compose_dev_yaml_minimal_local_build_override() -> None:
+    dev_compose = REPO_ROOT / "compose.dev.yaml"
+    assert dev_compose.is_file()
+    raw = dev_compose.read_text(encoding="utf-8")
+    body = "\n".join(
+        ln for ln in raw.splitlines() if ln.strip() and not ln.strip().startswith("#")
+    )
+
+    assert re.search(r"^services:\s*$", body, flags=re.MULTILINE) is not None
+    assert re.search(r"^\s{2}my-helper:\s*$", body, flags=re.MULTILINE) is not None
+    assert re.search(r"^\s{4}build:\s*$", body, flags=re.MULTILINE) is not None
+    assert re.search(r"^\s{6}context:\s*\.\s*$", body, flags=re.MULTILINE) is not None
+    assert re.search(r"^\s{6}dockerfile:\s*Dockerfile\s*$", body, flags=re.MULTILINE) is not None
+    assert (
+        re.search(
+            r'^\s{4}image:\s*["\']?\$\{MY_HELPER_IMAGE:-my-helper-v2:local\}["\']?\s*$',
+            body,
+            flags=re.MULTILINE,
+        )
+        is not None
+    )
+
+    # 禁止在叠加文件中重复或覆写任何安全/运行时/端口/卷字段，保证 compose.yaml 为唯一安全信源
+    forbidden_keys = (
+        "read_only",
+        "cap_drop",
+        "cap_add",
+        "privileged",
+        "security_opt",
+        "network_mode",
+        "ports",
+        "volumes",
+        "tmpfs",
+        "user",
+        "mem_limit",
+        "pids_limit",
+        "environment",
+        "env_file",
+        "entrypoint",
+        "command",
+        "init",
+        "restart",
+        "stop_grace_period",
+    )
+    for key in forbidden_keys:
+        assert (
+            re.search(rf"^\s*{re.escape(key)}\s*:", body, flags=re.MULTILINE) is None
+        ), f"compose.dev.yaml 不应重复或覆写 {key} 字段"
+
+
+# 验证 GHCR 多架构发布工作流严格遵循双架构构建、PR 禁用推送/登录、最小权限与缓存隔离契约
+def test_docker_publish_workflow_multiarch_and_least_privilege_contracts() -> None:
+    wf_path = REPO_ROOT / ".github" / "workflows" / "docker-publish.yml"
+    assert wf_path.is_file()
+    raw = wf_path.read_text(encoding="utf-8")
+    body = "\n".join(
+        ln for ln in raw.splitlines() if ln.strip() and not ln.strip().startswith("#")
+    )
+
+    # 顶层 permissions 必须严格最小权限（仅 contents: read，禁止顶层 packages: write 或 write-all）
+    top_perm = re.search(r"^permissions:\n((?:  [^\n]+\n)+)", body, flags=re.MULTILINE)
+    assert top_perm is not None, "docker-publish.yml 缺少顶层 permissions 声明"
+    assert "contents: read" in top_perm.group(1)
+    assert "packages: write" not in top_perm.group(1)
+    assert "write-all" not in body
+
+    # 作业级 permissions 精确授予 contents: read 与 packages: write
+    job_perm = re.search(r"^\s{4}permissions:\n((?:\s{6}[^\n]+\n)+)", body, flags=re.MULTILINE)
+    assert job_perm is not None, "docker-publish.yml 缺少作业级 permissions 声明"
+    assert "contents: read" in job_perm.group(1)
+    assert "packages: write" in job_perm.group(1)
+
+    # 关键触发器、路径过滤、并发取消、GHCR 镜像与双架构构建契约
+    for required in (
+        "branches: [main]",
+        "tags: ['v*']",
+        "pull_request:",
+        "workflow_dispatch:",
+        "'Dockerfile'",
+        "'.dockerignore'",
+        "'compose*.yaml'",
+        "'personal_assistant/**'",
+        "'plugins/**'",
+        "'scripts/**'",
+        "'config/**'",
+        "'.github/workflows/docker-publish.yml'",
+        "cancel-in-progress: ${{ github.event_name == 'pull_request' }}",
+        "REGISTRY: ghcr.io",
+        "actions/checkout@v4",
+        "docker/setup-qemu-action@v3",
+        "docker/setup-buildx-action@v3",
+        "docker/login-action@v3",
+        "docker/metadata-action@v5",
+        "docker/build-push-action@v6",
+        "platforms: linux/amd64,linux/arm64",
+        "push: ${{ github.event_name != 'pull_request' }}",
+        "cache-from: type=gha",
+        "type=raw,value=latest,enable={{is_default_branch}}",
+        "type=semver,pattern={{version}}",
+        "type=semver,pattern={{major}}.{{minor}}",
+        "type=sha,prefix=sha-",
+    ):
+        assert required in body, f"docker-publish.yml 缺少关键契约项：{required!r}"
+
+    # 登录与 cache-to 均须在 pull_request 时禁用，严禁无条件 push: true 或 load: true
+    assert re.search(r"^\s+push:\s*true\s*$", body, flags=re.MULTILINE) is None
+    assert re.search(r"^\s+load:\s*true\s*$", body, flags=re.MULTILINE) is None
+    assert (
+        re.search(
+            r"if:\s*github\.event_name != 'pull_request'\s*\n\s*uses:\s*docker/login-action@v3",
+            body,
+        )
+        is not None
+    )
+    assert (
+        re.search(
+            r"cache-to:\s*\$\{\{\s*github\.event_name != 'pull_request'\s*&&\s*'type=gha,mode=max'\s*\|\|\s*''\s*\}\}",
+            body,
+        )
+        is not None
+    )
+
+
 # 验证 GitHub Actions docker-sandbox CI 任务内嵌 Python 脚本语法合法且覆盖全部内核与 Web 全链路断言
 def test_ci_docker_sandbox_workflow_script_ast_and_contracts() -> None:
     wf_text = (REPO_ROOT / ".github" / "workflows" / "test.yml").read_text(encoding="utf-8")
@@ -156,6 +296,11 @@ def test_ci_docker_sandbox_workflow_script_ast_and_contracts() -> None:
         "SIGTERM",
     ):
         assert required in dedented, f"CI docker-sandbox 脚本缺少关键验证项：{required!r}"
+
+    # CI 必须同时校验独立空目录解析 compose.yaml 与叠加 compose.dev.yaml 解析
+    assert "cp compose.yaml" in wf_text
+    assert "docker compose -f compose.yaml config" in wf_text
+    assert "docker compose -f compose.yaml -f compose.dev.yaml config" in wf_text
 
 
 # 模拟容器内 /app/config:ro（0555 只读目录 + 0400 models.dsl），验证 build_app 与值班/定时全链路零写配置目录

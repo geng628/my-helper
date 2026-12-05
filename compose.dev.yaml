@@ -1,0 +1,9 @@
+# My Helper v2 本地源码构建叠加配置（供开发者/贡献者从仓库源码构建镜像，复用 compose.yaml 全部只读沙箱策略）
+# 用法：docker compose -f compose.yaml -f compose.dev.yaml up -d --build
+
+services:
+  my-helper:
+    image: "${MY_HELPER_IMAGE:-my-helper-v2:local}"
+    build:
+      context: .
+      dockerfile: Dockerfile

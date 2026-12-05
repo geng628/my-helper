@@ -47,8 +47,24 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - name: Validate compose.yaml syntax
-        run: docker compose config -q
+      - name: Validate standalone compose.yaml (empty dir) and compose.dev.yaml override
+        run: |
+          TMP_STANDALONE="$(mktemp -d)"
+          trap 'rm -rf "$TMP_STANDALONE"' EXIT
+          cp compose.yaml "$TMP_STANDALONE/compose.yaml"
+          # 在无 Dockerfile、无 .env 的孤立空目录中验真单文件零克隆部署可用性
+          (cd "$TMP_STANDALONE" && docker compose -f compose.yaml config > standalone.yaml)
+          grep -q 'ghcr.io/geng628/my-helper:latest' "$TMP_STANDALONE/standalone.yaml"
+          grep -q 'read_only: true' "$TMP_STANDALONE/standalone.yaml"
+          if grep -Eq '^[[:space:]]+build:' "$TMP_STANDALONE/standalone.yaml"; then
+            echo "Standalone compose.yaml unexpectedly contains build:" >&2
+            exit 1
+          fi
+          # 验真 compose.yaml + compose.dev.yaml 叠加解析（启用本地源码 build 且保留全部只读沙箱策略）
+          docker compose -f compose.yaml -f compose.dev.yaml config > "$TMP_STANDALONE/dev.yaml"
+          grep -q 'dockerfile: Dockerfile' "$TMP_STANDALONE/dev.yaml"
+          grep -q 'image: my-helper-v2:local' "$TMP_STANDALONE/dev.yaml"
+          grep -q 'read_only: true' "$TMP_STANDALONE/dev.yaml"
       - name: Build hardened image and verify .dockerignore blocks secrets
         run: |
           mkdir -p data
