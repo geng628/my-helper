@@ -1,9 +1,9 @@
 # My Helper v2 零第三方依赖只读沙箱镜像（纯 Python 3.12 标准库，非 root 运行，Web + 主动值班统一入口）
 FROM python:3.12-slim-bookworm
 
-# 仅安装 HTTPS 证书与 IANA 时区数据（保障 ZoneInfo("Asia/Shanghai") 与 TLS 校验），零额外构建工具或第三方 Python 包
+# 安装 HTTPS 证书、IANA 时区数据与基础沙箱工具（git/curl），零第三方 Python 包
 RUN apt-get update \
-    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates tzdata \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates tzdata git curl \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 1000 myhelper \
     && useradd --uid 1000 --gid 1000 --no-create-home --shell /usr/sbin/nologin myhelper

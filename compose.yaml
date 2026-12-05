@@ -2,7 +2,7 @@
 # 三步上手（仅需下载本文件，无需 git clone、无需装 Python、无需手写 .env 或 models.dsl）：
 #   1. docker compose up -d
 #   2. docker compose exec my-helper python scripts/web_chat.py --login-url
-#   3. 浏览器打开上一步输出的 2 分钟一次性登录链接，按弹窗填入任意模型 API Key 即可开聊！
+#   3. 浏览器打开上一步输出的 10 分钟一次性登录链接，按弹窗填入任意模型 API Key 即可开聊！
 # 日常更新：docker compose pull && docker compose up -d
 # 更换端口：macOS/Linux 可执行 MY_HELPER_PORT=9000 docker compose up -d，或在同目录新建 .env 写入 MY_HELPER_PORT=9000
 # 开发者本地源码构建：docker compose -f compose.yaml -f compose.dev.yaml up -d --build
@@ -37,6 +37,7 @@ services:
       MY_HELPER_CONFIG: /app/config
       MY_HELPER_USER_CONFIG: /app/data/config
       MY_HELPER_PUBLIC_PORT: "${MY_HELPER_PORT:-8765}"
+      MY_HELPER_SANDBOX_SHELL: "1"
       HOME: /tmp
       PYTHONDONTWRITEBYTECODE: "1"
       PYTHONUNBUFFERED: "1"
