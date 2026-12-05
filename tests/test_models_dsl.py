@@ -21,7 +21,7 @@ from personal_assistant.ai import (
     StreamOptions,
     TokenUsage,
 )
-from personal_assistant.assistant.app import build_app
+from personal_assistant.assistant.app import AssistantApp, build_app
 from personal_assistant.assistant.commands import ToolsConfig
 from personal_assistant.shared.files_policy import FilesPolicy
 from personal_assistant.assistant.memory import MemoryStore
@@ -1025,5 +1025,17 @@ def test_user_config_dir_separation_readonly_tools_json_perms_and_symlink_reject
                 app_sym.configure_model(preset="deepseek", api_key="sk-should-reject-dir")
         finally:
             app_sym.close()
+
+        # 5) 严格拒绝空串或纯空白 user_config_dir（防止静默回退到当前工作目录并 chmod 0700 仓库根目录）
+        for blank_dir in ("", "   ", Path("   ")):
+            with pytest.raises(ValueError, match="不能为空白"):
+                AssistantApp(
+                    data_root=data_dir,
+                    config_path=cfg_dir / "tools.json",
+                    user_config_dir=blank_dir,
+                    project_root=REPO_ROOT,
+                    auto_consolidate=False,
+                    auto_compact=False,
+                )
     finally:
         os.chmod(cfg_dir, stat.S_IRWXU)

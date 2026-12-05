@@ -214,13 +214,24 @@ def test_telegram_stored_config_validation_redaction_and_secure_persistence(tmp_
         with pytest.raises(ValueError):
             TelegramStoredConfig(**bad_kwargs)  # type: ignore[arg-type]
 
+    # 密码包含 @ 符号的代理地址在脱敏快照与 SOCKS 报错中均不得泄漏明文片段
+    at_cfg = TelegramStoredConfig(
+        bot_token="123456:SECRET-BOT-TOKEN-XYZ",
+        allowed_chat_id="987654321",
+        proxy_url="http://alice:p@ssSECRET@127.0.0.1:7890",
+    )
+    at_redacted = at_cfg.redacted_dict()
+    assert at_redacted["proxy_url"] == "http://***@127.0.0.1:7890"
+    assert "ssSECRET" not in json.dumps(at_redacted, ensure_ascii=False)
+
     with pytest.raises(ValueError) as socks_err:
         TelegramStoredConfig(
             bot_token="1:tok",
             allowed_chat_id="123",
-            proxy_url="socks5://user:topsecret@127.0.0.1:1080",
+            proxy_url="socks5://alice:p@ssTOPSECRET@127.0.0.1:1080",
         )
-    assert "topsecret" not in str(socks_err.value)
+    assert "TOPSECRET" not in str(socks_err.value)
+    assert "alice" not in str(socks_err.value)
 
     # 持久化：缺省返回 None；保存后 0700 目录 + 0600 文件；往返加载一致
     cfg_dir = tmp_path / "data" / "config"
@@ -324,12 +335,24 @@ def test_proactive_runtime_startup_modes_and_test_connection(
         assert (user_cfg_dir / "telegram.json").is_file()
         assert runtime.start_from_saved_or_env()["state"] == "disabled"
 
-        # 5) 损坏 telegram.json 时 start_from_saved_or_env fail-loud 抛 ValueError 且状态记录 error
+        # 5) 损坏 telegram.json（及误把 bot_token 填入 allowed_chat_id）时 fail-loud 且 status()["last_error"] 彻底脱敏
         (user_cfg_dir / "telegram.json").write_text("{broken json", encoding="utf-8")
         with pytest.raises(ValueError):
             runtime.start_from_saved_or_env()
         assert runtime.status()["state"] == "error"
         assert runtime.status()["last_error"]
+
+        swapped_secret = "123456789:AAH_SWAPPED_REAL_BOT_SECRET_999"
+        (user_cfg_dir / "telegram.json").write_text(
+            json.dumps({"bot_token": "12345", "allowed_chat_id": swapped_secret}),
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError):
+            runtime.start_from_saved_or_env()
+        swapped_st = runtime.status()
+        assert swapped_st["state"] == "error"
+        assert swapped_secret not in json.dumps(swapped_st, ensure_ascii=False)
+        assert "AAH_SWAPPED_REAL_BOT_SECRET_999" not in str(swapped_st["last_error"])
     finally:
         runtime.close()
         app.close()
