@@ -1108,13 +1108,25 @@
         const token = sessionStorage.getItem("my_helper_web_token") || "";
         const headers = token ? { Authorization: `Bearer ${token}` } : {};
         const statusRes = await fetch("/api/auth/status", { credentials: "same-origin", headers });
-        const authInfo = await statusRes.json().catch(() => ({ auth_required: false, authenticated: true }));
-        authRequired = Boolean(authInfo.auth_required);
+        if (!statusRes.ok) {
+          const errBody = await statusRes.json().catch(() => ({}));
+          showLoginOverlay(errBody.error || `无法校验登录状态（HTTP ${statusRes.status}），请刷新重试。`, true);
+          return;
+        }
+        const authInfo = await statusRes.json().catch(() => null);
+        if (!authInfo || typeof authInfo.auth_required !== "boolean") {
+          showLoginOverlay("服务端返回了异常的鉴权状态，请刷新重试。", true);
+          return;
+        }
+        authRequired = authInfo.auth_required;
         if (authRequired && !authInfo.authenticated) {
           showLoginOverlay(ticketError, Boolean(ticketError));
           return;
         }
-      } catch (_) {}
+      } catch (err) {
+        showLoginOverlay(`无法连接本地服务：${err}`, true);
+        return;
+      }
 
       await enterAuthenticatedApp();
     }
@@ -1406,21 +1418,30 @@
 
         const tgMsg = document.getElementById("tgMsg");
         const tgBadge = document.getElementById("tgStatusBadge");
+        const tgProxyInput = document.getElementById("tgProxyInput");
+        let proxyConfigured = Boolean(cfg.proxy_configured);
+        let proxyDirty = false;
+        tgProxyInput.addEventListener("input", () => {
+          proxyDirty = true;
+        });
 
         document.getElementById("btnTgTest").addEventListener("click", async () => {
           tgMsg.className = "setup-msg";
           tgMsg.textContent = "正在测试 Telegram 连接…";
           const chatIdVal = document.getElementById("tgChatIdInput").value.trim();
+          const testPayload = {
+            bot_token: document.getElementById("tgTokenInput").value.trim(),
+            allowed_chat_id: chatIdVal,
+            send_test_message: Boolean(chatIdVal),
+          };
+          if (proxyDirty || !proxyConfigured) {
+            testPayload.proxy_url = tgProxyInput.value.trim();
+          }
           try {
             const resp = await auth_fetch("/api/telegram/test", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                bot_token: document.getElementById("tgTokenInput").value.trim(),
-                allowed_chat_id: chatIdVal,
-                proxy_url: document.getElementById("tgProxyInput").value.trim(),
-                send_test_message: Boolean(chatIdVal),
-              }),
+              body: JSON.stringify(testPayload),
             });
             const out = await resp.json().catch(() => ({}));
             if (!resp.ok || !out.ok) {
@@ -1439,21 +1460,35 @@
 
         document.getElementById("telegramSetupForm").addEventListener("submit", async (ev) => {
           ev.preventDefault();
+          const rawWatch = document.getElementById("tgWatchIntervalInput").value.trim();
+          if (!rawWatch) {
+            tgMsg.className = "setup-msg err";
+            tgMsg.textContent = "值班巡检间隔不能为空（如需关闭巡检请显式填写 0）。";
+            return;
+          }
+          const watchVal = Number(rawWatch);
+          if (!Number.isFinite(watchVal) || watchVal < 0) {
+            tgMsg.className = "setup-msg err";
+            tgMsg.textContent = "值班巡检间隔必须是非负数字。";
+            return;
+          }
           tgMsg.className = "setup-msg";
           tgMsg.textContent = "正在保存并热应用配置…";
-          const watchVal = Number(document.getElementById("tgWatchIntervalInput").value);
+          const setupPayload = {
+            bot_token: document.getElementById("tgTokenInput").value.trim(),
+            allowed_chat_id: document.getElementById("tgChatIdInput").value.trim(),
+            enabled: document.getElementById("tgEnabledInput").checked,
+            watch_interval: watchVal,
+            daily_review_time: document.getElementById("tgDailyReviewInput").value.trim(),
+          };
+          if (proxyDirty || !proxyConfigured) {
+            setupPayload.proxy_url = tgProxyInput.value.trim();
+          }
           try {
             const resp = await auth_fetch("/api/telegram/setup", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                bot_token: document.getElementById("tgTokenInput").value.trim(),
-                allowed_chat_id: document.getElementById("tgChatIdInput").value.trim(),
-                proxy_url: document.getElementById("tgProxyInput").value.trim(),
-                enabled: document.getElementById("tgEnabledInput").checked,
-                watch_interval: Number.isFinite(watchVal) && watchVal >= 0 ? watchVal : 600,
-                daily_review_time: document.getElementById("tgDailyReviewInput").value.trim(),
-              }),
+              body: JSON.stringify(setupPayload),
             });
             const out = await resp.json().catch(() => ({}));
             if (!resp.ok) {
@@ -1462,6 +1497,10 @@
               return;
             }
             const nextTg = out.telegram || {};
+            const nextCfg = nextTg.config_redacted || {};
+            proxyConfigured = Boolean(nextCfg.proxy_configured);
+            proxyDirty = false;
+            tgProxyInput.value = nextCfg.proxy_url || "";
             tgBadge.innerHTML = formatTelegramBadge(nextTg);
             updateProactivePill(nextTg);
             document.getElementById("tgTokenInput").value = "";
@@ -1539,6 +1578,7 @@
 
             <div class="panel-section">
               <h4>定时任务（${jobs.length} 条）</h4>
+              <div id="jobsMsg" class="setup-msg"></div>
               <div id="jobsList" style="display:flex;flex-direction:column;gap:8px;">${jobsHtml}</div>
             </div>
 
@@ -1585,11 +1625,16 @@
           }
         });
 
+        const jobsMsg = document.getElementById("jobsMsg");
         for (const btn of modalBody.querySelectorAll(".btn-cancel-job")) {
           btn.addEventListener("click", async () => {
             const jobId = btn.getAttribute("data-job-id");
             if (!jobId) return;
             btn.disabled = true;
+            if (jobsMsg) {
+              jobsMsg.className = "setup-msg";
+              jobsMsg.textContent = "";
+            }
             try {
               const resp = await auth_fetch("/api/jobs/cancel", {
                 method: "POST",
@@ -1600,9 +1645,18 @@
                 await renderWatchTab();
                 refreshStatus();
               } else {
+                const out = await resp.json().catch(() => ({}));
+                if (jobsMsg) {
+                  jobsMsg.className = "setup-msg err";
+                  jobsMsg.textContent = out.error || `取消任务失败（HTTP ${resp.status}）`;
+                }
                 btn.disabled = false;
               }
-            } catch (_) {
+            } catch (err) {
+              if (jobsMsg) {
+                jobsMsg.className = "setup-msg err";
+                jobsMsg.textContent = `取消任务请求异常：${err}`;
+              }
               btn.disabled = false;
             }
           });
@@ -1654,19 +1708,28 @@
 
       const ticketFromLink = extractTicketFromInput(raw);
       if (ticketFromLink) {
-        const redeemed = await redeemTicket(ticketFromLink);
-        if (redeemed.ok) {
-          await enterAuthenticatedApp();
-          return;
+        try {
+          const redeemed = await redeemTicket(ticketFromLink);
+          if (redeemed.ok) {
+            await enterAuthenticatedApp();
+            return;
+          }
+          showLoginOverlay(redeemed.data.error || "登录链接无效或已过期。", true);
+        } catch (err) {
+          showLoginOverlay(`登录请求异常：${err}`, true);
         }
-        showLoginOverlay(redeemed.data.error || "登录链接无效或已过期。", true);
         return;
       }
 
       // 先尝试作为一次性票据兑换 Cookie，失败再按 Bearer Token 校验
-      const ticketTry = await redeemTicket(raw);
-      if (ticketTry.ok) {
-        await enterAuthenticatedApp();
+      try {
+        const ticketTry = await redeemTicket(raw);
+        if (ticketTry.ok) {
+          await enterAuthenticatedApp();
+          return;
+        }
+      } catch (err) {
+        showLoginOverlay(`登录请求异常：${err}`, true);
         return;
       }
       try {
@@ -1680,7 +1743,10 @@
           await enterAuthenticatedApp();
           return;
         }
-      } catch (_) {}
+      } catch (err) {
+        showLoginOverlay(`鉴权校验异常：${err}`, true);
+        return;
+      }
       showLoginOverlay("凭据无效或已过期，请运行命令重新生成登录链接。", true);
     });
 
