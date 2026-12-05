@@ -15,10 +15,10 @@ from personal_assistant.assistant.tool_definitions import (
 )
 
 
-# 预处理 read_markdown 参数：剥离空白并将整数形式浮点行号规范化为字符串
+# 预处理 read_markdown 参数：剥离空白并将整数形式浮点行号/偏移/条数规范化为字符串
 def _prepare_read_markdown_args(raw: Mapping[str, object]) -> Mapping[str, object]:
     cleaned = dict(raw)
-    for key in ("path", "start_line", "end_line"):
+    for key in ("path", "start_line", "end_line", "offset", "limit"):
         if key not in cleaned or cleaned[key] is None:
             continue
         val = cleaned[key]
@@ -29,6 +29,32 @@ def _prepare_read_markdown_args(raw: Mapping[str, object]) -> Mapping[str, objec
             if stripped:
                 cleaned[key] = stripped
     return cleaned
+
+
+# 预处理 edit_file 参数：规范化路径空白与 replace_all 布尔取值为枚举字符串
+def _prepare_edit_file_args(raw: Mapping[str, object]) -> Mapping[str, object]:
+    cleaned = dict(raw)
+    if isinstance(cleaned.get("path"), str):
+        cleaned["path"] = str(cleaned["path"]).strip()
+    if "replace_all" in cleaned and cleaned["replace_all"] is not None:
+        val = cleaned["replace_all"]
+        if isinstance(val, bool):
+            cleaned["replace_all"] = "true" if val else "false"
+        elif isinstance(val, str):
+            cleaned["replace_all"] = val.strip().lower()
+    return cleaned
+
+
+# 解析工具入参中的可选整数字符串（显式拒绝布尔值与非整数文本）
+def _parse_optional_int(raw: object, label: str) -> int | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise ValueError(f"{label} 必须是整数。")
+    try:
+        return int(str(raw))
+    except (ValueError, TypeError) as error:
+        raise ValueError(f"{label} 必须是整数。") from error
 
 
 # 记忆、文件与运行时自省内核工具集提供方（ToolsetProvider 子类）：以 ToolDefinition 为单一真相源构建内置工具
@@ -65,22 +91,22 @@ class MemoryToolsetProvider(ToolsetProvider):
         ) -> str:
             return ctx.memory.search_markdown(query, root=root, today=parse_iso_date(today))
 
-        # 适配 read_markdown 工具：校验整数行号并在越界或参数异常时返回结构化错误结果
+        # 适配 read_markdown 工具：支持 start_line/end_line（1-based）与 offset/limit（0-based + N→ 行号）两种分页模式
         def read_markdown(
             path: str,
-            start_line: str = "1",
-            end_line: str = "120",
+            start_line: str | None = None,
+            end_line: str | None = None,
+            offset: str | None = None,
+            limit: str | None = None,
             *,
             ctx: ToolExtensionContext,
         ) -> str | ToolExecutionResult:
-            if isinstance(start_line, bool) or isinstance(end_line, bool):
-                raise ValueError("start_line 和 end_line 必须是整数。")
+            start = _parse_optional_int(start_line, "start_line 和 end_line")
+            end = _parse_optional_int(end_line, "start_line 和 end_line")
+            off = _parse_optional_int(offset, "offset")
+            lim = _parse_optional_int(limit, "limit")
             try:
-                start, end = int(start_line), int(end_line)
-            except (ValueError, TypeError) as error:
-                raise ValueError("start_line 和 end_line 必须是整数。") from error
-            try:
-                return ctx.memory.read_markdown(path, start, end)
+                return ctx.memory.read_markdown(path, start, end, offset=off, limit=lim)
             except ValueError as error:
                 return ToolExecutionResult(content=f"错误：{error}", is_error=True)
 
@@ -94,6 +120,33 @@ class MemoryToolsetProvider(ToolsetProvider):
         ) -> str:
             saved = ctx.memory.write_workspace_file(path, content, mode=mode)
             return f"已写入：{saved}"
+
+        # 适配 edit_file 工具：在 data/workspace 内精确替换已有文件片段（支持 replace_all 与空串删除）
+        def edit_file(
+            path: str,
+            old_text: str,
+            new_text: str,
+            replace_all: str | bool = "false",
+            *,
+            ctx: ToolExtensionContext,
+        ) -> str | ToolExecutionResult:
+            if isinstance(replace_all, bool):
+                do_all = replace_all
+            else:
+                norm = str(replace_all or "false").strip().lower()
+                if norm not in {"true", "false"}:
+                    return ToolExecutionResult(
+                        content="错误：replace_all 只能是 true 或 false。",
+                        is_error=True,
+                    )
+                do_all = norm == "true"
+            try:
+                rel_path, count = ctx.memory.edit_workspace_file(
+                    path, old_text, new_text, replace_all=do_all
+                )
+            except ValueError as error:
+                return ToolExecutionResult(content=f"错误：{error}", is_error=True)
+            return f"已编辑：{rel_path}（替换 {count} 处）"
 
         # 适配 remember_fact 工具：严格通过执行期 tool_context 读取当前用户原话与回合暂存标识
         def remember_fact(
@@ -158,11 +211,16 @@ class MemoryToolsetProvider(ToolsetProvider):
             ToolDefinition(
                 name="read_markdown",
                 label="读取文件",
-                description="按路径和行号读取允许目录内的 Markdown/文本文件。",
+                description=(
+                    "按路径和行号分页读取允许目录内的 Markdown/文本文件（流式读取大文件，支持 start_line/end_line "
+                    "或 Akashic 风格 0-based offset/limit 并输出 '     N→内容' 行号，便于配合 edit_file 精确编辑）。"
+                ),
                 parameters={
                     "path": "相对路径，如 data/memory/MEMORY.md 或 data/workspace/note.md",
-                    "start_line": "起始行号（从1开始，默认 1）",
-                    "end_line": "结束行号（默认 120）",
+                    "start_line": "起始行号（从1开始，默认 1；不可与 offset/limit 混用）",
+                    "end_line": "结束行号（默认 120；不可与 offset/limit 混用）",
+                    "offset": "可选：0-based 起始行偏移（如 0 表示第 1 行），使用后输出 '     N→内容' 行号格式",
+                    "limit": "可选：配合 offset 读取的行数上限（1..400，默认 120）",
                 },
                 execute=read_markdown,
                 risk="read",
@@ -172,7 +230,7 @@ class MemoryToolsetProvider(ToolsetProvider):
             ToolDefinition(
                 name="write_file",
                 label="写入工作区",
-                description="在 data/workspace 目录内创建或覆盖文本文件（覆盖前自动备份）。",
+                description="在 data/workspace 目录内创建或覆盖文本文件（覆盖前自动备份；修改已有文件优先用 edit_file）。",
                 parameters={
                     "path": "data/workspace 内的相对路径",
                     "content": "UTF-8 完整文件内容",
@@ -182,6 +240,28 @@ class MemoryToolsetProvider(ToolsetProvider):
                 param_enums={"mode": ("create", "overwrite")},
                 risk="write",
                 parallel=False,
+            ),
+            ToolDefinition(
+                name="edit_file",
+                label="精确编辑文件",
+                description=(
+                    "在 data/workspace 目录内将已有文本文件中的 old_text 精确替换为 new_text（修改前自动备份）。"
+                    "old_text 必须与原文完全一致且不含 read_markdown 的行号前缀；"
+                    "默认要求唯一匹配（出现多处会报错并告知次数，批量替换请设 replace_all=true）。"
+                ),
+                parameters={
+                    "path": "data/workspace 内的相对路径",
+                    "old_text": "要查找并替换的原始文本（必须非空且与原文完全一致，不含行号前缀）",
+                    "new_text": "替换后的新文本（可为空字符串以删除目标片段）",
+                    "replace_all": "是否替换全部匹配项：true 或 false（默认 false）",
+                },
+                execute=edit_file,
+                param_enums={"replace_all": ("true", "false")},
+                required=("path", "old_text", "new_text"),
+                risk="write",
+                parallel=False,
+                prepare_arguments=_prepare_edit_file_args,
+                allow_empty_params=frozenset({"new_text"}),
             ),
             ToolDefinition(
                 name="remember_fact",

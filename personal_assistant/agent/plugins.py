@@ -178,6 +178,7 @@ class PluginContext:
                 parallel=resolved_meta.parallel,
                 label=raw_tool.label,
                 prepare_arguments=raw_tool.prepare_arguments,
+                allow_empty_params=raw_tool.allow_empty_params,
                 context=raw_tool.bound_kwargs,
             )
         init_bindings = {"project_root": self.project_root, **self.bindings}

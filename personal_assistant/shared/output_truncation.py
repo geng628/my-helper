@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import stat
 import threading
 import time
 from datetime import UTC, datetime
@@ -32,7 +33,8 @@ __all__ = [
     "DEFAULT_SOFT_WRAP_CHARS",
     "OFFLOAD_SUBDIR",
     "default_offload_dir",
-    "format_read_markdown_page",
+    "read_bounded_utf8_file",
+    "read_text_file_page",
     "truncate_or_offload",
     "truncate_utf8",
 ]
@@ -370,21 +372,41 @@ def truncate_or_offload(
     return _render_head_preview(lines, max_bytes, max_lines, display_path, clean_root)
 
 
-# 按行号与单次读取字节上限分页渲染文件内容，触发字节截断时更新真实页眉区间并附带续读指针
-def format_read_markdown_page(
-    lines: list[str],
+# 单源按行号与单次读取字节上限渲染单页行切片（支持传统 'N: ' 与 Akashic '     N→' 两种格式及续读提示）
+def _render_numbered_page(
+    page_lines: list[str],
     *,
     display_path: str,
+    total: int,
     start_line: int,
     end_line: int,
     max_bytes: int,
+    arrow_format: bool = False,
+    page_limit: int | None = None,
 ) -> str:
-    total = len(lines)
     actual_end = min(total, end_line)
-    numbered = [f"{n}: {lines[n - 1]}" for n in range(start_line, actual_end + 1)]
+    numbered = (
+        [f"{start_line + idx:>6}→{line}" for idx, line in enumerate(page_lines)]
+        if arrow_format
+        else [f"{start_line + idx}: {line}" for idx, line in enumerate(page_lines)]
+    )
+
+    # 按当前坐标系拼装下一步续读调用示例
+    def _next_call_hint(next_line: int) -> str:
+        if arrow_format:
+            next_offset = next_line - 1
+            lim = page_limit if page_limit is not None else max(1, end_line - start_line + 1)
+            return f'read_markdown(path="{display_path}", offset={next_offset}, limit={lim})'
+        return f'read_markdown(path="{display_path}", start_line={next_line}, end_line={actual_end})'
+
     full_header = f"文件：{display_path}（共 {total} 行，显示第 {start_line}-{actual_end} 行）"
     full_output = f"{full_header}\n" + "\n".join(numbered)
     if len(full_output.encode("utf-8")) <= max_bytes:
+        if arrow_format and actual_end < total:
+            return (
+                f"{full_output}\n"
+                f"（后续还有第 {actual_end + 1}-{total} 行，可用 {_next_call_hint(actual_end + 1)} 续读）"
+            )
         return full_output
 
     body_budget = max(0, max_bytes - len(full_header.encode("utf-8")) - 1)
@@ -395,17 +417,114 @@ def format_read_markdown_page(
         body = "\n".join(numbered[:count])
         notice = (
             f"…（输出已截断：单次读取达到 {max_bytes} 字节上限，已显示第 {start_line}-{shown_end} 行；"
-            f'可用 read_markdown(path="{display_path}", start_line={shown_end + 1}, end_line={actual_end}) 续读）'
+            f"可用 {_next_call_hint(shown_end + 1)} 续读）"
         )
         return f"{header}\n{body}\n{notice}"
 
     header = f"文件：{display_path}（共 {total} 行，第 {start_line} 行单行超过单次 {max_bytes} 字节上限，仅显示前缀）"
     prefix = _slice_utf8_prefix(numbered[0], body_budget)
-    if start_line < actual_end:
+    if start_line < actual_end or (arrow_format and start_line < total):
         notice = (
             f"…（输出已截断：第 {start_line} 行单行超过 {max_bytes} 字节上限，仅显示安全前缀；"
-            f'可用 read_markdown(path="{display_path}", start_line={start_line + 1}, end_line={actual_end}) 读取后续行）'
+            f"可用 {_next_call_hint(start_line + 1)} 读取后续行）"
         )
     else:
         notice = f"…（输出已截断：第 {start_line} 行单行超过 {max_bytes} 字节上限，仅显示安全前缀）"
     return f"{header}\n{prefix}\n{notice}" if prefix else f"{header}\n{notice}"
+
+
+# 流式逐行分页读取任意大小 UTF-8 文本文件（O(页大小) 内存，支持 start_line/end_line 与 0-based offset/limit）
+def read_text_file_page(
+    target: Path,
+    *,
+    display_path: str,
+    start_line: int | None = None,
+    end_line: int | None = None,
+    offset: int | None = None,
+    limit: int | None = None,
+    max_lines: int = 400,
+    max_bytes: int = 65536,
+) -> str:
+    use_offset = offset is not None or limit is not None
+    if use_offset and (start_line is not None or end_line is not None):
+        raise ValueError("不能同时混用 start_line/end_line 与 offset/limit，请二选一。")
+    if use_offset:
+        off = 0 if offset is None else offset
+        lim = min(120, max_lines) if limit is None else limit
+        if isinstance(off, bool) or not isinstance(off, int) or off < 0:
+            raise ValueError("offset 必须是非负整数（>= 0）。")
+        if isinstance(lim, bool) or not isinstance(lim, int) or lim < 1:
+            raise ValueError("limit 必须是正整数（>= 1）。")
+        if lim > max_lines:
+            raise ValueError(f"单次最多读取 {max_lines} 行。")
+        s_line, e_line, page_lim = off + 1, off + lim, lim
+    else:
+        s_line = 1 if start_line is None else start_line
+        e_line = 120 if end_line is None else end_line
+        if isinstance(s_line, bool) or not isinstance(s_line, int) or isinstance(e_line, bool) or not isinstance(e_line, int):
+            raise ValueError("行号范围无效：start_line 与 end_line 必须是整数。")
+        if s_line < 1 or e_line < s_line:
+            raise ValueError("行号范围无效：start_line >= 1 且 end_line >= start_line。")
+        if e_line - s_line + 1 > max_lines:
+            raise ValueError(f"单次最多读取 {max_lines} 行。")
+        off, page_lim = 0, None
+
+    page_lines: list[str] = []
+    total = 0
+    try:
+        with target.open("r", encoding="utf-8", errors="strict") as stream:
+            for lineno, raw_line in enumerate(stream, start=1):
+                total = lineno
+                if s_line <= lineno <= e_line:
+                    page_lines.append(raw_line.rstrip("\r\n"))
+    except UnicodeDecodeError as error:
+        raise ValueError("目标文件不是有效的 UTF-8 文本。") from error
+    if total == 0:
+        return f"文件：{display_path}（空文件，共 0 行）"
+    if s_line > total:
+        if use_offset:
+            raise ValueError(
+                f"文件：{display_path} 共 {total} 行，offset={off} 超出范围；有效范围为 0 到 {total - 1}。"
+            )
+        raise ValueError(
+            f"文件：{display_path} 共 {total} 行，没有第 {s_line} 行；请使用 1 到 {total} 之间的有效行号范围重试。"
+        )
+    return _render_numbered_page(
+        page_lines,
+        display_path=display_path,
+        total=total,
+        start_line=s_line,
+        end_line=e_line,
+        max_bytes=max_bytes,
+        arrow_format=use_offset,
+        page_limit=page_lim,
+    )
+
+
+# 以先 lstat/大小预检再 O_NONBLOCK/O_NOFOLLOW 限长读的方式安全读取常规 UTF-8 文本文件（免疫 FIFO 阻塞与大文件 OOM）
+def read_bounded_utf8_file(target: Path, *, path: str, max_bytes: int) -> str:
+    try:
+        st = target.lstat()
+    except FileNotFoundError as error:
+        raise ValueError(f"文件不存在：{path}") from error
+    if stat.S_ISDIR(st.st_mode):
+        raise ValueError("目标路径是目录，不能读取或编辑。")
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError("目标路径不是普通文件，拒绝操作符号链接、管道或设备文件。")
+    if st.st_size > max_bytes:
+        raise ValueError(f"目标文件超过 {max_bytes} 字节上限，拒绝加载。")
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(target, flags)
+    except FileNotFoundError as error:
+        raise ValueError(f"文件不存在：{path}") from error
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError("目标路径不是普通文件，拒绝操作符号链接、管道或设备文件。")
+        raw = stream.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise ValueError(f"目标文件超过 {max_bytes} 字节上限，拒绝加载。")
+    try:
+        return raw.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as error:
+        raise ValueError("目标文件不是有效的 UTF-8 文本。") from error

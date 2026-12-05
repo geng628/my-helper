@@ -37,6 +37,7 @@ class ToolDefinition:
     always_on: bool = False
     parallel: bool = False
     prepare_arguments: ArgumentPreparer | None = None
+    allow_empty_params: frozenset[str] = frozenset()
     prompt_snippet: str = ""
     render_call: Callable[[str, str, str], str] | None = None
     render_result: Callable[[ToolStep], str] | None = None
@@ -84,6 +85,7 @@ def wrap_tool_definition(
         parallel=definition.parallel,
         label=definition.label,
         prepare_arguments=definition.prepare_arguments,
+        allow_empty_params=definition.allow_empty_params,
     )
 
 

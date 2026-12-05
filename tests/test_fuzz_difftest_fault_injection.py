@@ -508,9 +508,10 @@ def test_parsers_and_security_boundaries_fuzz(tmp_path: Path) -> None:
             continue
         assert isinstance(parsed, dict)
 
-    # 4b) output_truncation.truncate_or_offload 与 format_read_markdown_page：UTF-8 安全且透传不超预算
+    # 4b) output_truncation.truncate_or_offload 与 read_text_file_page：UTF-8 安全且透传不超预算
     nasty_chunks = ["a", "中", "😀", "🚀", "\x00", "line\n", "  ", "é", "\n"]
     offload_dir = tmp_path / "offload"
+    fuzz_md = tmp_path / "fuzz.md"
     for idx in range(120):
         text = "".join(rng.choice(nasty_chunks) for _ in range(rng.randint(1, 90)))
         max_b = rng.choice([1, 5, 16, 64, 256])
@@ -531,13 +532,23 @@ def test_parsers_and_security_boundaries_fuzz(tmp_path: Path) -> None:
             assert len(out.splitlines()) <= max_l
 
         page_lines = (text.replace("\x00", "x").splitlines() or ["x"])[:12]
-        page_out = output_truncation.format_read_markdown_page(
-            page_lines,
-            display_path="data/memory/fuzz.md",
-            start_line=1,
-            end_line=len(page_lines),
-            max_bytes=max_b,
-        )
+        fuzz_md.write_text("\n".join(page_lines) + "\n", encoding="utf-8")
+        if idx % 2 == 0:
+            page_out = output_truncation.read_text_file_page(
+                fuzz_md,
+                display_path="data/memory/fuzz.md",
+                start_line=1,
+                end_line=len(page_lines),
+                max_bytes=max_b,
+            )
+        else:
+            page_out = output_truncation.read_text_file_page(
+                fuzz_md,
+                display_path="data/memory/fuzz.md",
+                offset=0,
+                limit=len(page_lines),
+                max_bytes=max_b,
+            )
         assert "\ufffd" not in page_out
         if "输出已截断" not in page_out:
             assert len(page_out.encode("utf-8")) <= max_b
