@@ -38,6 +38,7 @@ _ANTHROPIC_KEY_RE = re.compile(r"""(?i)(x-api-key["']?\s*[:=]\s*["']?)[A-Za-z0-9
 _GOOG_HEADER_KEY_RE = re.compile(r"""(?i)(x-goog-api-key["']?\s*[:=]\s*["']?)[A-Za-z0-9._~+/=-]+""")
 _GOOG_AIZA_RE = re.compile(r"(?<![A-Za-z0-9])AIza[A-Za-z0-9_-]{8,}")
 _QUERY_KEY_RE = re.compile(r"(?i)([?&]key=)[A-Za-z0-9._~%-]+")
+_URL_USERINFO_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)([^\s/@?]+)@")
 _MAX_HTTP_ERROR_BODY_BYTES = 1024
 
 
@@ -82,13 +83,14 @@ def non_negative_int(value: object) -> int:
     return max(0, int(value))
 
 
-# 脱敏错误文本中的 Bearer / sk- / x-api-key / x-goog-api-key / AIza / key= 等敏感凭据
+# 脱敏错误文本中的 Bearer / sk- / x-api-key / x-goog-api-key / AIza / key= / URL 内嵌账密等敏感凭据
 def redact_error_tokens(text: str) -> str:
     masked = _BEARER_SECRET_RE.sub("Bearer ***", text)
     masked = _SK_SECRET_RE.sub("sk-***", masked)
     masked = _ANTHROPIC_KEY_RE.sub(r"\1***", masked)
     masked = _GOOG_HEADER_KEY_RE.sub(r"\1***", masked)
     masked = _GOOG_AIZA_RE.sub("AIza***", masked)
+    masked = _URL_USERINFO_RE.sub(r"\1***@", masked)
     return _QUERY_KEY_RE.sub(r"\1***", masked)
 
 

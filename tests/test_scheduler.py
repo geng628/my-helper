@@ -13,14 +13,17 @@ import pytest
 from personal_assistant.agent.tools import ToolRegistry
 from personal_assistant.ai import AbortSignal
 from personal_assistant.assistant.background_turn import BackgroundTurnResult, PushedMessage
-from personal_assistant.assistant.scheduler import (
+from personal_assistant.assistant.schedule_store import (
     ScheduleStore,
     ScheduleStoreError,
+    compute_next_run_at,
+    format_jobs_list,
+    normalize_schedule_spec,
+)
+from personal_assistant.assistant.scheduler import (
     SchedulerDaemon,
     SchedulerEngine,
     SchedulerToolsetProvider,
-    compute_next_run_at,
-    normalize_schedule_spec,
 )
 from personal_assistant.shared.primitives import SHANGHAI_TZ
 
@@ -358,28 +361,29 @@ def test_scheduler_daemon_non_blocking_lifecycle_and_stop(tmp_path: Path) -> Non
     assert delivered == ["守护线程触发提醒"]
 
 
-# 200 步固定种子影子模型差分测试：随机交错增删改/时间跳跃/忙让位/网络故障/重启恢复，校验 SCH-001~003 全量不变量
+# 200 步固定种子独立影子模型差分测试：独立预言到期必触发集合、送达载荷与状态转移，严防空转假通过
 def test_scheduler_200_step_shadow_oracle_difftest(tmp_path: Path) -> None:
     rng = random.Random(2026120503)
     store_path = tmp_path / "state" / "schedules.json"
     clock = {"now": _sh(2026, 12, 5, 8, 0)}
     store = ScheduleStore(store_path, now_fn=lambda: clock["now"])
 
-    # 影子模型状态：追踪活跃集合、每个 (job_id, fire_slot) 最多送达一次与重启一致性
-    oracle_status: dict[str, str] = {}
+    # 独立影子模型：完整镜像每条任务的状态、下次时刻、幂等键与内存退避截止时刻
+    oracle_jobs: dict[str, dict[str, object]] = {}
+    oracle_backoff: dict[str, tuple[int, datetime]] = {}
     fired_slots: set[tuple[str, str]] = set()
     delivered_log: list[tuple[str, str]] = []
     busy_chats: set[str] = set()
     flaky_fail = {"on": False}
     sessions = ("telegram:1", "telegram:2")
 
-    # 模拟通道投递：失败时抛错，成功时记录
+    # 模拟通道投递：故障开关开启时抛错，成功时记录真实外发载荷
     def _deliver(chat_id: str, text: str) -> None:
         if flaky_fail["on"]:
             raise OSError("transient error")
         delivered_log.append((chat_id, text))
 
-    # 模拟后台回合：50% 主动推送、50% 静默
+    # 模拟后台回合：故障开关开启时抛错，否则 50% 推送、50% 静默
     def _run_bg(
         prompt: str,
         *,
@@ -391,6 +395,8 @@ def test_scheduler_200_step_shadow_oracle_difftest(tmp_path: Path) -> None:
     ) -> BackgroundTurnResult:
         del purpose, skip_if_busy, abort_signal
         assert callable(deliver)
+        if flaky_fail["on"]:
+            raise OSError("transient bg error")
         if rng.random() < 0.5:
             deliver(f"run-out:{prompt}")
         return BackgroundTurnResult(
@@ -436,17 +442,25 @@ def test_scheduler_200_step_shadow_oracle_difftest(tmp_path: Path) -> None:
                 spec=spec,
                 payload=f"payload-{step}",
             )
-            oracle_status[job.job_id] = "active"
+            oracle_jobs[job.job_id] = {
+                "chat_id": cid,
+                "kind": kind,
+                "schedule_type": stype,
+                "spec": job.spec,
+                "payload": job.payload,
+                "next_run_at": datetime.fromisoformat(job.next_run_at),
+                "status": "active",
+                "last_fired_key": "",
+            }
 
         elif action == "cancel":
             active = [j for j in store.list_jobs() if j.status == "active"]
             if active:
                 victim = rng.choice(active)
                 store.cancel_job(victim.job_id, chat_id=victim.chat_id)
-                oracle_status[victim.job_id] = "cancelled"
+                oracle_jobs[victim.job_id]["status"] = "cancelled"
 
         elif action == "advance_time":
-            # 偶尔模拟数日停机跳跃，验证周期任务非雪崩
             delta_mins = rng.choice([1, 5, 15, 60, 180, 1440, 4320])
             clock["now"] = clock["now"] + timedelta(minutes=delta_mins)
 
@@ -458,10 +472,11 @@ def test_scheduler_200_step_shadow_oracle_difftest(tmp_path: Path) -> None:
                 busy_chats.add(cid)
 
         elif action == "reload":
-            # 模拟进程重启从磁盘恢复状态，并核对全部字段与内存零漂移
+            # 模拟进程重启从磁盘恢复状态（磁盘状态零漂移，纯内存退避表随之清空）
             reloaded = ScheduleStore(store_path, now_fn=lambda: clock["now"])
             assert reloaded.list_jobs() == store.list_jobs()
             store = reloaded
+            oracle_backoff.clear()
             engine = SchedulerEngine(
                 store=store,
                 is_busy=lambda cid: cid in busy_chats,
@@ -473,32 +488,282 @@ def test_scheduler_200_step_shadow_oracle_difftest(tmp_path: Path) -> None:
 
         else:
             flaky_fail["on"] = rng.random() < 0.25
-            before_next = {j.job_id: j.next_run_at for j in store.list_jobs()}
+            ref_now = clock["now"]
+            # 影子模型独立清理已非活跃任务的退避表，并独立预言本次必被处理的所有到期任务集合
+            active_ids = {jid for jid, oj in oracle_jobs.items() if oj["status"] == "active"}
+            for stale in [k for k in oracle_backoff if k not in active_ids]:
+                del oracle_backoff[stale]
+            expected_actions: dict[str, str] = {}
+            expected_notify_deliveries: list[tuple[str, str]] = []
+            for jid, oj in sorted(
+                oracle_jobs.items(),
+                key=lambda item: (item[1]["next_run_at"].isoformat(), item[0]),  # type: ignore[union-attr]
+            ):
+                if oj["status"] != "active":
+                    continue
+                due_dt = oj["next_run_at"]
+                assert isinstance(due_dt, datetime)
+                if due_dt > ref_now or oj["last_fired_key"] == due_dt.isoformat():
+                    continue
+                bo = oracle_backoff.get(jid)
+                if bo is not None and ref_now < bo[1]:
+                    continue
+                if oj["chat_id"] in busy_chats:
+                    expected_actions[jid] = "deferred_busy"
+                elif flaky_fail["on"]:
+                    expected_actions[jid] = "failed"
+                else:
+                    expected_actions[jid] = "fired"
+                    if oj["kind"] == "notify":
+                        expected_notify_deliveries.append((str(oj["chat_id"]), str(oj["payload"])))
+
+            delivered_before = len(delivered_log)
             outcomes = engine.tick()
+            actual_actions = {o.job_id: o.action for o in outcomes}
+            # 活性不变式：真实 tick 处理集合与每个动作必须与独立影子模型 100% 精确相等
+            assert actual_actions == expected_actions
+
+            new_deliveries = delivered_log[delivered_before:]
+            notify_deliveries = [d for d in new_deliveries if not d[1].startswith("run-out:")]
+            assert notify_deliveries == expected_notify_deliveries
+            if flaky_fail["on"]:
+                assert new_deliveries == []
+
+            # 按影子模型推进状态并核对真实存储的每个字段
             for outcome in outcomes:
+                oj = oracle_jobs[outcome.job_id]
+                due_iso = oj["next_run_at"].isoformat()  # type: ignore[union-attr]
                 job_after = store.get_job(outcome.job_id)
                 if outcome.action == "fired":
-                    slot = (outcome.job_id, before_next[outcome.job_id])
-                    # 不变式 1：同一 (job_id, slot) 永不重复触发
+                    slot = (outcome.job_id, due_iso)
                     assert slot not in fired_slots
                     fired_slots.add(slot)
-                    if job_after.schedule_type == "once":
+                    oj["last_fired_key"] = due_iso
+                    oracle_backoff.pop(outcome.job_id, None)
+                    if oj["schedule_type"] == "once":
+                        oj["status"] = "completed"
                         assert job_after.status == "completed"
-                        oracle_status[job_after.job_id] = "completed"
                     else:
-                        # 不变式 2：周期任务触发后严格推进至 > now（停机后绝不雪崩）
-                        assert datetime.fromisoformat(job_after.next_run_at) > clock["now"]
-                elif outcome.action == "deferred_busy":
-                    assert job_after.chat_id in busy_chats
-                    assert job_after.next_run_at == before_next[outcome.job_id]
-                    assert job_after.status == "active"
+                        next_dt = compute_next_run_at(str(oj["schedule_type"]), str(oj["spec"]), after=ref_now)
+                        assert next_dt > ref_now
+                        oj["next_run_at"] = next_dt
+                        assert job_after.next_run_at == next_dt.isoformat()
                 elif outcome.action == "failed":
+                    prev_f = oracle_backoff.get(outcome.job_id, (0, ref_now))[0]
+                    f_cnt = prev_f + 1
+                    delay = min(300.0, 10.0 * (1 << min(f_cnt - 1, 30)))
+                    oracle_backoff[outcome.job_id] = (f_cnt, ref_now + timedelta(seconds=delay))
                     assert job_after.status == "active"
-                    assert job_after.next_run_at == before_next[outcome.job_id]
+                    assert job_after.next_run_at == due_iso
+                elif outcome.action == "deferred_busy":
+                    assert job_after.status == "active"
+                    assert job_after.next_run_at == due_iso
 
         # 每步核对全量状态集合与影子模型 100% 吻合
         actual_status = {j.job_id: j.status for j in store.list_jobs()}
-        assert actual_status == oracle_status
+        assert actual_status == {jid: oj["status"] for jid, oj in oracle_jobs.items()}
+
+    # 覆盖活性门禁：200 步必须产生大量真实触发与外发，杜绝空转假绿
+    assert len(fired_slots) >= 20
+    assert len(delivered_log) >= 10
+
+
+# 回归测试：SCH-001 严禁静默类型强转/非法版本/坏 UTF-8/UTC 归一化，退避防溢出与满盘保护，中途取消防误发，轮中忙让位保一次任务
+def test_scheduler_strict_disk_validation_backoff_overflow_midtick_cancel_and_busy_push(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store_path = tmp_path / "state" / "schedules.json"
+    store_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # 1) SCH-001 严禁非字符串静默强转、非法可选时间戳、非法 version 与非 UTF-8 原始异常泄漏
+    bad_payloads: list[object] = [
+        {"version": 99, "jobs": []},
+        {"version": True, "jobs": []},
+        {"version": "1", "jobs": []},
+        {
+            "version": 1,
+            "jobs": [
+                {
+                    "job_id": True,
+                    "chat_id": "tg:1",
+                    "kind": "notify",
+                    "schedule_type": "daily",
+                    "spec": "09:00",
+                    "payload": "hi",
+                    "next_run_at": "2026-12-05T09:00:00+08:00",
+                    "status": "active",
+                    "created_at": "2026-12-05T08:00:00+08:00",
+                }
+            ],
+        },
+        {
+            "version": 1,
+            "jobs": [
+                {
+                    "job_id": "job-1",
+                    "chat_id": 777,
+                    "kind": "notify",
+                    "schedule_type": "interval",
+                    "spec": 30,
+                    "payload": ["bad"],
+                    "next_run_at": "2026-12-05T09:00:00+08:00",
+                    "status": "active",
+                    "created_at": "2026-12-05T08:00:00+08:00",
+                }
+            ],
+        },
+        {
+            "version": 1,
+            "jobs": [
+                {
+                    "job_id": "job-2",
+                    "chat_id": "tg:1",
+                    "kind": "notify",
+                    "schedule_type": "daily",
+                    "spec": "09:00",
+                    "payload": "hi",
+                    "next_run_at": "2026-12-05T09:00:00+08:00",
+                    "status": "active",
+                    "created_at": "2026-12-05T08:00:00+08:00",
+                    "last_fired_at": "not-a-timestamp",
+                }
+            ],
+        },
+        {
+            "version": 1,
+            "jobs": [
+                {
+                    "job_id": "job-3",
+                    "chat_id": "tg:1",
+                    "kind": "notify",
+                    "schedule_type": "daily",
+                    "spec": "09:00",
+                    "payload": "hi",
+                    "next_run_at": "2026-12-05T09:00:00+08:00",
+                    "status": "active",
+                    "created_at": "2026-12-05T08:00:00+08:00",
+                    "last_error": {"secret": True},
+                }
+            ],
+        },
+    ]
+    for bad in bad_payloads:
+        store_path.write_text(json.dumps(bad), encoding="utf-8")
+        with pytest.raises(ScheduleStoreError):
+            ScheduleStore(store_path)
+
+    # 非法 UTF-8 字节也必须收敛为 ScheduleStoreError
+    store_path.write_bytes(b"\xff\xfe\xfd")
+    with pytest.raises(ScheduleStoreError, match="无法读取调度文件"):
+        ScheduleStore(store_path)
+
+    # 磁盘中合法的 UTC Z 时间戳加载后自动归一化为 +08:00，保证排序、展示与幂等键完全一致
+    store_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "jobs": [
+                    {
+                        "job_id": "job-utc",
+                        "chat_id": "tg:1",
+                        "kind": "notify",
+                        "schedule_type": "daily",
+                        "spec": "9:00",
+                        "payload": "UTC 转北京时间",
+                        "next_run_at": "2026-12-05T02:00:00Z",
+                        "status": "active",
+                        "created_at": "2026-12-05T00:00:00Z",
+                        "last_fired_key": "2026-12-04T02:00:00Z",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    norm_store = ScheduleStore(store_path)
+    norm_job = norm_store.get_job("job-utc")
+    assert norm_job.next_run_at == "2026-12-05T10:00:00+08:00"
+    assert norm_job.spec == "09:00"
+    assert norm_job.last_fired_key == "2026-12-04T10:00:00+08:00"
+    assert "2026-12-05 10:00" in format_jobs_list([norm_job])
+    # compute_next_run_at 拒绝 once
+    with pytest.raises(ValueError, match="仅支持周期类型"):
+        compute_next_run_at("once", "2026-12-05T10:00:00+08:00", after=_sh(2026, 12, 5, 9, 0))
+
+    # 2) 连续 1050 次失败绝不 OverflowError；取消后 _retry_state 自动清理；满盘写错误仍记录退避防轰炸
+    clock = {"now": _sh(2026, 12, 5, 10, 0)}
+    s2_path = tmp_path / "state" / "s2.json"
+    s2 = ScheduleStore(s2_path, now_fn=lambda: clock["now"])
+    job_bo = s2.add_job(chat_id="tg:1", kind="notify", schedule_type="once", spec="2026-12-05 10:01", payload="退避测试")
+    eng = SchedulerEngine(
+        store=s2,
+        is_busy=lambda _c: False,
+        deliver=lambda _c, _t: (_ for _ in ()).throw(OSError("proxy http://alice:secret@127.0.0.1:7890 failed")),
+        append_proactive=lambda _c, _t, _ts: 1,
+        run_background_turn=lambda *a, **k: BackgroundTurnResult(purpose="scheduled_run", target_chat_id="tg:1", internal_reply=""),
+        now_fn=lambda: clock["now"],
+        retry_base_seconds=1.0,
+        retry_max_seconds=5.0,
+    )
+    for _ in range(1050):
+        eng._record_backoff(job_bo.job_id, clock["now"])
+    assert eng._retry_state[job_bo.job_id][0] == 1050
+    eng._clear_backoff(job_bo.job_id)
+
+    # 模拟写盘满盘：deliver 失败且 record_error 抛 OSError 时，仍写退避且脱敏 URL 账密
+    clock["now"] = _sh(2026, 12, 5, 10, 2)
+    monkeypatch.setattr(
+        "personal_assistant.assistant.schedule_store.atomic_write_text",
+        lambda _p, _t: (_ for _ in ()).throw(OSError("No space left on device")),
+    )
+    out_fail = eng.tick()
+    assert len(out_fail) == 1 and out_fail[0].action == "failed"
+    assert "alice:secret" not in out_fail[0].detail
+    assert eng.tick() == []  # 已进入退避冷却，绝不紧循环重撞
+    monkeypatch.undo()
+
+    # 取消失败任务后下次 tick 自动清理 _retry_state 零泄漏
+    s2.cancel_job(job_bo.job_id, chat_id="tg:1")
+    eng.tick()
+    assert job_bo.job_id not in eng._retry_state
+
+    # 3) 中途取消防误发（Blocker 3）+ 轮中忙让位保 once run 任务（Nit 4）
+    s3 = ScheduleStore(tmp_path / "state" / "s3.json", now_fn=lambda: _sh(2026, 12, 5, 10, 0))
+    job_a = s3.add_job(chat_id="tg:1", kind="run", schedule_type="once", spec="2026-12-05 10:01", payload="先跑的任务A")
+    job_b = s3.add_job(chat_id="tg:1", kind="notify", schedule_type="once", spec="2026-12-05 10:02", payload="中途会被取消的B")
+    job_busy_once = s3.add_job(chat_id="tg:1", kind="run", schedule_type="once", spec="2026-12-05 10:03", payload="轮中让位任务C")
+    delivered_s3: list[str] = []
+
+    # 模拟任务 A 执行期间用户取消了排在后面的任务 B；任务 C 则模拟轮中推送遇到用户变忙而让位
+    def _run_mid_cancel(prompt: str, **kwargs: object) -> BackgroundTurnResult:
+        cid = str(kwargs["target_chat_id"])
+        if prompt == "先跑的任务A":
+            s3.cancel_job(job_b.job_id, chat_id="tg:1")
+            return BackgroundTurnResult(purpose="scheduled_run", target_chat_id=cid, internal_reply="ok")
+        return BackgroundTurnResult(
+            purpose="scheduled_run",
+            target_chat_id=cid,
+            internal_reply="让位",
+            busy_deferred_push=True,
+        )
+
+    eng3 = SchedulerEngine(
+        store=s3,
+        is_busy=lambda _c: False,
+        deliver=lambda _c, t: delivered_s3.append(t),
+        append_proactive=lambda _c, _t, _ts: 1,
+        run_background_turn=_run_mid_cancel,
+        now_fn=lambda: _sh(2026, 12, 5, 10, 5),
+    )
+    outs3 = {o.job_id: o.action for o in eng3.tick()}
+    assert outs3[job_a.job_id] == "fired"
+    assert job_b.job_id not in outs3
+    assert delivered_s3 == []
+    assert s3.get_job(job_b.job_id).status == "cancelled"
+    # 轮中推送让位的 once run 任务保持 active 并返回 deferred_busy，绝不静默丢弃
+    assert outs3[job_busy_once.job_id] == "deferred_busy"
+    assert s3.get_job(job_busy_once.job_id).status == "active"
 
 
 # 端到端集成测试：AssistantApp 前台聊天调用定时工具 + create_scheduler_engine 触发 notify/run 并隔离会话

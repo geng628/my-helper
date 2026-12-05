@@ -427,6 +427,7 @@ def test_background_turn_default_clock_study_card_blocked_midturn_busy_and_bound
         )
         assert delivered == []
         assert mid_res.pushed_messages == ()
+        assert mid_res.busy_deferred_push is True
         assert any(tc["tool"] == "push_message" and tc["is_error"] for tc in mid_res.tool_calls)
         assert app.state.count_messages("tg:99") == 0
     finally:
