@@ -12,3 +12,5 @@ use deepseek sk-替换为你的真实密钥
 # use reasoner sk-替换为你的真实密钥
 # add deepseek sk-替换为你的真实密钥
 # consolidator deepseek
+# 可选：为轻量只读值班员指定独立廉价模型（省略时默认复用 consolidator 模型）
+# watch deepseek

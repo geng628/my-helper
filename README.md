@@ -10,7 +10,7 @@
 # 1. 安装开发环境（仅安装开发测试依赖 pytest）
 uv sync
 
-# 2. 运行确定性单测与架构/安全守卫（312 passed，零外部 API 调用）
+# 2. 运行确定性单测与架构/安全守卫（317 passed，零外部 API 调用）
 uv run pytest -v
 
 # 3. 配置模型并启动对话（CLI 终端、本地网页端或 Linux Telegram 守护三选一）
@@ -27,14 +27,14 @@ uv run python scripts/telegram_bot.py
 
 - **多厂商流式对话与思考视图**
   原生支持 OpenAI、DeepSeek（含 Reasoner 思考流）、Anthropic Claude、Google Gemini、通义千问、Kimi、GLM 与 Ollama；支持同一会话中途热切换模型，以及「前台思考模型 + 后台整理模型」双槽分工，可实时折叠推理过程并随时停止生成。
-- **透明可控的 Markdown 长期记忆与观察工作区**
-  长期记忆以纯文本存储在 `data/memory/`，可用任意编辑器查看或修改；后台自动沉淀新事实、替换冲突旧值并归档过期日程，配合内置 SQLite FTS5 双语全文检索按需召回。统一事件观察工作区位于 `data/workspace/watch/`（`WATCH.md` 嘱托、`inbox.md` 待看、`notes.md` 便签、`events/` 事件流与 `log/` 流水），支持 `sources/*.jsonl`、受控可执行脚本探针、纯标准库 RSS/Atom 订阅与本地复习/截止日期扫描。
+- **透明可控的 Markdown 长期记忆与主动值班工作区**
+  长期记忆以纯文本存储在 `data/memory/`，可用任意编辑器查看或修改；后台自动沉淀新事实、替换冲突旧值并归档过期日程，配合内置 SQLite FTS5 双语全文检索按需召回。统一事件观察工作区位于 `data/workspace/watch/`（`WATCH.md` 嘱托、`inbox.md` 待看、`notes.md` 便签、`events/` 事件流与 `log/` 流水），支持 `sources/*.jsonl`、受控可执行脚本探针、纯标准库 RSS/Atom 订阅与本地复习/截止日期扫描；内置轻量只读值班员（`wake`/`inbox`/`log`，每日最多主动唤醒 5 次、北京时间 23:00–08:00 静默时段自动转待看）与每日 21:30 晚间复盘。
 - **开箱即用的工具、定时调度与学习插件**
   内置 **6 个文件/记忆工具**（`list_files`、`search_markdown`、`read_markdown`、`write_file`、`remember_fact`、`save_rule`）、**3 个持久化定时工具**（`schedule_job`、`list_jobs`、`cancel_job`，支持 `once`/`daily`/`weekly`/`interval` 与 `notify`/`run`）及 **8 个插件工具**（时间、计算示例、跨会话历史检索、受控只读命令行、联网搜索与抓取、间隔复习卡片 `save_study_card`/`list_due_reviews`）；默认按 [config/tools.json](config/tools.json) 白名单启用 16 个工具与 2 个只读快捷命令（`cmd_git_status`、`cmd_disk_usage`）。
 - **默认开启的安全护栏**
   写文件严格限定在 `data/workspace/` 且覆盖自动备份；命令行工具仅放行只读白名单；联网工具默认拦截内网地址并在同轮联网后锁死全局规则写入；密钥以 `0600` 权限落盘且受 `.gitignore` 与沙箱屏蔽。
 - **本地 CLI、原生网页端与零依赖 Telegram 双向守护**
-  终端、网页与 Telegram 共享同一套会话、记忆与工具编排；网页端为单文件原生 HTML/JS（[scripts/web_ui.html](scripts/web_ui.html)）；Telegram 通道（[scripts/telegram_bot.py](scripts/telegram_bot.py)）基于纯标准库长轮询，内置非阻塞定时调度守护线程与 `/jobs` 管理命令，支持单人白名单、`TELEGRAM_PROXY` 代理、`TELEGRAM_API_BASE` 反代、实时 `/stop` 打断与 Linux `systemd` 常驻（模板见 [deploy/my-helper-telegram.service](deploy/my-helper-telegram.service)），零端口暴露。
+  终端、网页与 Telegram 共享同一套会话、记忆与工具编排；网页端为单文件原生 HTML/JS（[scripts/web_ui.html](scripts/web_ui.html)）；Telegram 通道（[scripts/telegram_bot.py](scripts/telegram_bot.py)）基于纯标准库长轮询，同进程协同运行定时调度守护（`SchedulerDaemon`）与值班巡检守护（`WatchDaemon`），提供 `/jobs`、`/inbox`、`/watches`、`/log [YYYY-MM-DD]`、`/status`、`/model`、`/memory`、`/stop` 命令，支持单人白名单、`TELEGRAM_PROXY` 代理、`TELEGRAM_API_BASE` 反代与 Linux `systemd` 常驻（模板见 [deploy/my-helper-telegram.service](deploy/my-helper-telegram.service)），零端口暴露。
 
 ---
 
@@ -50,6 +50,7 @@ use deepseek-reasoner sk-你的DeepSeek密钥
 add deepseek sk-你的DeepSeek密钥
 add anthropic sk-ant-你的Anthropic密钥
 consolidator deepseek
+# watch deepseek  # 可选：为值班员指定独立廉价模型（默认复用 consolidator）
 
 # 高级块语法：声明 api 协议、思考级别、上下文窗口与缓存保留策略
 model claude_deep {
@@ -85,7 +86,7 @@ uv run python -m evals --mode memory --model deepseek --workers 3 --output /tmp/
 
 ## 测试基线与评测结果
 
-- **当前质量基线**：确定性单测 **`312 passed`**，多线程语句覆盖率 **`92.68%`**（CI 门禁 `>= 90%`），离线检索 `fts5_bm25` 回归 **`38/40 (95.0%)`**。
+- **当前质量基线**：确定性单测 **`317 passed`**，多线程语句覆盖率 **`92.79%`**（CI 门禁 `>= 90%`），离线检索 `fts5_bm25` 回归 **`38/40 (95.0%)`**。
 - **评测方法与局限说明**（逐轮明细见 [docs/dev-log.md](docs/dev-log.md)）：
   1. [evals/sample_cases.jsonl](evals/sample_cases.jsonl)（40 题）与 [evals/memory_scenarios.jsonl](evals/memory_scenarios.jsonl)（16 场景）为**仓库内开发回归集**，外部泛化请重点参考公开集。
   2. `LongMemEval_oracle` 为仅含证据会话的官方 Oracle 子集分层抽样（`70/500`，每类 10 题），衡量多轮提炼、更新与时序问答准确率，**非全库噪声检索召回率**。
@@ -116,7 +117,7 @@ my_helper_v2/
 ├── scripts/                   # 离线演示（demo.py）、本地网页端（web_chat.py）、Telegram 守护（telegram_bot.py）与覆盖率脚本
 ├── deploy/                    # Linux systemd 托管服务模板（my-helper-telegram.service）
 ├── evals/                     # 顶层离线与实模评测套件（search / agent / memory / download）
-├── tests/                     # 确定性单测、宿主隔离、跨协议契约、模糊/差分与架构守卫（312 passed）
+├── tests/                     # 确定性单测、宿主隔离、跨协议契约、模糊/差分与架构守卫（317 passed）
 ├── docs/
 │   ├── architecture.md        # 完整架构剖析、插件主板、KV Cache、动态压缩与纵深安全详解
 │   ├── mvp-design.md          # 系统设计图、模块职责与工程权衡
