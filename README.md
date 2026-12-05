@@ -19,6 +19,7 @@ uv run python -m personal_assistant setup && uv run python -m personal_assistant
 uv run python scripts/web_chat.py --open
 # 或用只读内核硬隔离 Docker 容器常驻运行 Telegram 双向与主动值班（推荐，Linux/macOS/Windows 通用，断电重启自动恢复）
 cp .env.example .env && cp config/models.example.dsl config/models.dsl
+# 先编辑 .env（填入 TELEGRAM_BOT_TOKEN 与 TELEGRAM_ALLOWED_CHAT_ID）和 config/models.dsl（填入模型密钥）
 mkdir -p data && docker compose up -d
 ```
 

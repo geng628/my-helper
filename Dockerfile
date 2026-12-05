@@ -3,7 +3,7 @@ FROM python:3.12-slim-bookworm
 
 # 仅安装 HTTPS 证书与 IANA 时区数据（保障 ZoneInfo("Asia/Shanghai") 与 TLS 校验），零额外构建工具或第三方 Python 包
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates tzdata \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates tzdata \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 1000 myhelper \
     && useradd --uid 1000 --gid 1000 --no-create-home --shell /usr/sbin/nologin myhelper

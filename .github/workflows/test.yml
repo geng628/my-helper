@@ -67,13 +67,14 @@ jobs:
           chmod 0600 "$TMP_ROOT/config/models.dsl"
           trap 'rm -rf "$TMP_ROOT"' EXIT
 
-          OUT="$(docker run --rm -i \
+          docker run --rm -i \
             --user "$(id -u):$(id -g)" \
+            --network=none \
             --read-only \
             --init \
             --cap-drop=ALL \
             --security-opt=no-new-privileges:true \
-            --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+            --tmpfs /tmp:rw,noexec,nosuid,nodev,size=64m \
             --memory=512m \
             --pids-limit=64 \
             -e MY_HELPER_DATA=/app/data \
@@ -84,16 +85,17 @@ jobs:
             -v "$TMP_ROOT/data:/app/data" \
             -v "$TMP_ROOT/config:/app/config:ro" \
             --entrypoint python \
-            my-helper-v2:ci - <<'PY'
+            my-helper-v2:ci - <<'PY' | tee "$TMP_ROOT/out.log"
           import errno, http.server, json, os, signal, stat, subprocess, threading, time
           from pathlib import Path
           from zoneinfo import ZoneInfo
 
-          # 1) 非 root、零能力（CapEff=0）、禁止提权（NoNewPrivs=1）
+          # 1) 非 root、五项 Linux 能力位全零（含 CapBnd=0 真实验证 --cap-drop=ALL）、禁止提权（NoNewPrivs=1）
           assert os.geteuid() != 0, f"Container ran as root: euid={os.geteuid()}"
           proc_status = Path("/proc/self/status").read_text(encoding="utf-8")
           kv = dict(line.split(":", 1) for line in proc_status.splitlines() if ":" in line)
-          assert kv["CapEff"].strip() == "0000000000000000", f"Unexpected CapEff: {kv['CapEff']}"
+          for cap_key in ("CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"):
+              assert kv[cap_key].strip() == "0000000000000000", f"Unexpected {cap_key}: {kv[cap_key]}"
           assert kv["NoNewPrivs"].strip() == "1", f"Unexpected NoNewPrivs: {kv['NoNewPrivs']}"
 
           # 2) 内核只读根文件系统与只读 /app/config 强制拦截写入（EROFS）
@@ -129,7 +131,7 @@ jobs:
           finally:
               app.close()
 
-          # 5) 实跑 scripts/telegram_bot.py（三守护 + 本地回环 Mock Telegram + SIGTERM 优雅退场）
+          # 5) 实跑 scripts/telegram_bot.py（关闭每日复盘防 21:30 撞点 + --network=none 零外网，三守护 + SIGTERM 优雅退场）
           import importlib.util
           spec = importlib.util.spec_from_file_location("tg_script", "/app/scripts/telegram_bot.py")
           mod = importlib.util.module_from_spec(spec)
@@ -173,6 +175,7 @@ jobs:
                   "--poll-timeout", "10",
                   "--scheduler-interval", "0.5",
                   "--watch-interval", "0.5",
+                  "--daily-review-time", "",
               ])
               assert rc == 0 and (time.monotonic() - t0) < 4.0
           finally:
@@ -182,6 +185,4 @@ jobs:
               kt.join(timeout=2.0)
           print("REAL LINUX KERNEL DOCKER SANDBOX VERIFIED OK!")
           PY
-          )"
-          printf '%s\n' "$OUT"
-          printf '%s\n' "$OUT" | grep -q "REAL LINUX KERNEL DOCKER SANDBOX VERIFIED OK!"
+          grep -q "REAL LINUX KERNEL DOCKER SANDBOX VERIFIED OK!" "$TMP_ROOT/out.log"
