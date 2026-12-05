@@ -1,0 +1,40 @@
+# My Helper v2 只读内核硬隔离 Docker Compose 部署模板（零端口暴露，断电重启自动拉起）
+# 快速启动：
+#   1. cp .env.example .env && 编辑填入 TELEGRAM_BOT_TOKEN 与 TELEGRAM_ALLOWED_CHAT_ID
+#   2. cp config/models.example.dsl config/models.dsl && 编辑填入你的模型密钥
+#   3. mkdir -p data  # 先由当前用户建目录，避免 Docker 自动以 root 建目录导致非 root 写入失败
+#   4. docker compose up -d
+#   若宿主机当前用户 UID/GID 不是 1000，可在 .env 或命令行设置 MY_HELPER_UID=$(id -u) MY_HELPER_GID=$(id -g)
+
+services:
+  my-helper:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: my-helper-v2:local
+    user: "${MY_HELPER_UID:-1000}:${MY_HELPER_GID:-1000}"
+    read_only: true
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 20s
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    mem_limit: 512m
+    pids_limit: 64
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      MY_HELPER_DATA: /app/data
+      MY_HELPER_CONFIG: /app/config
+      HOME: /tmp
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUNBUFFERED: "1"
+    volumes:
+      # 仅将透明数据目录设为可写，配置目录严格只读；宿主机 $HOME / ~/.ssh / .env 文件绝不挂载进容器
+      - ./data:/app/data
+      - ./config:/app/config:ro
