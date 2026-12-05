@@ -1,8 +1,9 @@
 """消息溯源（source=chat/proactive）、主动消息记忆隔离与首条主动消息交替协议测试。"""
 from __future__ import annotations
 
+import random
 import sqlite3
-from datetime import date
+from datetime import UTC, date, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -310,3 +311,166 @@ def test_context_assembler_preserves_leading_proactive_with_strict_alternation(t
 
     google_wire = google_serialize(ctx)
     assert [m["role"] for m in google_wire] == ["user", "model", "user"]
+
+
+# 200 步固定种子影子模型差分测试：随机交错跨时区主动/被动消息、查询与沉淀选批，校验零纯主动批、零劈开与零活锁
+def test_proactive_provenance_and_consolidation_200_step_shadow_oracle_difftest(
+    tmp_path: Path,
+) -> None:
+    from personal_assistant.ai import NoopModelClient
+
+    rng = random.Random(2026120501)
+    store = StateStore(tmp_path / "fuzz_sessions.db")
+    memory = MemoryStore(tmp_path / "data")
+    consolidator = MemoryConsolidator(
+        store,
+        memory,
+        NoopModelClient(),
+        policy=ConsolidationPolicy(
+            max_unconsolidated_messages=10,
+            max_unconsolidated_chars=4000,
+            min_idle_messages=2,
+            keep_recent_messages=2,
+            min_batch_messages=2,
+            max_batch_messages=8,
+        ),
+    )
+
+    sessions = ("tg:1", "tg:2", "tg:3")
+    tz_choices = (
+        UTC,
+        timezone(timedelta(hours=8)),
+        timezone(timedelta(hours=-5)),
+        timezone(timedelta(hours=9)),
+    )
+    base_dt = datetime(2026, 12, 1, 0, 0, 0, tzinfo=UTC)
+
+    # 影子模型：记录每个会话的 (id, role, content, dt_utc, raw_iso, source) 与沉淀游标
+    oracle_msgs: dict[str, list[dict[str, object]]] = {cid: [] for cid in sessions}
+    oracle_cursor: dict[str, int] = {cid: 0 for cid in sessions}
+
+    # 生成带随机混合时区格式的 ISO 时间戳与其精确 UTC 时刻
+    def _rand_stamp(step_idx: int) -> tuple[datetime, str]:
+        dt_utc = base_dt + timedelta(hours=step_idx * 2 + rng.randint(-6, 6), minutes=rng.randint(0, 59))
+        tz = rng.choice(tz_choices)
+        local_dt = dt_utc.astimezone(tz)
+        if tz is UTC and rng.random() < 0.35:
+            raw = local_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        else:
+            raw = local_dt.isoformat()
+        return dt_utc, raw
+
+    try:
+        for step in range(200):
+            cid = rng.choice(sessions)
+            action = rng.choices(
+                ["append_turn", "append_proactive", "query_proactive", "query_passive", "select_batch"],
+                weights=[24, 30, 18, 10, 18],
+                k=1,
+            )[0]
+
+            if action == "append_turn":
+                dt_utc, stamp = _rand_stamp(step)
+                u_text = f"u-{step}"
+                a_text = f"a-{step}"
+                uid, aid = store.append_turn(cid, u_text, a_text, created_at=stamp)
+                oracle_msgs[cid].append(
+                    {"id": uid, "chat_id": cid, "role": "user", "content": u_text, "dt": dt_utc, "source": "chat"}
+                )
+                oracle_msgs[cid].append(
+                    {"id": aid, "chat_id": cid, "role": "assistant", "content": a_text, "dt": dt_utc, "source": "chat"}
+                )
+
+            elif action == "append_proactive":
+                burst = rng.choices([1, 2, 4], weights=[60, 25, 15], k=1)[0]
+                for b in range(burst):
+                    dt_utc, stamp = _rand_stamp(step + b)
+                    p_text = f"p-{step}-{b}"
+                    pid = store.append_proactive_message(cid, p_text, created_at=stamp)
+                    oracle_msgs[cid].append(
+                        {
+                            "id": pid,
+                            "chat_id": cid,
+                            "role": "assistant",
+                            "content": p_text,
+                            "dt": dt_utc,
+                            "source": "proactive",
+                        }
+                    )
+
+            elif action == "query_proactive":
+                target = cid if rng.random() < 0.7 else None
+                limit = rng.choice([3, 10, 30])
+                since_dt, since_raw = _rand_stamp(max(0, step - rng.randint(0, 15)))
+                use_since = rng.random() < 0.75
+                actual = store.recent_proactive_messages(
+                    target,
+                    limit=limit,
+                    since_iso=since_raw if use_since else None,
+                )
+                pool = oracle_msgs[target] if target is not None else [m for s in sessions for m in oracle_msgs[s]]
+                expected: list[tuple[int, bool]] = []
+                for m in sorted(pool, key=lambda x: int(x["id"])):
+                    if m["source"] != "proactive":
+                        continue
+                    if use_since and m["dt"] < since_dt:
+                        continue
+                    replied = any(
+                        u["role"] == "user" and int(u["id"]) > int(m["id"])
+                        for u in oracle_msgs[str(m["chat_id"])]
+                    )
+                    expected.append((int(m["id"]), replied))
+                expected = expected[-limit:]
+                assert [(int(m["id"]), bool(m["user_replied"])) for m in actual] == expected
+
+            elif action == "query_passive":
+                limit = rng.choice([2, 8, 20])
+                actual = store.recent_passive_messages(cid, limit=limit)
+                expected_ids = [int(m["id"]) for m in oracle_msgs[cid] if m["source"] == "chat"][-limit:]
+                assert [int(m["id"]) for m in actual] == expected_ids
+
+            else:
+                force = rng.random() < 0.35
+                is_idle = (not force) and (rng.random() < 0.35)
+                batch = consolidator.select_batch(cid, force=force, is_idle=is_idle)
+                if batch is not None:
+                    ids = [int(m["id"]) for m in batch]
+                    assert ids == sorted(ids)
+                    assert len(batch) <= consolidator.policy.max_batch_messages
+                    assert all(mid > oracle_cursor[cid] for mid in ids)
+                    # 不变式 1：绝不产出 0 用户发言的纯主动批次
+                    assert any(m["role"] == "user" for m in batch)
+                    # 不变式 2：绝不以未接话的 proactive 结尾（不劈开主动消息与随后的用户回复）
+                    assert batch[-1]["source"] == "chat"
+                    # 不变式 3：游标与批次末尾之间的真实 chat 消息零遗漏
+                    covered_chat_ids = [
+                        int(m["id"])
+                        for m in oracle_msgs[cid]
+                        if m["source"] == "chat" and oracle_cursor[cid] < int(m["id"]) <= ids[-1]
+                    ]
+                    assert all(mid in ids for mid in covered_chat_ids)
+                    if rng.random() < 0.7:
+                        store.advance_consolidation_cursor(cid, ids[-1])
+                        oracle_cursor[cid] = ids[-1]
+
+        # 终态零活锁证明：对每个会话循环 force=True 沉淀直至结束，不得残留任何未沉淀的真实用户发言
+        for cid in sessions:
+            max_rounds = len(oracle_msgs[cid]) + 2
+            for _ in range(max_rounds):
+                batch = consolidator.select_batch(cid, force=True)
+                if batch is None:
+                    break
+                assert any(m["role"] == "user" for m in batch)
+                assert batch[-1]["source"] == "chat"
+                last_id = int(batch[-1]["id"])
+                assert last_id > oracle_cursor[cid]
+                store.advance_consolidation_cursor(cid, last_id)
+                oracle_cursor[cid] = last_id
+            else:
+                raise AssertionError(f"会话 {cid} 沉淀发生游标活锁")
+
+            remaining = store.unconsolidated_messages(cid)
+            remaining_users = [m for m in remaining if m["role"] == "user"]
+            assert remaining_users == [] or len(remaining) < consolidator.policy.min_idle_messages
+    finally:
+        store.close()
