@@ -288,7 +288,15 @@ class WebAuthStore:
         if len(clean) >= 2 and clean[0] == '"' and clean[-1] == '"':
             clean = clean[1:-1].strip()
         exp_str, sep, mac_hex = clean.partition(".")
-        if not sep or "." in mac_hex or not exp_str.isdigit() or not _is_sha256_hex(mac_hex):
+        if (
+            not sep
+            or "." in mac_hex
+            or not exp_str
+            or len(exp_str) > 18
+            or not exp_str.isascii()
+            or not exp_str.isdigit()
+            or not _is_sha256_hex(mac_hex)
+        ):
             return False
         exp_unix = int(exp_str)
         if now >= exp_unix:

@@ -174,6 +174,10 @@ def test_session_cookie_verification_expiry_forgery_and_headers(tmp_path: Path) 
         f"{SESSION_COOKIE_NAME}={exp_str}.short",
         f"{SESSION_COOKIE_NAME}={exp_str}.{mac_hex}.extra",
         f"{SESSION_COOKIE_NAME}=\x80\xff",
+        f"{SESSION_COOKIE_NAME}=\xb2.{mac_hex}",
+        f"{SESSION_COOKIE_NAME}=\xb3.{mac_hex}",
+        f"{SESSION_COOKIE_NAME}=\xb9.{mac_hex}",
+        f"{SESSION_COOKIE_NAME}={'9' * 5000}.{mac_hex}",
     ):
         assert store.verify_session_cookie(bad_cookie) is False, f"应拒绝伪造 Cookie: {bad_cookie!r}"
 
