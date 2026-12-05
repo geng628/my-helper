@@ -44,6 +44,7 @@ __all__ = [
     "WatchEventDraft",
     "WatchStore",
     "WatchStoreError",
+    "normalize_event_url",
 ]
 
 
@@ -103,7 +104,7 @@ class _WatchState:
 
 
 # 校验并规范化可选事件 URL（仅允许空串或合法 http/https 单行链接）
-def _normalize_event_url(raw: str) -> str:
+def normalize_event_url(raw: str) -> str:
     clean = raw.strip()
     if not clean:
         return ""
@@ -156,7 +157,7 @@ def _validate_draft(draft: WatchEventDraft, *, default_now: datetime) -> dict[st
     if not title:
         raise ValueError("事件 title 不能为空。")
     text = str(draft.text or "").strip()[:MAX_EVENT_TEXT_CHARS]
-    url = _normalize_event_url(str(draft.url or ""))
+    url = normalize_event_url(str(draft.url or ""))
     state = " ".join(str(draft.state or "").split())[:MAX_EVENT_STATE_CHARS]
     key = str(draft.key or "").strip()[:MAX_EVENT_KEY_CHARS]
     if "\x00" in source or "\x00" in key:
@@ -196,7 +197,7 @@ def _parse_event_line(raw_line: str, *, ctx: str) -> WatchEvent:
     key = _require_str(decoded, "key", ctx, allow_empty=True)
     try:
         canonical_at = parse_shanghai_datetime(at_raw, field_name="at").isoformat()
-        canonical_url = _normalize_event_url(url)
+        canonical_url = normalize_event_url(url)
     except ValueError as exc:
         raise WatchStoreError(f"事件日志损坏（{ctx}）：{exc}") from exc
     return WatchEvent(
@@ -351,6 +352,10 @@ class WatchStore:
             if parsed is not None and parsed >= cutoff:
                 kept[comp_key] = day_str
         return kept
+
+    # 返回当前观察存储使用的规范化北京时间
+    def now(self) -> datetime:
+        return to_shanghai_datetime(self._now_fn())
 
     # 返回当前已被值班消费的事件序列游标（只读快照）
     @property
@@ -539,7 +544,7 @@ class WatchStore:
             raise ValueError("待看条目标题不能为空。")
         clean_detail = " ".join(str(detail or "").split())[:600]
         clean_source = " ".join(str(source or "").split())[:MAX_EVENT_SOURCE_CHARS]
-        clean_url = _normalize_event_url(str(url or ""))
+        clean_url = normalize_event_url(str(url or ""))
         ref_now = to_shanghai_datetime(now if now is not None else self._now_fn())
         stamp = ref_now.strftime("%Y-%m-%d %H:%M")
         prefix = f"- [{stamp}]" + (f" [{clean_source}]" if clean_source else "")
