@@ -7,7 +7,7 @@ import time
 import uuid
 from collections.abc import Callable, Generator, Iterable
 from contextlib import closing
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 from personal_assistant.agent.plugins import ObserverProtocol, RuntimeEvent, TaskEvent
@@ -52,6 +52,7 @@ from personal_assistant.assistant.background_turn import (
 from personal_assistant.assistant.builtin_tools import MemoryToolsetProvider
 from personal_assistant.assistant.commands import ToolsConfig
 from personal_assistant.shared.primitives import (
+    SHANGHAI_TZ,
     now_shanghai,
     require_non_negative_float,
     require_positive_int,
@@ -75,6 +76,11 @@ from personal_assistant.assistant.context import (
 from personal_assistant.assistant.db import StateStore
 from personal_assistant.shared.files_policy import FilesPolicy
 from personal_assistant.assistant.memory import MemoryStore
+from personal_assistant.assistant.scheduler import (
+    ScheduleStore,
+    SchedulerEngine,
+    SchedulerToolsetProvider,
+)
 from personal_assistant.assistant.session_runtime import (
     DEFAULT_MAX_SESSION_LOCKS,
     SessionRuntime,
@@ -176,6 +182,10 @@ class AssistantApp:
             self.memory = MemoryStore(self.data_root, policy=policy, retriever=retriever)
 
         self.state = state or StateStore(self.data_root / "state" / "chat_history.sqlite3")
+        self.schedule_store = ScheduleStore(
+            self.data_root / "state" / "schedules.json",
+            now_fn=self._scheduler_now,
+        )
         cfg_dir = self.config_path.parent if self.config_path is not None else None
         clean_cons_model = (consolidator_model or "").strip() or None
         need_models_cfg = cfg_dir is not None and (
@@ -194,7 +204,10 @@ class AssistantApp:
         )
         self._llm_lock = threading.RLock()
         self._memory_provider = MemoryToolsetProvider(self.memory)
-        self._tool_catalog = ToolPresentationCatalog(self._memory_provider.definitions())
+        self._scheduler_provider = SchedulerToolsetProvider(self.schedule_store)
+        self._tool_catalog = ToolPresentationCatalog(
+            [*self._memory_provider.definitions(), *self._scheduler_provider.definitions()]
+        )
         self.context_assembler = ContextAssembler(
             self.memory,
             prompt_cache_ttl_seconds=validated_ttl,
@@ -410,10 +423,17 @@ class AssistantApp:
         now = now_shanghai()
         return now.date(), now.isoformat()
 
+    # 返回调度器使用的逻辑当前时刻（评测注入 today_fn 时固定为该日 12:00 北京时间，否则取实时北京时间）
+    def _scheduler_now(self) -> datetime:
+        if self._today_fn is not None:
+            day = self._today_fn()
+            return datetime(day.year, day.month, day.day, 12, 0, 0, tzinfo=SHANGHAI_TZ)
+        return now_shanghai()
+
     # 在应用启动时一次性构建受白名单管控的常驻工具注册表（跨轮复用，动态上下文走执行期 tool_context）
     def _build_base_registry(self) -> ToolRegistry:
         return self.tools_config.build_registry(
-            providers=[self._memory_provider],
+            providers=[self._memory_provider, self._scheduler_provider],
             data_root=self.data_root,
             tool_context={"history_db_path": self.state.db_path},
         )
@@ -508,6 +528,7 @@ class AssistantApp:
 
         registry = self._tool_registry
         turn_ctx: dict[str, object] = {
+            "chat_id": chat_id,
             "user_text": clean_text,
             "before_msg_id": before_msg_id,
             "turn_tag": turn_tag,
@@ -857,6 +878,24 @@ class AssistantApp:
             abort_signal=abort_signal,
         )
 
+    # 构造绑定当前应用存储、忙态锁、主动投影与后台回合能力的定时调度引擎
+    def create_scheduler_engine(
+        self,
+        *,
+        deliver: Callable[[str, str], None],
+        now_fn: Callable[[], datetime] | None = None,
+    ) -> SchedulerEngine:
+        return SchedulerEngine(
+            store=self.schedule_store,
+            is_busy=self.session_runtime.is_busy,
+            deliver=deliver,
+            append_proactive=lambda cid, text, ts: self.state.append_proactive_message(
+                cid, text, created_at=ts
+            ),
+            run_background_turn=self.run_background_turn,
+            now_fn=now_fn if now_fn is not None else self._scheduler_now,
+        )
+
     # 不经过模型，直接按关键词搜索本地 Markdown 文件（离线可用）
     def search(self, query: str, root: str = "data/memory", limit: int = 10) -> str:
         return self.memory.search_markdown(query, root=root, limit=limit)
@@ -879,6 +918,7 @@ class AssistantApp:
             "llm_configured": not isinstance(self.llm, NoopModelClient),
             "memory_files": self.memory.count_files(),
             "messages": self.state.count_messages(),
+            "scheduled_jobs": len(self.schedule_store.list_jobs(active_only=True)),
             "tools": self._tool_registry.names,
             "plugins": list(self.tools_config.plugins),
             "retriever": self.memory.retriever.name,
