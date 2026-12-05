@@ -21,7 +21,9 @@ def test_dockerignore_blocks_secrets_and_personal_data() -> None:
     }
     required_blocks = {
         ".env",
+        "**/.env",
         ".env.*",
+        "**/.env.*",
         "config/models.dsl",
         "config/models.json",
         "data/",
@@ -29,6 +31,7 @@ def test_dockerignore_blocks_secrets_and_personal_data() -> None:
         ".venv/",
         "tests/",
         "evals/",
+        "**/.DS_Store",
     }
     assert required_blocks.issubset(entries)
 
@@ -77,7 +80,7 @@ def test_compose_yaml_enforces_kernel_sandbox_and_zero_exposed_ports() -> None:
         "stop_grace_period: 20s",
         "- ALL",
         "- no-new-privileges:true",
-        "/tmp:rw,noexec,nosuid,size=64m",
+        "/tmp:rw,noexec,nosuid,nodev,size=64m",
         "mem_limit: 512m",
         "pids_limit: 64",
         "./data:/app/data",
@@ -88,9 +91,11 @@ def test_compose_yaml_enforces_kernel_sandbox_and_zero_exposed_ports() -> None:
     ):
         assert required in body, f"compose.yaml 缺少安全配置：{required}"
 
-    # 严禁暴露端口、严禁特权模式、严禁把 .env 或宿主机根目录挂载进容器
+    # 严禁暴露端口、严禁特权模式/额外能力/宿主机网络、严禁把 .env 或宿主机根目录挂载进容器
     assert "ports:" not in body
     assert "privileged:" not in body
+    assert "cap_add:" not in body
+    assert "network_mode:" not in body
     assert ".env:/" not in body
     assert ":/app/.env" not in body
     assert 'user: "${MY_HELPER_UID:-1000}:${MY_HELPER_GID:-1000}"' in body
@@ -138,6 +143,8 @@ def test_app_runs_cleanly_with_readonly_config_dir(tmp_path: Path) -> None:
             assert isinstance(app.llm, ModelClient) and app.llm.profile.model == "deepseek-chat"
             engine = app.create_watchman_engine(target_chat_id="telegram:1", deliver=lambda _t: None)
             assert engine.tick().status == "empty"
+            sched = app.create_scheduler_engine(deliver=lambda _c, _t: None)
+            assert sched.tick() == []
         finally:
             app.close()
     finally:

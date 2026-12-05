@@ -1,6 +1,8 @@
 # 严禁将密钥、个人记忆数据、虚拟环境与版本库打入 Docker 镜像层
 .env
+**/.env
 .env.*
+**/.env.*
 !.env.example
 config/models.dsl
 config/models.json
@@ -13,8 +15,11 @@ data/
 __pycache__/
 **/__pycache__/
 *.pyc
+**/*.pyc
 *.pyo
+**/*.pyo
 .DS_Store
+**/.DS_Store
 evals/
 tests/
 deploy/
