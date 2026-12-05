@@ -88,6 +88,7 @@ class Tool(ToolSchema):
     )
     label: str = field(default="", kw_only=True, repr=False, compare=False)
     prepare_arguments: ArgumentPreparer | None = field(default=None, kw_only=True, repr=False, compare=False)
+    allow_empty_params: frozenset[str] = field(default=frozenset(), kw_only=True, repr=False, compare=False)
 
     # 返回工具展示标签（未显式配置 label 时回退为工具名 name）
     @property
@@ -138,6 +139,7 @@ def build_tool(
     parallel: bool = False,
     label: str = "",
     prepare_arguments: ArgumentPreparer | None = None,
+    allow_empty_params: Iterable[str] = (),
     accept_context: bool = True,
     context: Mapping[str, object] | None = None,
 ) -> Tool:
@@ -196,6 +198,7 @@ def build_tool(
         accepted_context_keys=accepted_keys,
         label=label,
         prepare_arguments=prepare_arguments,
+        allow_empty_params=frozenset(allow_empty_params),
     )
 
 
@@ -245,6 +248,7 @@ def tool(
     parallel: bool = False,
     label: str = "",
     prepare_arguments: ArgumentPreparer | None = None,
+    allow_empty_params: Iterable[str] = (),
 ) -> Callable[[_ToolFn], _ToolFn]:
     # 为被装饰函数构造 Tool 实例并挂载到 __agent_tool__
     def decorator(fn: _ToolFn) -> _ToolFn:
@@ -260,6 +264,7 @@ def tool(
             parallel=parallel,
             label=label,
             prepare_arguments=prepare_arguments,
+            allow_empty_params=allow_empty_params,
         )
         setattr(fn, "__agent_tool__", spec)
         return fn
@@ -528,10 +533,12 @@ class ToolRegistry:
             if key not in parsed or (parsed[key] is None and key not in required_keys):
                 continue
             val = parsed[key]
-            # 兼容模型直接传入数字参数（如 start_line: 1），同时严格拒绝布尔值与空串
+            # 兼容模型直接传入数字参数（如 start_line: 1），同时严格拒绝布尔值与未放行的空串
             if isinstance(val, (int, float)) and not isinstance(val, bool):
                 val = str(val)
-            if not isinstance(val, str) or not val.strip():
+            if not isinstance(val, str):
+                return {}, f"{item.name} 的参数 {key} 必须是非空字符串。"
+            if key not in item.allow_empty_params and not val.strip():
                 return {}, f"{item.name} 的参数 {key} 必须是非空字符串。"
             if item.param_enums and key in item.param_enums and val not in item.param_enums[key]:
                 return {}, f"{item.name} 的参数 {key} 只能取：{', '.join(item.param_enums[key])}。"

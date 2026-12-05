@@ -505,11 +505,8 @@ def test_builtin_tools_defaults_and_runtime_keyword_overrides(tmp_path: Path) ->
     tools_by_name = {t.name: t for t in provider.build_tools()}
 
     read_tool = tools_by_name["read_markdown"]
-    assert read_tool.parameters == {
-        "path": "相对路径，如 data/memory/MEMORY.md 或 data/workspace/note.md",
-        "start_line": "起始行号（从1开始，默认 1）",
-        "end_line": "结束行号（默认 120）",
-    }
+    assert set(read_tool.parameters) == {"path", "start_line", "end_line", "offset", "limit"}
+    assert read_tool.required == ("path",)
     default_slice = read_tool.run(path="data/memory/long.md")
     assert not default_slice.is_error
     assert "显示第 1-120 行" in default_slice.content

@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import threading
 import uuid
 from collections.abc import Iterable
@@ -13,7 +14,10 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 
 from personal_assistant.agent.plugins import RetrieverProtocol
-from personal_assistant.shared.output_truncation import format_read_markdown_page
+from personal_assistant.shared.output_truncation import (
+    read_bounded_utf8_file,
+    read_text_file_page,
+)
 from personal_assistant.shared.primitives import (
     atomic_write_text,
     now_shanghai,
@@ -348,28 +352,35 @@ class MemoryStore:
             f"{hit.path}:{hit.line} [章节: {hit.section or '正文'}]\n{hit.snippet}" for hit in hits
         )
 
-    # 按行号分页读取允许目录下的 Markdown/文本文件，附带总行数和字节截断保护
-    def read_markdown(self, path: str, start_line: int = 1, end_line: int = 120) -> str:
-        if start_line < 1 or end_line < start_line:
-            raise ValueError("行号范围无效：start_line >= 1 且 end_line >= start_line。")
-        if end_line - start_line + 1 > self.policy.max_lines:
-            raise ValueError(f"单次最多读取 {self.policy.max_lines} 行。")
+    # 按 start_line/end_line（1-based）或 offset/limit（0-based + N→ 行号）流式分页读取允许目录下的文本文件
+    def read_markdown(
+        self,
+        path: str,
+        start_line: int | None = None,
+        end_line: int | None = None,
+        *,
+        offset: int | None = None,
+        limit: int | None = None,
+    ) -> str:
         target = self.resolve_path(path, write=False)
         if not target.is_file():
             raise ValueError(f"文件不存在：{path}")
-        try:
-            lines = target.read_text(encoding="utf-8").splitlines()
-        except UnicodeDecodeError as error:
-            raise ValueError("目标文件不是有效的 UTF-8 文本。") from error
-        display_path, total = self.display_path(target), len(lines)
-        if total == 0:
-            return f"文件：{display_path}（空文件，共 0 行）"
-        if start_line > total:
-            raise ValueError(f"文件：{display_path} 共 {total} 行，没有第 {start_line} 行；请使用 1 到 {total} 之间的有效行号范围重试。")
-        return format_read_markdown_page(
-            lines, display_path=display_path, start_line=start_line,
-            end_line=end_line, max_bytes=self.policy.max_read_bytes,
+        return read_text_file_page(
+            target, display_path=self.display_path(target), start_line=start_line, end_line=end_line,
+            offset=offset, limit=limit, max_lines=self.policy.max_lines, max_bytes=self.policy.max_read_bytes,
         )
+
+    # 在覆盖或编辑工作区已有文件前将当前内容备份至 .backups/，返回备份相对路径
+    def _backup_workspace_file(self, target: Path) -> str:
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+        backup = self.workspace_dir / ".backups" / f"{stamp}-{target.name}"
+        counter = 2
+        while backup.exists():
+            backup = self.workspace_dir / ".backups" / f"{stamp}-{counter}-{target.name}"
+            counter += 1
+        backup.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(target, backup)
+        return self.display_path(backup)
 
     # 在 data/workspace 中创建或覆盖文本文件，覆盖已有文件前自动备份至 .backups/
     def write_workspace_file(self, path: str, content: str, mode: str = "create") -> str:
@@ -380,23 +391,19 @@ class MemoryStore:
         if len(content.encode("utf-8")) > self.policy.max_write_bytes:
             raise ValueError(f"内容超过 {self.policy.max_write_bytes} 字节写入上限。")
         target = self.resolve_path(path, write=True)
-
         with self._write_lock:
-            if target.exists() and target.is_dir():
-                raise ValueError("目标路径是目录，不能写入文件。")
-            if mode == "create" and target.exists():
-                raise ValueError("目标文件已存在；create 模式不会覆盖，请换路径或使用 overwrite。")
-            backup_rel: str | None = None
-            if mode == "overwrite" and target.exists():
-                stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-                backup = self.workspace_dir / ".backups" / f"{stamp}-{target.name}"
-                counter = 2
-                while backup.exists():
-                    backup = self.workspace_dir / ".backups" / f"{stamp}-{counter}-{target.name}"
-                    counter += 1
-                backup.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(target, backup)
-                backup_rel = self.display_path(backup)
+            try:
+                st = target.lstat()
+            except FileNotFoundError:
+                st = None
+            if st is not None:
+                if stat.S_ISDIR(st.st_mode):
+                    raise ValueError("目标路径是目录，不能写入文件。")
+                if not stat.S_ISREG(st.st_mode):
+                    raise ValueError("目标路径不是普通文件，拒绝操作符号链接、管道或设备文件。")
+                if mode == "create":
+                    raise ValueError("目标文件已存在；create 模式不会覆盖，请换路径或使用 overwrite。")
+            backup_rel = self._backup_workspace_file(target) if (mode == "overwrite" and st is not None) else None
             atomic_write_text(target, content)
             rel_path = self.display_path(target)
             self.record_audit(
@@ -404,6 +411,39 @@ class MemoryStore:
                 old_value=backup_rel, new_value=f"{len(content)} chars ({mode})",
             )
             return rel_path
+
+    # 在 data/workspace 内对已有 UTF-8 文本文件执行精确片段替换（未命中或歧义不改文件，改前自动备份）
+    def edit_workspace_file(
+        self, path: str, old_text: str, new_text: str, *, replace_all: bool = False
+    ) -> tuple[str, int]:
+        if not isinstance(old_text, str) or not old_text or "\x00" in old_text:
+            raise ValueError("old_text 必须是非空有效文本且不能包含 NUL。")
+        if not isinstance(new_text, str) or "\x00" in new_text:
+            raise ValueError("new_text 必须是有效文本且不能包含 NUL。")
+        if not isinstance(replace_all, bool):
+            raise ValueError("replace_all 必须是布尔值。")
+        target = self.resolve_path(path, write=True)
+        with self._write_lock:
+            content = read_bounded_utf8_file(target, path=path, max_bytes=self.policy.max_write_bytes)
+            count = content.count(old_text)
+            if count == 0:
+                raise ValueError("未在文件中找到完全匹配的 old_text（请核对缩进换行，且不要包含行号前缀）。")
+            if count > 1 and not replace_all:
+                raise ValueError(
+                    f"old_text 在文件中出现 {count} 次，存在歧义；请补充上下文唯一匹配或设置 replace_all=true。"
+                )
+            updated = content.replace(old_text, new_text) if replace_all else content.replace(old_text, new_text, 1)
+            if len(updated.encode("utf-8")) > self.policy.max_write_bytes:
+                raise ValueError(f"编辑后内容超过 {self.policy.max_write_bytes} 字节写入上限。")
+            backup_rel = self._backup_workspace_file(target)
+            atomic_write_text(target, updated)
+            rel_path = self.display_path(target)
+            replaced = count if replace_all else 1
+            self.record_audit(
+                action="edit_file", actor="agent", target=rel_path,
+                old_value=backup_rel, new_value=f"{replaced} occurrence(s)",
+            )
+            return rel_path, replaced
 
     # 读取已有 UTF-8 文本，文件不存在时返回默认表头
     @staticmethod
