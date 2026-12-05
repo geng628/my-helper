@@ -55,6 +55,8 @@ __all__ = [
     "PushedMessage",
     "build_background_context",
     "build_background_registry",
+    "format_passive_section",
+    "format_proactive_section",
     "run_isolated_background_turn",
 ]
 
@@ -82,8 +84,8 @@ class BackgroundTurnResult:
     busy_deferred_push: bool = False
 
 
-# 格式化主会话最近普通对话区块，供后台回合作为只读背景理解上下文
-def _format_passive_section(messages: list[dict[str, object]], max_item_chars: int = 400) -> str:
+# 格式化主会话最近普通对话区块，供后台回合与轻量值班员作为只读背景理解上下文
+def format_passive_section(messages: list[dict[str, object]], max_item_chars: int = 400) -> str:
     if not messages:
         return "（暂无近期对话）"
     lines: list[str] = []
@@ -98,7 +100,7 @@ def _format_passive_section(messages: list[dict[str, object]], max_item_chars: i
 
 
 # 格式化近期已发送的主动消息区块，显式标出发送时间与用户是否已接话
-def _format_proactive_section(messages: list[dict[str, object]], max_item_chars: int = 300) -> str:
+def format_proactive_section(messages: list[dict[str, object]], max_item_chars: int = 300) -> str:
     if not messages:
         return "（最近 7 天暂无主动消息记录）"
     lines: list[str] = []
@@ -181,9 +183,9 @@ def build_background_context(
 
     user_content = (
         f"【当前日期与时间】{format_date_with_weekday(today)}（{now_iso}）\n\n"
-        f"【主会话最近被动对话（仅作背景参考）】\n{_format_passive_section(passive_msgs)}\n\n"
+        f"【主会话最近被动对话（仅作背景参考）】\n{format_passive_section(passive_msgs)}\n\n"
         f"【最近 {DEFAULT_PROACTIVE_LOOKBACK_DAYS} 天已发送的主动消息（仅作连续性参考）】\n"
-        f"{_format_proactive_section(proactive_msgs)}\n\n"
+        f"{format_proactive_section(proactive_msgs)}\n\n"
         f"【本次后台任务】\n{prompt.strip()}"
     )
     return Context(
