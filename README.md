@@ -28,7 +28,7 @@ docker compose exec my-helper python scripts/web_chat.py --login-url
 # 1. 安装开发环境（仅安装开发测试依赖 pytest）
 uv sync
 
-# 2. 运行确定性单测与架构/安全守卫（345 passed，零外部 API 调用）
+# 2. 运行确定性单测与架构/安全守卫（346 passed，零外部 API 调用）
 uv run pytest -v
 
 # 3. 启动本地网页端（或 CLI 终端向导）
@@ -102,7 +102,7 @@ uv run python -m evals --mode memory --model deepseek --workers 3 --output /tmp/
 
 ## 测试基线与评测结果
 
-- **当前质量基线**：确定性单测 **`345 passed`**，多线程语句覆盖率 **`92.94%`**（CI 门禁 `>= 90%`），离线检索 `fts5_bm25` 回归 **`38/40 (95.0%)`**，GitHub Actions Linux CI 同步在只读 Docker 沙箱实容器内验真零配置启动、一次性登录、网页填 Key、`WATCH.md` 落盘与 `SIGTERM` 优雅退场。
+- **当前质量基线**：确定性单测 **`346 passed`**，多线程语句覆盖率 **`92.98%`**（CI 门禁 `>= 90%`），离线检索 `fts5_bm25` 回归 **`38/40 (95.0%)`**，GitHub Actions Linux CI 同步在只读 Docker 沙箱实容器内验真零配置启动、一次性登录、网页填 Key、`WATCH.md` 落盘与 `SIGTERM` 优雅退场。
 - **评测方法与局限说明**（逐轮明细见 [docs/dev-log.md](docs/dev-log.md)）：
   1. [evals/sample_cases.jsonl](evals/sample_cases.jsonl)（40 题）与 [evals/memory_scenarios.jsonl](evals/memory_scenarios.jsonl)（16 场景）为**仓库内开发回归集**，外部泛化请重点参考公开集。
   2. `LongMemEval_oracle` 为仅含证据会话的官方 Oracle 子集分层抽样（`70/500`，每类 10 题），衡量多轮提炼、更新与时序问答准确率，**非全库噪声检索召回率**。
@@ -134,7 +134,7 @@ my_helper_v2/
 ├── Dockerfile / compose.yaml  # 零依赖非 root 只读内核硬隔离 Docker 沙箱部署模板
 ├── deploy/                    # Linux systemd 托管服务模板（my-helper-telegram.service）
 ├── evals/                     # 顶层离线与实模评测套件（search / agent / memory / download）
-├── tests/                     # 确定性单测、宿主隔离、跨协议契约、模糊/差分与架构守卫（345 passed）
+├── tests/                     # 确定性单测、宿主隔离、跨协议契约、模糊/差分与架构守卫（346 passed）
 ├── docs/
 │   ├── architecture.md        # 完整架构剖析、插件主板、KV Cache、动态压缩与纵深安全详解
 │   ├── mvp-design.md          # 系统设计图、模块职责与工程权衡

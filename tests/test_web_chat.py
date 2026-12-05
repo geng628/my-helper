@@ -1576,6 +1576,9 @@ def test_web_ui_onboarding_ticket_login_and_proactive_panel_contracts() -> None:
         "/api/watch/instructions",
         "/api/jobs",
         "/api/jobs/cancel",
+        "proxyDirty",
+        "jobsMsg",
+        "值班巡检间隔不能为空",
     ):
         assert required in html, f"web_ui.html 缺少预期前端能力锚点：{required!r}"
 
