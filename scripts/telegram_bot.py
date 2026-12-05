@@ -6,7 +6,7 @@ import os
 import signal
 import sys
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -15,6 +15,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from personal_assistant.assistant.app import build_app
+from personal_assistant.assistant.scheduler import SchedulerDaemon
 from personal_assistant.assistant.telegram_bot import TelegramBotConfig, TelegramBotRunner
 from personal_assistant.assistant.telegram_client import TelegramClient
 from personal_assistant.shared.primitives import load_dotenv
@@ -30,19 +31,20 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--api-base", type=str, default=None, help="Telegram Bot API 基地址（覆盖 TELEGRAM_API_BASE）")
     parser.add_argument("--proxy", type=str, default=None, help="HTTP/HTTPS 代理地址（覆盖 TELEGRAM_PROXY）")
     parser.add_argument("--poll-timeout", type=int, default=30, help="getUpdates 长轮询秒数（默认 30）")
+    parser.add_argument("--scheduler-interval", type=float, default=5.0, help="定时任务后台巡检间隔秒数（默认 5.0）")
     return parser
 
 
-# 通过异步信号安全管道将 SIGINT/SIGTERM 转交后台线程触发 runner.stop()，彻底规避信号处理器内锁/stderr 重入死锁
+# 通过异步信号安全管道将 SIGINT/SIGTERM 转交后台线程触发停机回调，彻底规避信号处理器内锁/stderr 重入死锁
 @contextmanager
-def _install_graceful_shutdown(runner: TelegramBotRunner) -> Iterator[None]:
+def _install_graceful_shutdown(on_shutdown: Callable[[], None]) -> Iterator[None]:
     read_fd, write_fd = os.pipe()
     os.set_blocking(write_fd, False)
     prev_int = signal.getsignal(signal.SIGINT)
     prev_term = signal.getsignal(signal.SIGTERM)
     triggered = False
 
-    # 在后台线程阻塞读管道，收到停机标记后安全调用 runner.stop() 打断长轮询套接字与在途回合
+    # 在后台线程阻塞读管道，收到停机标记后安全调用停机回调打断定时巡检、长轮询套接字与在途回合
     def _watch_pipe() -> None:
         try:
             while True:
@@ -56,7 +58,7 @@ def _install_graceful_shutdown(runner: TelegramBotRunner) -> Iterator[None]:
                     break
                 if b"S" in chunk:
                     print("\n[telegram] 收到停机信号，正在优雅停机…", file=sys.stderr, flush=True)
-                    runner.stop()
+                    on_shutdown()
                     break
         finally:
             try:
@@ -117,18 +119,40 @@ def main(argv: list[str] | None = None) -> int:
     )
     runner = TelegramBotRunner(app=app, client=client, config=config)
 
+    # 严格校验目标会话归属后再向 Telegram 唯一授权 chat_id 外发定时消息
+    def _deliver_to_telegram(target_chat_id: str, text: str) -> None:
+        if target_chat_id != config.chat_id:
+            raise ValueError(f"拒绝跨会话投递：{target_chat_id!r} != {config.chat_id!r}")
+        runner.deliver(text)
+
+    scheduler_engine = app.create_scheduler_engine(
+        deliver=_deliver_to_telegram,
+        chat_id=config.chat_id,
+    )
+    scheduler_daemon = SchedulerDaemon(
+        scheduler_engine,
+        poll_interval=args.scheduler_interval,
+    )
+
+    # 统一按序停止定时守护线程与 Telegram 长轮询，避免停机瞬间继续产生新推送
+    def _stop_all() -> None:
+        scheduler_daemon.stop()
+        runner.stop()
+
     try:
-        with _install_graceful_shutdown(runner):
+        with _install_graceful_shutdown(_stop_all):
             me = client.get_me()
             username = str(me.get("username") or me.get("id") or "bot")
             print(
-                f"[telegram] 已连接 @{username}，仅响应授权会话 chat_id={config.allowed_chat_id}（主会话 {config.chat_id}）。",
+                f"[telegram] 已连接 @{username}，仅响应授权会话 chat_id={config.allowed_chat_id}"
+                f"（主会话 {config.chat_id}，定时巡检 {args.scheduler_interval:.1f}s）。",
                 file=sys.stderr,
                 flush=True,
             )
+            scheduler_daemon.start()
             runner.serve_forever()
     finally:
-        runner.stop()
+        _stop_all()
         app.close()
     return 0
 

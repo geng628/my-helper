@@ -670,5 +670,76 @@ def test_assistant_app_scheduler_chat_and_engine_e2e(tmp_path: Path) -> None:
         assert len(remaining) == 1
         assert remaining[0].kind == "run"
         assert remaining[0].next_run_at == "2026-12-06T15:00:00+08:00"
+
+        # 并发取消保护：若 once 任务在执行中途被用户取消，mark_fired(completed=True) 不得覆盖为 completed
+        mid_job = app.schedule_store.add_job(
+            chat_id="tg:777",
+            kind="notify",
+            schedule_type="once",
+            spec="2026-12-05 16:00",
+            payload="中途被取消的任务",
+            now=_sh(2026, 12, 5, 15, 0),
+        )
+        app.schedule_store.cancel_job(mid_job.job_id, chat_id="tg:777")
+        after_mark = app.schedule_store.mark_fired(
+            mid_job.job_id,
+            fired_key=mid_job.next_run_at,
+            fired_at=_sh(2026, 12, 5, 16, 0).isoformat(),
+            completed=True,
+        )
+        assert after_mark.status == "cancelled"
+
+        # 停机中止幂等性：run 任务若未推送前被中止则保持 active 留待重跑；若已推送后再中止则标记已触发防重启重复发送
+        abort_zero_job = app.schedule_store.add_job(
+            chat_id="tg:777",
+            kind="run",
+            schedule_type="once",
+            spec="2026-12-05 16:30",
+            payload="未推送前中止",
+            now=_sh(2026, 12, 5, 15, 0),
+        )
+        abort_after_push_job = app.schedule_store.add_job(
+            chat_id="tg:777",
+            kind="run",
+            schedule_type="once",
+            spec="2026-12-05 16:30",
+            payload="已推送后中止",
+            now=_sh(2026, 12, 5, 15, 0),
+        )
+
+        # 按任务提示区分“推送前中止”与“已推送后中止”两种结果
+        def _fake_abort_bg(prompt: str, **kwargs: object) -> BackgroundTurnResult:
+            cid = str(kwargs["target_chat_id"])
+            if "未推送前" in prompt:
+                return BackgroundTurnResult(
+                    purpose="scheduled_run",
+                    target_chat_id=cid,
+                    internal_reply="",
+                    aborted=True,
+                    abort_reason="停机中止",
+                )
+            return BackgroundTurnResult(
+                purpose="scheduled_run",
+                target_chat_id=cid,
+                internal_reply="",
+                pushed_messages=(PushedMessage(text="已送达", message_id=99, created_at="2026-12-05T16:30:00+08:00"),),
+                aborted=True,
+                abort_reason="停机中止",
+            )
+
+        abort_engine = SchedulerEngine(
+            store=app.schedule_store,
+            is_busy=lambda _cid: False,
+            deliver=lambda _cid, _t: None,
+            append_proactive=lambda _c, _t, _ts: 1,
+            run_background_turn=_fake_abort_bg,
+            chat_id="tg:777",
+            now_fn=lambda: _sh(2026, 12, 5, 16, 30),
+        )
+        abort_outcomes = {o.job_id: o.action for o in abort_engine.tick()}
+        assert abort_outcomes[abort_zero_job.job_id] == "aborted"
+        assert app.schedule_store.get_job(abort_zero_job.job_id).status == "active"
+        assert abort_outcomes[abort_after_push_job.job_id] == "fired"
+        assert app.schedule_store.get_job(abort_after_push_job.job_id).status == "completed"
     finally:
         app.close()

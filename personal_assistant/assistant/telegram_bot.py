@@ -13,6 +13,7 @@ from typing import TextIO
 
 from personal_assistant.ai import AbortController, LLMNotConfigured, StreamAbortedError
 from personal_assistant.assistant.app import AssistantApp
+from personal_assistant.assistant.scheduler import format_jobs_list
 from personal_assistant.assistant.telegram_client import (
     DEFAULT_TELEGRAM_API_BASE,
     TelegramAPIError,
@@ -36,7 +37,8 @@ _HELP_TEXT = (
     "可用命令：\n"
     "/help - 查看命令说明\n"
     "/stop - 立即中止当前正在生成的回复并清空排队消息\n"
-    "/status - 查看当前模型、记忆与缓存状态\n"
+    "/status - 查看当前模型、记忆、定时任务与缓存状态\n"
+    "/jobs [all | cancel <job_id>] - 查看或取消当前会话的定时任务\n"
     "/model [名称] - 查看或热切换已配置模型\n"
     "/memory - 查看 MEMORY.md 索引、规则与最近备忘\n"
     "/refresh - 刷新系统提示词并重置压缩降级状态"
@@ -276,9 +278,34 @@ class TelegramBotRunner:
         return (
             f"状态：运行中（会话 {self.config.chat_id}）\n"
             f"模型已配置：{'是' if st.get('llm_configured') else '否'}\n"
-            f"消息总数：{st.get('messages', 0)}｜记忆文件数：{st.get('memory_files', 0)}\n"
+            f"消息总数：{st.get('messages', 0)}｜记忆文件数：{st.get('memory_files', 0)}｜生效定时任务：{st.get('scheduled_jobs', 0)}\n"
             f"服务端 KV 命中率：{hit_str}｜检索引擎：{st.get('retriever', '-')}"
         )
+
+    # 处理 /jobs、/jobs all 与 /jobs cancel <job_id> 命令（严格限定当前授权会话）
+    def _handle_jobs_command(self, arg: str) -> str:
+        clean_arg = arg.strip()
+        if not clean_arg:
+            jobs = self.app.schedule_store.list_jobs(chat_id=self.config.chat_id, active_only=True)
+            body = format_jobs_list(jobs, include_inactive=False)
+            if jobs:
+                return f"{body}\n\n取消用法：/jobs cancel <job_id>｜查看全部：/jobs all"
+            return body
+        tokens = clean_arg.split()
+        sub = tokens[0].lower()
+        if sub == "all" and len(tokens) == 1:
+            jobs = self.app.schedule_store.list_jobs(chat_id=self.config.chat_id, active_only=False)
+            return format_jobs_list(jobs, include_inactive=True)
+        if sub == "cancel" and len(tokens) == 2:
+            try:
+                cancelled = self.app.schedule_store.cancel_job(tokens[1], chat_id=self.config.chat_id)
+            except ValueError as exc:
+                return f"取消定时任务失败：{exc}"
+            except Exception as exc:  # noqa: BLE001
+                safe_err = redact_telegram_token(str(exc), self.config.bot_token)
+                return f"取消定时任务失败：{safe_err}"
+            return f"已取消定时任务 `{cancelled.job_id}`（原内容：{cancelled.payload}）。"
+        return "用法：/jobs [all | cancel <job_id>]"
 
     # 处理 /model 与 /model <name> 命令：无参列出模型，有参先校验配置存在再执行热切换（报错统一脱敏）
     def _handle_model_command(self, arg: str) -> str:
@@ -322,6 +349,8 @@ class TelegramBotRunner:
             return "当前没有正在进行的回复。"
         if cmd_raw == "/status":
             return self._format_status()
+        if cmd_raw == "/jobs":
+            return self._handle_jobs_command(arg)
         if cmd_raw == "/model":
             return self._handle_model_command(arg)
         if cmd_raw == "/memory":

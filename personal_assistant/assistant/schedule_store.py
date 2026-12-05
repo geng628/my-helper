@@ -156,11 +156,15 @@ def _parse_interval_minutes(raw: str) -> tuple[int, str]:
     return minutes, f"{minutes}m"
 
 
+# 将任意 datetime 统一归并到北京时间并抹平微秒（无时区对象按北京时间解释）
+def to_shanghai_datetime(dt: datetime) -> datetime:
+    resolved = dt.replace(tzinfo=SHANGHAI_TZ) if dt.tzinfo is None else dt.astimezone(SHANGHAI_TZ)
+    return resolved.replace(microsecond=0)
+
+
 # 计算给定调度规格严格晚于 after 的下一次触发时刻（停机恢复时直接跳至未来槽位，绝不雪崩补发）
 def compute_next_run_at(schedule_type: str, spec: str, *, after: datetime) -> datetime:
-    ref = (after.replace(tzinfo=SHANGHAI_TZ) if after.tzinfo is None else after.astimezone(SHANGHAI_TZ)).replace(
-        microsecond=0
-    )
+    ref = to_shanghai_datetime(after)
     if schedule_type == "once":
         return parse_shanghai_datetime(spec, field_name="once 触发时间")
     if schedule_type == "daily":
@@ -184,9 +188,7 @@ def normalize_schedule_spec(schedule_type: str, spec: str, *, now: datetime) -> 
         raise ValueError(
             f"不支持的 schedule_type：{schedule_type!r}，仅允许 {sorted(VALID_SCHEDULE_TYPES)}。"
         )
-    ref = (now.replace(tzinfo=SHANGHAI_TZ) if now.tzinfo is None else now.astimezone(SHANGHAI_TZ)).replace(
-        microsecond=0
-    )
+    ref = to_shanghai_datetime(now)
     if schedule_type == "once":
         target = parse_shanghai_datetime(spec, field_name="once 触发时间")
         if target <= ref:
@@ -394,7 +396,7 @@ class ScheduleStore:
             raise ValueError(f"非法 kind：{kind!r}，仅允许 {sorted(VALID_JOB_KINDS)}。")
         if not clean_payload:
             raise ValueError("任务内容 payload 不能为空。")
-        ref_now = (now if now is not None else self._now_fn()).astimezone(SHANGHAI_TZ).replace(microsecond=0)
+        ref_now = to_shanghai_datetime(now if now is not None else self._now_fn())
         canonical_spec, next_dt = normalize_schedule_spec(clean_type, spec, now=ref_now)
 
         with self._lock:
@@ -454,7 +456,7 @@ class ScheduleStore:
             return replace(
                 job,
                 next_run_at=next_run_at if next_run_at is not None else job.next_run_at,
-                status="completed" if completed else job.status,
+                status="completed" if (completed and job.status == "active") else job.status,
                 last_fired_key=fired_key,
                 last_fired_at=fired_at,
                 last_error="",
