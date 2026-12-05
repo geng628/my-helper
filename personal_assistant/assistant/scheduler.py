@@ -22,10 +22,10 @@ from personal_assistant.assistant.schedule_store import (
     format_jobs_list,
     normalize_schedule_spec,
     parse_shanghai_datetime,
+    to_shanghai_datetime,
 )
 from personal_assistant.assistant.tool_definitions import ToolDefinition, wrap_tool_definition
 from personal_assistant.shared.primitives import (
-    SHANGHAI_TZ,
     now_shanghai,
     require_non_negative_float,
 )
@@ -70,6 +70,7 @@ class SchedulerEngine:
         deliver: Callable[[str, str], None],
         append_proactive: Callable[[str, str, str], int],
         run_background_turn: Callable[..., BackgroundTurnResult],
+        chat_id: str | None = None,
         now_fn: Callable[[], datetime] | None = None,
         retry_base_seconds: float = DEFAULT_RETRY_BASE_SECONDS,
         retry_max_seconds: float = DEFAULT_RETRY_MAX_SECONDS,
@@ -79,6 +80,7 @@ class SchedulerEngine:
         self._deliver = deliver
         self._append_proactive = append_proactive
         self._run_background_turn = run_background_turn
+        self._chat_id = (chat_id.strip() or None) if chat_id is not None else None
         self._now_fn = now_fn if now_fn is not None else now_shanghai
         self._retry_base = require_non_negative_float(retry_base_seconds, "retry_base_seconds")
         self._retry_max = require_non_negative_float(retry_max_seconds, "retry_max_seconds")
@@ -113,9 +115,9 @@ class SchedulerEngine:
         now: datetime | None = None,
         abort_signal: AbortSignal | None = None,
     ) -> list[SchedulerTickOutcome]:
-        ref_now = (now if now is not None else self._now_fn()).astimezone(SHANGHAI_TZ).replace(microsecond=0)
+        ref_now = to_shanghai_datetime(now if now is not None else self._now_fn())
         active_jobs = sorted(
-            self.store.list_jobs(active_only=True),
+            self.store.list_jobs(chat_id=self._chat_id, active_only=True),
             key=lambda j: (j.next_run_at, j.job_id),
         )
         outcomes: list[SchedulerTickOutcome] = []
@@ -197,7 +199,7 @@ class SchedulerEngine:
                     action="deferred_busy",
                     detail="后台回合检测到主会话忙碌，已让位",
                 )
-            if res.aborted:
+            if res.aborted and not res.pushed_messages:
                 return SchedulerTickOutcome(
                     job_id=job.job_id,
                     chat_id=job.chat_id,

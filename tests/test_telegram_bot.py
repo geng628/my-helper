@@ -560,11 +560,154 @@ def test_telegram_runner_interruptible_long_poll_stop_race_and_script_parser(tmp
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     parsed = mod._build_parser().parse_args(
-        ["--allowed-chat-id", "123", "--proxy", "http://127.0.0.1:7890", "--poll-timeout", "15"]
+        [
+            "--allowed-chat-id",
+            "123",
+            "--proxy",
+            "http://127.0.0.1:7890",
+            "--poll-timeout",
+            "15",
+            "--scheduler-interval",
+            "2.5",
+        ]
     )
     assert parsed.allowed_chat_id == "123"
     assert parsed.proxy == "http://127.0.0.1:7890"
     assert parsed.poll_timeout == 15
+    assert parsed.scheduler_interval == 2.5
+
+
+# 验证 Telegram /jobs 命令家族、SchedulerDaemon 并发触发 notify/run、跨会话隔离与非阻塞响应
+def test_telegram_jobs_commands_and_non_blocking_scheduler_daemon(tmp_path: Path) -> None:
+    from datetime import datetime
+
+    from personal_assistant.assistant.scheduler import SchedulerDaemon
+    from personal_assistant.shared.primitives import SHANGHAI_TZ
+
+    secret_token = "555555:SCHED-BOT"
+    mock = _MockTelegramServer(secret_token)
+    try:
+        cfg = TelegramBotConfig(
+            bot_token=secret_token,
+            allowed_chat_id="777",
+            api_base=mock.base_url,
+            poll_timeout=1,
+            offset_path=tmp_path / "data" / "state" / "telegram_offset.json",
+        )
+        llm = _FakeTelegramLLM(
+            [
+                ("", [ToolCall(id="bg-push", name="push_message", arguments=json.dumps({"text": "定时巡检汇总完毕"}))]),
+                ("巡检结束", []),
+            ]
+        )
+        app = AssistantApp(
+            data_root=tmp_path / "data",
+            project_root=tmp_path,
+            llm=llm,
+            auto_consolidate=False,
+            auto_compact=False,
+            today_fn=lambda: date(2026, 12, 5),
+        )
+        client = TelegramClient(cfg.bot_token, api_base=cfg.api_base, timeout=5.0)
+        runner = TelegramBotRunner(app=app, client=client, config=cfg, log_stream=io.StringIO())
+        try:
+            # 1) 空列表时 /jobs 返回清晰提示，/status 含 生效定时任务：0
+            mock.updates = [
+                {"update_id": 1, "message": {"chat": {"id": 777}, "text": "/jobs"}},
+                {"update_id": 2, "message": {"chat": {"id": 777}, "text": "/status"}},
+            ]
+            runner.poll_once()
+            texts = [str(m["text"]) for m in mock.sent_messages]
+            assert any("当前没有生效中的定时任务" in t for t in texts)
+            assert any("生效定时任务：0" in t for t in texts)
+
+            # 2) 创建本会话 3 条任务与 default 会话 1 条干扰任务（验证跨会话隔离）
+            t0 = datetime(2026, 12, 5, 10, 0, tzinfo=SHANGHAI_TZ)
+            job_cancel = app.schedule_store.add_job(
+                chat_id=cfg.chat_id,
+                kind="notify",
+                schedule_type="daily",
+                spec="20:00",
+                payload="准备取消的晚间提醒",
+                now=t0,
+            )
+            job_notify = app.schedule_store.add_job(
+                chat_id=cfg.chat_id,
+                kind="notify",
+                schedule_type="once",
+                spec="2026-12-05 10:05",
+                payload="十点零五喝水提醒",
+                now=t0,
+            )
+            job_run = app.schedule_store.add_job(
+                chat_id=cfg.chat_id,
+                kind="run",
+                schedule_type="once",
+                spec="2026-12-05 10:05",
+                payload="运行一次后台定时汇总",
+                now=t0,
+            )
+            other_job = app.schedule_store.add_job(
+                chat_id="default",
+                kind="notify",
+                schedule_type="once",
+                spec="2026-12-05 10:05",
+                payload="不应发到 Telegram 的 CLI 提醒",
+                now=t0,
+            )
+
+            # 3) 验证 /jobs 列表、/jobs cancel 合法与越权/错误用法、/jobs all
+            mock.updates = [
+                {"update_id": 3, "message": {"chat": {"id": 777}, "text": "/jobs"}},
+                {"update_id": 4, "message": {"chat": {"id": 777}, "text": f"/jobs cancel {other_job.job_id}"}},
+                {"update_id": 5, "message": {"chat": {"id": 777}, "text": f"/jobs cancel {job_cancel.job_id}"}},
+                {"update_id": 6, "message": {"chat": {"id": 777}, "text": "/jobs badarg"}},
+                {"update_id": 7, "message": {"chat": {"id": 777}, "text": "/jobs all"}},
+            ]
+            runner.poll_once()
+            texts = [str(m["text"]) for m in mock.sent_messages]
+            assert any(job_notify.job_id in t and other_job.job_id not in t for t in texts)
+            assert any("无权取消" in t for t in texts)
+            assert any(f"已取消定时任务 `{job_cancel.job_id}`" in t for t in texts)
+            assert any("用法：/jobs [all | cancel <job_id>]" in t for t in texts)
+            assert any("[cancelled]" in t and job_cancel.job_id in t for t in texts)
+
+            # 4) 启动限定 chat_id=cfg.chat_id 的 SchedulerDaemon：触发本会话 notify + run，不碰 default 任务
+            engine = app.create_scheduler_engine(
+                deliver=lambda _cid, text: runner.deliver(text),
+                chat_id=cfg.chat_id,
+                now_fn=lambda: datetime(2026, 12, 5, 10, 6, tzinfo=SHANGHAI_TZ),
+            )
+            daemon = SchedulerDaemon(engine, poll_interval=0.02, log_stream=io.StringIO())
+            daemon.start()
+            try:
+                assert _wait_until(
+                    lambda: (
+                        any("十点零五喝水提醒" in str(m["text"]) for m in mock.sent_messages)
+                        and any("定时巡检汇总完毕" in str(m["text"]) for m in mock.sent_messages)
+                        and app.schedule_store.get_job(job_notify.job_id).status == "completed"
+                        and app.schedule_store.get_job(job_run.job_id).status == "completed"
+                    )
+                )
+            finally:
+                daemon.stop(timeout=2.0)
+
+            # default 会话任务原封不动，telegram:777 两条任务均已完成并投影为 source='proactive'
+            assert app.schedule_store.get_job(other_job.job_id).status == "active"
+            assert not any("不应发到 Telegram" in str(m["text"]) for m in mock.sent_messages)
+            assert app.schedule_store.get_job(job_notify.job_id).status == "completed"
+            assert app.schedule_store.get_job(job_run.job_id).status == "completed"
+            pro_contents = {
+                m["content"]
+                for m in app.state.active_messages(cfg.chat_id)
+                if m["source"] == "proactive"
+            }
+            assert pro_contents == {"十点零五喝水提醒", "定时巡检汇总完毕"}
+        finally:
+            runner.stop()
+            app.close()
+    finally:
+        mock.close()
 
 
 # 多线程随机风暴并发测试：混入陌生人/异常帧/命令/随机故障/并发后台推送与随机停机，严守安全、零脏写与停机不变式
