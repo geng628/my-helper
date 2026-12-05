@@ -1,0 +1,567 @@
+"""零依赖纯标准库 Telegram 客户端、单人白名单轮询守护、/stop 实时打断、可中断长轮询与后台推送测试。"""
+from __future__ import annotations
+
+import importlib.util
+import io
+import json
+import random
+import threading
+import time
+from collections.abc import Iterator
+from datetime import date
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+
+from personal_assistant.ai import (
+    AssistantMessage,
+    AssistantMessageEvent,
+    Context,
+    StreamDone,
+    StreamError,
+    StreamOptions,
+    StreamStart,
+    TextBlock,
+    TextDelta,
+    TextEnd,
+    TextStart,
+    TokenUsage,
+    ToolCall,
+    ToolCallEnd,
+    ToolCallStart,
+)
+from personal_assistant.assistant.app import AssistantApp
+from personal_assistant.assistant.telegram_bot import (
+    TelegramBotConfig,
+    TelegramBotRunner,
+    load_update_offset,
+    save_update_offset,
+)
+from personal_assistant.assistant.telegram_client import (
+    TELEGRAM_MAX_MESSAGE_LEN,
+    TelegramAPIError,
+    TelegramClient,
+    redact_telegram_token,
+    split_telegram_message,
+)
+
+
+# 轮询等待条件满足（避免测试中使用盲目 sleep）
+def _wait_until(predicate: object, *, timeout: float = 4.0) -> bool:
+    assert callable(predicate)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return bool(predicate())
+
+
+# 本地回环假 Telegram Bot API 服务器：支持常规调用、429、截断连接（IncompleteRead）与长轮询阻塞
+class _MockTelegramServer:
+    # 启动本地回环 HTTP 监听并准备更新队列与故障注入开关
+    def __init__(self, expected_token: str) -> None:
+        self.expected_token = expected_token
+        self.updates: list[dict[str, object]] = []
+        self.sent_messages: list[dict[str, object]] = []
+        self.chat_actions: list[dict[str, object]] = []
+        self.fail_next_send_429: float | None = None
+        self.fail_next_500 = False
+        self.fail_next_truncated = False
+        self.block_get_updates_event: threading.Event | None = None
+        self.get_updates_entered = threading.Event()
+        self.get_updates_calls = 0
+        self._lock = threading.Lock()
+        parent = self
+
+        # 处理模拟 Telegram Bot API 的 POST JSON 请求
+        class _Handler(BaseHTTPRequestHandler):
+            # 静音标准 HTTP 访问日志避免污染 pytest 输出
+            def log_message(self, format: str, *args: object) -> None:
+                del format, args
+
+            # 处理所有 Telegram Bot API 方法调用
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+                payload = json.loads(raw.decode("utf-8"))
+                prefix = f"/bot{parent.expected_token}/"
+                if not self.path.startswith(prefix):
+                    self._send_json(401, {"ok": False, "description": "Unauthorized"})
+                    return
+                method = self.path[len(prefix) :]
+                block_ev: threading.Event | None = None
+                with parent._lock:
+                    if parent.fail_next_truncated:
+                        parent.fail_next_truncated = False
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", "200")
+                        self.end_headers()
+                        self.wfile.write(b'{"ok":true')
+                        self.wfile.flush()
+                        return
+                    if parent.fail_next_500:
+                        parent.fail_next_500 = False
+                        self._send_json(
+                            500,
+                            {"ok": False, "description": f"boom with {parent.expected_token} and sk-leak123"},
+                        )
+                        return
+                    if method == "getMe":
+                        self._send_json(200, {"ok": True, "result": {"id": 999, "username": "my_helper_bot"}})
+                        return
+                    if method == "getUpdates":
+                        parent.get_updates_calls += 1
+                        parent.get_updates_entered.set()
+                        block_ev = parent.block_get_updates_event
+                if method == "getUpdates" and block_ev is not None:
+                    block_ev.wait(timeout=15.0)
+                    try:
+                        self._send_json(200, {"ok": True, "result": []})
+                    except OSError:
+                        pass
+                    return
+                with parent._lock:
+                    if method == "getUpdates":
+                        offset = int(payload.get("offset") or 0)
+                        due = [u for u in parent.updates if int(u["update_id"]) >= offset]
+                        self._send_json(200, {"ok": True, "result": due})
+                        return
+                    if method == "sendMessage":
+                        if parent.fail_next_send_429 is not None:
+                            retry_after = parent.fail_next_send_429
+                            parent.fail_next_send_429 = None
+                            self._send_json(
+                                429,
+                                {
+                                    "ok": False,
+                                    "description": "Too Many Requests",
+                                    "parameters": {"retry_after": retry_after},
+                                },
+                            )
+                            return
+                        parent.sent_messages.append(payload)
+                        self._send_json(
+                            200,
+                            {
+                                "ok": True,
+                                "result": {
+                                    "message_id": len(parent.sent_messages),
+                                    "text": payload.get("text", ""),
+                                },
+                            },
+                        )
+                        return
+                    if method == "sendChatAction":
+                        parent.chat_actions.append(payload)
+                        self._send_json(200, {"ok": True, "result": True})
+                        return
+                self._send_json(404, {"ok": False, "description": f"Unknown method: {method}"})
+
+            # 写入 JSON HTTP 响应
+            def _send_json(self, status: int, body: dict[str, object]) -> None:
+                encoded = json.dumps(body, ensure_ascii=False).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self.base_url = f"http://127.0.0.1:{self._server.server_address[1]}"
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+
+    # 关闭本地回环测试服务器
+    def close(self) -> None:
+        if self.block_get_updates_event is not None:
+            self.block_get_updates_event.set()
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=2.0)
+
+
+# 确定性脚本化模型：支持常规回复、缓存命中率上报、工具调用及阻塞等待取消信号
+class _FakeTelegramLLM:
+    # 初始化待回放回复、可选阻塞取消事件与预设缓存命中 token
+    def __init__(
+        self,
+        replies: list[tuple[str, list[ToolCall]]] | None = None,
+        *,
+        block_until_abort: bool = False,
+        cached_tokens: int = 50,
+    ) -> None:
+        self._replies = list(replies or [("收到，这是一条测试回复。", [])])
+        self.block_until_abort = block_until_abort
+        self.cached_tokens = cached_tokens
+        self.started_event = threading.Event()
+        self.calls: int = 0
+
+    # 流式产出测试回复，或在阻塞模式下响应 AbortSignal 立即中止
+    def stream(
+        self,
+        context: Context,
+        options: StreamOptions | None = None,
+    ) -> Iterator[AssistantMessageEvent]:
+        del context
+        self.calls += 1
+        self.started_event.set()
+        if self.block_until_abort:
+            sig = options.abort_signal if options is not None else None
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if sig is not None and sig.aborted:
+                    yield StreamError(
+                        reason="aborted",
+                        message=AssistantMessage(),
+                        error_message=sig.reason or "用户已中止",
+                    )
+                    return
+                time.sleep(0.01)
+            raise AssertionError("测试超时：未能收到 /stop 中止信号")
+
+        text, calls = self._replies.pop(0) if self._replies else ("默认回复", [])
+        yield StreamStart()
+        if text:
+            yield TextStart(content_index=0)
+            yield TextDelta(content_index=0, text=text)
+            yield TextEnd(content_index=0, text=text)
+        for idx, call in enumerate(calls):
+            yield ToolCallStart(content_index=idx, call_id=call.id, name=call.name)
+            yield ToolCallEnd(content_index=idx, tool_call=call)
+        blocks = ([TextBlock(text=text)] if text else []) + list(calls)
+        msg = AssistantMessage(blocks=tuple(blocks))
+        yield StreamDone(
+            reason="toolUse" if calls else "stop",
+            message=msg,
+            usage=TokenUsage(
+                prompt_tokens=100,
+                completion_tokens=20,
+                cached_tokens=self.cached_tokens,
+            ),
+        )
+
+
+# 固定种子模糊测试：校验 split_telegram_message 始终满足 <= max_len、零内容丢失与边界参数拒绝
+def test_split_telegram_message_fuzz_and_edge_cases() -> None:
+    assert split_telegram_message("") == []
+    assert split_telegram_message("   \n\t  ") == []
+    with pytest.raises(ValueError, match="max_len"):
+        split_telegram_message("abc", max_len=0)
+
+    exact = "a" * TELEGRAM_MAX_MESSAGE_LEN
+    assert split_telegram_message(exact) == [exact]
+    assert len(split_telegram_message("a" * (TELEGRAM_MAX_MESSAGE_LEN + 1))) == 2
+
+    rng = random.Random(20261205)
+    alphabet = ["中文测试片段", "hello", "world", "\n\n", "\n", " ", "X" * 90]
+    for _ in range(150):
+        max_len = rng.choice([16, 64, 256, 1024])
+        raw = "".join(rng.choice(alphabet) for _ in range(rng.randint(1, 40))).strip()
+        if not raw:
+            assert split_telegram_message(raw, max_len=max_len) == []
+            continue
+        chunks = split_telegram_message(raw, max_len=max_len)
+        assert chunks
+        assert all(1 <= len(chunk) <= max_len for chunk in chunks)
+        assert "".join(raw.split()) == "".join("".join(chunks).split())
+
+
+# 验证 TelegramClient 经本地回环 Mock API 通信、分段、429、IncompleteRead 恢复及全链路脱敏
+def test_telegram_client_loopback_http_redaction_429_truncated_and_proxy_validation() -> None:
+    secret_token = "123456:ABC-SECRET-TOKEN-999"
+    mock = _MockTelegramServer(secret_token)
+    try:
+        # 校验代理/基地址报错绝不泄漏内嵌账号密码
+        with pytest.raises(ValueError, match="SOCKS") as exc_socks:
+            TelegramClient(
+                secret_token,
+                api_base=mock.base_url,
+                proxy_url="socks5://alice:supersecret@127.0.0.1:1080",
+            )
+        assert "supersecret" not in str(exc_socks.value)
+        with pytest.raises(ValueError, match="api_base") as exc_base:
+            TelegramClient(secret_token, api_base="ftp://bob:pw999@example.com")
+        assert "pw999" not in str(exc_base.value)
+
+        # 验证 URL 编码 token、URL 账密与 LLM sk- 密钥全部脱敏
+        masked = redact_telegram_token(
+            f"err {secret_token} 123456%3AABC-SECRET-TOKEN-999 http://u:p@127.0.0.1:7890 sk-abc999",
+            secret_token,
+        )
+        assert secret_token not in masked
+        assert "ABC-SECRET-TOKEN-999" not in masked
+        assert "u:p@" not in masked
+        assert "sk-abc999" not in masked
+
+        client = TelegramClient(secret_token, api_base=mock.base_url, timeout=5.0)
+        me = client.get_me()
+        assert me["username"] == "my_helper_bot"
+
+        long_text = ("第一段内容\n\n" * 600).strip()
+        sent = client.send_message("42", long_text)
+        assert len(sent) >= 2
+        assert all(len(str(m["text"])) <= TELEGRAM_MAX_MESSAGE_LEN for m in mock.sent_messages)
+
+        # HTTP 429 保留合法有界 retry_after
+        mock.fail_next_send_429 = 3.5
+        with pytest.raises(TelegramAPIError) as exc_429:
+            client.send_message("42", "rate limited")
+        assert exc_429.value.status_code == 429
+        assert exc_429.value.retry_after == 3.5
+
+        # HTTP 500 报错彻底脱敏 bot_token 与 sk- 密钥
+        mock.fail_next_500 = True
+        with pytest.raises(TelegramAPIError) as exc_500:
+            client.get_me()
+        assert secret_token not in str(exc_500.value)
+        assert "sk-leak123" not in str(exc_500.value)
+
+        # 截断响应（IncompleteRead）收敛为 TelegramAPIError 而非未捕获崩溃
+        mock.fail_next_truncated = True
+        with pytest.raises(TelegramAPIError):
+            client.get_me()
+
+        assert client.send_chat_action("42", "typing") is True
+        assert mock.chat_actions[-1]["action"] == "typing"
+    finally:
+        mock.close()
+
+
+# 验证 update_offset 持久化、损坏 fail-loud 与配置数字 chat_id / 小写代理环境变量解析
+def test_telegram_offset_persistence_and_config_validation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    offset_file = tmp_path / "state" / "telegram_offset.json"
+    assert load_update_offset(offset_file) == 0
+
+    save_update_offset(offset_file, 108)
+    assert load_update_offset(offset_file) == 108
+
+    offset_file.write_text("{corrupt json", encoding="utf-8")
+    with pytest.raises(ValueError, match="offset"):
+        load_update_offset(offset_file)
+
+    offset_file.write_text(json.dumps({"offset": -5}), encoding="utf-8")
+    with pytest.raises(ValueError, match="offset"):
+        load_update_offset(offset_file)
+
+    with pytest.raises(ValueError, match="TELEGRAM_ALLOWED_CHAT_ID"):
+        TelegramBotConfig(bot_token="1:abc", allowed_chat_id="not_a_number")
+
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "1:abc")
+    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_ID", "-100123")
+    monkeypatch.setenv("https_proxy", "http://127.0.0.1:7890")
+    cfg = TelegramBotConfig.from_env()
+    assert cfg.allowed_chat_id == "-100123"
+    assert cfg.proxy_url == "http://127.0.0.1:7890"
+
+
+# 验证单人白名单拦截（含异常 chat.id / 非文本）、完整命令（含真 KV 命中率与 /model 热切）、实时 /stop 零脏写与后台推送
+def test_telegram_bot_runner_allowlist_commands_live_stop_and_background_push(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret_token = "888888:XYZ-TOKEN"
+    mock = _MockTelegramServer(secret_token)
+    try:
+        # 准备临时 models.dsl 以验证 /model 列表与真实热切换
+        cfg_dir = tmp_path / "config"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        (cfg_dir / "tools.json").write_text(
+            json.dumps({"plugins": ["plugins/models_dsl.py"], "enabled_tools": ["list_files"]}),
+            encoding="utf-8",
+        )
+        (cfg_dir / "models.dsl").write_text(
+            "use deepseek sk-test-primary\nadd openai sk-test-secondary\n",
+            encoding="utf-8",
+        )
+
+        monkeypatch.setenv("TELEGRAM_BOT_TOKEN", secret_token)
+        monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_ID", "777")
+        monkeypatch.setenv("TELEGRAM_API_BASE", mock.base_url)
+        cfg = TelegramBotConfig.from_env(offset_path=tmp_path / "data" / "state" / "telegram_offset.json")
+        assert cfg.chat_id == "telegram:777"
+
+        llm = _FakeTelegramLLM([("你好，这是 Telegram 助手回复。", [])], cached_tokens=50)
+        app = AssistantApp(
+            data_root=tmp_path / "data",
+            config_path=cfg_dir / "tools.json",
+            project_root=Path(__file__).resolve().parent.parent,
+            llm=llm,
+            auto_consolidate=False,
+            auto_compact=False,
+            today_fn=lambda: date(2026, 12, 5),
+        )
+        client = TelegramClient(cfg.bot_token, api_base=cfg.api_base, timeout=5.0)
+        log_buf = io.StringIO()
+        runner = TelegramBotRunner(app=app, client=client, config=cfg, log_stream=log_buf)
+
+        try:
+            # 1) 陌生人、chat.id=None/True、edited_message 与纯图片消息均不误触发回复
+            mock.updates = [
+                {"update_id": 10, "message": {"chat": {"id": 999999}, "text": "陌生人试探"}},
+                {"update_id": 11, "message": {"chat": {"id": None}, "text": "空 ID"}},
+                {"update_id": 12, "message": {"chat": {"id": True}, "text": "布尔 ID"}},
+                {"update_id": 13, "edited_message": {"chat": {"id": 777}, "text": "编辑消息"}},
+                {"update_id": 14, "message": {"chat": {"id": 777}, "photo": [{"file_id": "x"}]}},
+                {"update_id": 15, "message": {"chat": {"id": 777}, "text": "你好机器人"}},
+            ]
+            assert runner.poll_once() == 6
+            assert _wait_until(
+                lambda: any("你好，这是 Telegram 助手回复。" in str(m["text"]) for m in mock.sent_messages)
+            )
+            assert llm.calls == 1
+            assert "已静默拦截未授权会话消息：chat_id=999999" in log_buf.getvalue()
+            assert load_update_offset(cfg.offset_path) == 16
+
+            # 2) 验证 /help、/status（必须精确显示消息总数与 50.0% 真实 KV 命中率）、/model、/memory、/refresh、未知命令
+            mock.updates.extend(
+                [
+                    {"update_id": 16, "message": {"chat": {"id": 777}, "text": "/help"}},
+                    {"update_id": 17, "message": {"chat": {"id": 777}, "text": "/status"}},
+                    {"update_id": 18, "message": {"chat": {"id": 777}, "text": "/model"}},
+                    {"update_id": 19, "message": {"chat": {"id": 777}, "text": "/model nope"}},
+                    {"update_id": 20, "message": {"chat": {"id": 777}, "text": "/model openai"}},
+                    {"update_id": 21, "message": {"chat": {"id": 777}, "text": "/memory"}},
+                    {"update_id": 22, "message": {"chat": {"id": 777}, "text": "/refresh"}},
+                    {"update_id": 23, "message": {"chat": {"id": 777}, "text": "/nope"}},
+                ]
+            )
+            assert runner.poll_once() == 8
+            texts = [str(m["text"]) for m in mock.sent_messages]
+            status_msgs = [t for t in texts if "状态：运行中（会话 telegram:777）" in t]
+            assert len(status_msgs) == 1
+            assert "消息总数：2" in status_msgs[0]
+            assert "服务端 KV 命中率：50.0%" in status_msgs[0]
+            assert any("已配置模型：deepseek、openai" in t for t in texts)
+            assert any("未找到模型 'nope'" in t for t in texts)
+            assert any("已热切换当前模型为：openai" in t for t in texts)
+            assert any("MEMORY.md" in t for t in texts)
+            assert any("已刷新" in t for t in texts)
+            assert any("未知命令：/nope" in t for t in texts)
+            assert all(str(m["chat_id"]) == "777" for m in mock.sent_messages)
+
+            # 3) 验证同批次 [排队消息, /stop] 丢弃排队消息，且实时 /stop 真正中止在途回合且零脏写 SQLite
+            blocking_llm = _FakeTelegramLLM(block_until_abort=True)
+            app.llm = blocking_llm
+            msg_count_before = app.state.count_messages(cfg.chat_id)
+            mock.updates.extend(
+                [
+                    {"update_id": 24, "message": {"chat": {"id": 777}, "text": "开始长任务"}},
+                    {"update_id": 25, "message": {"chat": {"id": 777}, "text": "排队不该跑的第二句"}},
+                ]
+            )
+            runner.poll_once()
+            assert blocking_llm.started_event.wait(timeout=2.0)
+
+            mock.updates.append({"update_id": 26, "message": {"chat": {"id": 777}, "text": "/stop"}})
+            runner.poll_once()
+            assert _wait_until(
+                lambda: any(str(m["text"]) == "已停止本次生成。" for m in mock.sent_messages)
+            )
+            assert blocking_llm.calls == 1
+            assert app.state.count_messages(cfg.chat_id) == msg_count_before
+
+            # 4) 验证隔离后台回合通过 runner.deliver 推送消息至 Telegram 并写入 source='proactive'
+            bg_llm = _FakeTelegramLLM(
+                [
+                    (
+                        "",
+                        [
+                            ToolCall(
+                                id="push-1",
+                                name="push_message",
+                                arguments=json.dumps({"text": "主动推送：你的晚间复盘好了"}),
+                            )
+                        ],
+                    ),
+                    ("内部结束", []),
+                ]
+            )
+            bg_res = app.run_background_turn(
+                "发一条复盘提醒",
+                target_chat_id=cfg.chat_id,
+                deliver=runner.deliver,
+                purpose="daily_review",
+                llm=bg_llm,
+            )
+            assert len(bg_res.pushed_messages) == 1
+            assert str(mock.sent_messages[-1]["text"]) == "主动推送：你的晚间复盘好了"
+            pro = app.state.recent_proactive_messages(cfg.chat_id)
+            assert len(pro) == 1
+            assert pro[0]["content"] == "主动推送：你的晚间复盘好了"
+        finally:
+            runner.stop()
+            app.close()
+    finally:
+        mock.close()
+
+
+# 验证 serve_forever 毫秒级打断 30s 阻塞长轮询、IncompleteRead/500 退避恢复、stop() 不再续跑排队消息与脚本参数解析
+def test_telegram_runner_interruptible_long_poll_stop_race_and_script_parser(tmp_path: Path) -> None:
+    secret_token = "555555:SERVE-TOKEN"
+    mock = _MockTelegramServer(secret_token)
+    try:
+        cfg = TelegramBotConfig(
+            bot_token=secret_token,
+            allowed_chat_id="42",
+            api_base=mock.base_url,
+            poll_timeout=30,
+            offset_path=tmp_path / "data" / "state" / "telegram_offset.json",
+            retry_base_seconds=0.02,
+            retry_max_seconds=0.05,
+        )
+        app = AssistantApp(
+            data_root=tmp_path / "data",
+            project_root=tmp_path,
+            auto_consolidate=False,
+            auto_compact=False,
+            today_fn=lambda: date(2026, 12, 5),
+        )
+        client = TelegramClient(cfg.bot_token, api_base=cfg.api_base, timeout=5.0)
+        runner = TelegramBotRunner(app=app, client=client, config=cfg, log_stream=io.StringIO())
+        try:
+            # 1) 首次 500 自动退避恢复，随后进入 30s 阻塞长轮询并被 stop() 毫秒级打断
+            mock.fail_next_500 = True
+            mock.updates = [{"update_id": 1, "message": {"chat": {"id": 42}, "text": "试试未配置模型"}}]
+            block_ev = threading.Event()
+            t = threading.Thread(target=runner.serve_forever, daemon=True)
+            t.start()
+            assert _wait_until(
+                lambda: any("尚未配置可用模型" in str(m["text"]) for m in mock.sent_messages)
+            )
+            # 开启阻塞长轮询并验证 stop() 在远小于 30s 内（< 2s）立即打断退出
+            mock.get_updates_entered.clear()
+            mock.block_get_updates_event = block_ev
+            assert mock.get_updates_entered.wait(timeout=2.0)
+            started_stop = time.monotonic()
+            runner.stop()
+            t.join(timeout=2.0)
+            elapsed = time.monotonic() - started_stop
+            assert not t.is_alive()
+            assert elapsed < 2.0
+
+            # 2) stop() 之后的新入队直接拒绝，绝不再启动工作线程
+            assert runner._enqueue_user_message("停机后不该执行") is False
+        finally:
+            runner.stop()
+            app.close()
+    finally:
+        mock.close()
+
+    # 验证 scripts/telegram_bot.py 参数解析器可独立导入与解析
+    script_path = Path(__file__).resolve().parent.parent / "scripts" / "telegram_bot.py"
+    spec = importlib.util.spec_from_file_location("telegram_bot_script_mod", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    parsed = mod._build_parser().parse_args(
+        ["--allowed-chat-id", "123", "--proxy", "http://127.0.0.1:7890", "--poll-timeout", "15"]
+    )
+    assert parsed.allowed_chat_id == "123"
+    assert parsed.proxy == "http://127.0.0.1:7890"
+    assert parsed.poll_timeout == 15

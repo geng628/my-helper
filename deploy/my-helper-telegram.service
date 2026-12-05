@@ -1,0 +1,26 @@
+# My Helper v2 Telegram 双向常驻服务 systemd 单元模板（Linux）
+# 用法示例（用户级 systemd，无需 root）：
+#   mkdir -p ~/.config/systemd/user
+#   cp deploy/my-helper-telegram.service ~/.config/systemd/user/
+#   # 按实际仓库路径修改 WorkingDirectory / ExecStart / EnvironmentFile
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now my-helper-telegram.service
+#   journalctl --user -u my-helper-telegram.service -f
+
+[Unit]
+Description=My Helper v2 Telegram Assistant Daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/path/to/my_helper_v2
+EnvironmentFile=/path/to/my_helper_v2/.env
+ExecStart=/path/to/my_helper_v2/.venv/bin/python scripts/telegram_bot.py
+Restart=always
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=20
+
+[Install]
+WantedBy=default.target

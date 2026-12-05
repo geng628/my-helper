@@ -12,7 +12,7 @@ import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import Any, Protocol, TypeVar
 from urllib.error import HTTPError, URLError
-from urllib.request import HTTPHandler, HTTPSHandler, Request, build_opener
+from urllib.request import HTTPHandler, HTTPSHandler, ProxyHandler, Request, build_opener
 
 from personal_assistant.ai.protocol import (
     AbortSignal,
@@ -277,6 +277,7 @@ def open_http_request(
     *,
     timeout: float = 60,
     abort_signal: AbortSignal | None = None,
+    proxies: Mapping[str, str] | None = None,
 ) -> Any:
     raise_if_aborted(abort_signal)
     unsub_lock = threading.Lock()
@@ -340,7 +341,10 @@ def open_http_request(
         def https_open(self, req: Request) -> Any:
             return self.do_open(_AbortableHTTPSConnection, req, context=self._context)
 
-    opener = build_opener(_AbortableHTTPHandler(), _AbortableHTTPSHandler())
+    handlers: list[Any] = [_AbortableHTTPHandler(), _AbortableHTTPSHandler()]
+    if proxies is not None:
+        handlers.insert(0, ProxyHandler(dict(proxies)))
+    opener = build_opener(*handlers)
     try:
         response = opener.open(request, timeout=timeout)
     except Exception:

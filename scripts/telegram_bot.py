@@ -1,0 +1,137 @@
+"""零第三方依赖的 Telegram 双向常驻守护脚本：适用于 Linux systemd 常驻运行（异步信号安全优雅停机）。"""
+from __future__ import annotations
+
+import argparse
+import os
+import signal
+import sys
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from personal_assistant.assistant.app import build_app
+from personal_assistant.assistant.telegram_bot import TelegramBotConfig, TelegramBotRunner
+from personal_assistant.assistant.telegram_client import TelegramClient
+from personal_assistant.shared.primitives import load_dotenv
+
+
+# 解析 Telegram 常驻守护进程的命令行覆盖参数
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="启动 My Helper v2 零依赖 Telegram 双向常驻守护进程")
+    parser.add_argument("--data-dir", type=Path, default=None, help="数据目录路径（默认读取 MY_HELPER_DATA 或 data/）")
+    parser.add_argument("--config-dir", type=Path, default=None, help="配置目录路径（默认读取 MY_HELPER_CONFIG 或 config/）")
+    parser.add_argument("--model", type=str, default=None, help="覆盖默认对话模型名称")
+    parser.add_argument("--allowed-chat-id", type=str, default=None, help="唯一授权的 Telegram chat_id（覆盖 TELEGRAM_ALLOWED_CHAT_ID）")
+    parser.add_argument("--api-base", type=str, default=None, help="Telegram Bot API 基地址（覆盖 TELEGRAM_API_BASE）")
+    parser.add_argument("--proxy", type=str, default=None, help="HTTP/HTTPS 代理地址（覆盖 TELEGRAM_PROXY）")
+    parser.add_argument("--poll-timeout", type=int, default=30, help="getUpdates 长轮询秒数（默认 30）")
+    return parser
+
+
+# 通过异步信号安全管道将 SIGINT/SIGTERM 转交后台线程触发 runner.stop()，彻底规避信号处理器内锁/stderr 重入死锁
+@contextmanager
+def _install_graceful_shutdown(runner: TelegramBotRunner) -> Iterator[None]:
+    read_fd, write_fd = os.pipe()
+    os.set_blocking(write_fd, False)
+    prev_int = signal.getsignal(signal.SIGINT)
+    prev_term = signal.getsignal(signal.SIGTERM)
+    triggered = False
+
+    # 在后台线程阻塞读管道，收到停机标记后安全调用 runner.stop() 打断长轮询套接字与在途回合
+    def _watch_pipe() -> None:
+        try:
+            while True:
+                try:
+                    chunk = os.read(read_fd, 16)
+                except InterruptedError:
+                    continue
+                except OSError:
+                    break
+                if not chunk or b"Q" in chunk:
+                    break
+                if b"S" in chunk:
+                    print("\n[telegram] 收到停机信号，正在优雅停机…", file=sys.stderr, flush=True)
+                    runner.stop()
+                    break
+        finally:
+            try:
+                os.close(read_fd)
+            except OSError:
+                pass
+
+    # 信号处理器仅做异步信号安全的非阻塞管道写入，严禁获取任何锁或写 stderr
+    def _handle_signal(_signum: int, _frame: object) -> None:
+        nonlocal triggered
+        if triggered:
+            return
+        triggered = True
+        try:
+            os.write(write_fd, b"S")
+        except OSError:
+            pass
+
+    watcher = threading.Thread(target=_watch_pipe, name="telegram-signal-watcher", daemon=True)
+    watcher.start()
+    signal.signal(signal.SIGINT, _handle_signal)
+    signal.signal(signal.SIGTERM, _handle_signal)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, prev_int)
+        signal.signal(signal.SIGTERM, prev_term)
+        try:
+            os.write(write_fd, b"Q")
+        except OSError:
+            pass
+        try:
+            os.close(write_fd)
+        except OSError:
+            pass
+        watcher.join(timeout=2.0)
+
+
+# 启动 Telegram 双向守护主流程并在异步信号安全上下文中常驻服务
+def main(argv: list[str] | None = None) -> int:
+    load_dotenv()
+    args = _build_parser().parse_args(argv)
+    config = TelegramBotConfig.from_env(
+        allowed_chat_id=args.allowed_chat_id,
+        api_base=args.api_base,
+        proxy_url=args.proxy,
+        poll_timeout=args.poll_timeout,
+    )
+    app = build_app(
+        data_root=args.data_dir,
+        config_root=args.config_dir,
+        model_name=args.model,
+    )
+    client = TelegramClient(
+        config.bot_token,
+        api_base=config.api_base,
+        proxy_url=config.proxy_url,
+    )
+    runner = TelegramBotRunner(app=app, client=client, config=config)
+
+    try:
+        with _install_graceful_shutdown(runner):
+            me = client.get_me()
+            username = str(me.get("username") or me.get("id") or "bot")
+            print(
+                f"[telegram] 已连接 @{username}，仅响应授权会话 chat_id={config.allowed_chat_id}（主会话 {config.chat_id}）。",
+                file=sys.stderr,
+                flush=True,
+            )
+            runner.serve_forever()
+    finally:
+        runner.stop()
+        app.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
