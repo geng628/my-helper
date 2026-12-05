@@ -758,3 +758,164 @@ def test_proactive_runtime_100_step_seeded_state_machine_and_concurrency_stress(
     logs = log_buf.getvalue()
     for secret in all_secrets:
         assert secret not in logs
+
+
+# 故障注入回归测试：保存失败保活旧守护、慢重载不虚报 running、局部初始化/启动失败零泄漏、轮询崩溃级联回收与停机纪元竞态
+def test_proactive_runtime_fault_injection_save_failure_partial_start_poll_crash_and_stop_epoch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import personal_assistant.assistant.proactive_runtime as pr_mod
+    from personal_assistant.assistant.telegram_bot import TelegramBotRunner
+    from personal_assistant.assistant.watchman import WatchDaemon
+
+    tok_a = "401:FAULT-SECRET-ALPHA"
+    tok_b = "402:FAULT-SECRET-BETA"
+    server = _LoopbackTelegramServer(
+        {tok_a: "fault_alpha_bot", tok_b: "fault_beta_bot"},
+        updates_hold_seconds=0.05,
+    )
+    data_dir = tmp_path / "data"
+    app = AssistantApp(
+        data_root=data_dir,
+        user_config_dir=data_dir / "config",
+        auto_consolidate=False,
+        auto_compact=False,
+    )
+    runtime = ProactiveRuntime(app)
+    cfg_a = TelegramStoredConfig(
+        bot_token=tok_a,
+        allowed_chat_id="6001",
+        api_base=server.base_url,
+        enabled=True,
+        poll_timeout=5,
+        scheduler_interval=0.2,
+        watch_interval=0.2,
+        daily_review_time="",
+    )
+    cfg_b = TelegramStoredConfig(
+        bot_token=tok_b,
+        allowed_chat_id="6002",
+        api_base=server.base_url,
+        enabled=True,
+        poll_timeout=5,
+        scheduler_interval=0.2,
+        watch_interval=0.2,
+        daily_review_time="",
+    )
+    try:
+        # 1) 运行态下若 save_telegram_config 失败（如磁盘异常/软链拦截），旧守护与 running 状态必须原样保留
+        assert runtime.configure_and_apply(cfg_a)["state"] == "running"
+        assert len(_live_proactive_threads()) == 3
+        with monkeypatch.context() as mp:
+            # 模拟保存配置阶段失败
+            def _boom_save(_path: Path, _cfg: TelegramStoredConfig) -> None:
+                raise OSError("simulated disk full")
+
+            mp.setattr(pr_mod, "save_telegram_config", _boom_save)
+            with pytest.raises(OSError, match="simulated disk full"):
+                runtime.configure_and_apply(cfg_b)
+        st_kept = runtime.status()
+        assert st_kept["state"] == "running"
+        assert st_kept["bot_username"] == "fault_alpha_bot"
+        assert len(_live_proactive_threads()) == 3
+
+        # 2) 重载进入慢 getMe 期间，旧守护已停，status() 绝不能继续虚报 running 或旧 bot_username
+        block_me = threading.Event()
+        server.block_get_me_event = block_me
+        server.get_me_entered.clear()
+        reload_t = threading.Thread(target=runtime.configure_and_apply, args=(cfg_b,), daemon=True)
+        reload_t.start()
+        assert server.get_me_entered.wait(timeout=3.0)
+        mid_st = runtime.status()
+        assert mid_st["state"] != "running"
+        assert mid_st["bot_username"] == ""
+        block_me.set()
+        server.block_get_me_event = None
+        reload_t.join(timeout=3.0)
+        assert runtime.status()["state"] == "running"
+        assert runtime.status()["bot_username"] == "fault_beta_bot"
+
+        # 3) 局部初始化失败（create_scheduler_engine 抛错）必须回落为 error + 清空 bot_username + 零残留线程
+        with monkeypatch.context() as mp:
+            # 模拟定时调度引擎构造失败
+            def _boom_sched(**_kwargs: object) -> object:
+                raise RuntimeError(f"scheduler init boom with {tok_a}")
+
+            mp.setattr(app, "create_scheduler_engine", _boom_sched)
+            with pytest.raises(RuntimeError, match="scheduler init boom"):
+                runtime.configure_and_apply(cfg_a)
+        st_sched_err = runtime.status()
+        assert st_sched_err["state"] == "error"
+        assert st_sched_err["bot_username"] == ""
+        assert tok_a not in str(st_sched_err["last_error"])
+        assert _live_proactive_threads() == []
+
+        # 4) 局部启动失败（scheduler_daemon.start 成功后 watch_daemon.start 抛错）必须立即回收已启动的 scheduler_daemon
+        with monkeypatch.context() as mp:
+            # 模拟值班守护启动失败
+            def _boom_watch_start(self: WatchDaemon) -> None:
+                del self
+                raise RuntimeError(f"watch start boom with {tok_b}")
+
+            mp.setattr(WatchDaemon, "start", _boom_watch_start)
+            with pytest.raises(RuntimeError, match="watch start boom"):
+                runtime.configure_and_apply(cfg_b)
+        st_watch_err = runtime.status()
+        assert st_watch_err["state"] == "error"
+        assert st_watch_err["bot_username"] == ""
+        assert tok_b not in str(st_watch_err["last_error"])
+        assert _live_proactive_threads() == []
+
+        # 5) 轮询线程意外崩溃：自动清空 bot_username、置 state=error、脱敏日志并级联停止 scheduler/watch 守护
+        with monkeypatch.context() as mp:
+            # 模拟 serve_forever 意外抛出未捕获异常
+            def _boom_poll(self: TelegramBotRunner) -> None:
+                del self
+                raise RuntimeError(f"fatal poll crash {tok_a}")
+
+            mp.setattr(TelegramBotRunner, "serve_forever", _boom_poll)
+            runtime.configure_and_apply(cfg_a)
+            assert _wait_until(lambda: runtime.status()["state"] == "error" and _live_proactive_threads() == [], timeout=3.0)
+        st_crash = runtime.status()
+        assert st_crash["state"] == "error"
+        assert st_crash["bot_username"] == ""
+        assert tok_a not in str(st_crash["last_error"])
+        assert _live_proactive_threads() == []
+
+        # 6) stop() 在 configure_and_apply 刚持有 _op_lock、尚未进入 getMe 前触发：停机纪元必须立即拦截 getMe 且零线程启动
+        save_entered = threading.Event()
+        save_release = threading.Event()
+        real_save = pr_mod.save_telegram_config
+        calls_before = len(server.get_me_calls)
+
+        # 在 save_telegram_config 处设置同步屏障，精确复现 stop() 抢在 _startup_abort 创建前抵达的窗口
+        def _gated_save(path: Path, cfg: TelegramStoredConfig) -> None:
+            real_save(path, cfg)
+            save_entered.set()
+            save_release.wait(timeout=5.0)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(pr_mod, "save_telegram_config", _gated_save)
+            apply_t = threading.Thread(target=runtime.configure_and_apply, args=(cfg_a,), daemon=True)
+            apply_t.start()
+            assert save_entered.wait(timeout=3.0)
+
+            stop_t = threading.Thread(target=runtime.stop, kwargs={"timeout": 3.0}, daemon=True)
+            stop_t.start()
+            # 等待 stop() 递增 _stop_epoch 后放行保存阶段
+            assert _wait_until(lambda: runtime._stop_epoch > 0, timeout=2.0)
+            save_release.set()
+
+            apply_t.join(timeout=3.0)
+            stop_t.join(timeout=3.0)
+            assert not apply_t.is_alive() and not stop_t.is_alive()
+
+        assert len(server.get_me_calls) == calls_before, "停机纪元递增后不应再发起 getMe"
+        assert runtime.status()["state"] == "disabled"
+        assert runtime.status()["bot_username"] == ""
+        assert _live_proactive_threads() == []
+    finally:
+        runtime.close()
+        app.close()
+        server.close()
+    assert _live_proactive_threads() == []
