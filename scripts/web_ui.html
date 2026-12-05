@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>My Helper — 本地网页对话</title>
+  <title>My Helper — 本地网页对话与主动值班控制台</title>
   <style>
     :root {
       --bg: #0f1117;
@@ -70,14 +70,20 @@
       color: var(--text);
       font-size: 12px;
     }
+    .pill.ok { border-color: rgba(62, 207, 142, 0.5); color: var(--ok); }
+    .pill.warn { border-color: rgba(245, 185, 66, 0.5); color: var(--warn); }
+    .pill.err { border-color: rgba(255, 107, 107, 0.5); color: var(--err); }
     .actions {
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       gap: 8px;
     }
     .setup-form { display: flex; flex-direction: column; gap: 12px; font-family: inherit; white-space: normal; }
     .setup-form label { display: flex; flex-direction: column; gap: 6px; font-size: 13px; color: var(--text); }
-    .setup-form select, .setup-form input {
+    .setup-form label.inline-check { flex-direction: row; align-items: center; gap: 8px; cursor: pointer; }
+    .setup-form label.inline-check input { width: auto; }
+    .setup-form select, .setup-form input, .setup-form textarea {
       background: var(--bg);
       color: var(--text);
       border: 1px solid var(--border);
@@ -86,7 +92,10 @@
       font-size: 13px;
       outline: none;
     }
-    .setup-form select:focus, .setup-form input:focus { border-color: var(--accent); }
+    .setup-form textarea { min-height: 140px; max-height: 260px; resize: vertical; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .setup-form select:focus, .setup-form input:focus, .setup-form textarea:focus { border-color: var(--accent); }
+    .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; }
+    .btn-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
     .setup-hint { color: var(--muted); font-size: 12px; line-height: 1.5; }
     .setup-msg { font-size: 12.5px; min-height: 18px; }
     .setup-msg.ok { color: var(--ok); }
@@ -110,7 +119,13 @@
       padding: 8px 16px;
       font-size: 13px;
     }
-    button.primary:disabled { opacity: 0.5; cursor: not-allowed; }
+    button.primary:disabled, button:disabled { opacity: 0.5; cursor: not-allowed; }
+    button.danger {
+      background: rgba(255, 107, 107, 0.12);
+      border-color: rgba(255, 107, 107, 0.45);
+      color: var(--err);
+    }
+    button.danger:hover { background: rgba(255, 107, 107, 0.22); }
 
     #chat {
       flex: 1;
@@ -298,7 +313,7 @@
     .modal-backdrop {
       position: fixed;
       inset: 0;
-      background: rgba(0, 0, 0, 0.65);
+      background: rgba(0, 0, 0, 0.68);
       display: none;
       align-items: center;
       justify-content: center;
@@ -307,8 +322,8 @@
     }
     .modal-backdrop.open { display: flex; }
     .modal {
-      width: min(760px, 100%);
-      max-height: 82vh;
+      width: min(820px, 100%);
+      max-height: 86vh;
       display: flex;
       flex-direction: column;
       background: var(--panel);
@@ -320,18 +335,118 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
+      gap: 12px;
       padding: 12px 16px;
       border-bottom: 1px solid var(--border);
       font-weight: 600;
     }
+    .modal-tabs {
+      display: none;
+      gap: 6px;
+      padding: 10px 16px 0;
+      border-bottom: 1px solid var(--border);
+      background: var(--panel);
+    }
+    .modal-tabs.visible { display: flex; }
+    .tab-btn {
+      border-radius: 8px 8px 0 0;
+      border-bottom: none;
+      padding: 7px 14px;
+      background: transparent;
+      color: var(--muted);
+    }
+    .tab-btn.active {
+      background: var(--panel-2);
+      color: var(--text);
+      border-color: var(--border);
+      font-weight: 600;
+    }
     .modal-body {
-      padding: 14px 16px;
+      padding: 16px;
       overflow-y: auto;
       white-space: pre-wrap;
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
       font-size: 12.5px;
       line-height: 1.6;
       color: var(--text);
+    }
+    .panel-section {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      padding: 12px;
+      border-radius: 10px;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      font-family: inherit;
+      white-space: normal;
+    }
+    .panel-section h4 {
+      margin: 0;
+      font-size: 13.5px;
+      color: var(--text);
+    }
+    .mono-box {
+      margin: 0;
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      line-height: 1.55;
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 180px;
+      overflow-y: auto;
+    }
+    .job-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      font-size: 12.5px;
+    }
+    .job-info { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+    .job-meta { color: var(--muted); font-size: 11.5px; }
+
+    .login-overlay {
+      position: fixed;
+      inset: 0;
+      background: rgba(11, 13, 18, 0.92);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      z-index: 40;
+    }
+    .login-overlay.open { display: flex; }
+    .login-card {
+      width: min(520px, 100%);
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 22px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .login-card h2 { margin: 0; font-size: 18px; }
+    .cmd-box {
+      margin: 0;
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      color: #a9c7ff;
+      overflow-x: auto;
+      user-select: all;
     }
   </style>
 </head>
@@ -343,14 +458,16 @@
       <span id="sessionPill" class="pill">会话: web</span>
     </div>
     <div class="meta">
+      <span id="proactivePill" class="pill" style="display:none;">主动值班: 未配置</span>
       <span id="toolCount" class="pill">工具: -</span>
       <span id="cachePill" class="pill">KV 缓存: 待统计</span>
     </div>
     <div class="actions">
-      <button id="btnModelSetup">模型设置</button>
+      <button id="btnSettings" class="primary" style="padding:6px 12px;font-size:12px;">主动值班与设置</button>
       <button id="btnMemory">查看记忆</button>
       <button id="btnRefresh">刷新索引</button>
       <button id="btnNewSession">新会话</button>
+      <button id="btnLogout" style="display:none;">退出登录</button>
     </div>
   </header>
 
@@ -376,7 +493,32 @@
         <span id="modalTitle">记忆与状态</span>
         <button id="btnCloseModal">关闭</button>
       </div>
+      <div id="modalTabs" class="modal-tabs">
+        <button type="button" class="tab-btn" data-tab="models">模型配置</button>
+        <button type="button" class="tab-btn" data-tab="telegram">Telegram 主动值班</button>
+        <button type="button" class="tab-btn" data-tab="watch">嘱托与待看</button>
+      </div>
       <div id="modalBody" class="modal-body"></div>
+    </div>
+  </div>
+
+  <div id="loginOverlay" class="login-overlay">
+    <div class="login-card">
+      <h2>My Helper 访问登录</h2>
+      <div class="setup-hint">
+        当前服务已启用安全访问保护。请在终端运行下方命令生成 2 分钟一次性登录链接，点击链接即可自动登录（链接用后即失效）：
+      </div>
+      <pre class="cmd-box">docker compose exec my-helper python scripts/web_chat.py --login-url</pre>
+      <form id="loginForm" class="setup-form">
+        <label>
+          手动粘贴登录链接、一次性票据或 Bearer Token
+          <input id="loginTokenInput" type="password" autocomplete="off" placeholder="粘贴 http://127.0.0.1:8765/#t=... 或访问令牌" />
+        </label>
+        <div id="loginMsg" class="setup-msg"></div>
+        <div class="btn-row">
+          <button type="submit" class="primary">登录</button>
+        </div>
+      </form>
     </div>
   </div>
 
@@ -388,14 +530,24 @@
     const stopBtn = document.getElementById("btnStop");
     const statusDot = document.getElementById("statusDot");
     const sessionPill = document.getElementById("sessionPill");
+    const proactivePill = document.getElementById("proactivePill");
     const toolCount = document.getElementById("toolCount");
     const cachePill = document.getElementById("cachePill");
+    const logoutBtn = document.getElementById("btnLogout");
     const modal = document.getElementById("modal");
     const modalTitle = document.getElementById("modalTitle");
+    const modalTabs = document.getElementById("modalTabs");
     const modalBody = document.getElementById("modalBody");
+    const loginOverlay = document.getElementById("loginOverlay");
+    const loginForm = document.getElementById("loginForm");
+    const loginTokenInput = document.getElementById("loginTokenInput");
+    const loginMsg = document.getElementById("loginMsg");
 
     let chatId = localStorage.getItem("my_helper_chat_id") || "web";
     let busy = false;
+    let authRequired = false;
+    let onboardingPrompted = false;
+    let activeSettingsTab = "models";
 
     function escapeHtml(text) {
       return String(text)
@@ -790,29 +942,34 @@
       }).catch(() => {});
     }
 
+    function showLoginOverlay(message = "", isError = false) {
+      if (loginMsg) {
+        loginMsg.className = `setup-msg${isError ? " err" : ""}`;
+        loginMsg.textContent = message;
+      }
+      if (loginOverlay) loginOverlay.classList.add("open");
+      if (loginTokenInput) loginTokenInput.focus();
+    }
+
+    function hideLoginOverlay() {
+      if (loginOverlay) loginOverlay.classList.remove("open");
+      if (loginMsg) {
+        loginMsg.className = "setup-msg";
+        loginMsg.textContent = "";
+      }
+      if (loginTokenInput) loginTokenInput.value = "";
+    }
+
     async function auth_fetch(url, options = {}) {
-      const buildInit = (token) => {
-        const headers = { ...(options.headers || {}) };
-        if (token) headers["Authorization"] = `Bearer ${token}`;
-        return { ...options, headers };
-      };
-      let token = sessionStorage.getItem("my_helper_web_token") || "";
-      let res = await fetch(url, buildInit(token));
+      const headers = { ...(options.headers || {}) };
+      const token = sessionStorage.getItem("my_helper_web_token") || "";
+      if (token && !headers["Authorization"]) {
+        headers["Authorization"] = `Bearer ${token}`;
+      }
+      const res = await fetch(url, { credentials: "same-origin", ...options, headers });
       if (res.status === 401) {
-        const latest = sessionStorage.getItem("my_helper_web_token") || "";
-        if (latest && latest !== token) {
-          res = await fetch(url, buildInit(latest));
-        } else {
-          const entered = window.prompt("服务端已启用访问口令，请输入 Bearer Token：");
-          if (entered && entered.trim()) {
-            token = entered.trim();
-            sessionStorage.setItem("my_helper_web_token", token);
-            res = await fetch(url, buildInit(token));
-            if (res.status === 401) {
-              sessionStorage.removeItem("my_helper_web_token");
-            }
-          }
-        }
+        sessionStorage.removeItem("my_helper_web_token");
+        showLoginOverlay("会话已失效或尚未登录，请重新登录。", true);
       }
       return res;
     }
@@ -821,7 +978,7 @@
       sessionPill.textContent = `会话: ${chatId}`;
       try {
         const res = await auth_fetch("/api/status");
-        if (!res.ok) return;
+        if (!res.ok) return null;
         const data = await res.json();
         statusDot.classList.toggle("ok", Boolean(data.llm_configured));
         statusDot.title = data.llm_configured ? "LLM 已就绪" : "LLM 未配置";
@@ -837,7 +994,45 @@
         if (bg && bg.runs > 0) {
           cachePill.title = `后台沉淀: ${bg.runs} 次（最近 ${formatMs(bg.last_duration_ms)}，输入 ${bg.prompt_tokens} tok）`;
         }
-      } catch (_) {}
+        return data;
+      } catch (_) {
+        return null;
+      }
+    }
+
+    function updateProactivePill(tg) {
+      if (!proactivePill || !tg || !tg.available) {
+        if (proactivePill) proactivePill.style.display = "none";
+        return;
+      }
+      proactivePill.style.display = "inline-block";
+      proactivePill.className = "pill";
+      if (tg.state === "running") {
+        proactivePill.classList.add("ok");
+        const name = tg.bot_username ? ` @${tg.bot_username}` : "";
+        proactivePill.textContent = `Telegram 运行中${name}`;
+      } else if (tg.state === "error") {
+        proactivePill.classList.add("err");
+        proactivePill.textContent = "Telegram 异常";
+        proactivePill.title = String(tg.last_error || "");
+      } else if (tg.state === "disabled") {
+        proactivePill.textContent = "Telegram 已停用";
+      } else {
+        proactivePill.classList.add("warn");
+        proactivePill.textContent = "Telegram 未配置";
+      }
+    }
+
+    async function refreshTelegramPill() {
+      try {
+        const res = await auth_fetch("/api/telegram");
+        if (!res.ok) return null;
+        const data = await res.json();
+        updateProactivePill(data);
+        return data;
+      } catch (_) {
+        return null;
+      }
     }
 
     async function loadHistory() {
@@ -855,6 +1050,73 @@
           appendMessage(msg.role === "user" ? "user" : "assistant", msg.content);
         }
       } catch (_) {}
+    }
+
+    function extractTicketFromHash(hashStr) {
+      const clean = String(hashStr || "").replace(/^#/, "");
+      if (!clean) return "";
+      const params = new URLSearchParams(clean);
+      return (params.get("t") || "").trim();
+    }
+
+    function extractTicketFromInput(rawInput) {
+      const text = String(rawInput || "").trim();
+      const idx = text.indexOf("#");
+      if (idx === -1) return "";
+      return extractTicketFromHash(text.slice(idx));
+    }
+
+    async function redeemTicket(ticket) {
+      const res = await fetch("/api/auth/ticket", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify({ ticket }),
+      });
+      const data = await res.json().catch(() => ({}));
+      return { ok: res.ok, status: res.status, data };
+    }
+
+    async function enterAuthenticatedApp() {
+      hideLoginOverlay();
+      if (logoutBtn) logoutBtn.style.display = authRequired ? "inline-block" : "none";
+      const [statusData] = await Promise.all([refreshStatus(), refreshTelegramPill(), loadHistory()]);
+      if (statusData && statusData.llm_configured === false && !onboardingPrompted) {
+        onboardingPrompted = true;
+        openSettingsModal("models", { onboarding: true });
+      } else {
+        inputEl.focus();
+      }
+    }
+
+    async function bootstrapApp() {
+      let ticketError = "";
+      const hashTicket = extractTicketFromHash(window.location.hash);
+      if (hashTicket) {
+        history.replaceState(null, "", window.location.pathname + window.location.search);
+        try {
+          const redeemed = await redeemTicket(hashTicket);
+          if (!redeemed.ok) {
+            ticketError = redeemed.data.error || "一次性登录链接无效或已过期，请重新生成。";
+          }
+        } catch (err) {
+          ticketError = `登录链接校验异常：${err}`;
+        }
+      }
+
+      try {
+        const token = sessionStorage.getItem("my_helper_web_token") || "";
+        const headers = token ? { Authorization: `Bearer ${token}` } : {};
+        const statusRes = await fetch("/api/auth/status", { credentials: "same-origin", headers });
+        const authInfo = await statusRes.json().catch(() => ({ auth_required: false, authenticated: true }));
+        authRequired = Boolean(authInfo.auth_required);
+        if (authRequired && !authInfo.authenticated) {
+          showLoginOverlay(ticketError, Boolean(ticketError));
+          return;
+        }
+      } catch (_) {}
+
+      await enterAuthenticatedApp();
     }
 
     async function sendMessage() {
@@ -960,34 +1222,8 @@
       }
     }
 
-    stopBtn.addEventListener("click", () => {
-      if (!activeAbortController) return;
-      stopBtn.disabled = true;
-      stopBtn.textContent = "停止中…";
-      const controller = activeAbortController;
-      requestBackendAbort(activeStreamChatId || chatId);
-      if (stopFallbackTimer) clearTimeout(stopFallbackTimer);
-      stopFallbackTimer = setTimeout(() => {
-        if (activeAbortController === controller) controller.abort();
-      }, 1500);
-    });
-
-    sendBtn.addEventListener("click", sendMessage);
-    inputEl.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
-        e.preventDefault();
-        sendMessage();
-      }
-    });
-    inputEl.addEventListener("input", () => {
-      inputEl.style.height = "44px";
-      inputEl.style.height = Math.min(160, inputEl.scrollHeight) + "px";
-    });
-
-    document.getElementById("btnModelSetup").addEventListener("click", async () => {
-      modalTitle.textContent = "模型设置（选厂商 + 贴密钥，自动生成配置）";
-      modalBody.textContent = "加载中…";
-      modal.classList.add("open");
+    async function renderModelsTab({ onboarding = false } = {}) {
+      modalBody.textContent = "加载模型预设中…";
       try {
         const res = await auth_fetch("/api/models");
         const data = await res.json().catch(() => ({}));
@@ -1001,14 +1237,12 @@
           .join("") + `<option value="custom">自定义 OpenAI 兼容接口</option>`;
         const consRole = data.configured && data.configured.roles && data.configured.roles.consolidator;
         const configuredText = data.configured
-          ? `当前已生效默认模型：${escapeHtml(data.configured.default)}${
-              consRole ? `（后台沉淀：${escapeHtml(consRole)}）` : ""
-            }`
-          : "尚未配置模型，填好下面两项即可直接使用。";
+          ? `当前已生效默认模型：${escapeHtml(data.configured.default)}${consRole ? `（后台沉淀：${escapeHtml(consRole)}）` : ""}`
+          : "尚未配置模型：选择厂商并粘贴 API Key，点「保存并立即生效」即可直接开始对话。";
 
         modalBody.innerHTML = `
           <form id="modelSetupForm" class="setup-form">
-            <div class="setup-hint">${configuredText}<br/>密钥将自动以 0600 权限保存在本机（已由 .gitignore 与沙箱隔离，不会上传或泄露）。</div>
+            <div class="setup-hint">${configuredText}<br/>密钥仅以 0600 权限保存在本机数据卷（不上传、不回显，已由沙箱隔离）。</div>
             <label>
               选择模型厂商
               <select id="presetSelect">${optionsHtml}</select>
@@ -1031,7 +1265,10 @@
               </div>
             </details>
             <div id="setupMsg" class="setup-msg"></div>
-            <div><button type="submit" class="primary">保存并立即生效</button></div>
+            <div class="btn-row">
+              <button type="submit" class="primary">保存并立即生效</button>
+              ${onboarding ? '<button type="button" id="btnSkipOnboarding">稍后再配</button>' : ""}
+            </div>
           </form>
         `;
 
@@ -1048,6 +1285,11 @@
         };
         presetSel.addEventListener("change", syncVisibility);
         syncVisibility();
+
+        const skipBtn = document.getElementById("btnSkipOnboarding");
+        if (skipBtn) {
+          skipBtn.addEventListener("click", () => modal.classList.remove("open"));
+        }
 
         document.getElementById("modelSetupForm").addEventListener("submit", async (ev) => {
           ev.preventDefault();
@@ -1074,7 +1316,7 @@
             msgEl.className = "setup-msg ok";
             msgEl.textContent = `已自动生成配置并热生效（默认模型：${out.configured.default}），现在可以直接对话！`;
             document.getElementById("apiKeyInput").value = "";
-            refreshStatus();
+            await refreshStatus();
           } catch (err) {
             msgEl.className = "setup-msg err";
             msgEl.textContent = `请求异常：${err}`;
@@ -1083,10 +1325,396 @@
       } catch (err) {
         modalBody.textContent = `读取模型预设失败：${err}`;
       }
+    }
+
+    function formatTelegramBadge(tg) {
+      if (!tg.available) return '<span class="pill">未启用主动运行时（启动加 --enable-proactive）</span>';
+      if (tg.state === "running") {
+        const botName = tg.bot_username ? ` @${escapeHtml(tg.bot_username)}` : "";
+        return `<span class="pill ok">运行中${botName}</span>`;
+      }
+      if (tg.state === "error") {
+        return `<span class="pill err">异常：${escapeHtml(tg.last_error || "连接失败")}</span>`;
+      }
+      if (tg.state === "disabled") return '<span class="pill">已停用</span>';
+      return '<span class="pill warn">未配置</span>';
+    }
+
+    async function renderTelegramTab() {
+      modalBody.textContent = "加载 Telegram 主动值班状态中…";
+      try {
+        const res = await auth_fetch("/api/telegram");
+        const tg = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          modalBody.textContent = tg.error || `读取 Telegram 配置失败（HTTP ${res.status}）`;
+          return;
+        }
+        updateProactivePill(tg);
+        const cfg = tg.config_redacted || {};
+        const tokenSaved = Boolean(cfg.token_configured);
+        const tokenPlaceholder = tokenSaved
+          ? "已保存（留空保持原 Bot Token 不变）"
+          : "从 @BotFather 获取的 Bot Token";
+        const enabledChecked = cfg.enabled !== undefined ? Boolean(cfg.enabled) : true;
+        const watchInterval = cfg.watch_interval !== undefined ? cfg.watch_interval : (tg.watch_interval ?? 600);
+        const dailyReview = cfg.daily_review_time !== undefined ? cfg.daily_review_time : (tg.daily_review_time ?? "21:30");
+
+        modalBody.innerHTML = `
+          <form id="telegramSetupForm" class="setup-form">
+            <div class="btn-row" style="justify-content:space-between;">
+              <span class="setup-hint">单人白名单 Telegram 双向对话、定时提醒与只读值班守护（0600 落盘，全链路脱敏）。</span>
+              <span id="tgStatusBadge">${formatTelegramBadge(tg)}</span>
+            </div>
+            <label>
+              Bot Token
+              <input id="tgTokenInput" type="password" autocomplete="off" placeholder="${escapeHtml(tokenPlaceholder)}" />
+            </label>
+            <div class="form-grid">
+              <label>
+                唯一授权 chat_id
+                <input id="tgChatIdInput" type="text" value="${escapeHtml(cfg.allowed_chat_id || tg.allowed_chat_id || "")}" placeholder="纯数字，例如 123456789" />
+              </label>
+              <label>
+                HTTP 代理（可选）
+                <input id="tgProxyInput" type="text" value="${escapeHtml(cfg.proxy_url || "")}" placeholder="http://host.docker.internal:7890" />
+              </label>
+            </div>
+            <div class="setup-hint">
+              容器内若需经宿主机代理访问 Telegram，可填 <code>http://host.docker.internal:7890</code>（并在 compose.yaml 启用 extra_hosts）。
+            </div>
+            <div class="form-grid">
+              <label>
+                值班巡检间隔（秒，0 为关闭）
+                <input id="tgWatchIntervalInput" type="number" min="0" step="10" value="${escapeHtml(String(watchInterval))}" />
+              </label>
+              <label>
+                每日晚间复盘时间（北京时间 HH:MM，留空关闭）
+                <input id="tgDailyReviewInput" type="text" value="${escapeHtml(String(dailyReview))}" placeholder="21:30" />
+              </label>
+            </div>
+            <label class="inline-check">
+              <input id="tgEnabledInput" type="checkbox" ${enabledChecked ? "checked" : ""} />
+              <span>启用 Telegram 轮询、定时提醒与主动值班守护</span>
+            </label>
+            <div id="tgMsg" class="setup-msg"></div>
+            <div class="btn-row">
+              <button type="button" id="btnTgTest" ${tg.available ? "" : "disabled"}>测试连接</button>
+              <button type="submit" id="btnTgSave" class="primary" ${tg.available ? "" : "disabled"}>保存并启动</button>
+            </div>
+          </form>
+        `;
+
+        const tgMsg = document.getElementById("tgMsg");
+        const tgBadge = document.getElementById("tgStatusBadge");
+
+        document.getElementById("btnTgTest").addEventListener("click", async () => {
+          tgMsg.className = "setup-msg";
+          tgMsg.textContent = "正在测试 Telegram 连接…";
+          const chatIdVal = document.getElementById("tgChatIdInput").value.trim();
+          try {
+            const resp = await auth_fetch("/api/telegram/test", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                bot_token: document.getElementById("tgTokenInput").value.trim(),
+                allowed_chat_id: chatIdVal,
+                proxy_url: document.getElementById("tgProxyInput").value.trim(),
+                send_test_message: Boolean(chatIdVal),
+              }),
+            });
+            const out = await resp.json().catch(() => ({}));
+            if (!resp.ok || !out.ok) {
+              tgMsg.className = "setup-msg err";
+              tgMsg.textContent = out.error || `连接失败（HTTP ${resp.status}）`;
+              return;
+            }
+            tgMsg.className = "setup-msg ok";
+            const sentHint = out.test_message_sent ? "，已发送测试消息到你的 Telegram" : "";
+            tgMsg.textContent = `连接成功：@${out.bot_username || out.bot_id}${sentHint}！`;
+          } catch (err) {
+            tgMsg.className = "setup-msg err";
+            tgMsg.textContent = `测试请求异常：${err}`;
+          }
+        });
+
+        document.getElementById("telegramSetupForm").addEventListener("submit", async (ev) => {
+          ev.preventDefault();
+          tgMsg.className = "setup-msg";
+          tgMsg.textContent = "正在保存并热应用配置…";
+          const watchVal = Number(document.getElementById("tgWatchIntervalInput").value);
+          try {
+            const resp = await auth_fetch("/api/telegram/setup", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                bot_token: document.getElementById("tgTokenInput").value.trim(),
+                allowed_chat_id: document.getElementById("tgChatIdInput").value.trim(),
+                proxy_url: document.getElementById("tgProxyInput").value.trim(),
+                enabled: document.getElementById("tgEnabledInput").checked,
+                watch_interval: Number.isFinite(watchVal) && watchVal >= 0 ? watchVal : 600,
+                daily_review_time: document.getElementById("tgDailyReviewInput").value.trim(),
+              }),
+            });
+            const out = await resp.json().catch(() => ({}));
+            if (!resp.ok) {
+              tgMsg.className = "setup-msg err";
+              tgMsg.textContent = out.error || `保存失败（HTTP ${resp.status}）`;
+              return;
+            }
+            const nextTg = out.telegram || {};
+            tgBadge.innerHTML = formatTelegramBadge(nextTg);
+            updateProactivePill(nextTg);
+            document.getElementById("tgTokenInput").value = "";
+            document.getElementById("tgTokenInput").placeholder = "已保存（留空保持原 Bot Token 不变）";
+            if (nextTg.state === "error") {
+              tgMsg.className = "setup-msg err";
+              tgMsg.textContent = `配置已保存，但启动失败：${nextTg.last_error || "未知错误"}`;
+            } else if (nextTg.state === "running") {
+              tgMsg.className = "setup-msg ok";
+              tgMsg.textContent = `配置已保存并热启动成功（@${nextTg.bot_username || "bot"}）！`;
+            } else {
+              tgMsg.className = "setup-msg ok";
+              tgMsg.textContent = "配置已保存，主动值班守护已停用。";
+            }
+          } catch (err) {
+            tgMsg.className = "setup-msg err";
+            tgMsg.textContent = `保存请求异常：${err}`;
+          }
+        });
+      } catch (err) {
+        modalBody.textContent = `读取 Telegram 状态失败：${err}`;
+      }
+    }
+
+    async function renderWatchTab() {
+      modalBody.textContent = "加载嘱托、待看与定时任务中…";
+      try {
+        const [watchRes, jobsRes] = await Promise.all([auth_fetch("/api/watch"), auth_fetch("/api/jobs")]);
+        const watchData = await watchRes.json().catch(() => ({}));
+        const jobsData = await jobsRes.json().catch(() => ({}));
+        if (!watchRes.ok || !jobsRes.ok) {
+          modalBody.textContent = watchData.error || jobsData.error || "读取嘱托与定时任务失败";
+          return;
+        }
+        const summary = watchData.summary || {};
+        const jobs = jobsData.jobs || [];
+        const jobsHtml = jobs.length === 0
+          ? '<div class="setup-hint">当前暂无定时任务。</div>'
+          : jobs.map((j) => {
+              const isActive = j.status === "active";
+              const badge = isActive
+                ? '<span class="pill ok">生效中</span>'
+                : `<span class="pill">${escapeHtml(j.status)}</span>`;
+              const cancelBtn = isActive
+                ? `<button type="button" class="danger btn-cancel-job" data-job-id="${escapeHtml(j.job_id)}">取消</button>`
+                : "";
+              return `
+                <div class="job-row">
+                  <div class="job-info">
+                    <div>${badge} <strong>${escapeHtml(j.payload)}</strong></div>
+                    <div class="job-meta">${escapeHtml(j.job_id)} · ${escapeHtml(j.kind)} · ${escapeHtml(j.schedule_type)} ${escapeHtml(j.spec)} · 下次：${escapeHtml(String(j.next_run_at || "").slice(0, 16).replace("T", " "))}</div>
+                  </div>
+                  ${cancelBtn}
+                </div>
+              `;
+            }).join("");
+
+        modalBody.innerHTML = `
+          <div style="display:flex;flex-direction:column;gap:14px;font-family:inherit;white-space:normal;">
+            <div class="btn-row">
+              <span class="pill">日期：${escapeHtml(watchData.today || "-")}</span>
+              <span class="pill">今日唤醒：${escapeHtml(String(summary.today_wakes ?? 0))} 次</span>
+              <span class="pill">未消费事件：${escapeHtml(String(summary.unconsumed_events ?? 0))} 条</span>
+              <span class="pill">最近复盘：${escapeHtml(summary.last_daily_review_date || "无")}</span>
+            </div>
+
+            <form id="watchForm" class="setup-form panel-section">
+              <h4>嘱托清单（WATCH.md）</h4>
+              <textarea id="watchInstructionsInput" placeholder="# 嘱托清单（WATCH.md）&#10;- 留意某论文更新 (until: 2026-12-31)"></textarea>
+              <div id="watchMsg" class="setup-msg"></div>
+              <div class="btn-row">
+                <button type="submit" class="primary">保存嘱托</button>
+              </div>
+            </form>
+
+            <div class="panel-section">
+              <h4>定时任务（${jobs.length} 条）</h4>
+              <div id="jobsList" style="display:flex;flex-direction:column;gap:8px;">${jobsHtml}</div>
+            </div>
+
+            <div class="panel-section">
+              <h4>待看列表（inbox.md）</h4>
+              <pre id="watchInboxPreview" class="mono-box"></pre>
+            </div>
+
+            <div class="panel-section">
+              <h4>今日值班日志（${escapeHtml(watchData.today || "")}）</h4>
+              <pre id="watchLogPreview" class="mono-box"></pre>
+            </div>
+          </div>
+        `;
+
+        const watchInput = document.getElementById("watchInstructionsInput");
+        watchInput.value = watchData.watch_md || "";
+        document.getElementById("watchInboxPreview").textContent = watchData.inbox_md || "（暂无待看事项）";
+        document.getElementById("watchLogPreview").textContent = watchData.day_log || "（今日暂无值班日志）";
+
+        document.getElementById("watchForm").addEventListener("submit", async (ev) => {
+          ev.preventDefault();
+          const watchMsg = document.getElementById("watchMsg");
+          watchMsg.className = "setup-msg";
+          watchMsg.textContent = "正在保存 WATCH.md…";
+          try {
+            const resp = await auth_fetch("/api/watch/instructions", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ content: watchInput.value }),
+            });
+            const out = await resp.json().catch(() => ({}));
+            if (!resp.ok) {
+              watchMsg.className = "setup-msg err";
+              watchMsg.textContent = out.error || `保存失败（HTTP ${resp.status}）`;
+              return;
+            }
+            watchInput.value = out.watch_md || "";
+            watchMsg.className = "setup-msg ok";
+            watchMsg.textContent = "WATCH.md 已保存。";
+          } catch (err) {
+            watchMsg.className = "setup-msg err";
+            watchMsg.textContent = `保存异常：${err}`;
+          }
+        });
+
+        for (const btn of modalBody.querySelectorAll(".btn-cancel-job")) {
+          btn.addEventListener("click", async () => {
+            const jobId = btn.getAttribute("data-job-id");
+            if (!jobId) return;
+            btn.disabled = true;
+            try {
+              const resp = await auth_fetch("/api/jobs/cancel", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ job_id: jobId }),
+              });
+              if (resp.ok) {
+                await renderWatchTab();
+                refreshStatus();
+              } else {
+                btn.disabled = false;
+              }
+            } catch (_) {
+              btn.disabled = false;
+            }
+          });
+        }
+      } catch (err) {
+        modalBody.textContent = `读取嘱托与定时任务失败：${err}`;
+      }
+    }
+
+    function syncActiveTabButtons(tabName) {
+      activeSettingsTab = tabName;
+      for (const btn of modalTabs.querySelectorAll(".tab-btn")) {
+        btn.classList.toggle("active", btn.getAttribute("data-tab") === tabName);
+      }
+    }
+
+    async function openSettingsModal(tabName = "models", { onboarding = false } = {}) {
+      modalTitle.textContent = onboarding
+        ? "欢迎使用：只需填一个模型 API Key 即可开聊"
+        : "主动值班与设置";
+      modalTabs.classList.add("visible");
+      syncActiveTabButtons(tabName);
+      modal.classList.add("open");
+      if (tabName === "models") {
+        await renderModelsTab({ onboarding });
+      } else if (tabName === "telegram") {
+        await renderTelegramTab();
+      } else {
+        await renderWatchTab();
+      }
+    }
+
+    for (const tabBtn of modalTabs.querySelectorAll(".tab-btn")) {
+      tabBtn.addEventListener("click", () => {
+        const nextTab = tabBtn.getAttribute("data-tab") || "models";
+        openSettingsModal(nextTab, { onboarding: false });
+      });
+    }
+
+    loginForm.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const raw = loginTokenInput.value.trim();
+      if (!raw) {
+        showLoginOverlay("请粘贴登录链接、一次性票据或 Bearer Token。", true);
+        return;
+      }
+      loginMsg.className = "setup-msg";
+      loginMsg.textContent = "正在验证登录凭据…";
+
+      const ticketFromLink = extractTicketFromInput(raw);
+      if (ticketFromLink) {
+        const redeemed = await redeemTicket(ticketFromLink);
+        if (redeemed.ok) {
+          await enterAuthenticatedApp();
+          return;
+        }
+        showLoginOverlay(redeemed.data.error || "登录链接无效或已过期。", true);
+        return;
+      }
+
+      // 先尝试作为一次性票据兑换 Cookie，失败再按 Bearer Token 校验
+      const ticketTry = await redeemTicket(raw);
+      if (ticketTry.ok) {
+        await enterAuthenticatedApp();
+        return;
+      }
+      try {
+        const bearerCheck = await fetch("/api/auth/status", {
+          credentials: "same-origin",
+          headers: { Authorization: `Bearer ${raw}` },
+        });
+        const info = await bearerCheck.json().catch(() => ({}));
+        if (bearerCheck.ok && info.authenticated) {
+          sessionStorage.setItem("my_helper_web_token", raw);
+          await enterAuthenticatedApp();
+          return;
+        }
+      } catch (_) {}
+      showLoginOverlay("凭据无效或已过期，请运行命令重新生成登录链接。", true);
+    });
+
+    stopBtn.addEventListener("click", () => {
+      if (!activeAbortController) return;
+      stopBtn.disabled = true;
+      stopBtn.textContent = "停止中…";
+      const controller = activeAbortController;
+      requestBackendAbort(activeStreamChatId || chatId);
+      if (stopFallbackTimer) clearTimeout(stopFallbackTimer);
+      stopFallbackTimer = setTimeout(() => {
+        if (activeAbortController === controller) controller.abort();
+      }, 1500);
+    });
+
+    sendBtn.addEventListener("click", sendMessage);
+    inputEl.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+        e.preventDefault();
+        sendMessage();
+      }
+    });
+    inputEl.addEventListener("input", () => {
+      inputEl.style.height = "44px";
+      inputEl.style.height = Math.min(160, inputEl.scrollHeight) + "px";
+    });
+
+    document.getElementById("btnSettings").addEventListener("click", () => {
+      openSettingsModal(activeSettingsTab || "models", { onboarding: false });
     });
 
     document.getElementById("btnMemory").addEventListener("click", async () => {
       modalTitle.textContent = "长期记忆、规则与事实备忘";
+      modalTabs.classList.remove("visible");
       modalBody.textContent = "加载中…";
       modal.classList.add("open");
       try {
@@ -1139,14 +1767,26 @@
       loadHistory();
     });
 
+    logoutBtn.addEventListener("click", async () => {
+      try {
+        await fetch("/api/auth/logout", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          credentials: "same-origin",
+          body: JSON.stringify({}),
+        });
+      } catch (_) {}
+      sessionStorage.removeItem("my_helper_web_token");
+      modal.classList.remove("open");
+      showLoginOverlay("已退出登录。", false);
+    });
+
     document.getElementById("btnCloseModal").addEventListener("click", () => modal.classList.remove("open"));
     modal.addEventListener("click", (e) => {
       if (e.target === modal) modal.classList.remove("open");
     });
 
-    refreshStatus();
-    loadHistory();
-    inputEl.focus();
+    bootstrapApp();
   </script>
 </body>
 </html>
