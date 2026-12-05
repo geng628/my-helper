@@ -32,9 +32,13 @@ def test_watch_workspace_markdown_lifecycle_archive_inbox_and_log(tmp_path: Path
     assert store.notes_file.is_file()
     assert store.sources_dir.is_dir()
 
-    # 用户编辑 WATCH.md 后再次 ensure_workspace 绝不覆盖
+    # 用户编辑 WATCH.md（含带过期日期的标题与代码块示例）后再次 ensure_workspace 绝不覆盖
     store.watch_file.write_text(
         "# 嘱托清单\n"
+        "## Q4 重点跟踪 (until: 2026-12-01)\n"
+        "```markdown\n"
+        "- 代码块示例不该被归档 (until: 2026-12-01)\n"
+        "```\n"
         "- 过期嘱托：提醒看 12 月 1 日会议 (until: 2026-12-01)\n"
         "- 当天有效：确认 12 月 5 日提交 (until: 2026-12-05)\n"
         "- 长期有效：关注 Rust 异步生态更新 (until: 2026-12-31)\n"
@@ -44,10 +48,12 @@ def test_watch_workspace_markdown_lifecycle_archive_inbox_and_log(tmp_path: Path
     store.ensure_workspace()
     assert "Rust 异步生态" in store.read_watch_instructions()
 
-    # 过期归档：仅严格早于 today 的 12-01 行被移入 archive/2026-12.md，当天与长期保留
+    # 过期归档：仅严格早于 today 的列表项被移入 archive/2026-12.md，标题、代码块示例与未过期项均保留
     archived = store.archive_expired_watches(today=date(2026, 12, 5))
     assert archived == 1
     watch_after = store.read_watch_instructions()
+    assert "## Q4 重点跟踪 (until: 2026-12-01)" in watch_after
+    assert "代码块示例不该被归档" in watch_after
     assert "12 月 1 日会议" not in watch_after
     assert "12 月 5 日提交" in watch_after
     assert "Rust 异步生态" in watch_after
@@ -131,7 +137,7 @@ def test_watch_store_dedupe_state_fail_loud_and_candidate_commit_rollback(
     with pytest.raises(ValueError):
         store.set_jsonl_offset("../escape.jsonl", offset=0, inode=0)
 
-    # 5) 候选提交回滚：磁盘写入失败时内存状态与 event_cursor 保持零漂移
+    # 5) 候选提交回滚：advance_event_cursor 与 emit_many 写状态盘失败均零脏写、零孤儿事件、零游标死锁
     monkeypatch.setattr(
         "personal_assistant.assistant.watch_store.atomic_write_text",
         lambda _p, _t: (_ for _ in ()).throw(OSError("disk full")),
@@ -139,7 +145,61 @@ def test_watch_store_dedupe_state_fail_loud_and_candidate_commit_rollback(
     with pytest.raises(OSError, match="disk full"):
         store.advance_event_cursor(4)
     assert store.event_cursor == 2
+    with pytest.raises(OSError, match="disk full"):
+        store.emit(WatchEventDraft(source="rss:hn", title="满盘应回滚的草稿A", key="rollback-a"))
+    assert store.next_event_seq == 5
     monkeypatch.undo()
+    # 恢复磁盘后再次 emit 草稿 B：绝不发生重复 seq 覆盖丢事件，也不发生游标越界死锁
+    ev_b = store.emit(WatchEventDraft(source="rss:hn", title="恢复后的草稿B", key="rollback-b"))
+    assert ev_b is not None and ev_b.seq == 5
+    assert [e.title for e in store.read_unconsumed_events() if e.seq == 5] == ["恢复后的草稿B"]
+    assert store.advance_event_cursor(5) == 5
+
+    # 5b) 含 \u2028/\u2029/\x85 Unicode 行分隔符的正文往返落盘零破坏
+    ls_ev = store.emit(WatchEventDraft(source="rss:hn", title="特殊换行测试", text="行A\u2028行B\u2029行C\x85行D"))
+    assert ls_ev is not None
+    loaded_ls = store.read_unconsumed_events()
+    assert len(loaded_ls) == 1 and loaded_ls[0].text == "行A\u2028行B\u2029行C\x85行D"
+
+    # 5c) SIGKILL 崩溃对账：模拟 events/*.jsonl 已 fsync 写入 seq=7 但 watch_state.json 未提交，重启自动恢复
+    orphan_line = json.dumps(
+        {
+            "seq": 7,
+            "id": "evt-000007",
+            "source": "probe:sigkill",
+            "at": "2026-12-05T09:10:00+08:00",
+            "title": "崩溃前已刷盘事件",
+            "text": "ok",
+            "url": "",
+            "state": "degraded",
+            "key": "sigkill-key",
+        },
+        ensure_ascii=False,
+    )
+    with (store.events_dir / "2026-12-05.jsonl").open("a", encoding="utf-8") as fh:
+        fh.write(orphan_line + "\n")
+    reconciled = WatchStore(tmp_path / "data", now_fn=lambda: clock["now"])
+    assert reconciled.next_event_seq == 8
+    assert reconciled.advance_event_cursor(7) == 7
+    assert reconciled.emit(WatchEventDraft(source="probe:sigkill", title="去重验证", key="sigkill-key")) is None
+    assert reconciled.emit(WatchEventDraft(source="probe:sigkill", title="状态未变验证", state="degraded")) is None
+    store = reconciled
+
+    # 5d) 重复 seq 与悬空符号链接严格 fail-loud（含 status_summary 返回 error 而非崩服）
+    with (store.events_dir / "2026-12-05.jsonl").open("a", encoding="utf-8") as fh:
+        fh.write(orphan_line + "\n")
+    with pytest.raises(WatchStoreError, match="重复事件序列号"):
+        store.read_unconsumed_events()
+    bad_summary = store.status_summary()
+    assert "error" in bad_summary and "重复事件序列号" in str(bad_summary["error"])
+    # 恢复干净事件文件以继续后续校验
+    (store.events_dir / "2026-12-05.jsonl").write_text(orphan_line + "\n", encoding="utf-8")
+
+    dangling_root = tmp_path / "dangling_data"
+    (dangling_root / "state").mkdir(parents=True, exist_ok=True)
+    (dangling_root / "state" / "watch_state.json").symlink_to(tmp_path / "nonexistent_target.json")
+    with pytest.raises(WatchStoreError, match="符号链接"):
+        WatchStore(dangling_root)
 
     # 6) 过期事件文件清理（保留刚入库文件，删除超期文件）
     old_file = store.events_dir / "2026-11-10.jsonl"
@@ -175,13 +235,16 @@ def test_watch_store_dedupe_state_fail_loud_and_candidate_commit_rollback(
         clean_store.read_unconsumed_events()
 
 
-# 200 步固定种子独立影子模型差分测试：随机交错 emit/emit_many/游标推进/日期跳跃/清理/重启恢复，严校 PRO-002/004/006 不变量
-def test_watch_store_200_step_shadow_oracle_difftest(tmp_path: Path) -> None:
+# 200 步固定种子独立影子模型差分测试：随机交错 emit/emit_many/满盘回滚/游标推进/日期跳跃/清理/重启恢复
+def test_watch_store_200_step_shadow_oracle_difftest(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     rng = random.Random(2026120504)
     clock = {"now": _sh(2026, 12, 1, 8, 0)}
     store = WatchStore(tmp_path / "data", now_fn=lambda: clock["now"], event_retention_days=7)
 
-    # 独立影子模型：精确追踪每条已接收事件、seen_keys、source 状态、游标与按日文件
+    # 独立影子模型：精确追踪每条已接收事件 (seq, source, title)、seen_keys、source 状态、游标与按日文件
     oracle_next_seq = 1
     oracle_cursor = 0
     oracle_seen: dict[tuple[str, str], date] = {}
@@ -189,17 +252,35 @@ def test_watch_store_200_step_shadow_oracle_difftest(tmp_path: Path) -> None:
     oracle_events_by_day: dict[date, list[tuple[int, str, str]]] = {}
     total_emitted = 0
     total_suppressed = 0
+    total_rollbacks = 0
+    total_prunes = 0
+    total_advances = 0
+    total_reloads = 0
     sources = ("rss:hn", "probe:cpu", "jsonl:alerts", "local:study_due")
 
     for step in range(200):
         action = rng.choices(
-            ["emit", "emit_batch", "advance_cursor", "advance_day", "prune", "reload"],
-            weights=[26, 22, 20, 12, 10, 10],
+            ["emit", "emit_batch", "emit_fail", "advance_cursor", "advance_day", "prune", "reload"],
+            weights=[24, 20, 6, 18, 12, 10, 10],
             k=1,
         )[0]
         ref_day = clock["now"].date()
 
-        if action in {"emit", "emit_batch"}:
+        if action == "emit_fail":
+            # 随机注入状态提交磁盘失败：验证 events/*.jsonl 自动截断回滚且状态零漂移
+            monkeypatch.setattr(
+                "personal_assistant.assistant.watch_store.atomic_write_text",
+                lambda _p, _t: (_ for _ in ()).throw(OSError("simulated disk full")),
+            )
+            try:
+                store.emit(WatchEventDraft(source=rng.choice(sources), title=f"必回滚-{step}"))
+                raise AssertionError("预期应抛出 OSError")
+            except OSError:
+                total_rollbacks += 1
+            finally:
+                monkeypatch.undo()
+
+        elif action in {"emit", "emit_batch"}:
             count = 1 if action == "emit" else rng.randint(2, 4)
             drafts: list[WatchEventDraft] = []
             for idx in range(count):
@@ -218,10 +299,10 @@ def test_watch_store_200_step_shadow_oracle_difftest(tmp_path: Path) -> None:
                     )
                 )
 
-            # 影子模型独立预言哪些草稿应当被接纳及分配的 seq
+            # 影子模型独立预言哪些草稿应当被接纳及分配的 (seq, source, title)
             cutoff = ref_day - timedelta(days=7)
             oracle_seen = {k: d for k, d in oracle_seen.items() if d >= cutoff}
-            expected_seqs: list[int] = []
+            expected_tuples: list[tuple[int, str, str]] = []
             for d in drafts:
                 if d.key and (d.source, d.key) in oracle_seen:
                     total_suppressed += 1
@@ -231,7 +312,7 @@ def test_watch_store_200_step_shadow_oracle_difftest(tmp_path: Path) -> None:
                     continue
                 seq = oracle_next_seq
                 oracle_next_seq += 1
-                expected_seqs.append(seq)
+                expected_tuples.append((seq, d.source, d.title))
                 if d.key:
                     oracle_seen[(d.source, d.key)] = ref_day
                 if d.state:
@@ -244,7 +325,7 @@ def test_watch_store_200_step_shadow_oracle_difftest(tmp_path: Path) -> None:
                 if action == "emit"
                 else store.emit_many(drafts)
             )
-            assert [ev.seq for ev in actual] == expected_seqs
+            assert [(ev.seq, ev.source, ev.title) for ev in actual] == expected_tuples
 
         elif action == "advance_cursor":
             pending = [
@@ -257,6 +338,7 @@ def test_watch_store_200_step_shadow_oracle_difftest(tmp_path: Path) -> None:
                 target = rng.choice(sorted(pending))
                 assert store.advance_event_cursor(target) == target
                 oracle_cursor = target
+                total_advances += 1
 
         elif action == "advance_day":
             clock["now"] = clock["now"] + timedelta(days=rng.choice([1, 2, 3, 5]))
@@ -268,23 +350,30 @@ def test_watch_store_200_step_shadow_oracle_difftest(tmp_path: Path) -> None:
                 del oracle_events_by_day[d]
             oracle_seen = {k: d for k, d in oracle_seen.items() if d >= cutoff}
             assert store.prune_old_events(today=ref_day) == expected_removed
+            if expected_removed > 0:
+                total_prunes += 1
 
         else:
             # 进程重启恢复：状态与未消费事件必须 100% 连续
             store = WatchStore(tmp_path / "data", now_fn=lambda: clock["now"], event_retention_days=7)
+            total_reloads += 1
 
-        # 每步校验全量未消费事件序列、游标与 next_event_seq 同影子模型 100% 吻合
+        # 每步校验全量未消费事件三元组 (seq, source, title)、游标与 next_event_seq 同影子模型 100% 吻合
         assert store.event_cursor == oracle_cursor
         assert store.next_event_seq == oracle_next_seq
         expected_unconsumed = sorted(
-            seq
+            (seq, src, title)
             for day_list in oracle_events_by_day.values()
-            for seq, _, _ in day_list
+            for seq, src, title in day_list
             if seq > oracle_cursor
         )
-        actual_unconsumed = [ev.seq for ev in store.read_unconsumed_events(limit=500)]
+        actual_unconsumed = [(ev.seq, ev.source, ev.title) for ev in store.read_unconsumed_events(limit=500)]
         assert actual_unconsumed == expected_unconsumed
 
-    # 活性门禁：确认 200 步确实充分演练了入库与去重/状态抑制
+    # 活性门禁：确认 200 步确实充分演练了入库、抑制、回滚、游标推进、清理与重启恢复
     assert total_emitted >= 30
     assert total_suppressed >= 30
+    assert total_rollbacks >= 3
+    assert total_advances >= 5
+    assert total_prunes >= 1
+    assert total_reloads >= 5

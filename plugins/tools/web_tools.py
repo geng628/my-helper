@@ -23,11 +23,6 @@ from personal_assistant.ai.protocol import AbortSignal, StreamAbortedError
 from personal_assistant.shared.net_http import (
     DEFAULT_USER_AGENT,
     DnsResolver,
-    FAKE_IP_NETWORK,
-    LOCAL_HOST_SUFFIXES,
-    MAX_REDIRECTS,
-    REDIRECT_STATUSES,
-    SENSITIVE_REDIRECT_HEADERS,
     abort_http_connection as _abort_http_connection,
     connect_pinned as _connect_pinned,
     encode_request_target as _encode_request_target,

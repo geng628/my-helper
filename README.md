@@ -85,7 +85,7 @@ uv run python -m evals --mode memory --model deepseek --workers 3 --output /tmp/
 
 ## 测试基线与评测结果
 
-- **当前质量基线**：确定性单测 **`312 passed`**，多线程语句覆盖率 **`92.53%`**（CI 门禁 `>= 90%`），离线检索 `fts5_bm25` 回归 **`38/40 (95.0%)`**。
+- **当前质量基线**：确定性单测 **`312 passed`**，多线程语句覆盖率 **`92.68%`**（CI 门禁 `>= 90%`），离线检索 `fts5_bm25` 回归 **`38/40 (95.0%)`**。
 - **评测方法与局限说明**（逐轮明细见 [docs/dev-log.md](docs/dev-log.md)）：
   1. [evals/sample_cases.jsonl](evals/sample_cases.jsonl)（40 题）与 [evals/memory_scenarios.jsonl](evals/memory_scenarios.jsonl)（16 场景）为**仓库内开发回归集**，外部泛化请重点参考公开集。
   2. `LongMemEval_oracle` 为仅含证据会话的官方 Oracle 子集分层抽样（`70/500`，每类 10 题），衡量多轮提炼、更新与时序问答准确率，**非全库噪声检索召回率**。
@@ -108,7 +108,7 @@ uv run python -m evals --mode memory --model deepseek --workers 3 --output /tmp/
 my_helper_v2/
 ├── config/                    # tools.json 白名单/安全配置、models.example.dsl 示例
 ├── personal_assistant/        # 核心包（零第三方运行依赖）
-│   ├── shared/                # 共享零向上依赖底座（primitives / output_truncation / files_policy / text_search）
+│   ├── shared/                # 共享零向上依赖底座（primitives / output_truncation / files_policy / text_search / net_http）
 │   ├── ai/                    # Layer 1：统一流式协议、注册表、四大原生厂商翻译器与 KV Cache 观测
 │   ├── agent/                 # Layer 2：单层 ReAct 循环、工具流水线与插件主板
 │   └── assistant/             # Layer 3：Markdown 记忆、双游标 SQLite、上下文装配、回合护栏、双后台与 CLI
