@@ -29,7 +29,7 @@
    - 文件层：零内部依赖的 `shared/files_policy.py` 执行 `NFKC + casefold()` + 零宽格式符剥离 + `protected_inodes(data_root)` 敏感目标 `(st_dev, st_ino)` Inode 校验（统一覆盖读写、`list_files` 与检索遍历），写权限严格收敛于 `data/workspace/`；
    - Shell 层：`shell=False`、隔离空 `HOME`、`find` 独立只读表达式白名单（不因 `--` 绕过且禁 `-L`/`-H`）、`ls`/`wc`/`rg` 边界加固、语法级逐子命令只读 `git` 白名单、`pytest` 强制限定 `tests/` 与 `--ignore=data`、1 MB 流式管道上限与 `os.killpg` 进程组强杀；
    - 网络与防注入层：直连 `http.client` + `socket.create_connection((pinned_ip, port))` + TLS SNI/证书校验防 DNS Rebinding（支持非 ASCII URL/IDNA 编码与每次阻塞读前刷新 socket 剩余截止超时，天然不读环境代理）、`allow_fake_ip` 默认关闭、同轮触发 `risk="network"` 工具后经 `before_tool_call` 硬性锁死 `save_rule`；
-   - 单测与覆盖率门禁层：[../tests/conftest.py](../tests/conftest.py) 全局 `autouse` fixture 默认隔离宿主机 `.env`、`LLM_*` / `TELEGRAM_*` / 代理环境变量、`config/models.*` 与 `default_registry()`（当前确定性单测 `318 passed`，[../scripts/coverage_report.py](../scripts/coverage_report.py) 多线程语句覆盖率 `92.73%`，CI 强制 `>= 90%` 门禁，四棵非测试目录树 `# type: ignore` 均为 `0`）。
+   - 单测与覆盖率门禁层：[../tests/conftest.py](../tests/conftest.py) 全局 `autouse` fixture 默认隔离宿主机 `.env`、`LLM_*` / `TELEGRAM_*` / 代理环境变量、`config/models.*` 与 `default_registry()`（当前确定性单测 `322 passed`，[../scripts/coverage_report.py](../scripts/coverage_report.py) 多线程语句覆盖率 `92.73%`，CI 强制 `>= 90%` 门禁并并行执行真实 Linux `docker-sandbox` 容器硬隔离实测，四棵非测试目录树 `# type: ignore` 均为 `0`）。
 
 ---
 
@@ -266,6 +266,18 @@
   - 离线检索（`fts5_bm25`）：保持 `38/40 (95.0%)`；`scripts/demo.py --show-messages` 通过；五树 AST 中文 `#` 注释缺失 **`0`**，四树 `# type: ignore` 为 **`0`**，全仓 Markdown 相对链接断链 **`0`**，`git diff --check` 零告警；
   - 实模评测口径：本次未修改检索与核心问答提示词，沿用 `9a9d000` / `1b421d2` 实模基线。
 - **已知边界与下一步**：主动助手 1–4 阶段主体能力全部闭环；脚本探针仍保持默认关闭（需显式加 `--enable-watch-probes` 且宿主机手动 `chmod +x`），静默时段 23:00–08:00 内值班员全部 `wake` 确定性转 `inbox`（不开放 LLM 覆盖以防外部 RSS 提示词注入深夜吵醒，显式创建的 `schedule_job` 闹钟不受静默时段限制）。
+
+### [2026-12-05] 提供只读内核硬隔离 Docker 沙箱部署与 Linux CI 实容器安全验真（Issue `#141`，分支 `feat/issue-141-hardened-docker-sandbox`）
+- **背景与目标**：此前应用层已覆盖文件/Shell/SSRF/只读值班员等最小权限护栏，但默认宿主机裸跑缺少操作系统/内核级第二道防线。面向公开开源仓库需求，提供零第三方依赖、跨平台的只读 Docker 沙箱部署模板，并在 Linux GitHub Actions CI 中通过真实容器实证全部内核级安全不变量。
+- **核心改动**：
+  - **Commit 1（`90b4362`）— 零依赖只读镜像、硬隔离 Compose 与防泄密 `.dockerignore`（[../Dockerfile](../Dockerfile)、[../.dockerignore](../.dockerignore)、[../compose.yaml](../compose.yaml)）**：基于 `python:3.12-slim-bookworm` 仅装 `ca-certificates` 与 `tzdata`（零 pip/第三方包），源码/文档 `chmod -R a=rX`，非 root `1000:1000` 运行，显式只拷贝 `config/tools.json` 与 `config/models.example.dsl` 并配合 `.dockerignore` 双重防密钥入镜像；`compose.yaml` 强制 `read_only: true`、`cap_drop: [ALL]`、`no-new-privileges:true`、`/tmp:rw,noexec,nosuid,size=64m`、`mem_limit: 512m`、`pids_limit: 64`、`init: true`、`restart: unless-stopped`、`stop_grace_period: 20s` 与零暴露端口，仅挂读写 `./data:/app/data` 与只读 `./config:/app/config:ro`（支持 `MY_HELPER_UID`/`MY_HELPER_GID` 映射宿主机 UID）。
+  - **Commit 2（`c00cf5e`）— 静态契约单测与 GitHub Actions 真实容器内核验真（[../tests/test_docker_deploy.py](../tests/test_docker_deploy.py)、[../.github/workflows/test.yml](../.github/workflows/test.yml)）**：新增 4 项确定性单测锁死 `.dockerignore` / `Dockerfile` / `compose.yaml` 红线并在 `0555` 只读 `config/` 目录（含 `0400` `models.dsl`）下验证 `build_app` / `reload_llm` / `WatchmanEngine` 零写配置目录；CI 新增并行 `docker-sandbox` 任务，向构建上下文注入诱饵凭据实证零泄漏入镜像，并实跑只读无特权容器在 Linux 内核内断言 `euid != 0`、`CapEff=0`、`NoNewPrivs=1`、`EROFS`、`/tmp` `noexec`、`Asia/Shanghai` 与三守护 `SIGTERM` 优雅退场。
+  - **Commit 3 — 文档、`.env.example` 与 `systemd` 说明同步（[../.env.example](../.env.example)、[../deploy/my-helper-telegram.service](../deploy/my-helper-telegram.service)、[../README.md](../README.md)、[architecture.md](architecture.md)、[dev-log.md](dev-log.md)）**：补齐 Telegram 与 Docker UID 环境变量模板，并在 `my-helper-telegram.service` 注明 `sudo loginctl enable-linger $USER`（保障用户级 systemd 断电重启自启）与 Docker 推荐入口。
+- **验证与同口径对比（`6a25f54` → 本次提交）**：
+  - 单元测试：`318 passed → 322 passed`（`uv run pytest -v`）；多线程语句覆盖率保持 **`92.73%` (`covered=10569/11397, miss=828`)**；
+  - 离线检索（`fts5_bm25`）：保持 `38/40 (95.0%)`；五树 AST 中文注释缺失 **`0`**，四树 `# type: ignore` 为 **`0`**，全仓 Markdown 相对链接断链 **`0`**，`git diff --check` 零告警；
+  - Linux CI 实容器验证：待推送 PR 后由 GitHub Actions `ubuntu-latest` `docker-sandbox` 与 `verify` 双任务同步验真。
+- **已知边界与下一步**：Docker 容器内置的只读 `cmd_git_status` 在未挂载 `.git` 时会自然报非仓库（属预期最小暴露面）；若需通过交互向导写 `config/models.dsl`，可直接在宿主机编辑或一次性执行 `docker compose run --rm -v ./config:/app/config --entrypoint python my-helper -m personal_assistant setup`。
 
 ---
 
