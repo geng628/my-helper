@@ -18,6 +18,16 @@ def connect_sqlite(path: Path | str, timeout: float = 5.0) -> sqlite3.Connection
     return conn
 
 
+VALID_MESSAGE_SOURCES = frozenset({"chat", "proactive"})
+
+
+# 校验消息来源标识合法性（仅允许 chat 或 proactive）
+def _validate_message_source(source: str) -> str:
+    if not isinstance(source, str) or source not in VALID_MESSAGE_SOURCES:
+        raise ValueError(f"非法的消息来源 source：{source!r}，仅允许 {sorted(VALID_MESSAGE_SOURCES)}。")
+    return source
+
+
 # 幂等初始化 messages、session_compactions 与 session_consolidations 表结构及兼容迁移
 def init_schema(conn: sqlite3.Connection) -> None:
     conn.execute(
@@ -27,12 +37,24 @@ def init_schema(conn: sqlite3.Connection) -> None:
             chat_id TEXT NOT NULL,
             role TEXT NOT NULL,
             content TEXT NOT NULL,
-            created_at TEXT NOT NULL
+            created_at TEXT NOT NULL,
+            source TEXT NOT NULL DEFAULT 'chat'
         )
         """
     )
+    msg_cols = {
+        str(row["name"] if isinstance(row, sqlite3.Row) else row[1])
+        for row in conn.execute("PRAGMA table_info(messages)").fetchall()
+    }
+    if "source" not in msg_cols:
+        conn.execute(
+            "ALTER TABLE messages ADD COLUMN source TEXT NOT NULL DEFAULT 'chat'"
+        )
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_messages_chat_id ON messages (chat_id, id)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_messages_source ON messages (source, chat_id, id)"
     )
     conn.execute(
         """
@@ -93,18 +115,28 @@ class StateStore:
             "role": str(row["role"]),
             "content": str(row["content"]),
             "created_at": str(row["created_at"]),
+            "source": str(row["source"]),
         }
 
     # 在已持有锁的事务内插入单条消息并返回自增编号
-    def _insert_message(self, chat_id: str, role: str, content: str, created_at: str) -> int:
+    def _insert_message(
+        self,
+        chat_id: str,
+        role: str,
+        content: str,
+        created_at: str,
+        *,
+        source: str = "chat",
+    ) -> int:
+        valid_source = _validate_message_source(source)
         cursor = self.conn.execute(
-            "INSERT INTO messages (chat_id, role, content, created_at) VALUES (?, ?, ?, ?)",
-            (chat_id, role, content, created_at),
+            "INSERT INTO messages (chat_id, role, content, created_at, source) VALUES (?, ?, ?, ?, ?)",
+            (chat_id, role, content, created_at, valid_source),
         )
         assert cursor.lastrowid is not None
         return int(cursor.lastrowid)
 
-    # 追加一条对话消息（user 或 assistant），可选指定逻辑时间戳 created_at，返回自增消息编号
+    # 追加一条对话消息（user 或 assistant），可选指定逻辑时间戳与消息来源 source，返回自增消息编号
     def append_message(
         self,
         chat_id: str,
@@ -112,12 +144,33 @@ class StateStore:
         content: str,
         *,
         created_at: str | None = None,
+        source: str = "chat",
     ) -> int:
+        valid_source = _validate_message_source(source)
         stamp = created_at or datetime.now(UTC).isoformat()
         with self._lock:
-            msg_id = self._insert_message(chat_id, role, content, stamp)
+            msg_id = self._insert_message(chat_id, role, content, stamp, source=valid_source)
             self.conn.commit()
             return msg_id
+
+    # 在真实通道送达后向目标会话投影一条主动助手消息（source='proactive'），返回自增编号
+    def append_proactive_message(
+        self,
+        chat_id: str,
+        content: str,
+        *,
+        created_at: str | None = None,
+    ) -> int:
+        clean = content.strip()
+        if not clean:
+            raise ValueError("主动消息内容不能为空。")
+        return self.append_message(
+            chat_id,
+            "assistant",
+            clean,
+            created_at=created_at,
+            source="proactive",
+        )
 
     # 在同一事务内原子成对写入本轮 user 与 assistant 消息，可选传入本轮逻辑时间戳，返回 (user_msg_id, assistant_msg_id)
     def append_turn(
@@ -285,7 +338,7 @@ class StateStore:
         if limit is None:
             rows = self.conn.execute(
                 """
-                SELECT id, chat_id, role, content, created_at
+                SELECT id, chat_id, role, content, created_at, source
                 FROM messages
                 WHERE chat_id = ? AND id > ?
                 ORDER BY id ASC
@@ -297,7 +350,7 @@ class StateStore:
             return []
         rows = self.conn.execute(
             """
-            SELECT id, chat_id, role, content, created_at
+            SELECT id, chat_id, role, content, created_at, source
             FROM messages
             WHERE chat_id = ? AND id > ?
             ORDER BY id DESC
@@ -306,6 +359,89 @@ class StateStore:
             (chat_id, after_id, limit),
         ).fetchall()
         return [self._row_to_message(row) for row in reversed(rows)]
+
+    # 按时间正序现查指定会话最近的普通被动对话（source='chat'，排除主动推送消息）
+    def recent_passive_messages(
+        self,
+        chat_id: str,
+        *,
+        limit: int = 20,
+    ) -> list[dict[str, object]]:
+        if limit <= 0:
+            return []
+        with self._lock:
+            rows = self.conn.execute(
+                """
+                SELECT id, chat_id, role, content, created_at, source
+                FROM messages
+                WHERE chat_id = ? AND source = 'chat'
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (chat_id, int(limit)),
+            ).fetchall()
+        return [self._row_to_message(row) for row in reversed(rows)]
+
+    # 按时间正序现查近期已送达的主动助手消息，并附带之后同一会话用户是否接话（user_replied）
+    def recent_proactive_messages(
+        self,
+        chat_id: str | None = None,
+        *,
+        limit: int = 30,
+        since_iso: str | None = None,
+    ) -> list[dict[str, object]]:
+        if limit <= 0:
+            return []
+        clauses = ["m.role = 'assistant'", "m.source = 'proactive'"]
+        params: list[object] = []
+        if chat_id is not None:
+            clauses.append("m.chat_id = ?")
+            params.append(chat_id)
+        if since_iso is not None:
+            clean_since = str(since_iso).strip()
+            try:
+                parsed_since = datetime.fromisoformat(clean_since.replace("Z", "+00:00"))
+            except ValueError as exc:
+                raise ValueError(f"非法的 ISO 时间戳 since_iso：{since_iso!r}") from exc
+            since_utc = (
+                parsed_since.replace(tzinfo=UTC)
+                if parsed_since.tzinfo is None
+                else parsed_since.astimezone(UTC)
+            ).isoformat()
+            clauses.append("julianday(m.created_at) >= julianday(?)")
+            params.append(since_utc)
+        params.append(int(limit))
+        where_sql = " AND ".join(clauses)
+        with self._lock:
+            rows = self.conn.execute(
+                f"""
+                SELECT
+                    m.id,
+                    m.chat_id,
+                    m.role,
+                    m.content,
+                    m.created_at,
+                    m.source,
+                    EXISTS (
+                        SELECT 1
+                        FROM messages u
+                        WHERE u.chat_id = m.chat_id
+                          AND u.role = 'user'
+                          AND u.id > m.id
+                    ) AS user_replied
+                FROM messages m
+                WHERE {where_sql}
+                ORDER BY m.id DESC
+                LIMIT ?
+                """,
+                params,
+            ).fetchall()
+        result: list[dict[str, object]] = []
+        for row in reversed(rows):
+            item = self._row_to_message(row)
+            item["user_replied"] = bool(row["user_replied"])
+            result.append(item)
+        return result
 
     # 在单个互斥锁临界区内原子读取会话压缩状态与活跃消息列表，避免后台推进游标导致空洞
     def get_context_snapshot(
