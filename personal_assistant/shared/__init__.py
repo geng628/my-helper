@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 from personal_assistant.shared.files_policy import (
+    DEFAULT_REJECT_PATHS,
     DEFAULT_REJECT_SEGMENTS,
     FilesPolicy,
     collect_protected_inodes,
     hits_protected_inode,
+    is_sensitive_path,
     is_sensitive_segment,
     normalize_segment,
+    protected_data_subdirs,
 )
 from personal_assistant.shared.output_truncation import (
     DEFAULT_MAX_OFFLOAD_BYTES,
@@ -46,6 +49,7 @@ __all__ = [
     "DEFAULT_MAX_PREVIEW_LINES",
     "DEFAULT_OFFLOAD_MAX_FILES",
     "DEFAULT_OFFLOAD_TTL_SECONDS",
+    "DEFAULT_REJECT_PATHS",
     "DEFAULT_REJECT_SEGMENTS",
     "DEFAULT_SOFT_WRAP_CHARS",
     "EN_IRREGULAR_LEMMAS",
@@ -60,12 +64,14 @@ __all__ = [
     "format_date_with_weekday",
     "format_read_markdown_page",
     "hits_protected_inode",
+    "is_sensitive_path",
     "is_sensitive_segment",
     "load_dotenv",
     "normalize_segment",
     "now_shanghai",
     "parse_iso_date",
     "parse_retrieval_thresholds",
+    "protected_data_subdirs",
     "require_non_negative_float",
     "require_positive_int",
     "today_shanghai",

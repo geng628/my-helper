@@ -849,7 +849,11 @@ print(json.dumps({
 
 # 方法 8：config/tools.json 单源默认不变式守卫——禁止重复硬编码白名单并验证 Policy 完整继承单源默认值
 def test_tools_json_single_source_policy_defaults() -> None:
-    from personal_assistant.shared.files_policy import DEFAULT_REJECT_SEGMENTS, FilesPolicy
+    from personal_assistant.shared.files_policy import (
+        DEFAULT_REJECT_PATHS,
+        DEFAULT_REJECT_SEGMENTS,
+        FilesPolicy,
+    )
     from plugins.tools.shell_tools import (
         DEFAULT_ALLOWED_EXECUTABLES,
         DEFAULT_GIT_SUBCOMMANDS,
@@ -877,8 +881,19 @@ def test_tools_json_single_source_policy_defaults() -> None:
     assert shell_policy.allowed_git_subcommands == DEFAULT_GIT_SUBCOMMANDS
     assert shell_policy.reject_segments == DEFAULT_REJECT_SEGMENTS
     assert files_policy.reject_segments == DEFAULT_REJECT_SEGMENTS
+    assert shell_policy.reject_paths == DEFAULT_REJECT_PATHS
+    assert files_policy.reject_paths == DEFAULT_REJECT_PATHS
 
-    required_sensitive = {".git", ".env", "models.dsl", "models.json"}
+    required_sensitive = {
+        ".git",
+        ".env",
+        "models.dsl",
+        "models.json",
+        "telegram.json",
+        "web_auth.token",
+        "web_tickets.json",
+    }
     assert required_sensitive <= set(DEFAULT_REJECT_SEGMENTS)
     assert required_sensitive <= set(shell_policy.reject_segments)
     assert required_sensitive <= set(files_policy.reject_segments)
+    assert ("data", "config") in DEFAULT_REJECT_PATHS
