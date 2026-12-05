@@ -41,6 +41,14 @@ from personal_assistant.ai import (
     ThinkingDelta,
     TrackingModelClient,
 )
+from personal_assistant.assistant.background_turn import (
+    DEFAULT_BACKGROUND_MAX_PUSHES,
+    DEFAULT_BACKGROUND_MAX_SECONDS,
+    DEFAULT_BACKGROUND_MAX_STEPS,
+    DEFAULT_BACKGROUND_MAX_TOKENS,
+    BackgroundTurnResult,
+    run_isolated_background_turn,
+)
 from personal_assistant.assistant.builtin_tools import MemoryToolsetProvider
 from personal_assistant.assistant.commands import ToolsConfig
 from personal_assistant.shared.primitives import (
@@ -805,6 +813,49 @@ class AssistantApp:
                 if frame.get("type") == "done":
                     result = {k: v for k, v in frame.items() if k != "type"}
         return result
+
+    # 在隔离后台会话中运行一轮受控 ReAct：显式 push_message 才送达与投影，禁止改写长期记忆并支持主对话忙时让位
+    def run_background_turn(
+        self,
+        prompt: str,
+        *,
+        target_chat_id: str,
+        deliver: Callable[[str], None],
+        purpose: str = "background",
+        llm: ModelInvoker | None = None,
+        skip_if_busy: bool = True,
+        max_pushes: int = DEFAULT_BACKGROUND_MAX_PUSHES,
+        max_steps: int = DEFAULT_BACKGROUND_MAX_STEPS,
+        max_tokens: int = DEFAULT_BACKGROUND_MAX_TOKENS,
+        max_seconds: float = DEFAULT_BACKGROUND_MAX_SECONDS,
+        abort_signal: AbortSignal | None = None,
+    ) -> BackgroundTurnResult:
+        with self._llm_lock:
+            active_llm = llm if llm is not None else self.llm
+        turn_day, turn_created_at = self._turn_clock_stamp()
+        return run_isolated_background_turn(
+            prompt=prompt,
+            target_chat_id=target_chat_id,
+            deliver=deliver,
+            llm=active_llm,
+            state=self.state,
+            memory=self.memory,
+            context_assembler=self.context_assembler,
+            base_registry=self._tool_registry,
+            session_runtime=self.session_runtime,
+            cache_monitor=self.cache_monitor,
+            turn_day=turn_day,
+            turn_created_at=turn_created_at,
+            purpose=purpose,
+            skip_if_busy=skip_if_busy,
+            max_pushes=max_pushes,
+            max_steps=max_steps,
+            max_tokens=max_tokens,
+            max_seconds=max_seconds,
+            max_repeated_tool_calls=self.max_repeated_tool_calls,
+            clock=self._clock,
+            abort_signal=abort_signal,
+        )
 
     # 不经过模型，直接按关键词搜索本地 Markdown 文件（离线可用）
     def search(self, query: str, root: str = "data/memory", limit: int = 10) -> str:
