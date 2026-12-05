@@ -94,6 +94,7 @@ from personal_assistant.assistant.watch_collectors import (
     collect_all_sources,
 )
 from personal_assistant.assistant.watch_store import WatchStore
+from personal_assistant.assistant.watchman import WatchmanEngine, WatchmanPolicy
 
 
 # 从前端 ModelInvoker 剥离 TrackingModelClient 监控包装并提取底层 ModelProfile（非标准客户端返回 None）
@@ -941,6 +942,34 @@ class AssistantApp:
             now_fn=now_fn if now_fn is not None else self._scheduler_now,
         )
 
+    # 线程安全读取当前生效的值班只读 ModelInvoker（支持 /model 热重载后实时生效）
+    def _get_watch_llm(self) -> ModelInvoker:
+        with self._llm_lock:
+            return self.watch_llm
+
+    # 构造绑定当前应用观察存储、值班模型、忙态锁与隔离后台回合能力的轻量值班引擎
+    def create_watchman_engine(
+        self,
+        *,
+        target_chat_id: str,
+        deliver: Callable[[str], None],
+        policy: WatchmanPolicy | None = None,
+        now_fn: Callable[[], datetime] | None = None,
+    ) -> WatchmanEngine:
+        return WatchmanEngine(
+            store=self.watch_store,
+            watch_llm=self._get_watch_llm,
+            memory=self.memory,
+            state=self.state,
+            cache_monitor=self.cache_monitor,
+            target_chat_id=target_chat_id,
+            is_busy=self.session_runtime.is_busy,
+            deliver=deliver,
+            run_background_turn=self.run_background_turn,
+            policy=policy,
+            now_fn=now_fn if now_fn is not None else self._scheduler_now,
+        )
+
     # 运行统一观察源巡检（JSONL / 可选探针 / RSS-Atom / 本地到期扫描），并维护过期嘱托与待看保留期
     def collect_watch_events(
         self,
@@ -1005,6 +1034,8 @@ def build_app(
     project_root: Path | None = None,
     model_name: str | None = None,
     consolidator_model: str | None = None,
+    watch_model: str | None = None,
+    watch_llm: ModelInvoker | None = None,
     auto_consolidate: bool = True,
     compaction_policy: CompactionPolicy | None = None,
     compactor_llm: ModelInvoker | None = None,
@@ -1025,6 +1056,8 @@ def build_app(
         llm=llm,
         model_name=model_name,
         consolidator_model=consolidator_model,
+        watch_model=watch_model,
+        watch_llm=watch_llm,
         auto_consolidate=auto_consolidate,
         compaction_policy=compaction_policy,
         compactor_llm=compactor_llm,

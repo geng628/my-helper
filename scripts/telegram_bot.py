@@ -19,7 +19,14 @@ from personal_assistant.assistant.app import build_app
 from personal_assistant.assistant.scheduler import SchedulerDaemon
 from personal_assistant.assistant.telegram_bot import TelegramBotConfig, TelegramBotRunner
 from personal_assistant.assistant.telegram_client import TelegramClient
-from personal_assistant.shared.primitives import load_dotenv
+from personal_assistant.assistant.watchman import (
+    DEFAULT_DAILY_REVIEW_TIME,
+    DEFAULT_MAX_WAKES_PER_DAY,
+    DEFAULT_WATCH_INTERVAL_SECONDS,
+    WatchDaemon,
+    WatchmanPolicy,
+)
+from personal_assistant.shared.primitives import load_dotenv, require_non_negative_float
 
 
 # 解析 Telegram 常驻守护进程的命令行覆盖参数
@@ -33,6 +40,29 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--proxy", type=str, default=None, help="HTTP/HTTPS 代理地址（覆盖 TELEGRAM_PROXY）")
     parser.add_argument("--poll-timeout", type=int, default=30, help="getUpdates 长轮询秒数（默认 30）")
     parser.add_argument("--scheduler-interval", type=float, default=5.0, help="定时任务后台巡检间隔秒数（默认 5.0）")
+    parser.add_argument(
+        "--watch-interval",
+        type=float,
+        default=DEFAULT_WATCH_INTERVAL_SECONDS,
+        help="值班员与观察源后台巡检间隔秒数（默认 600.0；设为 0 关闭）",
+    )
+    parser.add_argument(
+        "--enable-watch-probes",
+        action="store_true",
+        help="允许执行 data/workspace/watch/sources/probes/ 下的可控探针脚本（默认关闭）",
+    )
+    parser.add_argument(
+        "--watch-max-wakes",
+        type=int,
+        default=DEFAULT_MAX_WAKES_PER_DAY,
+        help="值班员每日最多主动唤醒主助手次数（默认 5，超限转待看）",
+    )
+    parser.add_argument(
+        "--daily-review-time",
+        type=str,
+        default=DEFAULT_DAILY_REVIEW_TIME,
+        help="每日晚间复盘北京时间 HH:MM（默认 21:30；设为空串关闭）",
+    )
     return parser
 
 
@@ -108,6 +138,11 @@ def main(argv: list[str] | None = None) -> int:
         proxy_url=args.proxy,
         poll_timeout=args.poll_timeout,
     )
+    watch_interval = require_non_negative_float(args.watch_interval, "--watch-interval")
+    watch_policy = WatchmanPolicy(
+        max_wakes_per_day=args.watch_max_wakes,
+        daily_review_time=args.daily_review_time,
+    )
     app = build_app(
         data_root=args.data_dir,
         config_root=args.config_dir,
@@ -115,13 +150,18 @@ def main(argv: list[str] | None = None) -> int:
     )
     runner: TelegramBotRunner | None = None
     scheduler_daemon: SchedulerDaemon | None = None
+    watch_daemon: WatchDaemon | None = None
 
-    # 并发无阻断广播停机信号，再顺序回收定时守护与 Telegram 工作线程
+    # 并发无阻断广播停机信号给值班、定时与 Telegram 三守护，再顺序回收后台线程
     def _stop_all() -> None:
+        if watch_daemon is not None:
+            watch_daemon.request_stop()
         if scheduler_daemon is not None:
             scheduler_daemon.request_stop()
         if runner is not None:
             runner.request_stop()
+        if watch_daemon is not None:
+            watch_daemon.stop()
         if scheduler_daemon is not None:
             scheduler_daemon.stop()
         if runner is not None:
@@ -150,6 +190,17 @@ def main(argv: list[str] | None = None) -> int:
             scheduler_engine,
             poll_interval=args.scheduler_interval,
         )
+        if watch_interval > 0:
+            watch_engine = app.create_watchman_engine(
+                target_chat_id=config.chat_id,
+                deliver=bound_runner.deliver,
+                policy=watch_policy,
+            )
+            watch_daemon = WatchDaemon(
+                watch_engine,
+                poll_interval=watch_interval,
+                enable_probes=args.enable_watch_probes,
+            )
 
         with _install_graceful_shutdown(_stop_all):
             try:
@@ -157,13 +208,20 @@ def main(argv: list[str] | None = None) -> int:
             except StreamAbortedError:
                 return 0
             username = str(me.get("username") or me.get("id") or "bot")
+            watch_desc = (
+                f"值班巡检 {watch_interval:.1f}s（日上限 {watch_policy.max_wakes_per_day}，复盘 {watch_policy.daily_review_time or '关闭'}）"
+                if watch_daemon is not None
+                else "值班巡检已关闭"
+            )
             print(
                 f"[telegram] 已连接 @{username}，仅响应授权会话 chat_id={config.allowed_chat_id}"
-                f"（主会话 {config.chat_id}，定时巡检 {args.scheduler_interval:.1f}s）。",
+                f"（主会话 {config.chat_id}，定时巡检 {args.scheduler_interval:.1f}s，{watch_desc}）。",
                 file=sys.stderr,
                 flush=True,
             )
             scheduler_daemon.start()
+            if watch_daemon is not None:
+                watch_daemon.start()
             runner.serve_forever()
     finally:
         _stop_all()

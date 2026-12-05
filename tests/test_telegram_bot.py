@@ -885,7 +885,7 @@ def test_telegram_bot_runner_concurrent_storm_fuzz_and_invariants(tmp_path: Path
                         )
                         next_uid += 1
                     elif kind == "cmd":
-                        cmd = rng.choice(["/help", "/status", "/refresh", "/memory", "/unknown"])
+                        cmd = rng.choice(["/help", "/status", "/inbox", "/watches", "/log", "/refresh", "/memory", "/unknown"])
                         mock.updates.append({"update_id": next_uid, "message": {"chat": {"id": 777}, "text": cmd}})
                         next_uid += 1
                     elif kind == "chat":
@@ -954,3 +954,217 @@ def test_telegram_bot_runner_concurrent_storm_fuzz_and_invariants(tmp_path: Path
             runner.stop()
             app.close()
             mock.close()
+
+
+# 验证 Telegram /inbox /watches /log /status 命令、WatchDaemon 端到端主动唤醒推送与 scripts/telegram_bot.py 三守护参数
+def test_telegram_watch_commands_watch_daemon_e2e_and_script_watch_flags(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import datetime
+
+    from personal_assistant.assistant.watch_store import WatchEventDraft
+    from personal_assistant.assistant.watchman import WatchDaemon, WatchmanPolicy
+    from personal_assistant.shared.primitives import SHANGHAI_TZ
+
+    secret_token = "555555:WATCH-BOT"
+    mock = _MockTelegramServer(secret_token)
+    try:
+        cfg = TelegramBotConfig(
+            bot_token=secret_token,
+            allowed_chat_id="777",
+            api_base=mock.base_url,
+            poll_timeout=1,
+            offset_path=tmp_path / "data" / "state" / "telegram_offset.json",
+        )
+        main_llm = _FakeTelegramLLM(
+            [
+                (
+                    "",
+                    [
+                        ToolCall(
+                            id="wake-push-1",
+                            name="push_message",
+                            arguments=json.dumps({"text": "【值班唤醒】论文截稿就在明天！"}),
+                        )
+                    ],
+                ),
+                ("已告知用户", []),
+            ]
+        )
+        watch_llm = _FakeTelegramLLM(
+            [
+                (
+                    json.dumps(
+                        {
+                            "decisions": [
+                                {"id": "evt-000001", "action": "wake", "reason": "命中嘱托"},
+                                {"id": "evt-000002", "action": "inbox", "reason": "稍后阅读"},
+                            ]
+                        },
+                        ensure_ascii=False,
+                    ),
+                    [],
+                ),
+            ]
+        )
+        fixed_now = datetime(2026, 12, 5, 15, 0, tzinfo=SHANGHAI_TZ)
+        app = AssistantApp(
+            data_root=tmp_path / "data",
+            project_root=tmp_path,
+            llm=main_llm,
+            watch_llm=watch_llm,
+            auto_consolidate=False,
+            auto_compact=False,
+            today_fn=lambda: fixed_now.date(),
+        )
+        client = TelegramClient(cfg.bot_token, api_base=cfg.api_base, timeout=5.0)
+        runner = TelegramBotRunner(app=app, client=client, config=cfg, log_stream=io.StringIO())
+        try:
+            # 1) 工作区尚空时，/inbox、/watches、/log 返回友好中文空提示，/help 列出三个新命令
+            mock.updates.extend(
+                [
+                    {"update_id": 1, "message": {"chat": {"id": 777}, "text": "/help"}},
+                    {"update_id": 2, "message": {"chat": {"id": 777}, "text": "/inbox"}},
+                    {"update_id": 3, "message": {"chat": {"id": 777}, "text": "/watches"}},
+                    {"update_id": 4, "message": {"chat": {"id": 777}, "text": "/log"}},
+                    {"update_id": 5, "message": {"chat": {"id": 777}, "text": "/log bad-date"}},
+                    {"update_id": 6, "message": {"chat": {"id": 777}, "text": "/log 2026-02-30"}},
+                ]
+            )
+            assert runner.poll_once() == 6
+            initial_texts = [str(m["text"]) for m in mock.sent_messages]
+            assert any("/inbox" in t and "/watches" in t and "/log" in t for t in initial_texts)
+            assert any("待看列表（inbox.md）为空" in t for t in initial_texts)
+            assert any("嘱托清单（WATCH.md）为空" in t for t in initial_texts)
+            assert any("暂无值班流水记录" in t for t in initial_texts)
+            assert any("用法：/log [YYYY-MM-DD]" in t for t in initial_texts)
+            assert any("日期无效" in t for t in initial_texts)
+
+            # 2) 写入嘱托与观察事件，通过 app.create_watchman_engine + WatchDaemon.run_once 真实走完端到端推送
+            app.watch_store.ensure_workspace()
+            app.watch_store.watch_file.write_text("# 嘱托\n- 论文截稿务必提醒\n", encoding="utf-8")
+            app.watch_store.emit_many(
+                [
+                    WatchEventDraft(source="local:memory_deadline", title="论文截稿提醒"),
+                    WatchEventDraft(source="rss:tech", title="内核架构长文", url="https://example.com/kernel"),
+                ],
+                now=fixed_now,
+            )
+            engine = app.create_watchman_engine(
+                target_chat_id=cfg.chat_id,
+                deliver=runner.deliver,
+                policy=WatchmanPolicy(max_wakes_per_day=5, daily_review_time="21:30"),
+                now_fn=lambda: fixed_now,
+            )
+            daemon = WatchDaemon(engine, poll_interval=1.0, log_stream=io.StringIO())
+            tick_out, rev_out = daemon.run_once(now=fixed_now)
+            assert tick_out.status == "ok" and tick_out.waked == 1 and tick_out.inboxed == 1 and tick_out.pushed == 1
+            assert rev_out.status == "not_due"
+            assert any("【值班唤醒】论文截稿就在明天！" in str(m["text"]) for m in mock.sent_messages)
+
+            # 3) 通过 Telegram 命令实时查看 /inbox、/watches、/log、/log 2026-12-05 与 /status
+            before_count = len(mock.sent_messages)
+            mock.updates.extend(
+                [
+                    {"update_id": 7, "message": {"chat": {"id": 777}, "text": "/inbox"}},
+                    {"update_id": 8, "message": {"chat": {"id": 777}, "text": "/watches"}},
+                    {"update_id": 9, "message": {"chat": {"id": 777}, "text": "/log 2026-12-05"}},
+                    {"update_id": 10, "message": {"chat": {"id": 777}, "text": "/status"}},
+                ]
+            )
+            assert runner.poll_once() == 4
+            after_texts = [str(m["text"]) for m in mock.sent_messages[before_count:]]
+            assert any("内核架构长文" in t for t in after_texts)
+            assert any("论文截稿务必提醒" in t for t in after_texts)
+            assert any("evt-000001" in t and "值班模型" in t for t in after_texts)
+            assert any("值班：未消费事件 0 条｜今日唤醒 1 次" in t for t in after_texts)
+
+            # 4) 软链接篡改 inbox.md 时 /inbox 友好报错且绝不崩守护进程；state.json 损坏时 /status 展示值班异常
+            decoy = tmp_path / "decoy.md"
+            decoy.write_text("secret", encoding="utf-8")
+            app.watch_store.inbox_file.unlink()
+            app.watch_store.inbox_file.symlink_to(decoy)
+            mock.updates.append({"update_id": 11, "message": {"chat": {"id": 777}, "text": "/inbox"}})
+            assert runner.poll_once() == 1
+            assert "读取值班文件失败" in str(mock.sent_messages[-1]["text"])
+
+            (app.watch_store.events_dir / "2026-12-05.jsonl").write_text("{broken\n", encoding="utf-8")
+            mock.updates.append({"update_id": 12, "message": {"chat": {"id": 777}, "text": "/status"}})
+            assert runner.poll_once() == 1
+            assert "值班状态异常" in str(mock.sent_messages[-1]["text"])
+        finally:
+            runner.stop()
+            app.close()
+    finally:
+        mock.close()
+
+    # 5) 验证 scripts/telegram_bot.py 新增值班 CLI 参数解析、非法值 fail-fast 与 --watch-interval 0/正值三守护停机
+    script_path = Path(__file__).resolve().parent.parent / "scripts" / "telegram_bot.py"
+    spec = importlib.util.spec_from_file_location("telegram_bot_script_watch_mod", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    parsed = mod._build_parser().parse_args(
+        [
+            "--watch-interval",
+            "120",
+            "--enable-watch-probes",
+            "--watch-max-wakes",
+            "3",
+            "--daily-review-time",
+            "22:00",
+        ]
+    )
+    assert parsed.watch_interval == 120.0
+    assert parsed.enable_watch_probes is True
+    assert parsed.watch_max_wakes == 3
+    assert parsed.daily_review_time == "22:00"
+
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123456:WATCH-SCRIPT")
+    with pytest.raises(ValueError, match="--watch-interval"):
+        mod.main(["--allowed-chat-id", "123", "--watch-interval", "-1"])
+    with pytest.raises(ValueError, match="daily_review_time"):
+        mod.main(["--allowed-chat-id", "123", "--daily-review-time", "99:99"])
+
+    # 6) 真实跑通 scripts/telegram_bot.py main() 三守护（WatchDaemon + SchedulerDaemon + TelegramBotRunner）启动与 SIGTERM 并发停机
+    import os
+    import signal
+
+    live_token = "555555:LIVE-THREE-DAEMONS"
+    live_mock = _MockTelegramServer(live_token)
+    try:
+        live_mock.block_get_updates_event = threading.Event()
+        monkeypatch.setenv("TELEGRAM_BOT_TOKEN", live_token)
+
+        # 等长轮询进入阻塞后向本进程发送 SIGTERM，验证三守护在 2 秒内协同干净退出
+        def _trigger_sigterm() -> None:
+            if live_mock.get_updates_entered.wait(timeout=3.0):
+                os.kill(os.getpid(), signal.SIGTERM)
+
+        killer = threading.Thread(target=_trigger_sigterm, daemon=True)
+        killer.start()
+        started = time.monotonic()
+        rc = mod.main(
+            [
+                "--allowed-chat-id",
+                "777",
+                "--api-base",
+                live_mock.base_url,
+                "--poll-timeout",
+                "10",
+                "--scheduler-interval",
+                "0.5",
+                "--watch-interval",
+                "0.5",
+                "--data-dir",
+                str(tmp_path / "live_three_data"),
+                "--config-dir",
+                str(tmp_path / "live_three_empty_cfg"),
+            ]
+        )
+        killer.join(timeout=2.0)
+        assert rc == 0
+        assert (time.monotonic() - started) < 3.0
+    finally:
+        live_mock.close()

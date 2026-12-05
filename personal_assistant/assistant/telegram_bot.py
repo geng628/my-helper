@@ -8,6 +8,7 @@ import sys
 import threading
 from collections import deque
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 from typing import TextIO
 
@@ -33,12 +34,16 @@ __all__ = [
 ]
 
 _CHAT_ID_RE = re.compile(r"-?\d+")
+_ISO_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 _HELP_TEXT = (
     "可用命令：\n"
     "/help - 查看命令说明\n"
     "/stop - 立即中止当前正在生成的回复并清空排队消息\n"
-    "/status - 查看当前模型、记忆、定时任务与缓存状态\n"
+    "/status - 查看当前模型、记忆、定时任务、值班与缓存状态\n"
     "/jobs [all | cancel <job_id>] - 查看或取消当前会话的定时任务\n"
+    "/inbox - 查看值班员整理的待看列表（inbox.md）\n"
+    "/watches - 查看当前嘱托清单（WATCH.md）\n"
+    "/log [YYYY-MM-DD] - 查看今日或指定日期的值班决策流水\n"
     "/model [名称] - 查看或热切换已配置模型\n"
     "/memory - 查看 MEMORY.md 索引、规则与最近备忘\n"
     "/refresh - 刷新系统提示词并重置压缩降级状态"
@@ -281,10 +286,22 @@ class TelegramBotRunner:
             else "N/A"
         )
         chat_jobs = len(self.app.schedule_store.list_jobs(chat_id=self.config.chat_id, active_only=True))
+        watch = st.get("watch") if isinstance(st.get("watch"), dict) else {}
+        if "error" in watch:
+            safe_watch_err = redact_telegram_token(str(watch["error"]), self.config.bot_token)
+            watch_line = f"值班状态异常：{safe_watch_err}"
+        else:
+            last_rev = str(watch.get("last_daily_review_date") or "").strip()
+            rev_suffix = f"｜最近复盘 {last_rev}" if last_rev else ""
+            watch_line = (
+                f"值班：未消费事件 {watch.get('unconsumed_events', 0)} 条"
+                f"｜今日唤醒 {watch.get('today_wakes', 0)} 次{rev_suffix}"
+            )
         return (
             f"状态：运行中（会话 {self.config.chat_id}）\n"
             f"模型已配置：{'是' if st.get('llm_configured') else '否'}\n"
             f"消息总数：{st.get('messages', 0)}｜记忆文件数：{st.get('memory_files', 0)}｜生效定时任务：{chat_jobs}\n"
+            f"{watch_line}\n"
             f"服务端 KV 命中率：{hit_str}｜检索引擎：{st.get('retriever', '-')}"
         )
 
@@ -310,6 +327,31 @@ class TelegramBotRunner:
                 return f"取消定时任务失败：{safe_err}"
             return f"已取消定时任务 `{cancelled.job_id}`（原内容：{cancelled.payload}）。"
         return "用法：/jobs [all | cancel <job_id>]"
+
+    # 处理 /inbox、/watches 与 /log [YYYY-MM-DD] 值班透明查看命令（读取失败统一脱敏反馈）
+    def _handle_watch_view_command(self, cmd: str, arg: str) -> str:
+        try:
+            if cmd == "/inbox":
+                body = self.app.watch_store.read_inbox().strip()
+                return body or "当前待看列表（inbox.md）为空。"
+            if cmd == "/watches":
+                body = self.app.watch_store.read_watch_instructions().strip()
+                return body or "当前嘱托清单（WATCH.md）为空。"
+            clean_arg = arg.strip()
+            if not clean_arg:
+                target_day = self.app.watch_store.now().date()
+            else:
+                if not _ISO_DATE_RE.fullmatch(clean_arg):
+                    return "用法：/log [YYYY-MM-DD]（例如：/log 2026-12-05）"
+                try:
+                    target_day = date.fromisoformat(clean_arg)
+                except ValueError:
+                    return f"日期无效：{clean_arg!r}，请使用 YYYY-MM-DD 格式。"
+            body = self.app.watch_store.read_day_log(target_day).strip()
+            return body or f"{target_day.isoformat()} 暂无值班流水记录。"
+        except Exception as exc:  # noqa: BLE001
+            safe_err = redact_telegram_token(f"{type(exc).__name__}: {exc}", self.config.bot_token)
+            return f"读取值班文件失败：{safe_err}"
 
     # 处理 /model 与 /model <name> 命令：无参列出模型，有参先校验配置存在再执行热切换（报错统一脱敏）
     def _handle_model_command(self, arg: str) -> str:
@@ -355,6 +397,8 @@ class TelegramBotRunner:
             return self._format_status()
         if cmd_raw == "/jobs":
             return self._handle_jobs_command(arg)
+        if cmd_raw in {"/inbox", "/watches", "/log"}:
+            return self._handle_watch_view_command(cmd_raw, arg)
         if cmd_raw == "/model":
             return self._handle_model_command(arg)
         if cmd_raw == "/memory":
