@@ -30,6 +30,11 @@ ENV TZ=Asia/Shanghai \
     MY_HELPER_CONFIG=/app/config \
     MY_HELPER_USER_CONFIG=/app/data/config
 
+LABEL org.opencontainers.image.source="https://github.com/geng628/my-helper" \
+      org.opencontainers.image.title="My Helper v2" \
+      org.opencontainers.image.description="Zero-dependency pure Python personal AI assistant with read-only kernel sandbox" \
+      org.opencontainers.image.licenses="MIT"
+
 USER 1000:1000
 
 EXPOSE 8765
