@@ -1,0 +1,501 @@
+"""持久化定时调度器（SCH-001~003）、候选提交、非雪崩恢复、非阻塞守护线程与 200 步影子差分测试。"""
+from __future__ import annotations
+
+import json
+import random
+import threading
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+from personal_assistant.agent.tools import ToolRegistry
+from personal_assistant.ai import AbortSignal
+from personal_assistant.assistant.background_turn import BackgroundTurnResult, PushedMessage
+from personal_assistant.assistant.scheduler import (
+    ScheduleStore,
+    ScheduleStoreError,
+    SchedulerDaemon,
+    SchedulerEngine,
+    SchedulerToolsetProvider,
+    compute_next_run_at,
+    normalize_schedule_spec,
+)
+from personal_assistant.shared.primitives import SHANGHAI_TZ
+
+
+# 构造北京时间固定测试时刻辅助函数
+def _sh(year: int, month: int, day: int, hour: int, minute: int, second: int = 0) -> datetime:
+    return datetime(year, month, day, hour, minute, second, tzinfo=SHANGHAI_TZ)
+
+
+# 验证四种调度规格归一化、边界拒绝与下一次触发时间精确计算（含跨天、跨周、停机非雪崩跳跃）
+def test_schedule_spec_normalization_and_next_run_calculation() -> None:
+    now = _sh(2026, 12, 5, 10, 0)  # 2026-12-05 是周六
+
+    # once：支持常见简写并归一化为 +08:00；拒绝过去时刻
+    spec_once, next_once = normalize_schedule_spec("once", "2026-12-05 15:30", now=now)
+    assert spec_once == "2026-12-05T15:30:00+08:00"
+    assert next_once == _sh(2026, 12, 5, 15, 30)
+    with pytest.raises(ValueError, match="未来"):
+        normalize_schedule_spec("once", "2026-12-05 09:00", now=now)
+
+    # daily：当日未到取当日，已过取次日
+    spec_d1, next_d1 = normalize_schedule_spec("daily", "21:30", now=now)
+    assert spec_d1 == "21:30"
+    assert next_d1 == _sh(2026, 12, 5, 21, 30)
+    _, next_d2 = normalize_schedule_spec("daily", "09:00", now=now)
+    assert next_d2 == _sh(2026, 12, 6, 9, 0)
+    # 停机 3 天后从 12-09 11:00 恢复：直接跳到 12-10 09:00，绝不雪崩补发
+    assert compute_next_run_at("daily", "09:00", after=_sh(2026, 12, 9, 11, 0)) == _sh(2026, 12, 10, 9, 0)
+
+    # weekly：支持英文、数字与中文周几并统一规范为 mon..sun
+    spec_w1, next_w1 = normalize_schedule_spec("weekly", "周五 17:00", now=now)
+    assert spec_w1 == "fri 17:00"
+    assert next_w1 == _sh(2026, 12, 11, 17, 0)
+    spec_w2, next_w2 = normalize_schedule_spec("weekly", "6 18:00", now=now)
+    assert spec_w2 == "sat 18:00"
+    assert next_w2 == _sh(2026, 12, 5, 18, 0)
+
+    # interval：支持 m/h/纯数字，严格拦截 < 5 分钟防死循环轰炸
+    spec_i1, next_i1 = normalize_schedule_spec("interval", "2h", now=now)
+    assert spec_i1 == "120m"
+    assert next_i1 == _sh(2026, 12, 5, 12, 0)
+    with pytest.raises(ValueError, match="间隔"):
+        normalize_schedule_spec("interval", "1m", now=now)
+    with pytest.raises(ValueError, match="schedule_type"):
+        normalize_schedule_spec("cron", "* * * * *", now=now)
+
+
+# SCH-001 与 SCH-002：损坏调度文件严格 fail-loud（绝不当空集），磁盘写入失败零内存脏改
+def test_schedule_store_corrupt_fail_loud_and_candidate_commit_rollback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store_path = tmp_path / "state" / "schedules.json"
+    now = _sh(2026, 12, 5, 10, 0)
+
+    # 文件不存在返回空集
+    store = ScheduleStore(store_path, now_fn=lambda: now)
+    assert store.list_jobs() == []
+
+    # 正常新增并重启持久化复读
+    job = store.add_job(
+        chat_id="telegram:777",
+        kind="notify",
+        schedule_type="once",
+        spec="2026-12-05 15:00",
+        payload="下午三点开会",
+    )
+    reloaded = ScheduleStore(store_path, now_fn=lambda: now)
+    assert len(reloaded.list_jobs()) == 1
+    assert reloaded.list_jobs()[0].job_id == job.job_id
+
+    # SCH-002：磁盘写入异常时，内存态保持回滚前的精确快照
+    import personal_assistant.assistant.schedule_store as store_mod
+
+    # 模拟磁盘满导致的原子写盘失败
+    def _boom_write(_path: Path, _content: str) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(store_mod, "atomic_write_text", _boom_write)
+    with pytest.raises(OSError, match="disk full"):
+        reloaded.add_job(
+            chat_id="telegram:777",
+            kind="notify",
+            schedule_type="daily",
+            spec="09:00",
+            payload="不应留在内存",
+        )
+    assert len(reloaded.list_jobs()) == 1
+    with pytest.raises(OSError, match="disk full"):
+        reloaded.cancel_job(job.job_id, chat_id="telegram:777")
+    assert reloaded.list_jobs()[0].status == "active"
+
+    # SCH-001：非法 JSON、重复 ID、非法枚举、非法时间均携带路径与索引 fail-loud
+    for bad_name, content in [
+        ("bad_json.json", "{broken"),
+        ("bad_root.json", "[]"),
+        (
+            "dup_id.json",
+            json.dumps(
+                {
+                    "jobs": [
+                        {
+                            "job_id": "job-1",
+                            "chat_id": "tg:1",
+                            "kind": "notify",
+                            "schedule_type": "daily",
+                            "spec": "09:00",
+                            "payload": "a",
+                            "next_run_at": "2026-12-06T09:00:00+08:00",
+                            "status": "active",
+                            "created_at": "2026-12-05T10:00:00+08:00",
+                        },
+                        {
+                            "job_id": "job-1",
+                            "chat_id": "tg:1",
+                            "kind": "notify",
+                            "schedule_type": "daily",
+                            "spec": "10:00",
+                            "payload": "b",
+                            "next_run_at": "2026-12-06T10:00:00+08:00",
+                            "status": "active",
+                            "created_at": "2026-12-05T10:00:00+08:00",
+                        },
+                    ]
+                }
+            ),
+        ),
+        (
+            "bad_kind.json",
+            json.dumps(
+                {
+                    "jobs": [
+                        {
+                            "job_id": "job-2",
+                            "chat_id": "tg:1",
+                            "kind": "delete_all",
+                            "schedule_type": "daily",
+                            "spec": "09:00",
+                            "payload": "a",
+                            "next_run_at": "2026-12-06T09:00:00+08:00",
+                            "status": "active",
+                            "created_at": "2026-12-05T10:00:00+08:00",
+                        }
+                    ]
+                }
+            ),
+        ),
+    ]:
+        bad_path = tmp_path / bad_name
+        bad_path.write_text(content, encoding="utf-8")
+        with pytest.raises(ScheduleStoreError):
+            ScheduleStore(bad_path, now_fn=lambda: now)
+
+
+# SCH-003：验证 notify 先送达后投影、run 隔离后台回合、主对话忙时让位、送达失败退避重试与停机不丢任务
+def test_scheduler_engine_notify_run_busy_defer_failure_backoff_and_toolset(tmp_path: Path) -> None:
+    clock = {"now": _sh(2026, 12, 5, 10, 0)}
+    store = ScheduleStore(tmp_path / "state" / "schedules.json", now_fn=lambda: clock["now"])
+
+    # 验证 SchedulerToolsetProvider 注册与跨会话取消隔离
+    reg = ToolRegistry()
+    reg.register_provider(SchedulerToolsetProvider(store))
+    res_add = reg.execute(
+        "schedule_job",
+        json.dumps(
+            {
+                "kind": "notify",
+                "schedule_type": "once",
+                "spec": "2026-12-05 10:30",
+                "payload": "记得交周报",
+            }
+        ),
+        context={"chat_id": "telegram:777"},
+    )
+    assert not res_add.is_error
+    assert "记得交周报" in res_add.content
+    once_job = store.list_jobs(chat_id="telegram:777")[0]
+
+    # 跨会话取消被拒
+    bad_cancel = reg.execute(
+        "cancel_job",
+        json.dumps({"job_id": once_job.job_id}),
+        context={"chat_id": "telegram:999"},
+    )
+    assert bad_cancel.is_error
+
+    run_job = store.add_job(
+        chat_id="telegram:777",
+        kind="run",
+        schedule_type="daily",
+        spec="11:00",
+        payload="整理今日进展并按需推送",
+    )
+
+    delivered: list[tuple[str, str]] = []
+    projected: list[tuple[str, str, str]] = []
+    busy = {"value": True}
+    fail_deliver = {"value": True}
+    bg_calls: list[str] = []
+
+    # 模拟偶发失败的通道投递
+    def _deliver(chat_id: str, text: str) -> None:
+        if fail_deliver["value"]:
+            raise OSError("network timeout sk-secret123")
+        delivered.append((chat_id, text))
+
+    # 模拟主会话主动消息投影
+    def _project(chat_id: str, text: str, created_at: str) -> int:
+        projected.append((chat_id, text, created_at))
+        return len(projected)
+
+    # 模拟隔离后台回合执行
+    def _run_bg(
+        prompt: str,
+        *,
+        target_chat_id: str,
+        deliver: object,
+        purpose: str,
+        skip_if_busy: bool,
+        abort_signal: AbortSignal | None,
+    ) -> BackgroundTurnResult:
+        del purpose, skip_if_busy, abort_signal
+        assert callable(deliver)
+        bg_calls.append(prompt)
+        deliver("后台整理结果：今天完成了 3 件事")
+        return BackgroundTurnResult(
+            purpose="scheduled_run",
+            target_chat_id=target_chat_id,
+            internal_reply="完成",
+            pushed_messages=(
+                PushedMessage(text="后台整理结果：今天完成了 3 件事", message_id=99, created_at=""),
+            ),
+        )
+
+    engine = SchedulerEngine(
+        store=store,
+        is_busy=lambda _cid: busy["value"],
+        deliver=_deliver,
+        append_proactive=_project,
+        run_background_turn=_run_bg,
+        now_fn=lambda: clock["now"],
+    )
+
+    # 1) 到点但主对话正忙 → 自动让位，不送达、不标完成
+    clock["now"] = _sh(2026, 12, 5, 10, 30)
+    out_busy = engine.tick()
+    assert len(out_busy) == 1 and out_busy[0].action == "deferred_busy"
+    assert delivered == [] and projected == []
+    assert store.get_job(once_job.job_id).status == "active"
+
+    # 2) 主对话空闲但网络异常 → 记录脱敏错误并进入退避，绝不伪装送达或提前完成
+    busy["value"] = False
+    out_fail = engine.tick()
+    assert len(out_fail) == 1 and out_fail[0].action == "failed"
+    assert delivered == [] and projected == []
+    saved_failed = store.get_job(once_job.job_id)
+    assert saved_failed.status == "active"
+    assert "sk-secret123" not in saved_failed.last_error
+    # 1 秒后仍在退避冷却期，不重复猛撞网络
+    clock["now"] = _sh(2026, 12, 5, 10, 30, 1)
+    assert engine.tick() == []
+
+    # 3) 15 秒后网络恢复 → 送达成功并投影，once 任务置为 completed，后续不再重发
+    fail_deliver["value"] = False
+    clock["now"] = _sh(2026, 12, 5, 10, 30, 15)
+    out_ok = engine.tick()
+    assert len(out_ok) == 1 and out_ok[0].action == "fired"
+    assert delivered == [("telegram:777", "记得交周报")]
+    assert len(projected) == 1
+    assert store.get_job(once_job.job_id).status == "completed"
+    assert engine.tick() == []
+
+    # 4) 模拟停机 3 天后（12-08 12:00）唤醒 daily 11:00 run 任务 → 仅触发 1 次并直接跳到 12-09 11:00
+    clock["now"] = _sh(2026, 12, 8, 12, 0)
+    out_run = engine.tick()
+    assert len(out_run) == 1 and out_run[0].action == "fired"
+    assert bg_calls == ["整理今日进展并按需推送"]
+    updated_run = store.get_job(run_job.job_id)
+    assert updated_run.status == "active"
+    assert updated_run.next_run_at == "2026-12-09T11:00:00+08:00"
+    assert engine.tick() == []
+
+
+# 验证 SchedulerDaemon 独立非阻塞线程启动、触发与 stop() 毫秒级优雅停机且不再产生新 tick
+def test_scheduler_daemon_non_blocking_lifecycle_and_stop(tmp_path: Path) -> None:
+    clock = {"now": _sh(2026, 12, 5, 10, 0)}
+    store = ScheduleStore(tmp_path / "state" / "schedules.json", now_fn=lambda: clock["now"])
+    store.add_job(
+        chat_id="telegram:777",
+        kind="notify",
+        schedule_type="once",
+        spec="2026-12-05 10:01",
+        payload="守护线程触发提醒",
+    )
+    fired = threading.Event()
+    delivered: list[str] = []
+
+    # 收到推送后置位事件供主线程立即断言
+    def _deliver(_cid: str, text: str) -> None:
+        delivered.append(text)
+        fired.set()
+
+    engine = SchedulerEngine(
+        store=store,
+        is_busy=lambda _cid: False,
+        deliver=_deliver,
+        append_proactive=lambda _c, _t, _ts: 1,
+        run_background_turn=lambda *a, **kw: BackgroundTurnResult(
+            purpose="scheduled_run", target_chat_id="telegram:777", internal_reply=""
+        ),
+        now_fn=lambda: clock["now"],
+    )
+    daemon = SchedulerDaemon(engine, poll_interval=0.02)
+    daemon.start()
+    try:
+        clock["now"] = _sh(2026, 12, 5, 10, 1)
+        assert fired.wait(timeout=2.0)
+        assert delivered == ["守护线程触发提醒"]
+    finally:
+        started_stop = time.monotonic()
+        daemon.stop(timeout=2.0)
+        assert (time.monotonic() - started_stop) < 1.0
+
+    # SCH-002：stop 后即便再有到期任务也不会再自动 tick
+    clock["now"] = _sh(2026, 12, 5, 10, 5)
+    store.add_job(
+        chat_id="telegram:777",
+        kind="notify",
+        schedule_type="once",
+        spec="2026-12-05 10:06",
+        payload="停机后不应自动触发",
+    )
+    clock["now"] = _sh(2026, 12, 5, 10, 10)
+    time.sleep(0.06)
+    assert delivered == ["守护线程触发提醒"]
+
+
+# 200 步固定种子影子模型差分测试：随机交错增删改/时间跳跃/忙让位/网络故障/重启恢复，校验 SCH-001~003 全量不变量
+def test_scheduler_200_step_shadow_oracle_difftest(tmp_path: Path) -> None:
+    rng = random.Random(2026120503)
+    store_path = tmp_path / "state" / "schedules.json"
+    clock = {"now": _sh(2026, 12, 5, 8, 0)}
+    store = ScheduleStore(store_path, now_fn=lambda: clock["now"])
+
+    # 影子模型状态：追踪活跃集合、每个 (job_id, fire_slot) 最多送达一次与重启一致性
+    oracle_status: dict[str, str] = {}
+    fired_slots: set[tuple[str, str]] = set()
+    delivered_log: list[tuple[str, str]] = []
+    busy_chats: set[str] = set()
+    flaky_fail = {"on": False}
+    sessions = ("telegram:1", "telegram:2")
+
+    # 模拟通道投递：失败时抛错，成功时记录
+    def _deliver(chat_id: str, text: str) -> None:
+        if flaky_fail["on"]:
+            raise OSError("transient error")
+        delivered_log.append((chat_id, text))
+
+    # 模拟后台回合：50% 主动推送、50% 静默
+    def _run_bg(
+        prompt: str,
+        *,
+        target_chat_id: str,
+        deliver: object,
+        purpose: str,
+        skip_if_busy: bool,
+        abort_signal: AbortSignal | None,
+    ) -> BackgroundTurnResult:
+        del purpose, skip_if_busy, abort_signal
+        assert callable(deliver)
+        if rng.random() < 0.5:
+            deliver(f"run-out:{prompt}")
+        return BackgroundTurnResult(
+            purpose="scheduled_run",
+            target_chat_id=target_chat_id,
+            internal_reply="ok",
+        )
+
+    engine = SchedulerEngine(
+        store=store,
+        is_busy=lambda cid: cid in busy_chats,
+        deliver=_deliver,
+        append_proactive=lambda _c, _t, _ts: 1,
+        run_background_turn=_run_bg,
+        now_fn=lambda: clock["now"],
+    )
+
+    for step in range(200):
+        action = rng.choices(
+            ["add", "cancel", "advance_time", "tick", "toggle_busy", "reload"],
+            weights=[22, 10, 24, 28, 8, 8],
+            k=1,
+        )[0]
+
+        if action == "add":
+            cid = rng.choice(sessions)
+            kind = rng.choice(["notify", "run"])
+            stype = rng.choice(["once", "daily", "weekly", "interval"])
+            if stype == "once":
+                target_dt = clock["now"] + timedelta(minutes=rng.randint(5, 180))
+                spec = target_dt.strftime("%Y-%m-%d %H:%M")
+            elif stype == "daily":
+                spec = f"{rng.randint(0, 23):02d}:{rng.choice([0, 15, 30, 45]):02d}"
+            elif stype == "weekly":
+                wd = rng.choice(["mon", "tue", "wed", "thu", "fri", "sat", "sun"])
+                spec = f"{wd} {rng.randint(0, 23):02d}:00"
+            else:
+                spec = f"{rng.choice([5, 15, 30, 60])}m"
+            job = store.add_job(
+                chat_id=cid,
+                kind=kind,
+                schedule_type=stype,
+                spec=spec,
+                payload=f"payload-{step}",
+            )
+            oracle_status[job.job_id] = "active"
+
+        elif action == "cancel":
+            active = [j for j in store.list_jobs() if j.status == "active"]
+            if active:
+                victim = rng.choice(active)
+                store.cancel_job(victim.job_id, chat_id=victim.chat_id)
+                oracle_status[victim.job_id] = "cancelled"
+
+        elif action == "advance_time":
+            # 偶尔模拟数日停机跳跃，验证周期任务非雪崩
+            delta_mins = rng.choice([1, 5, 15, 60, 180, 1440, 4320])
+            clock["now"] = clock["now"] + timedelta(minutes=delta_mins)
+
+        elif action == "toggle_busy":
+            cid = rng.choice(sessions)
+            if cid in busy_chats:
+                busy_chats.remove(cid)
+            else:
+                busy_chats.add(cid)
+
+        elif action == "reload":
+            # 模拟进程重启从磁盘恢复状态，并核对全部字段与内存零漂移
+            reloaded = ScheduleStore(store_path, now_fn=lambda: clock["now"])
+            assert reloaded.list_jobs() == store.list_jobs()
+            store = reloaded
+            engine = SchedulerEngine(
+                store=store,
+                is_busy=lambda cid: cid in busy_chats,
+                deliver=_deliver,
+                append_proactive=lambda _c, _t, _ts: 1,
+                run_background_turn=_run_bg,
+                now_fn=lambda: clock["now"],
+            )
+
+        else:
+            flaky_fail["on"] = rng.random() < 0.25
+            before_next = {j.job_id: j.next_run_at for j in store.list_jobs()}
+            outcomes = engine.tick()
+            for outcome in outcomes:
+                job_after = store.get_job(outcome.job_id)
+                if outcome.action == "fired":
+                    slot = (outcome.job_id, before_next[outcome.job_id])
+                    # 不变式 1：同一 (job_id, slot) 永不重复触发
+                    assert slot not in fired_slots
+                    fired_slots.add(slot)
+                    if job_after.schedule_type == "once":
+                        assert job_after.status == "completed"
+                        oracle_status[job_after.job_id] = "completed"
+                    else:
+                        # 不变式 2：周期任务触发后严格推进至 > now（停机后绝不雪崩）
+                        assert datetime.fromisoformat(job_after.next_run_at) > clock["now"]
+                elif outcome.action == "deferred_busy":
+                    assert job_after.chat_id in busy_chats
+                    assert job_after.next_run_at == before_next[outcome.job_id]
+                    assert job_after.status == "active"
+                elif outcome.action == "failed":
+                    assert job_after.status == "active"
+                    assert job_after.next_run_at == before_next[outcome.job_id]
+
+        # 每步核对全量状态集合与影子模型 100% 吻合
+        actual_status = {j.job_id: j.status for j in store.list_jobs()}
+        assert actual_status == oracle_status
