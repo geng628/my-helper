@@ -526,11 +526,13 @@ class ToolsConfig:
             merged["LLM_MODEL"] = clean_name
         return from_env(merged, registry=registry)
 
-    # 按「显式参数 > ModelsConfig.roles['consolidator'] > 纯环境变量 LLM_CONSOLIDATOR_MODEL > 复用 fallback_llm」构造后台沉淀模型
-    def build_consolidator_llm(
+    # 按「显式参数 > ModelsConfig.roles[role] > 环境变量 env_var > 复用 fallback_llm」构造命名角色模型
+    def _build_role_llm(
         self,
         config_dir: Path | None = None,
         *,
+        role: str,
+        env_var: str,
         fallback_llm: ModelInvoker,
         model_name: str | None = None,
         env: Mapping[str, str] | None = None,
@@ -547,7 +549,7 @@ class ToolsConfig:
                 models_cfg=resolved_cfg,
             )
         if resolved_cfg is not None:
-            role_target = resolved_cfg.roles.get("consolidator")
+            role_target = resolved_cfg.roles.get(role)
             if role_target:
                 return from_model_profile(
                     resolved_cfg.get_profile(role_target),
@@ -555,7 +557,7 @@ class ToolsConfig:
                     registry=self.build_provider_registry(),
                 )
             return fallback_llm
-        env_val = str(source_env.get("LLM_CONSOLIDATOR_MODEL") or "").strip()
+        env_val = str(source_env.get(env_var) or "").strip()
         if env_val:
             return self.build_llm(
                 config_dir,
@@ -564,6 +566,46 @@ class ToolsConfig:
                 models_cfg=None,
             )
         return fallback_llm
+
+    # 按「显式参数 > ModelsConfig.roles['consolidator'] > 纯环境变量 LLM_CONSOLIDATOR_MODEL > 复用 fallback_llm」构造后台沉淀模型
+    def build_consolidator_llm(
+        self,
+        config_dir: Path | None = None,
+        *,
+        fallback_llm: ModelInvoker,
+        model_name: str | None = None,
+        env: Mapping[str, str] | None = None,
+        models_cfg: ModelsConfig | None = None,
+    ) -> ModelInvoker:
+        return self._build_role_llm(
+            config_dir,
+            role="consolidator",
+            env_var="LLM_CONSOLIDATOR_MODEL",
+            fallback_llm=fallback_llm,
+            model_name=model_name,
+            env=env,
+            models_cfg=models_cfg,
+        )
+
+    # 按「显式参数 > ModelsConfig.roles['watch'] > 环境变量 LLM_WATCH_MODEL > 复用 fallback_llm（默认沉淀模型）」构造值班模型
+    def build_watch_llm(
+        self,
+        config_dir: Path | None = None,
+        *,
+        fallback_llm: ModelInvoker,
+        model_name: str | None = None,
+        env: Mapping[str, str] | None = None,
+        models_cfg: ModelsConfig | None = None,
+    ) -> ModelInvoker:
+        return self._build_role_llm(
+            config_dir,
+            role="watch",
+            env_var="LLM_WATCH_MODEL",
+            fallback_llm=fallback_llm,
+            model_name=model_name,
+            env=env,
+            models_cfg=models_cfg,
+        )
 
     # 根据 retrieval 配置或显式名称实例化对应的检索插件；未启用或设为 linear 时返回 None
     def build_retriever(self, override_name: str | None = None) -> RetrieverProtocol | None:

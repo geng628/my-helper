@@ -582,7 +582,13 @@ def test_assistant_app_watch_store_and_collect_watch_events_e2e(tmp_path: Path) 
         events = app.watch_store.read_unconsumed_events()
         assert {e.source for e in events} == {"jsonl:ci", "local:study_due", "local:memory_deadline"}
         assert app.watch_store.advance_event_cursor(events[-1].seq) == 3
-        assert app.status()["watch"] == {"event_cursor": 3, "next_event_seq": 4, "unconsumed_events": 0}
+        assert app.status()["watch"] == {
+            "event_cursor": 3,
+            "next_event_seq": 4,
+            "unconsumed_events": 0,
+            "today_wakes": 0,
+            "last_daily_review_date": "",
+        }
 
         # write_file 覆盖已有 0755 探针会自动剥离 +x 权限位（atomic_write_text 0600），彻底消除提权风险
         probe_path = app.watch_store.sources_dir / "legit_probe.py"

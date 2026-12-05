@@ -123,9 +123,11 @@ class AssistantApp:
         compaction_policy: CompactionPolicy | None = None,
         compactor_llm: ModelInvoker | None = None,
         auto_compact: bool = True,
+        watch_llm: ModelInvoker | None = None,
         today_fn: Callable[[], date] | None = None,
         model_name: str | None = None,
         consolidator_model: str | None = None,
+        watch_model: str | None = None,
         observers: Iterable[ObserverProtocol] | None = None,
         max_turn_steps: int = 24,
         max_turn_tokens: int = 250_000,
@@ -199,12 +201,14 @@ class AssistantApp:
         )
         cfg_dir = self.config_path.parent if self.config_path is not None else None
         clean_cons_model = (consolidator_model or "").strip() or None
+        clean_watch_model = (watch_model or "").strip() or None
         need_models_cfg = cfg_dir is not None and (
             llm is None
             or (
                 clean_cons_model is not None
                 and (consolidator_llm is None or compactor_llm is None)
             )
+            or (clean_watch_model is not None and watch_llm is None)
         )
         models_cfg = self.tools_config.load_models_config(cfg_dir) if need_models_cfg else None
 
@@ -232,8 +236,10 @@ class AssistantApp:
             tuple(observers) if observers is not None else tuple(self.tools_config.build_observers())
         )
         self._consolidator_model = clean_cons_model
+        self._watch_model = clean_watch_model
         self._custom_consolidator_llm = consolidator_llm is not None
         self._custom_compactor_llm = compactor_llm is not None
+        self._custom_watch_llm = watch_llm is not None
         default_bg_llm = (
             self.llm
             if (llm is not None and clean_cons_model is None)
@@ -248,6 +254,20 @@ class AssistantApp:
             consolidator_llm if consolidator_llm is not None else default_bg_llm
         )
         resolved_compactor_llm = compactor_llm if compactor_llm is not None else default_bg_llm
+        self.watch_llm: ModelInvoker = (
+            watch_llm
+            if watch_llm is not None
+            else (
+                resolved_consolidator_llm
+                if (llm is not None and clean_watch_model is None)
+                else self.tools_config.build_watch_llm(
+                    cfg_dir,
+                    fallback_llm=resolved_consolidator_llm,
+                    model_name=clean_watch_model,
+                    models_cfg=models_cfg,
+                )
+            )
+        )
         self.consolidator = MemoryConsolidator(
             self.state,
             self.memory,
@@ -331,11 +351,21 @@ class AssistantApp:
             )
             resolved_bg_llm = (
                 None
-                if (self._custom_consolidator_llm and self._custom_compactor_llm)
+                if (self._custom_consolidator_llm and self._custom_compactor_llm and self._custom_watch_llm)
                 else self.tools_config.build_consolidator_llm(
                     cfg_dir,
                     fallback_llm=new_llm,
                     model_name=next_cons_model,
+                    models_cfg=resolved_cfg,
+                )
+            )
+            resolved_watch_llm = (
+                None
+                if self._custom_watch_llm
+                else self.tools_config.build_watch_llm(
+                    cfg_dir,
+                    fallback_llm=resolved_bg_llm if resolved_bg_llm is not None else new_llm,
+                    model_name=self._watch_model,
                     models_cfg=resolved_cfg,
                 )
             )
@@ -346,6 +376,8 @@ class AssistantApp:
                 self.consolidator.llm = resolved_bg_llm
             if not self._custom_compactor_llm and resolved_bg_llm is not None:
                 self.compactor.llm = resolved_bg_llm
+            if not self._custom_watch_llm and resolved_watch_llm is not None:
+                self.watch_llm = resolved_watch_llm
 
     # 零代码自动生成 models.dsl 与 models.json（0600 权限）并立即热生效，返回脱敏摘要
     def configure_model(

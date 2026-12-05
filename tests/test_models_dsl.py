@@ -426,6 +426,15 @@ def test_models_config_and_dsl_support_consolidator_slot() -> None:
     assert single_cfg.roles == {}
     assert single_cfg.redacted_dict()["roles"] == {}
 
+    # 1b. DSL 可选 watch 角色槽位解析与重复声明拦截；未声明时 AssistantApp 默认复用 consolidator 模型
+    compiled_watch = compiler.compile(
+        "use deepseek-reasoner sk-r1\nadd deepseek sk-ds\nadd qwen sk-qw\nconsolidator deepseek\nwatch qwen\n",
+        "watch.dsl",
+    )
+    assert compiled_watch["roles"] == {"consolidator": "deepseek", "watch": "qwen"}
+    with pytest.raises(ValueError, match="不允许重复声明 watch"):
+        compiler.compile("use deepseek sk-1\nwatch deepseek\nwatch deepseek\n", "dup_watch.dsl")
+
     # 2. 非法校验：ModelsConfig 悬空 role、DSL 重复声明/悬空 consolidator 报精确错
     with pytest.raises(ValueError, match="ghost"):
         ModelsConfig.from_dict(

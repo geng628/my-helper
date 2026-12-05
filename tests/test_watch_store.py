@@ -201,6 +201,18 @@ def test_watch_store_dedupe_state_fail_loud_and_candidate_commit_rollback(
     with pytest.raises(WatchStoreError, match="符号链接"):
         WatchStore(dangling_root)
 
+    # 5e) 原子 commit_watch_batch（游标 + 当日唤醒计数）与 mark_daily_review_done 单调落盘及重启恢复
+    c_seq, w_cnt = store.commit_watch_batch(cursor_seq=7, wake_day=date(2026, 12, 5), wake_increment=2)
+    assert (c_seq, w_cnt) == (7, 2)
+    assert store.get_daily_wake_count(date(2026, 12, 5)) == 2
+    assert store.mark_daily_review_done(date(2026, 12, 5)) == "2026-12-05"
+    with pytest.raises(ValueError, match="不允许回退"):
+        store.mark_daily_review_done(date(2026, 12, 4))
+    restarted = WatchStore(tmp_path / "data", now_fn=lambda: clock["now"])
+    assert restarted.get_daily_wake_count(date(2026, 12, 5)) == 2
+    assert restarted.last_daily_review_date == "2026-12-05"
+    store = restarted
+
     # 6) 过期事件文件清理（保留刚入库文件，删除超期文件）
     old_file = store.events_dir / "2026-11-10.jsonl"
     old_file.write_text("", encoding="utf-8")
@@ -218,6 +230,9 @@ def test_watch_store_dedupe_state_fail_loud_and_candidate_commit_rollback(
         {"version": 1, "next_event_seq": 2, "event_cursor": 0, "seen_keys": {"a": "bad-date"}},
         {"version": 1, "next_event_seq": 2, "event_cursor": 0, "last_state_by_source": {"a": 123}},
         {"version": 1, "next_event_seq": 2, "event_cursor": 0, "jsonl_offsets": {"f.jsonl": {"offset": True, "inode": 1}}},
+        {"version": 1, "next_event_seq": 2, "event_cursor": 0, "daily_wakes": {"bad-date": 1}},
+        {"version": 1, "next_event_seq": 2, "event_cursor": 0, "daily_wakes": {"2026-12-05": True}},
+        {"version": 1, "next_event_seq": 2, "event_cursor": 0, "last_daily_review_date": "not-a-date"},
     ]
     for bad in bad_states:
         store.state_path.write_text(json.dumps(bad), encoding="utf-8")
