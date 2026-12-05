@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TextIO
 
-from personal_assistant.ai import AbortController, LLMNotConfigured, StreamAbortedError
+from personal_assistant.ai import AbortController, AbortSignal, LLMNotConfigured, StreamAbortedError
 from personal_assistant.assistant.app import AssistantApp
 from personal_assistant.assistant.scheduler import format_jobs_list
 from personal_assistant.assistant.telegram_client import (
@@ -187,6 +187,11 @@ class TelegramBotRunner:
         self._worker_thread: threading.Thread | None = None
         self._stopped = False
 
+    # 暴露只读轮询取消信号，供启动期 get_me 与长轮询共享毫秒级停机打断能力
+    @property
+    def poll_abort_signal(self) -> AbortSignal:
+        return self._poll_abort.signal
+
     # 输出带全链路凭据脱敏的运行诊断日志到指定流
     def _log(self, message: str) -> None:
         safe = redact_telegram_token(message, self.config.bot_token)
@@ -275,10 +280,11 @@ class TelegramBotRunner:
             if (isinstance(hit_rate, (int, float)) and not isinstance(hit_rate, bool))
             else "N/A"
         )
+        chat_jobs = len(self.app.schedule_store.list_jobs(chat_id=self.config.chat_id, active_only=True))
         return (
             f"状态：运行中（会话 {self.config.chat_id}）\n"
             f"模型已配置：{'是' if st.get('llm_configured') else '否'}\n"
-            f"消息总数：{st.get('messages', 0)}｜记忆文件数：{st.get('memory_files', 0)}｜生效定时任务：{st.get('scheduled_jobs', 0)}\n"
+            f"消息总数：{st.get('messages', 0)}｜记忆文件数：{st.get('memory_files', 0)}｜生效定时任务：{chat_jobs}\n"
             f"服务端 KV 命中率：{hit_str}｜检索引擎：{st.get('retriever', '-')}"
         )
 
@@ -299,8 +305,6 @@ class TelegramBotRunner:
         if sub == "cancel" and len(tokens) == 2:
             try:
                 cancelled = self.app.schedule_store.cancel_job(tokens[1], chat_id=self.config.chat_id)
-            except ValueError as exc:
-                return f"取消定时任务失败：{exc}"
             except Exception as exc:  # noqa: BLE001
                 safe_err = redact_telegram_token(str(exc), self.config.bot_token)
                 return f"取消定时任务失败：{safe_err}"
@@ -420,15 +424,20 @@ class TelegramBotRunner:
                 self._stop_event.wait(timeout=max(0.1, wait_sec))
                 backoff = min(self.config.retry_max_seconds, backoff * 2.0)
 
-    # 触发优雅停机：毫秒级打断阻塞长轮询与在途回合、丢弃未开始排队消息并安全回收工作线程
-    def stop(self, *, timeout: float = 5.0) -> None:
+    # 非阻塞广播停机信号、打断阻塞长轮询与在途回合、清空待执行队列（供组合停机优先调用）
+    def request_stop(self) -> None:
         self._stop_event.set()
         self._poll_abort.abort("Telegram 守护进程正在关闭")
         with self._cond:
             self._stopped = True
             self._pending.clear()
-            worker = self._worker_thread
             self._cond.notify_all()
         self.app.abort_turn(self.config.chat_id, reason="Telegram 守护进程正在关闭")
+
+    # 触发优雅停机：毫秒级打断阻塞长轮询与在途回合、丢弃未开始排队消息并安全回收工作线程
+    def stop(self, *, timeout: float = 5.0) -> None:
+        self.request_stop()
+        with self._cond:
+            worker = self._worker_thread
         if worker is not None and worker.is_alive() and worker is not threading.current_thread():
             worker.join(timeout=timeout)

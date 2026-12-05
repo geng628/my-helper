@@ -79,6 +79,7 @@ class BackgroundTurnResult:
     abort_reason: str = ""
     budget_exceeded: str = ""
     busy_skipped: bool = False
+    busy_deferred_push: bool = False
 
 
 # 格式化主会话最近普通对话区块，供后台回合作为只读背景理解上下文
@@ -257,12 +258,14 @@ def run_isolated_background_turn(
     traces: list[dict[str, object]] = []
     internal_reply = ""
     aborted_reason: str | None = None
+    busy_deferred_push = False
     registered = False
     guarded_llm: GuardedTurnLLM | None = None
 
     try:
         # 显式推送工具实现：先复核主对话空闲并真正送达外部通道，成功后再向主会话投影 source='proactive' 消息
         def _push_message(text: str) -> str | ToolExecutionResult:
+            nonlocal busy_deferred_push
             clean_text = text.strip()
             if not clean_text:
                 return ToolExecutionResult(content="错误：推送消息正文不能为空。", is_error=True)
@@ -272,6 +275,7 @@ def run_isolated_background_turn(
                     is_error=True,
                 )
             if skip_if_busy and session_runtime.is_busy(target_chat_id):
+                busy_deferred_push = True
                 return ToolExecutionResult(
                     content="错误：用户正在主会话实时对话，本次后台推送已自动让位暂停。",
                     is_error=True,
@@ -379,4 +383,5 @@ def run_isolated_background_turn(
             else ""
         ),
         busy_skipped=False,
+        busy_deferred_push=busy_deferred_push and not pushed,
     )

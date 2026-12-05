@@ -502,7 +502,10 @@ def test_telegram_bot_runner_allowlist_commands_live_stop_and_background_push(
 
 
 # 验证 serve_forever 毫秒级打断 30s 阻塞长轮询、IncompleteRead/500 退避恢复、stop() 不再续跑排队消息与脚本参数解析
-def test_telegram_runner_interruptible_long_poll_stop_race_and_script_parser(tmp_path: Path) -> None:
+def test_telegram_runner_interruptible_long_poll_stop_race_and_script_parser(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     secret_token = "555555:SERVE-TOKEN"
     mock = _MockTelegramServer(secret_token)
     try:
@@ -575,6 +578,40 @@ def test_telegram_runner_interruptible_long_poll_stop_race_and_script_parser(tmp
     assert parsed.proxy == "http://127.0.0.1:7890"
     assert parsed.poll_timeout == 15
     assert parsed.scheduler_interval == 2.5
+
+    # 验证启动期非法 --scheduler-interval 抛错时仍确定性调用 app.close()，绝不泄漏资源
+    closed = {"flag": False}
+    real_build_app = mod.build_app
+
+    # 包装 build_app 以记录 app.close() 是否在启动失败路径被确定性执行
+    def _tracking_build_app(*args: object, **kwargs: object) -> AssistantApp:
+        inst = real_build_app(*args, **kwargs)
+        orig_close = inst.close
+
+        # 记录关闭调用并透传原关闭逻辑
+        def _wrapped_close() -> None:
+            closed["flag"] = True
+            orig_close()
+
+        monkeypatch.setattr(inst, "close", _wrapped_close)
+        return inst
+
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123456:TEST-CLOSE")
+    monkeypatch.setattr(mod, "build_app", _tracking_build_app)
+    with pytest.raises(ValueError, match="poll_interval"):
+        mod.main(
+            [
+                "--allowed-chat-id",
+                "123",
+                "--scheduler-interval",
+                "0",
+                "--data-dir",
+                str(tmp_path / "bad_start_data"),
+                "--config-dir",
+                str(tmp_path / "empty_cfg"),
+            ]
+        )
+    assert closed["flag"] is True
 
 
 # 验证 Telegram /jobs 命令家族、SchedulerDaemon 并发触发 notify/run、跨会话隔离与非阻塞响应
@@ -656,17 +693,19 @@ def test_telegram_jobs_commands_and_non_blocking_scheduler_daemon(tmp_path: Path
                 now=t0,
             )
 
-            # 3) 验证 /jobs 列表、/jobs cancel 合法与越权/错误用法、/jobs all
+            # 3) 验证 /jobs 列表、/status 仅统计本会话任务数（不混入 default）、/jobs cancel 与 /jobs all
             mock.updates = [
                 {"update_id": 3, "message": {"chat": {"id": 777}, "text": "/jobs"}},
-                {"update_id": 4, "message": {"chat": {"id": 777}, "text": f"/jobs cancel {other_job.job_id}"}},
-                {"update_id": 5, "message": {"chat": {"id": 777}, "text": f"/jobs cancel {job_cancel.job_id}"}},
-                {"update_id": 6, "message": {"chat": {"id": 777}, "text": "/jobs badarg"}},
-                {"update_id": 7, "message": {"chat": {"id": 777}, "text": "/jobs all"}},
+                {"update_id": 4, "message": {"chat": {"id": 777}, "text": "/status"}},
+                {"update_id": 5, "message": {"chat": {"id": 777}, "text": f"/jobs cancel {other_job.job_id}"}},
+                {"update_id": 6, "message": {"chat": {"id": 777}, "text": f"/jobs cancel {job_cancel.job_id}"}},
+                {"update_id": 7, "message": {"chat": {"id": 777}, "text": "/jobs badarg"}},
+                {"update_id": 8, "message": {"chat": {"id": 777}, "text": "/jobs all"}},
             ]
             runner.poll_once()
             texts = [str(m["text"]) for m in mock.sent_messages]
             assert any(job_notify.job_id in t and other_job.job_id not in t for t in texts)
+            assert any("生效定时任务：3" in t for t in texts)
             assert any("无权取消" in t for t in texts)
             assert any(f"已取消定时任务 `{job_cancel.job_id}`" in t for t in texts)
             assert any("用法：/jobs [all | cancel <job_id>]" in t for t in texts)

@@ -13,14 +13,12 @@ from personal_assistant.ai import AbortController, AbortSignal
 from personal_assistant.ai.providers.http import redact_error_tokens
 from personal_assistant.assistant.background_turn import BackgroundTurnResult
 from personal_assistant.assistant.schedule_store import (
-    DEFAULT_MAX_ACTIVE_JOBS,
     JobKind,
     ScheduleStore,
     ScheduleStoreError,
     ScheduledJob,
     compute_next_run_at,
     format_jobs_list,
-    normalize_schedule_spec,
     parse_shanghai_datetime,
     to_shanghai_datetime,
 )
@@ -33,19 +31,16 @@ from personal_assistant.shared.primitives import (
 TickAction = Literal["fired", "deferred_busy", "aborted", "failed"]
 DEFAULT_RETRY_BASE_SECONDS = 10.0
 DEFAULT_RETRY_MAX_SECONDS = 300.0
+_MAX_BACKOFF_EXP = 30
 
 __all__ = [
-    "DEFAULT_MAX_ACTIVE_JOBS",
     "ScheduleStore",
-    "ScheduleStoreError",
     "ScheduledJob",
     "SchedulerDaemon",
     "SchedulerEngine",
     "SchedulerTickOutcome",
     "SchedulerToolsetProvider",
-    "compute_next_run_at",
     "format_jobs_list",
-    "normalize_schedule_spec",
 ]
 
 
@@ -86,16 +81,47 @@ class SchedulerEngine:
         self._retry_max = require_non_negative_float(retry_max_seconds, "retry_max_seconds")
         if self._retry_base <= 0 or self._retry_max < self._retry_base:
             raise ValueError("retry_base_seconds 必须 > 0 且 <= retry_max_seconds。")
+        self._tick_lock = threading.Lock()
         self._retry_lock = threading.Lock()
         self._retry_state: dict[str, tuple[int, datetime]] = {}
 
-    # 失败时记录退避截止时刻与连续失败次数，防止瞬态网络故障紧循环猛撞接口
+    # 失败时记录退避截止时刻与连续失败次数（指数位封顶防溢出，防止瞬态故障紧循环猛撞接口）
     def _record_backoff(self, job_id: str, ref_now: datetime) -> None:
         with self._retry_lock:
             prev_failures = self._retry_state.get(job_id, (0, ref_now))[0]
             failures = prev_failures + 1
-            delay = min(self._retry_max, self._retry_base * (2 ** (failures - 1)))
+            exp = min(failures - 1, _MAX_BACKOFF_EXP)
+            delay = min(self._retry_max, self._retry_base * (1 << exp))
             self._retry_state[job_id] = (failures, ref_now + timedelta(seconds=delay))
+
+    # 清理已不再活跃任务的退避状态，避免长期运行后内存表缓慢增长
+    def _prune_retry_state(self, active_ids: set[str]) -> None:
+        with self._retry_lock:
+            stale = [jid for jid in self._retry_state if jid not in active_ids]
+            for jid in stale:
+                del self._retry_state[jid]
+
+    # 统一失败收口：先写内存退避（绝不被满盘阻断），再尽力落盘脱敏错误信息
+    def _handle_job_failure(
+        self,
+        job: ScheduledJob,
+        exc: Exception,
+        *,
+        ref_now: datetime,
+    ) -> SchedulerTickOutcome:
+        self._record_backoff(job.job_id, ref_now)
+        err_msg = redact_error_tokens(f"{type(exc).__name__}: {exc}")
+        try:
+            self.store.record_error(job.job_id, err_msg)
+        except (OSError, ScheduleStoreError):
+            pass
+        return SchedulerTickOutcome(
+            job_id=job.job_id,
+            chat_id=job.chat_id,
+            kind=job.kind,
+            action="failed",
+            detail=err_msg,
+        )
 
     # 成功触发后清理该任务的瞬态退避记录
     def _clear_backoff(self, job_id: str) -> None:
@@ -108,68 +134,78 @@ class SchedulerEngine:
             entry = self._retry_state.get(job_id)
             return entry is not None and ref_now < entry[1]
 
-    # 执行单次到期巡检与分发，返回本次处理过的所有到期任务结果列表
+    # 执行单次到期巡检与分发（串行加锁防重入，逐条复核实时存储状态避免误发中途已取消任务）
     def tick(
         self,
         *,
         now: datetime | None = None,
         abort_signal: AbortSignal | None = None,
     ) -> list[SchedulerTickOutcome]:
-        ref_now = to_shanghai_datetime(now if now is not None else self._now_fn())
-        active_jobs = sorted(
-            self.store.list_jobs(chat_id=self._chat_id, active_only=True),
-            key=lambda j: (j.next_run_at, j.job_id),
-        )
-        outcomes: list[SchedulerTickOutcome] = []
+        wall_clock = now is None
+        with self._tick_lock:
+            ref_now = to_shanghai_datetime(now if now is not None else self._now_fn())
+            active_jobs = sorted(
+                self.store.list_jobs(chat_id=self._chat_id, active_only=True),
+                key=lambda j: (j.next_run_at, j.job_id),
+            )
+            self._prune_retry_state({j.job_id for j in active_jobs})
+            outcomes: list[SchedulerTickOutcome] = []
 
-        for job in active_jobs:
-            if abort_signal is not None and abort_signal.aborted:
-                break
-            due_dt = parse_shanghai_datetime(job.next_run_at, field_name="next_run_at")
-            if due_dt > ref_now or job.last_fired_key == job.next_run_at:
-                continue
-            if self._in_backoff(job.job_id, ref_now):
-                continue
-            if self._is_busy(job.chat_id):
+            for job in active_jobs:
+                if abort_signal is not None and abort_signal.aborted:
+                    break
+                try:
+                    current = self.store.get_job(job.job_id)
+                except KeyError:
+                    continue
+                if current.status != "active":
+                    continue
+                due_dt = parse_shanghai_datetime(current.next_run_at, field_name="next_run_at")
+                if due_dt > ref_now or current.last_fired_key == current.next_run_at:
+                    continue
+                if self._in_backoff(current.job_id, ref_now):
+                    continue
+                if self._is_busy(current.chat_id):
+                    outcomes.append(
+                        SchedulerTickOutcome(
+                            job_id=current.job_id,
+                            chat_id=current.chat_id,
+                            kind=current.kind,
+                            action="deferred_busy",
+                            detail="主会话忙碌，自动让位等待下次巡检",
+                        )
+                    )
+                    continue
                 outcomes.append(
-                    SchedulerTickOutcome(
-                        job_id=job.job_id,
-                        chat_id=job.chat_id,
-                        kind=job.kind,
-                        action="deferred_busy",
-                        detail="主会话忙碌，自动让位等待下次巡检",
+                    self._execute_due_job(
+                        current,
+                        ref_now=ref_now,
+                        wall_clock=wall_clock,
+                        abort_signal=abort_signal,
                     )
                 )
-                continue
-            outcomes.append(self._execute_due_job(job, ref_now=ref_now, abort_signal=abort_signal))
-        return outcomes
+            return outcomes
 
-    # 执行单条已到期任务：notify 先送达后投影再提交，run 走隔离后台回合，失败回退退避零伪造送达
+    # 执行单条已到期任务：notify 先送达后投影再提交，run 走隔离后台回合，任何失败先写退避防紧循环重发
     def _execute_due_job(
         self,
         job: ScheduledJob,
         *,
         ref_now: datetime,
+        wall_clock: bool,
         abort_signal: AbortSignal | None,
     ) -> SchedulerTickOutcome:
         due_key = job.next_run_at
-        now_iso = ref_now.isoformat()
 
         if job.kind == "notify":
             try:
                 self._deliver(job.chat_id, job.payload)
             except Exception as exc:  # noqa: BLE001
-                err_msg = redact_error_tokens(f"{type(exc).__name__}: {exc}")
-                self.store.record_error(job.job_id, err_msg)
-                self._record_backoff(job.job_id, ref_now)
-                return SchedulerTickOutcome(
-                    job_id=job.job_id,
-                    chat_id=job.chat_id,
-                    kind=job.kind,
-                    action="failed",
-                    detail=err_msg,
-                )
-            self._append_proactive(job.chat_id, job.payload, now_iso)
+                return self._handle_job_failure(job, exc, ref_now=ref_now)
+            try:
+                self._append_proactive(job.chat_id, job.payload, ref_now.isoformat())
+            except Exception as exc:  # noqa: BLE001
+                return self._handle_job_failure(job, exc, ref_now=ref_now)
         else:
             try:
                 res = self._run_background_turn(
@@ -181,17 +217,8 @@ class SchedulerEngine:
                     abort_signal=abort_signal,
                 )
             except Exception as exc:  # noqa: BLE001
-                err_msg = redact_error_tokens(f"{type(exc).__name__}: {exc}")
-                self.store.record_error(job.job_id, err_msg)
-                self._record_backoff(job.job_id, ref_now)
-                return SchedulerTickOutcome(
-                    job_id=job.job_id,
-                    chat_id=job.chat_id,
-                    kind=job.kind,
-                    action="failed",
-                    detail=err_msg,
-                )
-            if res.busy_skipped:
+                return self._handle_job_failure(job, exc, ref_now=ref_now)
+            if res.busy_skipped or res.busy_deferred_push:
                 return SchedulerTickOutcome(
                     job_id=job.job_id,
                     chat_id=job.chat_id,
@@ -208,17 +235,22 @@ class SchedulerEngine:
                     detail=res.abort_reason or "守护进程停机中止",
                 )
 
-        if job.schedule_type == "once":
-            self.store.mark_fired(job.job_id, fired_key=due_key, fired_at=now_iso, completed=True)
-        else:
-            next_dt = compute_next_run_at(job.schedule_type, job.spec, after=ref_now)
-            self.store.mark_fired(
-                job.job_id,
-                fired_key=due_key,
-                fired_at=now_iso,
-                next_run_at=next_dt.isoformat(),
-                completed=False,
-            )
+        completion_now = max(ref_now, to_shanghai_datetime(self._now_fn())) if wall_clock else ref_now
+        now_iso = completion_now.isoformat()
+        try:
+            if job.schedule_type == "once":
+                self.store.mark_fired(job.job_id, fired_key=due_key, fired_at=now_iso, completed=True)
+            else:
+                next_dt = compute_next_run_at(job.schedule_type, job.spec, after=completion_now)
+                self.store.mark_fired(
+                    job.job_id,
+                    fired_key=due_key,
+                    fired_at=now_iso,
+                    next_run_at=next_dt.isoformat(),
+                    completed=False,
+                )
+        except Exception as exc:  # noqa: BLE001
+            return self._handle_job_failure(job, exc, ref_now=completion_now)
         self._clear_backoff(job.job_id)
         return SchedulerTickOutcome(job_id=job.job_id, chat_id=job.chat_id, kind=job.kind, action="fired")
 
@@ -264,13 +296,18 @@ class SchedulerDaemon:
                 print(f"[scheduler] 巡检异常：{safe}", file=self._log_stream, flush=True)
             self._stop_event.wait(timeout=self._poll_interval)
 
-    # 优雅停机：通知循环退出、中止在途 run 回合并回收后台线程
-    def stop(self, *, timeout: float = 5.0) -> None:
+    # 非阻塞广播停机信号并中止在途 run 回合（便于多守护并发停机时零串行等待）
+    def request_stop(self) -> None:
         with self._lock:
             self._stopped = True
             self._stop_event.set()
-            thread = self._thread
         self._abort.abort("定时调度守护进程正在关闭")
+
+    # 优雅停机：通知循环退出、中止在途 run 回合并回收后台线程
+    def stop(self, *, timeout: float = 5.0) -> None:
+        self.request_stop()
+        with self._lock:
+            thread = self._thread
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=timeout)
 

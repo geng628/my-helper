@@ -14,6 +14,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from personal_assistant.ai import StreamAbortedError
 from personal_assistant.assistant.app import build_app
 from personal_assistant.assistant.scheduler import SchedulerDaemon
 from personal_assistant.assistant.telegram_bot import TelegramBotConfig, TelegramBotRunner
@@ -112,36 +113,49 @@ def main(argv: list[str] | None = None) -> int:
         config_root=args.config_dir,
         model_name=args.model,
     )
-    client = TelegramClient(
-        config.bot_token,
-        api_base=config.api_base,
-        proxy_url=config.proxy_url,
-    )
-    runner = TelegramBotRunner(app=app, client=client, config=config)
+    runner: TelegramBotRunner | None = None
+    scheduler_daemon: SchedulerDaemon | None = None
 
-    # 严格校验目标会话归属后再向 Telegram 唯一授权 chat_id 外发定时消息
-    def _deliver_to_telegram(target_chat_id: str, text: str) -> None:
-        if target_chat_id != config.chat_id:
-            raise ValueError(f"拒绝跨会话投递：{target_chat_id!r} != {config.chat_id!r}")
-        runner.deliver(text)
-
-    scheduler_engine = app.create_scheduler_engine(
-        deliver=_deliver_to_telegram,
-        chat_id=config.chat_id,
-    )
-    scheduler_daemon = SchedulerDaemon(
-        scheduler_engine,
-        poll_interval=args.scheduler_interval,
-    )
-
-    # 统一按序停止定时守护线程与 Telegram 长轮询，避免停机瞬间继续产生新推送
+    # 并发无阻断广播停机信号，再顺序回收定时守护与 Telegram 工作线程
     def _stop_all() -> None:
-        scheduler_daemon.stop()
-        runner.stop()
+        if scheduler_daemon is not None:
+            scheduler_daemon.request_stop()
+        if runner is not None:
+            runner.request_stop()
+        if scheduler_daemon is not None:
+            scheduler_daemon.stop()
+        if runner is not None:
+            runner.stop()
 
     try:
+        client = TelegramClient(
+            config.bot_token,
+            api_base=config.api_base,
+            proxy_url=config.proxy_url,
+        )
+        bound_runner = TelegramBotRunner(app=app, client=client, config=config)
+        runner = bound_runner
+
+        # 严格校验目标会话归属后再向 Telegram 唯一授权 chat_id 外发定时消息
+        def _deliver_to_telegram(target_chat_id: str, text: str) -> None:
+            if target_chat_id != config.chat_id:
+                raise ValueError(f"拒绝跨会话投递：{target_chat_id!r} != {config.chat_id!r}")
+            bound_runner.deliver(text)
+
+        scheduler_engine = app.create_scheduler_engine(
+            deliver=_deliver_to_telegram,
+            chat_id=config.chat_id,
+        )
+        scheduler_daemon = SchedulerDaemon(
+            scheduler_engine,
+            poll_interval=args.scheduler_interval,
+        )
+
         with _install_graceful_shutdown(_stop_all):
-            me = client.get_me()
+            try:
+                me = client.get_me(abort_signal=runner.poll_abort_signal)
+            except StreamAbortedError:
+                return 0
             username = str(me.get("username") or me.get("id") or "bot")
             print(
                 f"[telegram] 已连接 @{username}，仅响应授权会话 chat_id={config.allowed_chat_id}"

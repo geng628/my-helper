@@ -60,6 +60,7 @@ __all__ = [
     "format_jobs_list",
     "normalize_schedule_spec",
     "parse_shanghai_datetime",
+    "to_shanghai_datetime",
 ]
 
 
@@ -102,6 +103,12 @@ class ScheduledJob:
         }
 
 
+# 将任意 datetime 统一归并到北京时间并抹平微秒（无时区对象按北京时间解释）
+def to_shanghai_datetime(dt: datetime) -> datetime:
+    resolved = dt.replace(tzinfo=SHANGHAI_TZ) if dt.tzinfo is None else dt.astimezone(SHANGHAI_TZ)
+    return resolved.replace(microsecond=0)
+
+
 # 解析 ISO-8601 或 YYYY-MM-DD HH:MM 时间字符串并统一归一化至北京时间（去微秒）
 def parse_shanghai_datetime(raw: str, *, field_name: str = "时间") -> datetime:
     clean = str(raw or "").strip()
@@ -114,8 +121,7 @@ def parse_shanghai_datetime(raw: str, *, field_name: str = "时间") -> datetime
         raise ValueError(
             f"{field_name}格式无效（需为 YYYY-MM-DD HH:MM 或 ISO-8601）：{raw!r}"
         ) from exc
-    dt = dt.replace(tzinfo=SHANGHAI_TZ) if dt.tzinfo is None else dt.astimezone(SHANGHAI_TZ)
-    return dt.replace(microsecond=0)
+    return to_shanghai_datetime(dt)
 
 
 # 解析 HH:MM 时刻并返回 (小时, 分钟, 补零规范串)
@@ -156,17 +162,65 @@ def _parse_interval_minutes(raw: str) -> tuple[int, str]:
     return minutes, f"{minutes}m"
 
 
-# 将任意 datetime 统一归并到北京时间并抹平微秒（无时区对象按北京时间解释）
-def to_shanghai_datetime(dt: datetime) -> datetime:
-    resolved = dt.replace(tzinfo=SHANGHAI_TZ) if dt.tzinfo is None else dt.astimezone(SHANGHAI_TZ)
-    return resolved.replace(microsecond=0)
+# 收窄并校验 JobKind 字面量类型
+def _narrow_job_kind(val: str) -> JobKind:
+    if val == "notify":
+        return "notify"
+    if val == "run":
+        return "run"
+    raise ValueError(f"非法 kind={val!r}，仅允许 {sorted(VALID_JOB_KINDS)}。")
 
 
-# 计算给定调度规格严格晚于 after 的下一次触发时刻（停机恢复时直接跳至未来槽位，绝不雪崩补发）
+# 收窄并校验 ScheduleType 字面量类型
+def _narrow_schedule_type(val: str) -> ScheduleType:
+    if val == "once":
+        return "once"
+    if val == "daily":
+        return "daily"
+    if val == "weekly":
+        return "weekly"
+    if val == "interval":
+        return "interval"
+    raise ValueError(f"非法 schedule_type={val!r}，仅允许 {sorted(VALID_SCHEDULE_TYPES)}。")
+
+
+# 收窄并校验 JobStatus 字面量类型
+def _narrow_job_status(val: str) -> JobStatus:
+    if val == "active":
+        return "active"
+    if val == "completed":
+        return "completed"
+    if val == "cancelled":
+        return "cancelled"
+    raise ValueError(f"非法 status={val!r}，仅允许 {sorted(VALID_JOB_STATUSES)}。")
+
+
+# 严格提取磁盘 JSON 对象中的字符串字段，显式拒绝 bool/int/list/dict/None 等非字符串类型
+def _require_disk_str(
+    raw: dict[str, object],
+    key: str,
+    ctx: str,
+    *,
+    allow_empty: bool = False,
+) -> str:
+    if key not in raw:
+        if allow_empty:
+            return ""
+        raise ScheduleStoreError(f"调度文件损坏（{ctx}）：缺少必填字段 {key!r}。")
+    val = raw[key]
+    if not isinstance(val, str):
+        raise ScheduleStoreError(
+            f"调度文件损坏（{ctx}）：字段 {key!r} 必须为字符串，收到 {type(val).__name__}。"
+        )
+    stripped = val.strip()
+    if not allow_empty and not stripped:
+        raise ScheduleStoreError(f"调度文件损坏（{ctx}）：字段 {key!r} 不能为空。")
+    return stripped
+
+
+# 计算给定周期调度规格严格晚于 after 的下一次触发时刻（停机恢复时直接跳至未来槽位，绝不雪崩补发）
 def compute_next_run_at(schedule_type: str, spec: str, *, after: datetime) -> datetime:
     ref = to_shanghai_datetime(after)
-    if schedule_type == "once":
-        return parse_shanghai_datetime(spec, field_name="once 触发时间")
     if schedule_type == "daily":
         hour, minute, _ = _parse_hhmm(spec)
         candidate = ref.replace(hour=hour, minute=minute, second=0)
@@ -179,7 +233,7 @@ def compute_next_run_at(schedule_type: str, spec: str, *, after: datetime) -> da
     if schedule_type == "interval":
         minutes, _ = _parse_interval_minutes(spec)
         return ref + timedelta(minutes=minutes)
-    raise ValueError(f"不支持的 schedule_type：{schedule_type!r}，仅允许 {sorted(VALID_SCHEDULE_TYPES)}。")
+    raise ValueError(f"compute_next_run_at 仅支持周期类型 daily/weekly/interval，收到：{schedule_type!r}。")
 
 
 # 校验并规范化新建定时任务的规则字符串，返回 (规范化 spec, 首次触发北京时间)
@@ -242,71 +296,73 @@ class ScheduleStore:
         self._lock = threading.RLock()
         self._jobs: list[ScheduledJob] = self._load_from_disk()
 
-    # 解析并严格校验单条磁盘任务记录，任何字段缺失或非法均携带路径与索引抛出 ScheduleStoreError
+    # 解析并严格校验单条磁盘任务记录：严禁静默强转类型，并将全部时间戳与规则归一化为标准北京时间串
     def _parse_disk_job(self, raw: object, index: int) -> ScheduledJob:
         ctx = f"{self.path} jobs[{index}]"
         if not isinstance(raw, dict):
             raise ScheduleStoreError(f"调度文件损坏（{ctx}）：条目必须为对象。")
-        job_id = str(raw.get("job_id") or "").strip()
-        chat_id = str(raw.get("chat_id") or "").strip()
-        kind = str(raw.get("kind") or "").strip()
-        stype = str(raw.get("schedule_type") or "").strip()
-        spec = str(raw.get("spec") or "").strip()
-        payload = str(raw.get("payload") or "").strip()
-        next_run_at = str(raw.get("next_run_at") or "").strip()
-        status = str(raw.get("status") or "").strip()
-        created_at = str(raw.get("created_at") or "").strip()
-        if not job_id or not chat_id or not payload:
-            raise ScheduleStoreError(f"调度文件损坏（{ctx}）：job_id / chat_id / payload 不能为空。")
-        if kind not in VALID_JOB_KINDS:
-            raise ScheduleStoreError(f"调度文件损坏（{ctx}）：非法 kind={kind!r}。")
-        if stype not in VALID_SCHEDULE_TYPES:
-            raise ScheduleStoreError(f"调度文件损坏（{ctx}）：非法 schedule_type={stype!r}。")
-        if status not in VALID_JOB_STATUSES:
-            raise ScheduleStoreError(f"调度文件损坏（{ctx}）：非法 status={status!r}。")
+        job_id = _require_disk_str(raw, "job_id", ctx)
+        chat_id = _require_disk_str(raw, "chat_id", ctx)
+        kind_raw = _require_disk_str(raw, "kind", ctx)
+        stype_raw = _require_disk_str(raw, "schedule_type", ctx)
+        spec_raw = _require_disk_str(raw, "spec", ctx)
+        payload = _require_disk_str(raw, "payload", ctx)
+        next_run_raw = _require_disk_str(raw, "next_run_at", ctx)
+        status_raw = _require_disk_str(raw, "status", ctx)
+        created_raw = _require_disk_str(raw, "created_at", ctx)
+        fired_key_raw = _require_disk_str(raw, "last_fired_key", ctx, allow_empty=True)
+        fired_at_raw = _require_disk_str(raw, "last_fired_at", ctx, allow_empty=True)
+        last_error = _require_disk_str(raw, "last_error", ctx, allow_empty=True)
+
         try:
-            parse_shanghai_datetime(next_run_at, field_name="next_run_at")
-            parse_shanghai_datetime(created_at, field_name="created_at")
-            if stype == "once":
-                parse_shanghai_datetime(spec, field_name="spec")
-            elif stype == "daily":
-                _parse_hhmm(spec)
-            elif stype == "weekly":
-                _parse_weekly_spec(spec)
+            typed_kind = _narrow_job_kind(kind_raw)
+            typed_stype = _narrow_schedule_type(stype_raw)
+            typed_status = _narrow_job_status(status_raw)
+            canonical_next = parse_shanghai_datetime(next_run_raw, field_name="next_run_at").isoformat()
+            canonical_created = parse_shanghai_datetime(created_raw, field_name="created_at").isoformat()
+            canonical_fired_key = (
+                parse_shanghai_datetime(fired_key_raw, field_name="last_fired_key").isoformat()
+                if fired_key_raw
+                else ""
+            )
+            canonical_fired_at = (
+                parse_shanghai_datetime(fired_at_raw, field_name="last_fired_at").isoformat()
+                if fired_at_raw
+                else ""
+            )
+            if typed_stype == "once":
+                canonical_spec = parse_shanghai_datetime(spec_raw, field_name="spec").isoformat()
+            elif typed_stype == "daily":
+                _, _, canonical_spec = _parse_hhmm(spec_raw)
+            elif typed_stype == "weekly":
+                _, _, _, canonical_spec = _parse_weekly_spec(spec_raw)
             else:
-                _parse_interval_minutes(spec)
+                _, canonical_spec = _parse_interval_minutes(spec_raw)
         except ValueError as exc:
             raise ScheduleStoreError(f"调度文件损坏（{ctx}）：{exc}") from exc
 
-        typed_kind: JobKind = "notify" if kind == "notify" else "run"
-        typed_stype: ScheduleType = (
-            "once" if stype == "once" else ("daily" if stype == "daily" else ("weekly" if stype == "weekly" else "interval"))
-        )
-        typed_status: JobStatus = (
-            "active" if status == "active" else ("completed" if status == "completed" else "cancelled")
-        )
         return ScheduledJob(
             job_id=job_id,
             chat_id=chat_id,
             kind=typed_kind,
             schedule_type=typed_stype,
-            spec=spec,
+            spec=canonical_spec,
             payload=payload,
-            next_run_at=next_run_at,
+            next_run_at=canonical_next,
             status=typed_status,
-            created_at=created_at,
-            last_fired_key=str(raw.get("last_fired_key") or "").strip(),
-            last_fired_at=str(raw.get("last_fired_at") or "").strip(),
-            last_error=str(raw.get("last_error") or "").strip(),
+            created_at=canonical_created,
+            last_fired_key=canonical_fired_key,
+            last_fired_at=canonical_fired_at,
+            last_error=last_error,
         )
 
-    # 从磁盘读取调度任务表：仅文件不存在时返回空表，其余一切 I/O、JSON 与数据损坏均 fail-loud
+    # 从磁盘读取调度任务表：仅文件不存在时返回空表，其余一切 I/O、编码、版本与数据损坏均 fail-loud
     def _load_from_disk(self) -> list[ScheduledJob]:
         if not self.path.exists():
             return []
         try:
             raw_text = self.path.read_text(encoding="utf-8")
-        except OSError as exc:
+        except (OSError, UnicodeDecodeError) as exc:
             raise ScheduleStoreError(f"无法读取调度文件（{self.path}）：{exc}") from exc
         try:
             decoded = json.loads(raw_text)
@@ -314,6 +370,10 @@ class ScheduleStore:
             raise ScheduleStoreError(f"调度文件 JSON 损坏（{self.path}）：{exc}") from exc
         if not isinstance(decoded, dict) or not isinstance(decoded.get("jobs"), list):
             raise ScheduleStoreError(f"调度文件格式非法（{self.path}）：根节点必须为包含 jobs 数组的对象。")
+        if "version" in decoded:
+            ver = decoded["version"]
+            if isinstance(ver, bool) or not isinstance(ver, int) or ver != 1:
+                raise ScheduleStoreError(f"调度文件版本不支持（{self.path}）：version={ver!r}，仅支持 1。")
 
         seen_ids: set[str] = set()
         loaded: list[ScheduledJob] = []
@@ -406,12 +466,8 @@ class ScheduleStore:
             job_id = f"job-{uuid.uuid4().hex[:8]}"
             while job_id in existing_ids:
                 job_id = f"job-{uuid.uuid4().hex[:8]}"
-            typed_kind: JobKind = "notify" if clean_kind == "notify" else "run"
-            typed_stype: ScheduleType = (
-                "once"
-                if clean_type == "once"
-                else ("daily" if clean_type == "daily" else ("weekly" if clean_type == "weekly" else "interval"))
-            )
+            typed_kind = _narrow_job_kind(clean_kind)
+            typed_stype = _narrow_schedule_type(clean_type)
             new_job = ScheduledJob(
                 job_id=job_id,
                 chat_id=clean_chat,
