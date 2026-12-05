@@ -158,6 +158,7 @@ def test_dependency_funnel_has_no_upward_or_cyclic_imports() -> None:
                 "personal_assistant.shared.primitives",
                 "personal_assistant.shared.files_policy",
                 "personal_assistant.shared.text_search",
+                "personal_assistant.shared.net_http",
             }:
                 assert not deps, f"零依赖共享底座 {mod} 不应有任何仓库内部依赖，实际：{deps}"
             elif mod == "personal_assistant.shared.output_truncation":
@@ -237,6 +238,7 @@ def test_dependency_funnel_has_no_upward_or_cyclic_imports() -> None:
         "personal_assistant.shared.primitives",
         "personal_assistant.shared.files_policy",
         "personal_assistant.shared.text_search",
+        "personal_assistant.shared.net_http",
         "personal_assistant.shared.output_truncation",
         "personal_assistant.assistant.common",
         "personal_assistant.assistant.db",

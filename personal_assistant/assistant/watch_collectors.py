@@ -2,20 +2,15 @@
 from __future__ import annotations
 
 import hashlib
-import http.client
-import ipaddress
 import json
 import os
 import re
 import signal
-import socket
-import ssl
 import stat
 import subprocess
 import sys
 import threading
 import time
-import unicodedata
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -24,13 +19,16 @@ from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import BinaryIO, Literal
-from urllib.parse import quote, urljoin, urlparse, urlsplit
 
 from personal_assistant.ai import AbortSignal, StreamAbortedError
 from personal_assistant.ai.providers.http import redact_error_tokens
 from personal_assistant.assistant.memory_lifecycle import extract_until_date, parse_memory_bullet
 from personal_assistant.assistant.schedule_store import parse_shanghai_datetime, to_shanghai_datetime
 from personal_assistant.assistant.watch_store import WatchEventDraft, WatchStore, normalize_event_url
+from personal_assistant.shared.net_http import (
+    pinned_http_get,
+    resolve_and_validate_public_url as _resolve_public_feed_url,
+)
 from personal_assistant.shared.primitives import (
     parse_iso_date,
     require_non_negative_float,
@@ -43,14 +41,11 @@ FeedFetchFn = Callable[[str, float, int, AbortSignal | None], bytes]
 MAX_JSONL_READ_BYTES = 1024 * 1024
 MAX_PROBE_OUTPUT_BYTES = 256 * 1024
 MAX_FEED_BYTES = 2 * 1024 * 1024
-MAX_FEED_REDIRECTS = 5
 DEFAULT_PROBE_TIMEOUT_SECONDS = 30.0
 DEFAULT_FEED_TIMEOUT_SECONDS = 15.0
 DEFAULT_DEADLINE_LOOKAHEAD_DAYS = 3
 
 _FEED_USER_AGENT = "MyHelperWatch/1.0 (+stdlib-rss)"
-_LOCAL_HOST_SUFFIXES = (".local", ".localhost", ".internal")
-_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _SECRET_ENV_MARKERS = ("TOKEN", "SECRET", "API_KEY", "PASSWORD", "CREDENTIAL", "AUTH")
 _XML_UNSAFE_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
 _STUDY_TOPIC_PREFIX = "# 学习卡片："
@@ -411,138 +406,26 @@ def collect_script_probes(
     return reports
 
 
-# 判断单个 IP 是否为合法公网地址（阻断私网、回环、链路本地、多播、NAT64 与隧道地址防 SSRF）
-def _is_public_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    if isinstance(ip_obj, ipaddress.IPv4Address):
-        return ip_obj.is_global and not ip_obj.is_multicast
-    if ip_obj.ipv4_mapped is not None:
-        return _is_public_ip(ip_obj.ipv4_mapped)
-    return (
-        ip_obj.is_global
-        and not ip_obj.is_multicast
-        and not ip_obj.is_reserved
-        and ip_obj.sixtofour is None
-        and ip_obj.teredo is None
-        and not ip_obj.compressed.lower().startswith("64:ff9b:")
-    )
-
-
-# 校验并解析公开 http/https 订阅源地址，返回 (clean_url, host, port, pinned_ip)
-def _resolve_public_feed_url(url: str) -> tuple[str, str, int, str]:
-    clean = str(url or "").strip()
-    if not clean or any(ch in clean for ch in ("\x00", "\r", "\n")):
-        raise ValueError("订阅源 URL 非法。")
-    parsed = urlparse(clean)
-    scheme = parsed.scheme.lower()
-    if scheme not in {"http", "https"}:
-        raise ValueError(f"订阅源仅允许 http/https 协议：{parsed.scheme!r}")
-    host = unicodedata.normalize("NFKC", (parsed.hostname or "").strip()).lower()
-    clean_host = host.rstrip(".")
-    if not clean_host or clean_host == "localhost" or clean_host.endswith(_LOCAL_HOST_SUFFIXES):
-        raise ValueError(f"拒绝访问本机或内网订阅地址：{host}")
-    port = parsed.port or (443 if scheme == "https" else 80)
-    try:
-        literal = ipaddress.ip_address(clean_host)
-    except ValueError:
-        literal = None
-    if literal is not None:
-        if not _is_public_ip(literal):
-            raise ValueError(f"拒绝访问私网或回环地址：{clean_host}")
-        return clean, clean_host, port, str(literal)
-    ascii_host = clean_host.encode("idna").decode("ascii")
-    infos = socket.getaddrinfo(ascii_host, port, type=socket.SOCK_STREAM)
-    pinned = ""
-    for info in infos:
-        addr = str(info[4][0])
-        ip_obj = ipaddress.ip_address(addr)
-        if not _is_public_ip(ip_obj):
-            raise ValueError(f"域名解析到非公网地址，已阻断 SSRF：{clean_host}")
-        if not pinned:
-            pinned = addr
-    if not pinned:
-        raise ValueError(f"无法解析订阅域名：{clean_host}")
-    return clean, ascii_host, port, pinned
-
-
-# 纯标准库直连抓取公开 RSS/Atom 源（DNS Pinning 防 SSRF、有界下载、重定向上限与协同取消）
+# 委托共享安全网络底座直连抓取公开 RSS/Atom 源（DNS Pinning 防 SSRF、有界下载、重定向上限与协同取消）
 def _default_fetch_feed(
     url: str,
     timeout_seconds: float,
     max_bytes: int,
     abort_signal: AbortSignal | None,
 ) -> bytes:
-    current_url = url
-    deadline = time.monotonic() + timeout_seconds
-    for _ in range(MAX_FEED_REDIRECTS + 1):
-        if abort_signal is not None and abort_signal.aborted:
-            raise StreamAbortedError(abort_signal.reason or "订阅抓取已取消")
-        clean_url, host, port, pinned_ip = _resolve_public_feed_url(current_url)
-        parts = urlsplit(clean_url)
-        scheme = parts.scheme.lower()
-        target = quote(parts.path or "/", safe="/:@!$&'()*+,;=-._~%")
-        if parts.query:
-            target += "?" + quote(parts.query, safe="=&/:@!$'*+,;=-._~%")
-        remaining = max(0.5, deadline - time.monotonic())
-        raw_sock = socket.create_connection((pinned_ip, port), timeout=remaining)
-        conn: http.client.HTTPConnection
-        if scheme == "https":
-            ctx = ssl.create_default_context()
-            try:
-                tls_sock = ctx.wrap_socket(raw_sock, server_hostname=host)
-            except Exception:
-                raw_sock.close()
-                raise
-            conn = http.client.HTTPSConnection(host, port=port, timeout=remaining, context=ctx)
-            conn.sock = tls_sock
-        else:
-            conn = http.client.HTTPConnection(host, port=port, timeout=remaining)
-            conn.sock = raw_sock
-
-        # 取消信号触发时立即关闭底层套接字打断阻塞读
-        def _abort_sock() -> None:
-            try:
-                if conn.sock is not None:
-                    conn.sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            try:
-                conn.close()
-            except OSError:
-                pass
-
-        unsub = abort_signal.subscribe(_abort_sock) if abort_signal is not None else None
-        try:
-            host_header = host if (scheme == "http" and port == 80) or (scheme == "https" and port == 443) else f"{host}:{port}"
-            conn.request("GET", target, headers={"Host": host_header, "User-Agent": _FEED_USER_AGENT})
-            resp = conn.getresponse()
-            if resp.status in _REDIRECT_STATUSES:
-                loc = (resp.getheader("Location") or "").strip()
-                if not loc:
-                    raise OSError(f"HTTP {resp.status} 缺少 Location 头")
-                current_url = urljoin(clean_url, loc)
-                continue
-            if resp.status >= 400:
-                raise OSError(f"HTTP {resp.status} {resp.reason}")
-            buf = bytearray()
-            while True:
-                if abort_signal is not None and abort_signal.aborted:
-                    raise StreamAbortedError(abort_signal.reason or "订阅抓取已取消")
-                if time.monotonic() > deadline:
-                    raise TimeoutError("读取订阅响应超时")
-                if conn.sock is not None:
-                    conn.sock.settimeout(max(0.2, deadline - time.monotonic()))
-                chunk = resp.read(16384)
-                if not chunk:
-                    break
-                buf.extend(chunk)
-                if len(buf) > max_bytes:
-                    raise ValueError(f"订阅响应超过 {max_bytes} 字节上限")
-            return bytes(buf)
-        finally:
-            if unsub is not None:
-                unsub()
-            conn.close()
-    raise OSError(f"订阅源重定向超过 {MAX_FEED_REDIRECTS} 次上限")
+    _, _, raw = pinned_http_get(
+        url,
+        None,
+        timeout_seconds,
+        max_bytes,
+        user_agent=_FEED_USER_AGENT,
+        resolve_url=_resolve_public_feed_url,
+        abort_signal=abort_signal,
+        abort_exc_factory=StreamAbortedError,
+    )
+    if len(raw) > max_bytes:
+        raise ValueError(f"订阅响应超过 {max_bytes} 字节上限")
+    return raw
 
 
 # 剥离 XML 命名空间前缀返回小写本地标签名
