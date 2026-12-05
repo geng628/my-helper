@@ -949,10 +949,7 @@ class AssistantApp:
             "memory_files": self.memory.count_files(),
             "messages": self.state.count_messages(),
             "scheduled_jobs": len(self.schedule_store.list_jobs(active_only=True)),
-            "watch": {
-                "event_cursor": self.watch_store.event_cursor,
-                "unconsumed_events": len(self.watch_store.read_unconsumed_events(limit=500)),
-            },
+            "watch": self.watch_store.status_summary(),
             "tools": self._tool_registry.names,
             "plugins": list(self.tools_config.plugins),
             "retriever": self.memory.retriever.name,

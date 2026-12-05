@@ -103,6 +103,11 @@ class _WatchState:
     jsonl_offsets: dict[str, tuple[int, int]] = field(default_factory=dict)
 
 
+# 按纯 LF（\n）切分 JSONL 文本，避免 str.splitlines() 将合法 JSON 字符串内的 \u2028/\u2029/\x85 撕断
+def _split_jsonl_lines(text: str) -> list[str]:
+    return [line.rstrip("\r") for line in text.split("\n")]
+
+
 # 校验并规范化可选事件 URL（仅允许空串或合法 http/https 单行链接）
 def normalize_event_url(raw: str) -> str:
     clean = raw.strip()
@@ -213,9 +218,9 @@ def _parse_event_line(raw_line: str, *, ctx: str) -> WatchEvent:
     )
 
 
-# 透明 Markdown 观察工作区与候选提交统一事件存储（线程安全、损坏 fail-loud、绝不静默丢事件）
+# 透明 Markdown 观察工作区与候选提交统一事件存储（线程安全、崩溃对账恢复、损坏 fail-loud、绝不静默丢事件）
 class WatchStore:
-    # 绑定数据根目录与逻辑时钟，启动时仅校验既有 watch_state.json 而不主动改写工作区文件
+    # 绑定数据根目录与逻辑时钟，启动时严格校验 watch_state.json 并自动对账恢复已落盘的崩溃尾部事件
     def __init__(
         self,
         data_root: Path | str,
@@ -224,7 +229,10 @@ class WatchStore:
         event_retention_days: int = DEFAULT_EVENT_RETENTION_DAYS,
         inbox_retention_days: int = DEFAULT_INBOX_RETENTION_DAYS,
     ) -> None:
-        self.data_root = Path(data_root).resolve()
+        raw_root = Path(data_root)
+        if raw_root.is_symlink():
+            raise WatchStoreError(f"安全校验失败：数据目录不能为符号链接（{raw_root}）。")
+        self.data_root = raw_root.resolve()
         self.watch_dir = self.data_root / "workspace" / "watch"
         self.sources_dir = self.watch_dir / "sources"
         self.events_dir = self.watch_dir / "events"
@@ -239,8 +247,15 @@ class WatchStore:
         self.inbox_retention_days = require_positive_int(inbox_retention_days, "inbox_retention_days")
         self._lock = threading.RLock()
         self._state: _WatchState = self._load_state_from_disk()
+        self._reconcile_events_tail_locked()
 
-    # 校验工作区内部目标路径不含符号链接且严格位于 watch_dir 边界内
+    # 校验状态目录与 watch_state.json 均不含符号链接（必须在 exists() 之前调用，阻断悬空符号链接绕过）
+    def _assert_safe_state_path(self) -> None:
+        for node in (self.data_root, self.state_path.parent, self.state_path):
+            if node.is_symlink():
+                raise WatchStoreError(f"安全校验失败：观察状态路径不能为符号链接（{node}）。")
+
+    # 校验工作区内部目标路径及其所有父目录均不含符号链接且严格位于 watch_dir 边界内
     def _assert_safe_watch_path(self, target: Path) -> None:
         for node in (self.data_root, self.data_root / "workspace", self.watch_dir, target.parent, target):
             if node.is_symlink():
@@ -263,12 +278,11 @@ class WatchStore:
                 if not path.exists():
                     atomic_write_text(path, starter)
 
-    # 从磁盘读取并严格校验 watch_state.json；文件不存在返回初态，其余任何损坏均抛 WatchStoreError
+    # 从磁盘读取并严格校验 watch_state.json；仅文件不存在返回初态，其余任何损坏或符号链接均抛 WatchStoreError
     def _load_state_from_disk(self) -> _WatchState:
+        self._assert_safe_state_path()
         if not self.state_path.exists():
             return _WatchState()
-        if self.state_path.is_symlink():
-            raise WatchStoreError(f"观察状态文件不能为符号链接：{self.state_path}")
         try:
             raw_text = self.state_path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError) as exc:
@@ -325,10 +339,70 @@ class WatchStore:
             jsonl_offsets=offsets,
         )
 
+    # 读取并严格校验 events/*.jsonl 全部事件（重复 seq 或非目录/符号链接均 fail-loud），返回 (day_str, WatchEvent) 升序列表
+    def _scan_all_events_locked(self) -> list[tuple[str, WatchEvent]]:
+        self._assert_safe_watch_path(self.events_dir)
+        if not self.events_dir.exists():
+            return []
+        if not self.events_dir.is_dir():
+            raise WatchStoreError(f"事件目录异常（非目录）：{self.events_dir}")
+        entries: list[tuple[str, WatchEvent]] = []
+        seen_seqs: set[int] = set()
+        for path in sorted(self.events_dir.iterdir()):
+            match = _EVENT_FILE_RE.match(path.name)
+            if match is None:
+                continue
+            self._assert_safe_watch_path(path)
+            if not path.is_file():
+                raise WatchStoreError(f"事件日志异常（非普通文件）：{path}")
+            day_str = match.group(1)
+            try:
+                raw_text = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
+                raise WatchStoreError(f"无法读取事件日志（{path}）：{exc}") from exc
+            for idx, raw_line in enumerate(_split_jsonl_lines(raw_text), 1):
+                clean = raw_line.strip()
+                if not clean:
+                    continue
+                ev = _parse_event_line(clean, ctx=f"{path}:{idx}")
+                if ev.seq in seen_seqs:
+                    raise WatchStoreError(f"事件日志损坏（{path}:{idx}）：发现重复事件序列号 seq={ev.seq}。")
+                seen_seqs.add(ev.seq)
+                entries.append((day_str, ev))
+        entries.sort(key=lambda item: item[1].seq)
+        return entries
+
+    # 启动崩溃对账：若进程在写入 events/*.jsonl 后、提交 watch_state.json 前被强杀，自动补齐尾部状态防游标死锁与丢事件
+    def _reconcile_events_tail_locked(self) -> None:
+        try:
+            all_events = self._scan_all_events_locked()
+        except WatchStoreError:
+            # 保持惰性对账：事件文件自身损坏时由 read_unconsumed_events 暴露，不阻断无关模块构造
+            return
+        tail = [(day_str, ev) for day_str, ev in all_events if ev.seq >= self._state.next_event_seq]
+        if not tail:
+            return
+        cand_seen = dict(self._state.seen_keys)
+        cand_states = dict(self._state.last_state_by_source)
+        max_seq = self._state.next_event_seq - 1
+        for day_str, ev in tail:
+            if ev.seq > max_seq:
+                max_seq = ev.seq
+            if ev.key:
+                cand_seen[_dedupe_key(ev.source, ev.key)] = day_str
+            if ev.state:
+                cand_states[ev.source] = ev.state
+        candidate = replace(
+            self._state,
+            next_event_seq=max_seq + 1,
+            last_state_by_source=cand_states,
+            seen_keys=cand_seen,
+        )
+        self._commit_state_locked(candidate)
+
     # 候选提交观察状态：先原子写入 watch_state.json，成功后再替换内存中的 _state
     def _commit_state_locked(self, candidate: _WatchState) -> None:
-        if self.state_path.is_symlink():
-            raise WatchStoreError(f"观察状态文件不能为符号链接：{self.state_path}")
+        self._assert_safe_state_path()
         payload = {
             "version": 1,
             "next_event_seq": candidate.next_event_seq,
@@ -369,19 +443,39 @@ class WatchStore:
         with self._lock:
             return self._state.next_event_seq
 
+    # 返回单锁一致的只读状态摘要（供 /status 使用；若事件日志损坏则汇报 error 字段而不拖垮服务）
+    def status_summary(self) -> dict[str, object]:
+        with self._lock:
+            cursor = self._state.event_cursor
+            next_seq = self._state.next_event_seq
+            try:
+                all_events = self._scan_all_events_locked()
+            except WatchStoreError as exc:
+                return {"event_cursor": cursor, "next_event_seq": next_seq, "error": str(exc)}
+            unconsumed = sum(1 for _, ev in all_events if ev.seq > cursor)
+            return {
+                "event_cursor": cursor,
+                "next_event_seq": next_seq,
+                "unconsumed_events": unconsumed,
+            }
+
     # 提交单条事件草稿，若被 (source, key) 去重或 state 未变抑制则返回 None
     def emit(self, draft: WatchEventDraft, *, now: datetime | None = None) -> WatchEvent | None:
         emitted = self.emit_many([draft], now=now)
         return emitted[0] if emitted else None
 
-    # 批量提交事件草稿：单锁内完成去重/状态抑制、追加当日 JSONL 并候选提交 watch_state.json
+    # 批量提交事件草稿：单锁内完成去重/状态抑制、追加当日 JSONL 并候选提交 watch_state.json（失败自动截断回滚）
     def emit_many(
         self,
         drafts: Sequence[WatchEventDraft],
         *,
         now: datetime | None = None,
+        jsonl_offset: tuple[str, int, int] | None = None,
     ) -> list[WatchEvent]:
-        if not drafts:
+        if jsonl_offset is not None:
+            fname, off, ino = jsonl_offset
+            self._validate_jsonl_offset_args(fname, off, ino)
+        if not drafts and jsonl_offset is None:
             return []
         ref_now = to_shanghai_datetime(now if now is not None else self._now_fn())
         ref_day = ref_now.date()
@@ -390,6 +484,9 @@ class WatchStore:
         with self._lock:
             cand_seen = self._prune_seen_keys_map(self._state.seen_keys, ref_day=ref_day)
             cand_states = dict(self._state.last_state_by_source)
+            cand_offsets = dict(self._state.jsonl_offsets)
+            if jsonl_offset is not None:
+                cand_offsets[jsonl_offset[0].strip()] = (jsonl_offset[1], jsonl_offset[2])
             next_seq = self._state.next_event_seq
             accepted: list[WatchEvent] = []
 
@@ -422,51 +519,52 @@ class WatchStore:
                 accepted.append(ev)
 
             if not accepted:
+                if cand_offsets != self._state.jsonl_offsets:
+                    self._commit_state_locked(replace(self._state, jsonl_offsets=cand_offsets))
                 return []
 
             self._assert_safe_watch_path(self.events_dir)
             self.events_dir.mkdir(parents=True, exist_ok=True)
             day_path = self.events_dir / f"{ref_day.isoformat()}.jsonl"
             self._assert_safe_watch_path(day_path)
+            existed = day_path.exists()
+            prev_size = day_path.stat().st_size if existed else 0
             blob = "".join(json.dumps(ev.to_dict(), ensure_ascii=False) + "\n" for ev in accepted)
-            with day_path.open("a", encoding="utf-8") as fh:
-                fh.write(blob)
-                fh.flush()
-                os.fsync(fh.fileno())
-
             candidate = replace(
                 self._state,
                 next_event_seq=next_seq,
                 last_state_by_source=cand_states,
                 seen_keys=cand_seen,
+                jsonl_offsets=cand_offsets,
             )
-            self._commit_state_locked(candidate)
+            try:
+                with day_path.open("a", encoding="utf-8") as fh:
+                    fh.write(blob)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                self._commit_state_locked(candidate)
+            except BaseException:
+                # 写事件或提交状态失败时回滚当日 JSONL 尾部，避免残留孤儿事件引发游标死锁或重复 seq 丢事件
+                try:
+                    if existed and day_path.exists():
+                        with day_path.open("r+b") as rb:
+                            rb.truncate(prev_size)
+                            rb.flush()
+                            os.fsync(rb.fileno())
+                    elif not existed and day_path.exists():
+                        day_path.unlink()
+                except OSError:
+                    pass
+                raise
             return accepted
 
-    # 按序读取所有尚未被游标消费的事件（仅返回 seq > event_cursor，遇到损坏日志立即 fail-loud）
+    # 按序读取所有尚未被游标消费的事件（仅返回 seq > event_cursor，遇到损坏日志或重复 seq 立即 fail-loud）
     def read_unconsumed_events(self, *, limit: int = 100) -> list[WatchEvent]:
         max_items = require_positive_int(limit, "limit")
         with self._lock:
             cursor = self._state.event_cursor
-            if not self.events_dir.exists():
-                return []
-            self._assert_safe_watch_path(self.events_dir)
-            files = sorted(p for p in self.events_dir.iterdir() if p.is_file() and _EVENT_FILE_RE.match(p.name))
-            by_seq: dict[int, WatchEvent] = {}
-            for path in files:
-                self._assert_safe_watch_path(path)
-                try:
-                    lines = path.read_text(encoding="utf-8").splitlines()
-                except (OSError, UnicodeDecodeError) as exc:
-                    raise WatchStoreError(f"无法读取事件日志（{path}）：{exc}") from exc
-                for idx, raw_line in enumerate(lines, 1):
-                    clean = raw_line.strip()
-                    if not clean:
-                        continue
-                    ev = _parse_event_line(clean, ctx=f"{path}:{idx}")
-                    if ev.seq > cursor and ev.seq not in by_seq:
-                        by_seq[ev.seq] = ev
-            return [by_seq[s] for s in sorted(by_seq)][:max_items]
+            all_events = self._scan_all_events_locked()
+            return [ev for _, ev in all_events if ev.seq > cursor][:max_items]
 
     # 单调推进已消费事件游标并候选落盘（仅供值班判断成功后调用，失败绝不前进）
     def advance_event_cursor(self, seq: int) -> int:
@@ -483,6 +581,18 @@ class WatchStore:
             self._commit_state_locked(candidate)
             return seq
 
+    # 校验 JSONL 文件名与 (offset, inode) 参数合法性
+    @staticmethod
+    def _validate_jsonl_offset_args(filename: str, offset: int, inode: int) -> str:
+        clean_name = str(filename or "").strip()
+        if not clean_name or "/" in clean_name or "\\" in clean_name or clean_name in {".", ".."}:
+            raise ValueError(f"非法 jsonl 文件名：{filename!r}")
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            raise ValueError(f"offset 必须为非负整数：{offset!r}")
+        if isinstance(inode, bool) or not isinstance(inode, int) or inode < 0:
+            raise ValueError(f"inode 必须为非负整数：{inode!r}")
+        return clean_name
+
     # 读取指定 sources/*.jsonl 文件的上次消费 (offset, inode) 游标
     def get_jsonl_offset(self, filename: str) -> tuple[int, int]:
         with self._lock:
@@ -490,13 +600,7 @@ class WatchStore:
 
     # 候选提交指定 sources/*.jsonl 文件的最新 (offset, inode) 消费游标
     def set_jsonl_offset(self, filename: str, *, offset: int, inode: int) -> None:
-        clean_name = str(filename or "").strip()
-        if not clean_name or "/" in clean_name or "\\" in clean_name:
-            raise ValueError(f"非法 jsonl 文件名：{filename!r}")
-        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
-            raise ValueError(f"offset 必须为非负整数：{offset!r}")
-        if isinstance(inode, bool) or not isinstance(inode, int) or inode < 0:
-            raise ValueError(f"inode 必须为非负整数：{inode!r}")
+        clean_name = self._validate_jsonl_offset_args(filename, offset, inode)
         with self._lock:
             if self._state.jsonl_offsets.get(clean_name) == (offset, inode):
                 return
@@ -504,12 +608,12 @@ class WatchStore:
             next_offsets[clean_name] = (offset, inode)
             self._commit_state_locked(replace(self._state, jsonl_offsets=next_offsets))
 
-    # 读取透明 Markdown 状态文件（WATCH.md / inbox.md / notes.md），不存在时返回空串
+    # 读取透明 Markdown 状态文件（WATCH.md / inbox.md / notes.md），先查符号链接再查存在性
     def _read_markdown_file(self, path: Path) -> str:
         with self._lock:
+            self._assert_safe_watch_path(path)
             if not path.exists():
                 return ""
-            self._assert_safe_watch_path(path)
             return path.read_text(encoding="utf-8")
 
     # 读取 WATCH.md 嘱托正文
@@ -566,10 +670,10 @@ class WatchStore:
         ref_day = today if today is not None else to_shanghai_datetime(self._now_fn()).date()
         cutoff = ref_day - timedelta(days=self.inbox_retention_days)
         with self._lock:
+            self._assert_safe_watch_path(self.inbox_file)
             if not self.inbox_file.exists():
                 return 0
-            self._assert_safe_watch_path(self.inbox_file)
-            lines = self.inbox_file.read_text(encoding="utf-8").splitlines()
+            lines = _split_jsonl_lines(self.inbox_file.read_text(encoding="utf-8"))
             kept: list[str] = []
             removed = 0
             for line in lines:
@@ -584,23 +688,30 @@ class WatchStore:
                 atomic_write_text(self.inbox_file, "\n".join(kept).rstrip("\n") + "\n")
             return removed
 
-    # 将 WATCH.md 中 (until: YYYY-MM-DD) 已严格早于 today 的过期嘱托归档至 archive/YYYY-MM.md（PRO-006）
+    # 将 WATCH.md 中已过期的列表项嘱托（跳过标题与代码块，仅处理 - / * 列表项）归档至 archive/YYYY-MM.md（PRO-006）
     def archive_expired_watches(self, *, today: date | None = None) -> int:
         ref_day = today if today is not None else to_shanghai_datetime(self._now_fn()).date()
         with self._lock:
+            self._assert_safe_watch_path(self.watch_file)
             if not self.watch_file.exists():
                 return 0
-            self._assert_safe_watch_path(self.watch_file)
-            lines = self.watch_file.read_text(encoding="utf-8").splitlines()
+            lines = _split_jsonl_lines(self.watch_file.read_text(encoding="utf-8"))
             kept: list[str] = []
             expired: list[str] = []
+            in_fence = False
             for line in lines:
-                until_str = extract_until_date(line)
-                until_day = parse_iso_date(until_str) if until_str else None
-                if until_day is not None and until_day < ref_day:
-                    expired.append(line)
-                else:
+                stripped = line.lstrip()
+                if stripped.startswith(("```", "~~~")):
+                    in_fence = not in_fence
                     kept.append(line)
+                    continue
+                if not in_fence and stripped.startswith(("- ", "* ")):
+                    until_str = extract_until_date(line)
+                    until_day = parse_iso_date(until_str) if until_str else None
+                    if until_day is not None and until_day < ref_day:
+                        expired.append(line)
+                        continue
+                kept.append(line)
             if not expired:
                 return 0
             archive_path = self.archive_dir / f"{ref_day.strftime('%Y-%m')}.md"
@@ -637,13 +748,17 @@ class WatchStore:
         cutoff = ref_day - timedelta(days=self.event_retention_days)
         removed_files = 0
         with self._lock:
+            self._assert_safe_watch_path(self.events_dir)
             if self.events_dir.exists():
-                self._assert_safe_watch_path(self.events_dir)
+                if not self.events_dir.is_dir():
+                    raise WatchStoreError(f"事件目录异常（非目录）：{self.events_dir}")
                 for path in sorted(self.events_dir.iterdir()):
                     match = _EVENT_FILE_RE.match(path.name)
-                    if match is None or not path.is_file():
+                    if match is None:
                         continue
                     self._assert_safe_watch_path(path)
+                    if not path.is_file():
+                        continue
                     file_day = parse_iso_date(match.group(1))
                     if file_day is not None and file_day < cutoff:
                         path.unlink()

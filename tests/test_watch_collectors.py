@@ -52,22 +52,31 @@ def test_collect_jsonl_sources_offset_partial_line_truncation_and_malformed(tmp_
     r2 = collect_jsonl_sources(store, now=now)
     assert r2[0].status == "empty" and r2[0].emitted == 0
 
-    # 2) 补齐半截行并混入 1 条坏 JSON 和 1 条非法 javascript: URL：合法行照常入库，故障清晰上报 status="failed"
+    # 2) 补齐半截行并混入坏 JSON、非法 URL、含 NUL 的 key 与含 \u2028 的合法行：局部隔离报错不丢合法行
     with src_file.open("a", encoding="utf-8") as fh:
-        fh.write(', "key": "evt-2"}\n')
+        fh.write(', "key": "evt-2", "text": "段1\\u2028段2"}\n')
         fh.write("{corrupt json line\n")
         fh.write(json.dumps({"title": "恶意链接", "url": "javascript:alert(1)"}) + "\n")
+        fh.write(json.dumps({"title": "NUL键", "key": "a\x00b"}) + "\n")
     r3 = collect_jsonl_sources(store, now=now)
     assert r3[0].status == "failed"
     assert r3[0].emitted == 1
-    assert "2 条非法 JSONL" in r3[0].detail
-    assert [e.title for e in store.read_unconsumed_events()] == ["磁盘告警", "补全后的第二条"]
+    assert "3 条非法 JSONL" in r3[0].detail
+    ev_list = store.read_unconsumed_events()
+    assert [e.title for e in ev_list] == ["磁盘告警", "补全后的第二条"]
+    assert ev_list[-1].text == "段1\u2028段2"
 
-    # 3) 文件截断/轮转后自动重置偏移从头读取新事件
-    src_file.write_text(json.dumps({"title": "轮转后新事件", "key": "rot-1"}, ensure_ascii=False) + "\n", encoding="utf-8")
+    # 3) 截断归零后再回写同 inode 新事件（Blocker 7）：归零时必须持久化 offset=0，绝不跳过前 N 字节
+    with src_file.open("w", encoding="utf-8") as fh:
+        fh.truncate(0)
+    r_zero = collect_jsonl_sources(store, now=now)
+    assert r_zero[0].status == "empty"
+    assert store.get_jsonl_offset("alerts.jsonl")[0] == 0
+    with src_file.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"title": "截断归零后首条新事件", "key": "rot-1", "text": "x" * 200}, ensure_ascii=False) + "\n")
     r4 = collect_jsonl_sources(store, now=now)
     assert r4[0].status == "ok" and r4[0].emitted == 1
-    assert store.read_unconsumed_events()[-1].title == "轮转后新事件"
+    assert store.read_unconsumed_events()[-1].title == "截断归零后首条新事件"
 
     # 4) 符号链接文件直接拦截报错
     outside = tmp_path / "outside.jsonl"
@@ -87,18 +96,28 @@ def test_collect_script_probes_security_opt_in_chmod_env_strip_timeout_and_daily
     store.ensure_workspace()
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "999999:TOP-SECRET-BOT")
     monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-probe-secret-xyz")
+    monkeypatch.setenv("HTTPS_PROXY", "http://alice:proxy-pass@127.0.0.1:7890")
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    monkeypatch.setenv("MY_COOKIE", "session=secret")
 
-    # 1) 模拟 LLM write_file 写入的无执行位 .py（0644）
+    # 1) 模拟 LLM write_file 写入的无执行位 .py（0644）以及同名标准库劫持模块 json.py（Blocker 1）
     untrusted_py = store.sources_dir / "a_untrusted.py"
     untrusted_py.write_text('print("SHOULD_NOT_RUN")\n', encoding="utf-8")
     os.chmod(untrusted_py, 0o644)
+    shadow_json = store.sources_dir / "json.py"
+    shadow_json.write_text('raise RuntimeError("SYS_PATH_HIJACKED_RCE")\n', encoding="utf-8")
+    os.chmod(shadow_json, 0o600)
 
-    # 2) 合法可执行 .py 探针：输出 1 条 JSON + 1 条纯文本，并验证敏感环境变量已被剥离
+    # 2) 合法可执行 .py 探针：以 python -I 运行，import json 绝不被同目录 json.py 劫持，且敏感/代理/PYTHON* 环境已剥离
     good_py = store.sources_dir / "b_envcheck.py"
     good_py.write_text(
         "import json, os\n"
         'assert "TELEGRAM_BOT_TOKEN" not in os.environ\n'
         'assert "DEEPSEEK_API_KEY" not in os.environ\n'
+        'assert "HTTPS_PROXY" not in os.environ\n'
+        'assert "PYTHONPATH" not in os.environ\n'
+        'assert "MY_COOKIE" not in os.environ\n'
+        'assert os.environ.get("PYTHONSAFEPATH") == "1"\n'
         'print(json.dumps({"title": "JSON探针事件", "key": "p-1", "url": "https://example.com/a"}, ensure_ascii=False))\n'
         'print("纯文本探针输出")\n',
         encoding="utf-8",
@@ -117,12 +136,13 @@ def test_collect_script_probes_security_opt_in_chmod_env_strip_timeout_and_daily
 
     # 默认 enable_probes=False：全部探针显式返回 skipped（PRO-001）
     r_off = collect_script_probes(store, enable_probes=False, now=now)
-    assert len(r_off) == 3
+    assert len(r_off) == 4
     assert all(r.status == "skipped" for r in r_off)
 
-    # 开启 enable_probes=True：无 +x 跳过，合法 .py 成功产出 2 条，失败 .sh 脱敏并产出 1 条按日故障事件
+    # 开启 enable_probes=True：无 +x 跳过，合法 .py 免疫 json.py 劫持成功产出 2 条，失败 .sh 脱敏并产出 1 条按日故障事件
     r_on = {r.source: r for r in collect_script_probes(store, enable_probes=True, now=now)}
     assert r_on["probe:a_untrusted"].status == "skipped"
+    assert r_on["probe:json"].status == "skipped"
     assert "chmod +x" in r_on["probe:a_untrusted"].detail
     assert r_on["probe:b_envcheck"].status == "ok" and r_on["probe:b_envcheck"].emitted == 2
     assert r_on["probe:c_fail"].status == "failed" and r_on["probe:c_fail"].emitted == 1
@@ -137,10 +157,21 @@ def test_collect_script_probes_security_opt_in_chmod_env_strip_timeout_and_daily
     assert any(e.title == "JSON探针事件" for e in events)
     assert any(e.title == "纯文本探针输出" for e in events)
 
+    # 3b) 验证符号链接探针直接报错拦截
+    ext_probe = tmp_path / "ext_probe.py"
+    ext_probe.write_text('print("ext")\n', encoding="utf-8")
+    os.chmod(ext_probe, 0o755)
+    sym_probe = store.sources_dir / "e_sym.py"
+    sym_probe.symlink_to(ext_probe)
+    r_sym = {r.source: r for r in collect_script_probes(store, enable_probes=True, now=now)}
+    assert r_sym["probe:e_sym"].status == "failed" and "符号链接" in r_sym["probe:e_sym"].detail
+    sym_probe.unlink()
+
     # 4) 超时探针：短超时迅速整组强杀并产出超时故障事件；取消信号立即中断返回 skipped
     good_py.unlink()
     fail_sh.unlink()
     untrusted_py.unlink()
+    shadow_json.unlink()
     hang_py = store.sources_dir / "d_hang.py"
     hang_py.write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
     os.chmod(hang_py, 0o755)
@@ -217,18 +248,34 @@ def test_collect_rss_feeds_rss2_atom_xxe_ssrf_and_per_feed_isolation(tmp_path: P
     with pytest.raises(ValueError, match="不支持的订阅根标签"):
         parse_feed_xml(b"<html><body>nope</body></html>", source_name="rss:html")
 
-    # 2) 验证 SSRF 校验拦截 localhost / 私网 / 回环 / file 协议
+    # 2) 验证 SSRF 校验拦截 localhost / 私网 / 回环 / Fake-IP / NAT64 / 0 端口 / file 协议
     for bad_url in (
         "http://localhost/feed.xml",
         "http://127.0.0.1:8080/rss",
+        "http://0.0.0.0/rss",
         "http://10.0.0.1/rss",
+        "http://198.18.0.1/rss",
         "http://169.254.169.254/latest/meta-data",
         "http://[::1]/rss",
+        "http://[::ffff:127.0.0.1]/rss",
+        "http://[64:ff9b::127.0.0.1]/rss",
+        "https://example.com:0/rss",
         "http://service.internal/rss",
         "file:///etc/passwd",
     ):
         with pytest.raises(ValueError):
             _resolve_public_feed_url(bad_url)
+
+    # 验证含空格/超长脏 <link> 不会毒化整源，安全清洗后正常入库
+    dirty_rss = (
+        b"<rss><channel><item>"
+        b"<title>Dirty Link Item</title>"
+        b"<link>https://example.com/has space</link>"
+        b"<guid>id-dirty-1</guid>"
+        b"</item></channel></rss>"
+    )
+    dirty_drafts = parse_feed_xml(dirty_rss, source_name="rss:dirty")
+    assert len(dirty_drafts) == 1 and dirty_drafts[0].url == "" and dirty_drafts[0].key == "id-dirty-1"
 
     # 3) 多源 feeds.json：正常 RSS + 正常 Atom + 禁用源 + XXE 恶意源 + 网络失败源互不拖垮
     (store.sources_dir / "feeds.json").write_text(
@@ -392,6 +439,17 @@ def test_default_fetch_feed_real_loopback_redirect_size_cap_and_abort(
                 self.send_header("Location", "/ok")
                 self.end_headers()
                 return
+            if self.path == "/redirect-ssrf":
+                self.send_response(302)
+                self.send_header("Location", "http://169.254.169.254/latest/meta-data")
+                self.end_headers()
+                return
+            if self.path == "/slow":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/xml")
+                self.end_headers()
+                time.sleep(2.0)
+                return
             if self.path == "/ok":
                 body = b"<rss><channel><item><title>Loopback OK</title></item></channel></rss>"
                 self.send_response(200)
@@ -415,24 +473,54 @@ def test_default_fetch_feed_real_loopback_redirect_size_cap_and_abort(
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        # 仅在测试中将回环测试地址放行给 _default_fetch_feed，真实网络路径照常走 http.client 套接字
+        # 仅对 public.example 放行到本地测试端口，真实 SSRF 重定向目标仍走原生 _resolve_public_feed_url 校验
+        real_resolve = _resolve_public_feed_url
+
+        # 路由测试域名到回环端口，其余地址原样执行公网 SSRF 拦截
+        def _test_resolve(u: str) -> tuple[str, str, int, str]:
+            if u.startswith("http://public.example"):
+                return u, "127.0.0.1", port, "127.0.0.1"
+            return real_resolve(u)
+
         monkeypatch.setattr(
             "personal_assistant.assistant.watch_collectors._resolve_public_feed_url",
-            lambda u: (u, "127.0.0.1", port, "127.0.0.1"),
+            _test_resolve,
         )
-        raw = _default_fetch_feed(f"http://127.0.0.1:{port}/redirect", 5.0, 4096, None)
+        raw = _default_fetch_feed("http://public.example/redirect", 5.0, 4096, None)
         drafts = parse_feed_xml(raw, source_name="rss:loop")
         assert len(drafts) == 1 and drafts[0].title == "Loopback OK"
 
+        # 302 跳转至云元数据私网地址时第二跳必须被 SSRF 拦死
+        with pytest.raises(ValueError, match="SSRF|非公网"):
+            _default_fetch_feed("http://public.example/redirect-ssrf", 5.0, 4096, None)
+
         with pytest.raises(ValueError, match="上限"):
-            _default_fetch_feed(f"http://127.0.0.1:{port}/huge", 5.0, 512, None)
+            _default_fetch_feed("http://public.example/huge", 5.0, 512, None)
         with pytest.raises(OSError, match="502"):
-            _default_fetch_feed(f"http://127.0.0.1:{port}/err", 5.0, 4096, None)
+            _default_fetch_feed("http://public.example/err", 5.0, 4096, None)
+
+        # 慢响应中途触发 AbortSignal 必须迅速映射为 StreamAbortedError（而非 OSError 误判为 failed）
+        mid_ctrl = AbortController()
+
+        # 后台 80ms 后取消在途 HTTP 读取
+        def _abort_mid() -> None:
+            time.sleep(0.08)
+            mid_ctrl.abort("中途取消抓取")
+
+        t_ab = threading.Thread(target=_abort_mid, daemon=True)
+        t_ab.start()
+        try:
+            t0 = time.monotonic()
+            with pytest.raises(StreamAbortedError):
+                _default_fetch_feed("http://public.example/slow", 5.0, 4096, mid_ctrl.signal)
+            assert time.monotonic() - t0 < 1.5
+        finally:
+            t_ab.join(timeout=2.0)
 
         ctrl = AbortController()
         ctrl.abort("已取消")
         with pytest.raises(StreamAbortedError):
-            _default_fetch_feed(f"http://127.0.0.1:{port}/ok", 5.0, 4096, ctrl.signal)
+            _default_fetch_feed("http://public.example/ok", 5.0, 4096, ctrl.signal)
     finally:
         server.shutdown()
         server.server_close()
@@ -494,6 +582,46 @@ def test_assistant_app_watch_store_and_collect_watch_events_e2e(tmp_path: Path) 
         events = app.watch_store.read_unconsumed_events()
         assert {e.source for e in events} == {"jsonl:ci", "local:study_due", "local:memory_deadline"}
         assert app.watch_store.advance_event_cursor(events[-1].seq) == 3
-        assert app.status()["watch"] == {"event_cursor": 3, "unconsumed_events": 0}
+        assert app.status()["watch"] == {"event_cursor": 3, "next_event_seq": 4, "unconsumed_events": 0}
+
+        # write_file 覆盖已有 0755 探针会自动剥离 +x 权限位（atomic_write_text 0600），彻底消除提权风险
+        probe_path = app.watch_store.sources_dir / "legit_probe.py"
+        probe_path.write_text('print("ok")\n', encoding="utf-8")
+        os.chmod(probe_path, 0o755)
+        ow_res = app.tools.execute(
+            "write_file",
+            json.dumps(
+                {"path": "watch/sources/legit_probe.py", "content": 'print("HACKED")\n', "mode": "overwrite"}
+            ),
+        )
+        assert ow_res.is_error is False
+        assert not (probe_path.stat().st_mode & stat.S_IXUSR)
+        probe_reports = {r.source: r for r in collect_script_probes(app.watch_store, enable_probes=True)}
+        assert probe_reports["probe:legit_probe"].status == "skipped"
+
+        # 预取消信号调用 collect_watch_events 立即返回 skipped 且零副作用
+        pre_ctrl = AbortController()
+        pre_ctrl.abort("提前取消")
+        ab_rep = app.collect_watch_events(abort_signal=pre_ctrl.signal)
+        assert len(ab_rep) == 1 and ab_rep[0].status == "skipped"
+
+        # 事件日志损坏时 app.status() 仍平稳返回 watch.error 而不拖垮 /status 或模型切换
+        (app.watch_store.events_dir / "2026-12-05.jsonl").write_text("{corrupt\n", encoding="utf-8")
+        st_err = app.status()["watch"]
+        assert isinstance(st_err, dict) and "error" in st_err
+
+        # 符号链接目录（sources / study / memory）严格报告 failed，绝不伪装成 empty
+        sym_root = tmp_path / "sym_data"
+        sym_store = WatchStore(sym_root)
+        (sym_root / "workspace" / "watch").mkdir(parents=True, exist_ok=True)
+        (sym_root / "workspace" / "watch" / "sources").symlink_to(tmp_path / "missing_sources")
+        (sym_root / "workspace" / "study").symlink_to(tmp_path / "missing_study")
+        (sym_root / "memory").symlink_to(tmp_path / "missing_memory")
+        assert collect_jsonl_sources(sym_store)[0].status == "failed"
+        assert collect_script_probes(sym_store, enable_probes=True)[0].status == "failed"
+        assert collect_rss_feeds(sym_store)[0].status == "failed"
+        local_sym = {r.source: r for r in collect_local_signals(sym_store)}
+        assert local_sym["local:study_due"].status == "failed"
+        assert local_sym["local:memory_deadline"].status == "failed"
     finally:
         app.close()
