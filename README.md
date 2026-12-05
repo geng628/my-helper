@@ -23,13 +23,13 @@
   irm https://raw.githubusercontent.com/geng628/my-helper/main/compose.yaml -OutFile compose.yaml
   ```
 
-#### 第 2 步：一键启动并获取 2 分钟一次性登录链接
+#### 第 2 步：一键启动并获取 10 分钟一次性登录链接
 
 ```bash
-# 拉取预构建镜像并后台启动（命名卷自动对齐权限，仅监听本机 127.0.0.1:8765）
+# 拉取预构建镜像并后台启动（命名卷自动对齐权限，仅监听本机 127.0.0.1:8765，默认开启沙箱完整 Shell 模式）
 docker compose up -d
 
-# 生成 2 分钟一次性登录链接（用后即失效，绝不裸奔）
+# 生成 10 分钟一次性登录链接（用后即失效，可加 --ticket-ttl <秒> 自定义有效期）
 docker compose exec my-helper python scripts/web_chat.py --login-url
 ```
 
@@ -58,7 +58,7 @@ docker compose exec my-helper python scripts/web_chat.py --login-url
 # 1. 安装开发环境（仅安装开发测试依赖 pytest）
 uv sync
 
-# 2. 运行确定性单测与架构/安全守卫（348 passed，零外部 API 调用）
+# 2. 运行确定性单测与架构/安全守卫（361 passed，零外部 API 调用）
 uv run pytest -v
 
 # 3. 启动本地网页端（或 CLI 终端向导）
@@ -76,9 +76,9 @@ uv run python -m personal_assistant setup && uv run python -m personal_assistant
 - **透明可控的 Markdown 长期记忆与主动值班工作区**
   长期记忆以纯文本存储在 `data/memory/`，可用任意编辑器查看或修改；后台自动沉淀新事实、替换冲突旧值并归档过期日程，配合内置 SQLite FTS5 双语全文检索按需召回。统一事件观察工作区位于 `data/workspace/watch/`（`WATCH.md` 嘱托、`inbox.md` 待看、`notes.md` 便签、`events/` 事件流与 `log/` 流水），支持 `sources/*.jsonl`、受控可执行脚本探针、纯标准库 RSS/Atom 订阅与本地复习/截止日期扫描；内置轻量只读值班员（`wake`/`inbox`/`log`，每日最多主动唤醒 5 次、北京时间 23:00–08:00 静默时段自动转待看）与每日 21:30 晚间复盘。
 - **开箱即用的工具、定时调度与学习插件**
-  内置 **6 个文件/记忆工具**（`list_files`、`search_markdown`、`read_markdown`、`write_file`、`remember_fact`、`save_rule`）、**3 个持久化定时工具**（`schedule_job`、`list_jobs`、`cancel_job`，支持 `once`/`daily`/`weekly`/`interval` 与 `notify`/`run`）及 **8 个插件工具**（时间、计算示例、跨会话历史检索、受控只读命令行、联网搜索与抓取、间隔复习卡片 `save_study_card`/`list_due_reviews`）；默认按 [config/tools.json](config/tools.json) 白名单启用 16 个工具与 2 个只读快捷命令（`cmd_git_status`、`cmd_disk_usage`）。
+  内置 **8 个文件/记忆/自省工具**（`list_files`、`search_markdown`、`read_markdown`（支持 `offset`/`limit` 流式读取 `>64KB` 大文件并输出 `N→` 行号）、`write_file`、`edit_file`（工作区精确局部编辑与 `replace_all`）、`remember_fact`、`save_rule`、`get_runtime_status`（只读脱敏运行态自省））、**3 个持久化定时工具**（`schedule_job`、`list_jobs`、`cancel_job`，支持 `once`/`daily`/`weekly`/`interval` 与 `notify`/`run`）及 **10 个插件工具**（时间、计算示例、跨会话历史检索、命令行与沙箱后台任务 `run_command`/`read_task_output`/`stop_task`、联网搜索与抓取、间隔复习卡片 `save_study_card`/`list_due_reviews`）；默认按 [config/tools.json](config/tools.json) 白名单启用 20 个工具与 2 个只读快捷命令（`cmd_git_status`、`cmd_disk_usage`）。
 - **默认开启的纵深安全护栏与只读 Docker 沙箱**
-  应用层写文件严格限定在 `data/workspace/` 且覆盖自动备份、命令行仅放行只读白名单、联网工具直连公网 IP 防 SSRF 并在同轮联网后锁死全局规则写入、密钥 `0600` 落盘于 `data/config/` 并受 `.gitignore`/`.dockerignore` 与沙箱屏蔽；网页端支持 2 分钟一次性 `#t=` 登录票据（磁盘仅存 SHA-256、首次兑换原子销毁防重放）与 `HttpOnly; SameSite=Lax` Cookie 会话；部署层通过 [.github/workflows/docker-publish.yml](.github/workflows/docker-publish.yml) 自动发布 `linux/amd64` + `linux/arm64` 双架构 GHCR 预构建镜像（`ghcr.io/geng628/my-helper:latest`），提供零克隆单文件 [compose.yaml](compose.yaml)（配合本地源码叠加配置 [compose.dev.yaml](compose.dev.yaml) 与 [Dockerfile](Dockerfile)）落实只读内核硬隔离（非 root、`read_only: true`、`cap_drop: [ALL]`、`no-new-privileges`、`noexec /tmp`、默认命名卷 `data:/app/data`、镜像内置只读 `/app/config`、仅映射 `127.0.0.1:${MY_HELPER_PORT:-8765}:8765`）。
+  应用层写文件与精确编辑严格限定在 `data/workspace/` 且改前自动备份；宿主机默认处于 `host-readonly` 只读命令白名单模式，容器内默认通过 `MY_HELPER_SANDBOX_SHELL=1` 启用完整 `bash`/管道/后台任务统一执行协议（自动剥离敏感环境变量、按 POSIX 进程组清理父子孙进程并在后台任务结束时支持 Telegram 主动推送完成简报）；联网工具直连公网 IP 防 SSRF 并在同轮联网后锁死全局规则写入、密钥 `0600` 落盘于 `data/config/` 并受 `.gitignore`/`.dockerignore` 与沙箱屏蔽；网页端支持 10 分钟（可经 `--ticket-ttl` 自定义）一次性 `#t=` 登录票据（磁盘仅存 SHA-256、首次兑换原子销毁防重放）与 `HttpOnly; SameSite=Lax` Cookie 会话；部署层通过 [.github/workflows/docker-publish.yml](.github/workflows/docker-publish.yml) 自动发布 `linux/amd64` + `linux/arm64` 双架构 GHCR 预构建镜像（`ghcr.io/geng628/my-helper:latest`，内置 `git` 与 `curl`），提供零克隆单文件 [compose.yaml](compose.yaml)（配合本地源码叠加配置 [compose.dev.yaml](compose.dev.yaml) 与 [Dockerfile](Dockerfile)）落实只读内核硬隔离（非 root、`read_only: true`、`cap_drop: [ALL]`、`no-new-privileges`、`noexec /tmp`、默认命名卷 `data:/app/data`、镜像内置只读 `/app/config`、仅映射 `127.0.0.1:${MY_HELPER_PORT:-8765}:8765`）。
 - **本地 CLI、原生网页控制台与零依赖 Telegram 双向守护**
   终端、网页与 Telegram 共享同一套会话、记忆与工具编排；网页端为单文件零外部 CDN 原生 HTML/JS（[scripts/web_ui.html](scripts/web_ui.html)），内置 `#t=` 自动登录、首次零配置填 Key 引导以及「主动值班与设置」三标签面板（模型配置、Telegram 连通测试与热启停、`WATCH.md` 嘱托编辑 / 待看 / 定时任务管理）；统一入口（[scripts/web_chat.py](scripts/web_chat.py) `--require-auth --enable-proactive`）与独立 Telegram 守护脚本（[scripts/telegram_bot.py](scripts/telegram_bot.py)）均支持纯标准库长轮询、定时调度守护（`SchedulerDaemon`）与值班巡检守护（`WatchDaemon`），提供 `/jobs`、`/inbox`、`/watches`、`/log [YYYY-MM-DD]`、`/status`、`/model`、`/memory`、`/stop` 命令，推荐通过 [compose.yaml](compose.yaml) 只读 Docker 容器或 Linux `systemd`（模板见 [deploy/my-helper-telegram.service](deploy/my-helper-telegram.service)，需开启 `loginctl enable-linger`）常驻运行。
 
@@ -132,7 +132,7 @@ uv run python -m evals --mode memory --model deepseek --workers 3 --output /tmp/
 
 ## 测试基线与评测结果
 
-- **当前质量基线**：确定性单测 **`348 passed`**，多线程语句覆盖率 **`92.97%`**（CI 门禁 `>= 90%`），离线检索 `fts5_bm25` 回归 **`38/40 (95.0%)`**，GitHub Actions Linux CI 同步校验空目录单文件 `compose.yaml` 与 `compose.dev.yaml` 叠加解析、`linux/amd64` + `linux/arm64` 双架构构建，并在只读 Docker 沙箱实容器内验真零配置启动、一次性登录、网页填 Key、`WATCH.md` 落盘与 `SIGTERM` 优雅退场。
+- **当前质量基线**：确定性单测 **`361 passed`**，多线程语句覆盖率 **`92.90%`**（CI 门禁 `>= 90%`），离线检索 `fts5_bm25` 回归 **`38/40 (95.0%)`**，GitHub Actions Linux CI 同步校验空目录单文件 `compose.yaml` 与 `compose.dev.yaml` 叠加解析、`linux/amd64` + `linux/arm64` 双架构构建，并在只读 Docker 沙箱实容器内验真 `git`/`curl` 就绪、`MY_HELPER_SANDBOX_SHELL=1` 完整 Shell + `edit_file` + 脱敏 `get_runtime_status`、零配置启动、一次性登录、网页填 Key、`WATCH.md` 落盘与 `SIGTERM` 优雅退场。
 - **评测方法与局限说明**（逐轮明细见 [docs/dev-log.md](docs/dev-log.md)）：
   1. [evals/sample_cases.jsonl](evals/sample_cases.jsonl)（40 题）与 [evals/memory_scenarios.jsonl](evals/memory_scenarios.jsonl)（16 场景）为**仓库内开发回归集**，外部泛化请重点参考公开集。
   2. `LongMemEval_oracle` 为仅含证据会话的官方 Oracle 子集分层抽样（`70/500`，每类 10 题），衡量多轮提炼、更新与时序问答准确率，**非全库噪声检索召回率**。
@@ -164,7 +164,7 @@ my_helper_v2/
 ├── Dockerfile / compose.yaml / compose.dev.yaml  # 零依赖只读内核沙箱镜像、零克隆单文件部署与本地源码构建叠加配置
 ├── deploy/                    # Linux systemd 托管服务模板（my-helper-telegram.service）
 ├── evals/                     # 顶层离线与实模评测套件（search / agent / memory / download）
-├── tests/                     # 确定性单测、宿主隔离、跨协议契约、模糊/差分与架构守卫（348 passed）
+├── tests/                     # 确定性单测、宿主隔离、跨协议契约、模糊/差分与架构守卫（361 passed）
 ├── docs/
 │   ├── architecture.md        # 完整架构剖析、插件主板、KV Cache、动态压缩与纵深安全详解
 │   ├── mvp-design.md          # 系统设计图、模块职责与工程权衡
