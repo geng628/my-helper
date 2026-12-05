@@ -30,6 +30,14 @@ _HOST_ENV_VARS = (
     "MY_HELPER_DATA",
     "MY_HELPER_CONFIG",
     "MY_HELPER_WEB_TOKEN",
+    "TELEGRAM_BOT_TOKEN",
+    "TELEGRAM_ALLOWED_CHAT_ID",
+    "TELEGRAM_API_BASE",
+    "TELEGRAM_PROXY",
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "https_proxy",
+    "http_proxy",
 )
 
 _ORIG_LOAD_DOTENV = primitives_mod.load_dotenv
