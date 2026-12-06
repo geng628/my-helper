@@ -14,8 +14,8 @@ from collections.abc import Sequence
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import TextIO
-from urllib.parse import parse_qs, urlparse
+from typing import BinaryIO, TextIO
+from urllib.parse import parse_qs, unquote, urlparse
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -23,6 +23,15 @@ if str(REPO_ROOT) not in sys.path:
 
 from personal_assistant.ai import LLMNotConfigured, StreamAbortedError
 from personal_assistant.assistant.app import AssistantApp, build_app
+from personal_assistant.assistant.attachments import (
+    MAX_ATTACHMENT_BYTES,
+    MAX_OUTBOUND_FILES_PER_TURN,
+    build_inbound_attachments_prompt,
+    format_content_disposition_attachment,
+    open_workspace_file,
+    resolve_workspace_outbound_file,
+    save_uploaded_stream,
+)
 from personal_assistant.assistant.proactive_runtime import (
     ProactiveRuntime,
     TelegramStoredConfig,
@@ -50,6 +59,10 @@ from personal_assistant.shared.primitives import load_dotenv, require_positive_i
 
 UI_HTML_PATH = Path(__file__).resolve().parent / "web_ui.html"
 MAX_REQUEST_BYTES = 256 * 1024
+_DOWNLOAD_CHUNK_BYTES = 64 * 1024
+_ACTIVE_WEB_MIME_TYPES = frozenset(
+    {"text/html", "application/xhtml+xml", "image/svg+xml", "text/xml", "application/xml"}
+)
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "[::1]")
 ALLOWED_SEC_FETCH_SITES = frozenset({"same-origin", "none"})
 
@@ -57,6 +70,58 @@ ALLOWED_SEC_FETCH_SITES = frozenset({"same-origin", "none"})
 # 标记 POST 请求 Content-Type 非 application/json 时的 415 协议错误
 class _UnsupportedMediaTypeError(ValueError):
     pass
+
+
+# 按 Content-Length 严格限定读取字节数的请求体流包装器（拦截提前断流截断，防脏文件落盘）
+class _BoundedRequestStream:
+    # 绑定底层读流与剩余可读字节上限
+    def __init__(self, stream: BinaryIO, remaining: int) -> None:
+        self._stream = stream
+        self._remaining = max(0, remaining)
+
+    # 按剩余配额有界读取下一块字节；若未读满 Content-Length 即遇 EOF 则抛出 ValueError 阻断提交
+    def read(self, size: int = -1) -> bytes:
+        if self._remaining <= 0:
+            return b""
+        take = self._remaining if size < 0 else min(size, self._remaining)
+        if take <= 0:
+            return b""
+        chunk = self._stream.read(take)
+        if not chunk:
+            raise ValueError("上传请求体未完整传输（实际字节数少于 Content-Length）。")
+        self._remaining -= len(chunk)
+        return chunk
+
+
+# 校验聊天请求中的可选 uploads 附件相对路径列表并拼装为附带工作区说明的回合输入文本
+def _compose_chat_input_with_attachments(
+    app: AssistantApp,
+    raw_message: str,
+    raw_attachments: object,
+) -> str:
+    if raw_attachments is None:
+        return raw_message
+    if not isinstance(raw_attachments, list):
+        raise ValueError("attachments 必须是字符串数组。")
+    if len(raw_attachments) > MAX_OUTBOUND_FILES_PER_TURN:
+        raise ValueError(f"单条消息最多附带 {MAX_OUTBOUND_FILES_PER_TURN} 个附件。")
+    if not raw_attachments:
+        return raw_message
+
+    validated = []
+    for entry in raw_attachments:
+        if not isinstance(entry, str) or not entry.strip():
+            raise ValueError("attachments 中的每一项必须是非空相对路径字符串。")
+        validated.append(
+            resolve_workspace_outbound_file(
+                app.memory.workspace_dir,
+                entry,
+                max_bytes=MAX_ATTACHMENT_BYTES,
+                data_root=app.data_root,
+                require_uploads_prefix=True,
+            )
+        )
+    return build_inbound_attachments_prompt(validated, raw_message)
 
 
 # 解析绑定主机名（去括号、IP 字面量 RFC 5952 规范化与小写处理）并判断是否为 IPv6 字面量
@@ -553,14 +618,103 @@ def create_web_server(
                 )
                 self._send_json(HTTPStatus.OK, {"jobs": [j.to_dict() for j in jobs]})
                 return
+            if parsed.path == "/api/workspace/file":
+                qs = parse_qs(parsed.query)
+                raw_rel = (qs.get("path") or [""])[0]
+                if not raw_rel.strip():
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "缺少文件路径参数 path。"})
+                    return
+                try:
+                    stream, outbound = open_workspace_file(
+                        app.memory.workspace_dir,
+                        raw_rel,
+                        max_bytes=MAX_ATTACHMENT_BYTES,
+                        data_root=app.data_root,
+                    )
+                except ValueError as error:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
+                    return
+                try:
+                    with stream:
+                        dl_mime = (
+                            "application/octet-stream"
+                            if outbound.media_type in _ACTIVE_WEB_MIME_TYPES
+                            else outbound.media_type
+                        )
+                        self.send_response(HTTPStatus.OK)
+                        self.send_header("Content-Type", dl_mime)
+                        self.send_header("Content-Length", str(outbound.size_bytes))
+                        self.send_header(
+                            "Content-Disposition",
+                            format_content_disposition_attachment(outbound.filename),
+                        )
+                        self.send_header("Cache-Control", "private, no-store")
+                        self.send_header("X-Content-Type-Options", "nosniff")
+                        self.send_header("X-Frame-Options", "DENY")
+                        self.send_header("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+                        self.end_headers()
+                        remaining = outbound.size_bytes
+                        while remaining > 0:
+                            chunk = stream.read(min(_DOWNLOAD_CHUNK_BYTES, remaining))
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
+                            remaining -= len(chunk)
+                except (BrokenPipeError, ConnectionResetError):
+                    return
+                return
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"未知接口：{parsed.path}"})
 
-        # 处理对话、一次性登录换 Cookie、模型/Telegram 配置、嘱托写盘与任务取消等写接口
+        # 处理对话、一次性登录换 Cookie、附件上传、模型/Telegram 配置、嘱托写盘与任务取消等写接口
         def do_POST(self) -> None:
             parsed = urlparse(self.path)
             is_unauth_post = parsed.path in {"/api/auth/ticket", "/api/auth/logout"}
             if not self._check_request_boundary(check_origin=True, check_auth=not is_unauth_post):
                 return
+
+            if parsed.path == "/api/uploads":
+                if self._get_header_values("Transfer-Encoding"):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "上传接口不支持 Transfer-Encoding，请提供明确 Content-Length。"})
+                    return
+                cl_values = self._get_header_values("Content-Length")
+                if len(cl_values) != 1:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "必须提供唯一的 Content-Length 请求头。"})
+                    return
+                raw_cl = cl_values[0].strip()
+                if not raw_cl or not raw_cl.isascii() or not raw_cl.isdigit():
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "无效的 Content-Length 请求头。"})
+                    return
+                length = int(raw_cl)
+                if length <= 0:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "上传内容不能为空。"})
+                    return
+                if length > MAX_ATTACHMENT_BYTES:
+                    self._send_json(
+                        HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                        {"error": f"上传文件大小超过上限（最大 {MAX_ATTACHMENT_BYTES // (1024 * 1024)} MiB）。"},
+                    )
+                    return
+                raw_x_filename = str(self.headers.get("X-Filename") or "").strip()
+                if not raw_x_filename:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "缺少 X-Filename 请求头。"})
+                    return
+                raw_filename = unquote(raw_x_filename)
+                raw_ct = str(self.headers.get("Content-Type") or "").strip()
+                bounded = _BoundedRequestStream(self.rfile, length)
+                try:
+                    meta = save_uploaded_stream(
+                        app.memory.workspace_dir,
+                        bounded,
+                        filename=raw_filename,
+                        media_type=raw_ct,
+                        max_bytes=MAX_ATTACHMENT_BYTES,
+                    )
+                except ValueError as error:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
+                    return
+                self._send_json(HTTPStatus.OK, meta.to_dict())
+                return
+
             try:
                 body = self._read_json_body()
             except _UnsupportedMediaTypeError as error:
@@ -609,9 +763,11 @@ def create_web_server(
                 return
 
             if parsed.path == "/api/chat":
-                message = str(body.get("message") or "")
                 chat_id = str(body.get("chat_id") or "web").strip() or "web"
                 try:
+                    message = _compose_chat_input_with_attachments(
+                        app, str(body.get("message") or ""), body.get("attachments")
+                    )
                     result = app.chat(message, chat_id=chat_id)
                 except ValueError as error:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
@@ -632,9 +788,11 @@ def create_web_server(
                 return
 
             if parsed.path == "/api/chat/stream":
-                message = str(body.get("message") or "")
                 chat_id = str(body.get("chat_id") or "web").strip() or "web"
                 try:
+                    message = _compose_chat_input_with_attachments(
+                        app, str(body.get("message") or ""), body.get("attachments")
+                    )
                     frames = app.stream_chat(message, chat_id=chat_id)
                 except ValueError as error:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
