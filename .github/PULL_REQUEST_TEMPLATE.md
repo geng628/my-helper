@@ -21,5 +21,5 @@ Closes #
 - [ ] 严格遵守零第三方运行依赖与三层依赖漏斗（`tests/test_architecture.py` 通过）
 - [ ] 所有新增 `class` / `def` 上方均含简洁中文 `#` 注释
 - [ ] 未泄露 `.env`、`config/models.dsl`、`config/models.json`、`data/` 或 `evals/public/`
-- [ ] 已按 `AGENTS.md` 将本次思路、踩坑与评测数字追加到 `docs/dev-log.md`
+- [ ] 已按 `AGENTS.md` 原地更新 `docs/dev-log.md` 状态卡（保持 `<= 6 KB`，旧历史归档 `docs/archive/`）
 - [ ] GitHub Actions CI 全绿

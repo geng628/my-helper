@@ -138,7 +138,7 @@ uv run python -m evals --mode memory --model deepseek --workers 3 --output /tmp/
 ## 测试基线与评测结果
 
 - **当前质量基线**：确定性单测 **`392 passed`**（含全链路离线新手用户旅程端到端测试与 Node 前端纯函数/XSS 校验），多线程语句覆盖率 **`92.99%`**（CI 门禁 `>= 90%`），离线检索 `fts5_bm25` 回归 **`38/40 (95.0%)`**，统一由 [scripts/check.py](scripts/check.py) 与 GitHub Actions Linux CI（受 `main` 分支保护 `verify` + `docker-sandbox` 强制门禁）同步守卫 5 树 AST 中文注释、4 树零 `# type: ignore`、TOML/JSON/YAML/CI `bash -n`/Compose 配置、Markdown 0 断链与只读 Docker 沙箱实容器验真。
-- **评测方法与局限说明**（逐轮明细见 [docs/dev-log.md](docs/dev-log.md)）：
+- **评测方法与局限说明**（当前基线见 [docs/dev-log.md](docs/dev-log.md)，历史逐轮明细见 [docs/archive/dev-log-history.md](docs/archive/dev-log-history.md)）：
   1. [evals/sample_cases.jsonl](evals/sample_cases.jsonl)（40 题）与 [evals/memory_scenarios.jsonl](evals/memory_scenarios.jsonl)（16 场景）为**仓库内开发回归集**，外部泛化请重点参考公开集。
   2. `LongMemEval_oracle` 为仅含证据会话的官方 Oracle 子集分层抽样（`70/500`，每类 10 题），衡量多轮提炼、更新与时序问答准确率，**非全库噪声检索召回率**。
   3. `LoCoMo Memory`（100 题）出自单段 19 会话长对话 `conv-26`（沉淀一次后逐题隔离提问）；跨对话检索由 `LoCoMo Search`（200 题 / 272 篇）单独评估。
@@ -174,7 +174,8 @@ my_helper_v2/
 │   ├── decisions/             # 轻量架构决策记录（ADR：Docker 沙箱完整 Shell、附件收发与运行态自省）
 │   ├── architecture.md        # 完整架构剖析、插件主板、KV Cache、动态压缩与纵深安全详解
 │   ├── mvp-design.md          # 系统设计图、模块职责与工程权衡
-│   └── dev-log.md             # 当前基线、排坑档案、评测总账与演进记录
+│   ├── archive/               # 历史演进日志、排坑档案与评测全量归档
+│   └── dev-log.md             # 原地覆盖当前状态卡（<= 6 KB：基线、指标、近期里程碑与下一步）
 ├── AGENTS.md                  # 协作规范、TDD 与原子提交/Rebase 研发流程
 └── pyproject.toml
 ```
@@ -188,7 +189,8 @@ my_helper_v2/
 | [docs/decisions/](docs/decisions/README.md) | 轻量架构决策目录（ADR）：Docker 只读沙箱完整 Shell、通道附件收发闭环与运行态自省 |
 | [docs/architecture.md](docs/architecture.md) | 完整架构剖析：共享底座与三层漏斗、Pi ch04 翻译器、五大插件插槽、KV Cache、动态压缩红线与纵深安全 |
 | [docs/mvp-design.md](docs/mvp-design.md) | 系统设计图、核心模块职责拆解与工程权衡 |
-| [docs/dev-log.md](docs/dev-log.md) | 当前主干架构快照、关键决策（ADR）、典型排坑档案、同口径评测总账与迭代交接日志 |
+| [docs/dev-log.md](docs/dev-log.md) | 原地覆盖更新的当前状态卡（`<= 6 KB`：主干基线、最新验证与评测指标、近期里程碑与下一步） |
+| [docs/archive/dev-log-history.md](docs/archive/dev-log-history.md) | 历史全量演进归档（截至 `#157` 的架构快照、ADR 详述、排坑档案与评测总账） |
 | [AGENTS.md](AGENTS.md) | 跨会话协作红线、代码与测试规范、AST 架构守卫及原子提交/Rebase 流程 |
 
 ## License
