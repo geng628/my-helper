@@ -1,6 +1,7 @@
 """核心应用编排（AssistantApp）：串联记忆、白名单工具、SQLite 历史与 ReAct 循环。"""
 from __future__ import annotations
 
+import importlib
 import os
 import threading
 import time
@@ -9,6 +10,7 @@ from collections.abc import Callable, Generator, Iterable, Mapping
 from contextlib import closing
 from datetime import date, datetime
 from pathlib import Path
+from typing import Any
 
 from personal_assistant.agent.plugins import ObserverProtocol, RuntimeEvent, TaskEvent
 from personal_assistant.agent.react import (
@@ -188,6 +190,7 @@ class AssistantApp:
         max_turn_context_chars: int = DEFAULT_FOLD_TRIGGER_CHARS,
         max_session_locks: int = DEFAULT_MAX_SESSION_LOCKS,
         clock: Callable[[], float] | None = None,
+        mcp_config_path: Path | str | None = None,
     ) -> None:
         self.max_turn_steps = require_positive_int(max_turn_steps, "max_turn_steps")
         self.max_turn_tokens = require_positive_int(max_turn_tokens, "max_turn_tokens")
@@ -365,7 +368,24 @@ class AssistantApp:
             on_event=self._emit_event,
             clock=self._clock,
         )
+        if mcp_config_path is not None:
+            self.mcp_config_path = normalize_unfollowed_path(mcp_config_path)
+        elif user_config_dir is not None and self.user_config_dir is not None:
+            self.mcp_config_path = self.user_config_dir / "mcp.json"
+        else:
+            self.mcp_config_path = self.data_root / "config" / "mcp.json"
+        self._mcp_manager: Any = self._init_mcp_manager()
         self._tool_registry = self._build_base_registry()
+
+    # 按需懒加载可选的 MCP 外部工具客户端桥接器（mcp.json 不存在时零导入、零开销直接返回 None）
+    def _init_mcp_manager(self) -> Any:
+        if not self.mcp_config_path.exists() and not self.mcp_config_path.is_symlink():
+            return None
+        mcp_mod = importlib.import_module("plugins.tools.mcp_client")
+        return mcp_mod.MCPBridgeManager.from_config_file(
+            self.mcp_config_path,
+            offload_dir=self.data_root / "workspace" / "tool_outputs",
+        )
 
     # 安全向所有已装配观测插件广播运行期事件，确保任何插件异常不拖垮微内核
     def _emit_event(self, session_key: str, event: RuntimeEvent) -> None:
@@ -677,6 +697,8 @@ class AssistantApp:
         try:
             self.background_consolidator.wait(timeout=15.0)
             self.background_compactor.wait(timeout=15.0)
+            if self._mcp_manager is not None:
+                self._mcp_manager.close()
             if self._owns_tools_config:
                 self.tools_config.plugin_manager.terminate_all()
         finally:
@@ -705,7 +727,7 @@ class AssistantApp:
 
     # 在应用启动时一次性构建受白名单管控的常驻工具注册表（跨轮复用，动态上下文走执行期 tool_context）
     def _build_base_registry(self) -> ToolRegistry:
-        return self.tools_config.build_registry(
+        registry = self.tools_config.build_registry(
             providers=[self._memory_provider, self._scheduler_provider],
             data_root=self.data_root,
             tool_context={
@@ -713,6 +735,9 @@ class AssistantApp:
                 "on_task_complete": self._notify_background_task_complete,
             },
         )
+        if self._mcp_manager is not None:
+            self._mcp_manager.register_into(registry)
+        return registry
 
     # 返回应用常驻白名单工具注册表
     @property
@@ -1351,6 +1376,17 @@ class AssistantApp:
             "messages": self.state.count_messages(),
             "retriever": self.memory.retriever.name,
             "tools": self._tool_registry.names,
+            "mcp": (
+                self._mcp_manager.status_snapshot()
+                if self._mcp_manager is not None
+                else {
+                    "enabled": False,
+                    "connected_servers": [],
+                    "tool_count": 0,
+                    "config_error": "",
+                    "server_errors": {},
+                }
+            ),
         }
 
     # 返回系统运行状态摘要（复用 runtime_status_snapshot 单一信源，并补充插件、观测与双后台状态）
