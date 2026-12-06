@@ -7,6 +7,10 @@ from datetime import date
 from typing import Any
 
 from personal_assistant.agent.tools import Tool, ToolExecutionResult, ToolsetProvider
+from personal_assistant.assistant.attachments import (
+    OutboundFileCollector,
+    resolve_workspace_outbound_file,
+)
 from personal_assistant.shared.primitives import parse_iso_date
 from personal_assistant.assistant.tool_definitions import (
     ToolDefinition,
@@ -182,6 +186,47 @@ class MemoryToolsetProvider(ToolsetProvider):
             snapshot = ctx.runtime_status()
             return json.dumps(dict(snapshot), ensure_ascii=False, indent=2)
 
+        # 适配 send_file 工具：严格校验工作区普通文件并加入当前回合独立出站队列（无回传渠道时仍校验并返回提示）
+        def send_file(
+            path: str,
+            caption: str = "",
+            *,
+            outbound_collector: OutboundFileCollector | None = None,
+            ctx: ToolExtensionContext,
+        ) -> str | ToolExecutionResult:
+            try:
+                outbound = resolve_workspace_outbound_file(
+                    ctx.memory.workspace_dir,
+                    path,
+                    caption=caption,
+                    data_root=ctx.memory.data_root,
+                )
+            except ValueError as error:
+                return ToolExecutionResult(content=f"错误：{error}", is_error=True)
+
+            if outbound_collector is None:
+                return ToolExecutionResult(
+                    content=(
+                        f"已校验工作区文件：data/workspace/{outbound.rel_path}"
+                        f"（{outbound.filename}，{outbound.size_bytes} 字节）；"
+                        "当前运行上下文未挂载附件回传渠道，文件已保留在工作区。"
+                    ),
+                    is_error=False,
+                    details={"file": outbound.to_dict(), "queued": False},
+                )
+            try:
+                idx = outbound_collector.add(outbound)
+            except ValueError as error:
+                return ToolExecutionResult(content=f"错误：{error}", is_error=True)
+            return ToolExecutionResult(
+                content=(
+                    f"已加入本轮待发文件队列（第 {idx} 个）：data/workspace/{outbound.rel_path}"
+                    f"（{outbound.filename}，{outbound.size_bytes} 字节），回合结束后将自动发回用户。"
+                ),
+                is_error=False,
+                details={"file": outbound.to_dict(), "queued": True},
+            )
+
         return [
             ToolDefinition(
                 name="list_files",
@@ -293,6 +338,23 @@ class MemoryToolsetProvider(ToolsetProvider):
                 execute=get_runtime_status,
                 risk="read",
                 parallel=True,
+            ),
+            ToolDefinition(
+                name="send_file",
+                label="发送文件",
+                description=(
+                    "将 data/workspace 目录内已存在的普通文件（如生成的报告、图表、代码或导出结果）"
+                    "发回给当前对话用户（Telegram 自动发送图片/文档，网页端展示安全下载卡片）。"
+                ),
+                parameters={
+                    "path": "data/workspace 内的相对文件路径（如 reports/summary.md 或 data/workspace/chart.png）",
+                    "caption": "可选：附带给用户的简短说明文字",
+                },
+                execute=send_file,
+                required=("path",),
+                risk="write",
+                parallel=False,
+                allow_empty_params=frozenset({"caption"}),
             ),
         ]
 
