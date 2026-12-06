@@ -1151,24 +1151,28 @@ def test_detect_telegram_chat_id_and_proactive_runtime_reuse(tmp_path: Path) -> 
         assert reused_res["username"] == "alice"
         assert tok not in json.dumps(reused_res, ensure_ascii=False)
 
-        # 保存含账密代理后：省略 proxy_url 复用已存代理并脱敏原始/解码双形态密码，显式 proxy_url="" 覆盖直连成功
+        # 保存含账密代理后：留空全部参数复用已存代理并脱敏原始/解码双形态密码；留空 bot_token 改 api_base/proxy_url 严格拒绝；显式传 bot_token 才可直连覆盖
         proxy_port = server._server.server_address[1]
         runtime.configure_and_apply(
             TelegramStoredConfig(
                 bot_token=tok,
                 allowed_chat_id="555666",
                 proxy_url=f"http://alice:p%40ssPROXY99@127.0.0.1:{proxy_port}",
-                api_base=server.base_url,
+                api_base="http://telegram.invalid",
                 enabled=False,
                 watch_interval=0,
             )
         )
-        proxied_err = runtime.detect_chat_id(api_base="http://telegram.invalid")
+        proxied_err = runtime.detect_chat_id()
         assert proxied_err["ok"] is False
         assert len(server.proxy_auth_headers) == 1
         proxied_dump = json.dumps(proxied_err, ensure_ascii=False)
         assert "p@ssPROXY99" not in proxied_dump and "p%40ssPROXY99" not in proxied_dump and tok not in proxied_dump
-        direct_override = runtime.detect_chat_id(proxy_url="")
+        with pytest.raises(ValueError, match="api_base"):
+            runtime.detect_chat_id(api_base=server.base_url)
+        with pytest.raises(ValueError, match="proxy_url"):
+            runtime.detect_chat_id(proxy_url="")
+        direct_override = runtime.detect_chat_id(bot_token=tok, proxy_url="", api_base=server.base_url)
         assert direct_override["ok"] is True and direct_override["chat_id"] == "555666"
     finally:
         runtime.close(timeout=3.0)
