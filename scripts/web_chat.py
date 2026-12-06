@@ -110,18 +110,21 @@ def _compose_chat_input_with_attachments(
         return raw_message
 
     validated = []
+    seen_rel_paths: set[str] = set()
     for entry in raw_attachments:
         if not isinstance(entry, str) or not entry.strip():
             raise ValueError("attachments 中的每一项必须是非空相对路径字符串。")
-        validated.append(
-            resolve_workspace_outbound_file(
-                app.memory.workspace_dir,
-                entry,
-                max_bytes=MAX_ATTACHMENT_BYTES,
-                data_root=app.data_root,
-                require_uploads_prefix=True,
-            )
+        outbound = resolve_workspace_outbound_file(
+            app.memory.workspace_dir,
+            entry,
+            max_bytes=MAX_ATTACHMENT_BYTES,
+            data_root=app.data_root,
+            require_uploads_prefix=True,
         )
+        if outbound.rel_path in seen_rel_paths:
+            continue
+        seen_rel_paths.add(outbound.rel_path)
+        validated.append(outbound)
     return build_inbound_attachments_prompt(validated, raw_message)
 
 
@@ -808,9 +811,10 @@ def create_web_server(
                     self._send_json(HTTPStatus.CONFLICT, {"error": str(error), "aborted": True})
                     return
                 except Exception as error:  # noqa: BLE001
+                    safe_err = redact_telegram_secrets(f"{type(error).__name__}: {error}")
                     self._send_json(
                         HTTPStatus.INTERNAL_SERVER_ERROR,
-                        {"error": f"对话执行失败：{type(error).__name__}: {error}"},
+                        {"error": f"对话执行失败：{safe_err}"},
                     )
                     return
                 self._send_json(HTTPStatus.OK, result)
@@ -843,8 +847,9 @@ def create_web_server(
                     return
                 except Exception as error:  # noqa: BLE001
                     try:
+                        safe_err = redact_telegram_secrets(f"{type(error).__name__}: {error}")
                         self._send_sse_frame(
-                            {"type": "error", "error": f"对话执行失败：{type(error).__name__}: {error}"}
+                            {"type": "error", "error": f"对话执行失败：{safe_err}"}
                         )
                     except OSError:
                         return

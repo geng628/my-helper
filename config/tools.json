@@ -7,6 +7,7 @@
     "write_file",
     "edit_file",
     "send_file",
+    "inspect_image",
     "remember_fact",
     "save_rule",
     "get_current_time",

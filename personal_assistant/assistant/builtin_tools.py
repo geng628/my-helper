@@ -8,7 +8,10 @@ from typing import Any
 
 from personal_assistant.agent.tools import Tool, ToolExecutionResult, ToolsetProvider
 from personal_assistant.assistant.attachments import (
+    MAX_VISION_IMAGE_BYTES,
     OutboundFileCollector,
+    TurnImageCollector,
+    load_workspace_image,
     resolve_workspace_outbound_file,
 )
 from personal_assistant.shared.primitives import parse_iso_date
@@ -227,6 +230,75 @@ class MemoryToolsetProvider(ToolsetProvider):
                 details={"file": outbound.to_dict(), "queued": True},
             )
 
+        # 适配 inspect_image 工具：按工作区安全边界与魔数校验加载单张图片并注入本轮视觉上下文
+        def inspect_image(
+            path: str,
+            *,
+            image_collector: TurnImageCollector | None = None,
+            vision_enabled: bool = True,
+            ctx: ToolExtensionContext,
+        ) -> str | ToolExecutionResult:
+            if not vision_enabled:
+                return ToolExecutionResult(
+                    content=(
+                        "错误：当前模型不支持多模态图片直传，无法直接查看图片像素；"
+                        "可使用脚本或 run_command 读取图片信息，或切换支持视觉的模型。"
+                    ),
+                    is_error=True,
+                )
+            try:
+                image = load_workspace_image(
+                    ctx.memory.workspace_dir,
+                    path,
+                    max_bytes=MAX_VISION_IMAGE_BYTES,
+                    data_root=ctx.memory.data_root,
+                    require_uploads_prefix=False,
+                )
+            except ValueError as error:
+                return ToolExecutionResult(content=f"错误：{error}", is_error=True)
+
+            norm_rel = "/".join(
+                seg
+                for seg in path.strip().replace("\\", "/").split("/")
+                if seg and seg != "."
+            )
+            if norm_rel.lower().startswith("data/workspace/"):
+                norm_rel = norm_rel[len("data/workspace/") :]
+
+            if image_collector is None:
+                return ToolExecutionResult(
+                    content=(
+                        f"已校验工作区图片：data/workspace/{norm_rel}"
+                        f"（{image.media_type}，{image.decoded_size_bytes} 字节）；"
+                        "当前运行上下文未挂载多模态图片注入通道。"
+                    ),
+                    is_error=False,
+                    details={
+                        "rel_path": norm_rel,
+                        "media_type": image.media_type,
+                        "size_bytes": image.decoded_size_bytes,
+                        "injected": False,
+                    },
+                )
+            try:
+                idx = image_collector.add(norm_rel, image)
+            except ValueError as error:
+                return ToolExecutionResult(content=f"错误：{error}", is_error=True)
+            return ToolExecutionResult(
+                content=(
+                    f"已安全加载工作区图片（第 {idx} 张）：data/workspace/{norm_rel}"
+                    f"（{image.media_type}，{image.decoded_size_bytes} 字节），"
+                    "图片已附带在下一步上下文中供直接查看。"
+                ),
+                is_error=False,
+                details={
+                    "rel_path": norm_rel,
+                    "media_type": image.media_type,
+                    "size_bytes": image.decoded_size_bytes,
+                    "injected": True,
+                },
+            )
+
         return [
             ToolDefinition(
                 name="list_files",
@@ -355,6 +427,25 @@ class MemoryToolsetProvider(ToolsetProvider):
                 risk="write",
                 parallel=False,
                 allow_empty_params=frozenset({"caption"}),
+            ),
+            ToolDefinition(
+                name="inspect_image",
+                label="查看图片",
+                description=(
+                    "只读校验并加载 data/workspace 目录内的真实图片文件（PNG/JPEG/WEBP/GIF，<= 5 MiB）"
+                    "到当前回合多模态视觉上下文，便于直接查看沙箱生成的图表或早期工作区截图。"
+                ),
+                parameters={
+                    "path": "data/workspace 内的相对图片路径（如 charts/plot.png 或 data/workspace/uploads/...）",
+                },
+                execute=inspect_image,
+                required=("path",),
+                risk="read",
+                parallel=False,
+                prompt_snippet=(
+                    "需要查看工作区中已存在或刚生成的图片（PNG/JPEG/WEBP/GIF）时，"
+                    "可调用 inspect_image 将图片直接加载到当前视觉上下文。"
+                ),
             ),
         ]
 
