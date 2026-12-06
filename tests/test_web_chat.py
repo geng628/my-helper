@@ -2455,3 +2455,286 @@ def test_web_chat_models_guard_and_test_endpoint(tmp_path: Path) -> None:
         model_srv.shutdown()
         model_srv.server_close()
         model_thread.join(timeout=3.0)
+
+
+# 测试 POST /api/telegram/detect-chat-id（鉴权/CSRF/保存复用/空列表/409/脱敏）与网页模型测试及一键获取 Chat ID 前端契约
+def test_web_chat_telegram_detect_chat_id_and_ui_contracts(tmp_path: Path) -> None:
+    import http.server
+    import re
+    import shutil
+    import subprocess
+
+    from personal_assistant.assistant.proactive_runtime import (
+        ProactiveRuntime,
+        TelegramStoredConfig,
+        save_telegram_config,
+    )
+
+    tg_state: dict[str, object] = {
+        "status": 200,
+        "result": [
+            {"update_id": 10, "message": {"chat": {"id": 778899, "type": "private", "first_name": "Ada", "username": "ada_bot_user"}}},
+        ],
+    }
+
+    # 模拟回环 Telegram getUpdates 服务
+    class _MockDetectHandler(http.server.BaseHTTPRequestHandler):
+        # 静音测试日志
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+        # 返回可切换的 getUpdates 响应
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length > 0:
+                self.rfile.read(length)
+            code = int(tg_state["status"])  # type: ignore[arg-type]
+            if code != 200:
+                body_obj: dict[str, object] = {"ok": False, "description": "Conflict: terminated by other getUpdates request"}
+            else:
+                body_obj = {"ok": True, "result": tg_state["result"]}
+            encoded = json.dumps(body_obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
+    tg_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockDetectHandler)
+    tg_thread = threading.Thread(target=tg_srv.serve_forever, daemon=True)
+    tg_thread.start()
+    tg_api_base = f"http://127.0.0.1:{tg_srv.server_port}"
+
+    data_root = tmp_path / "data"
+    user_cfg_dir = data_root / "config"
+    app = AssistantApp(data_root=data_root, user_config_dir=user_cfg_dir, llm=WebTestLLM([]))
+    runtime = ProactiveRuntime(app)
+    server = create_web_server(
+        app,
+        host="127.0.0.1",
+        port=0,
+        auth_token="detect-auth-secret",
+        proactive_runtime=runtime,
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base_url = f"http://127.0.0.1:{server.server_port}"
+    auth_hdr = {
+        "Content-Type": "application/json",
+        "Authorization": "Bearer detect-auth-secret",
+    }
+
+    try:
+        # 1) 未鉴权 401，跨源 CSRF 403
+        st_unauth, _, _ = _raw_http_request_with_headers(
+            base_url,
+            "/api/telegram/detect-chat-id",
+            method="POST",
+            headers={"Content-Type": "application/json"},
+            body=b"{}",
+        )
+        assert st_unauth == 401
+
+        st_csrf, _, _ = _raw_http_request_with_headers(
+            base_url,
+            "/api/telegram/detect-chat-id",
+            method="POST",
+            headers={**auth_hdr, "Origin": "https://evil.example"},
+            body=b"{}",
+        )
+        assert st_csrf == 403
+
+        # 2) 显式 token 成功识别私聊 Chat ID，响应零明文令牌
+        tok = "12345678:AAHwebDetectSecretToken99999"
+        st, _, body = _raw_http_request_with_headers(
+            base_url,
+            "/api/telegram/detect-chat-id",
+            method="POST",
+            headers=auth_hdr,
+            body=json.dumps({"bot_token": tok, "api_base": tg_api_base}).encode("utf-8"),
+        )
+        assert st == 200 and tok not in body
+        data = json.loads(body)
+        assert data["ok"] is True and data["chat_id"] == "778899"
+        assert data["chat_name"] == "Ada" and data["username"] == "ada_bot_user"
+
+        # 3) 留空 bot_token/proxy_url 自动复用已存配置且不暴露机密
+        save_telegram_config(
+            runtime.config_path,
+            TelegramStoredConfig(
+                bot_token=tok,
+                allowed_chat_id="778899",
+                api_base=tg_api_base,
+                enabled=False,
+            ),
+        )
+        st_reuse, _, body_reuse = _raw_http_request_with_headers(
+            base_url,
+            "/api/telegram/detect-chat-id",
+            method="POST",
+            headers=auth_hdr,
+            body=b"{}",
+        )
+        assert st_reuse == 200 and tok not in body_reuse
+        assert json.loads(body_reuse)["chat_id"] == "778899"
+
+        # 4) 空列表引导与 409 冲突提示
+        tg_state["result"] = []
+        st_empty, _, body_empty = _raw_http_request_with_headers(
+            base_url,
+            "/api/telegram/detect-chat-id",
+            method="POST",
+            headers=auth_hdr,
+            body=b"{}",
+        )
+        assert st_empty == 200 and json.loads(body_empty)["ok"] is False
+        assert "Start" in json.loads(body_empty)["error"]
+
+        tg_state["status"] = 409
+        st_409, _, body_409 = _raw_http_request_with_headers(
+            base_url,
+            "/api/telegram/detect-chat-id",
+            method="POST",
+            headers=auth_hdr,
+            body=b"{}",
+        )
+        assert st_409 == 200 and json.loads(body_409)["ok"] is False
+        assert "409" in json.loads(body_409)["error"]
+        assert tok not in body_409
+
+        # 畸形 Telegram 更新响应（非列表 result 与非字典节点）安全返回 200 ok=false，绝不 500
+        tg_state["status"] = 200
+        tg_state["result"] = "unexpected-string-result"
+        st_mal, _, body_mal = _raw_http_request_with_headers(
+            base_url,
+            "/api/telegram/detect-chat-id",
+            method="POST",
+            headers=auth_hdr,
+            body=b"{}",
+        )
+        assert st_mal == 200 and json.loads(body_mal)["ok"] is False and tok not in body_mal
+        tg_state["result"] = [{"update_id": 1, "message": "bad"}, {"update_id": 2, "message": {"chat": {"id": "str"}}}]
+        st_mal2, _, body_mal2 = _raw_http_request_with_headers(
+            base_url,
+            "/api/telegram/detect-chat-id",
+            method="POST",
+            headers=auth_hdr,
+            body=b"{}",
+        )
+        assert st_mal2 == 200 and json.loads(body_mal2)["ok"] is False
+
+        # 非法字段类型返回 400 且脱敏代理密码
+        st_bad, _, body_bad = _raw_http_request_with_headers(
+            base_url,
+            "/api/telegram/detect-chat-id",
+            method="POST",
+            headers=auth_hdr,
+            body=json.dumps({"bot_token": 123, "proxy_url": "http://u:p%40ssSecret@127.0.0.1:7890"}).encode("utf-8"),
+        )
+        assert st_bad == 400 and "p@ssSecret" not in body_bad and "p%40ssSecret" not in body_bad
+
+        # 未启用主动运行时调用 /api/telegram/detect-chat-id 返回 503
+        srv_no_pro = create_web_server(app, host="127.0.0.1", port=0, proactive_runtime=None)
+        t_no_pro = threading.Thread(target=srv_no_pro.serve_forever, daemon=True)
+        t_no_pro.start()
+        try:
+            st_503, body_503 = _http_request(
+                f"http://127.0.0.1:{srv_no_pro.server_port}/api/telegram/detect-chat-id",
+                method="POST",
+                body={},
+            )
+            assert st_503 == 503 and "--enable-proactive" in body_503
+        finally:
+            srv_no_pro.shutdown()
+            srv_no_pro.server_close()
+            t_no_pro.join(timeout=3.0)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=3.0)
+        runtime.close()
+        app.close()
+        tg_srv.shutdown()
+        tg_srv.server_close()
+        tg_thread.join(timeout=3.0)
+
+    # 5) 校验 web_ui.html 前端按钮、接口、proxyDirty 保留、无 @userinfobot 依赖及 Node 语法/预检纯函数
+    html = (Path(__file__).resolve().parent.parent / "scripts" / "web_ui.html").read_text(encoding="utf-8")
+    for marker in (
+        "btnModelTest",
+        "测试连通",
+        "/api/models/test",
+        "checkApiKeyInputWarning",
+        "apiKeyWarn",
+        "btnTgDetectChatId",
+        "自动获取 Chat ID",
+        "/api/telegram/detect-chat-id",
+        "detectPayload.proxy_url",
+    ):
+        assert marker in html, f"web_ui.html 缺少预期锚点：{marker!r}"
+    assert "@userinfobot" not in html
+    assert "if (proxyDirty || !proxyConfigured) {\n            detectPayload.proxy_url" in html
+
+    if shutil.which("node") is not None:
+        match = re.search(r"<script>([\s\S]*)</script>", html)
+        assert match is not None
+        js_code = match.group(1)
+        chk = subprocess.run(["node", "--check"], input=js_code, capture_output=True, text=True, check=False)
+        assert chk.returncode == 0, f"web_ui.html JS 语法错误：{chk.stderr}"
+
+        fn_start = html.index("function checkApiKeyInputWarning(")
+        fn_end = html.index("async function renderModelsTab(")
+        fn_code = html[fn_start:fn_end]
+        node_test = f"""
+const assert = require("node:assert/strict");
+{fn_code}
+for (const badUrl of [
+  "http://127.0.0.1:7890",
+  "https://api.deepseek.com/v1",
+  "socks://127.0.0.1:1080",
+  "socks4://127.0.0.1:1080",
+  "socks4a://127.0.0.1:1080",
+  "SOCKS5://127.0.0.1:1080",
+  "socks5h://127.0.0.1:1080",
+  "ws://127.0.0.1:8080",
+  "wss://proxy.example.com",
+]) {{
+  assert(checkApiKeyInputWarning(badUrl).includes("代理地址"), "should reject url: " + badUrl);
+}}
+assert(checkApiKeyInputWarning("123456:AAH_tg_bot_token_1234567890").includes("Telegram 机器人 Token"));
+assert(checkApiKeyInputWarning("sk-abc def").includes("空格"));
+for (const goodKey of [
+  "",
+  "sk-proj-abcDEF_123-456",
+  "sk-ant-api03-xyz_123-456",
+  "AIzaSyD-1234567890_abcdefg",
+  "sk-1234567890abcdef1234567890abcdef",
+  "1234567890abcdef1234567890abcdef.AbCdEfGh12345678",
+  "my_custom-key.v2_99",
+]) {{
+  assert.equal(checkApiKeyInputWarning(goodKey), "", "false positive on valid key: " + goodKey);
+}}
+const samplePresets = [
+  {{ id: "deepseek", needs_key: true }},
+  {{ id: "ollama", needs_key: false }},
+];
+// 从 deepseek 切到 ollama 时必须清空隐藏 apiKey，防止 400 或将云端密钥发往/存入 Ollama
+assert.deepEqual(
+  buildModelSetupPayload("ollama", samplePresets, {{ apiKey: "sk-cloud-secret", model: "qwen2.5:7b", baseUrl: "https://custom.example/v1" }}),
+  {{ preset: "ollama", api_key: "", model: "qwen2.5:7b", base_url: "" }}
+);
+// 从 custom 切回内置厂商时必须清空隐藏 baseUrl
+assert.deepEqual(
+  buildModelSetupPayload("deepseek", samplePresets, {{ apiKey: "sk-ds-123", model: "", baseUrl: "https://evil.example/v1" }}),
+  {{ preset: "deepseek", api_key: "sk-ds-123", model: "", base_url: "" }}
+);
+// custom 保留 api_key 与 base_url
+assert.deepEqual(
+  buildModelSetupPayload("custom", samplePresets, {{ apiKey: "sk-c-1", model: "m1", baseUrl: "https://api.example.com/v1" }}),
+  {{ preset: "custom", api_key: "sk-c-1", model: "m1", base_url: "https://api.example.com/v1" }}
+);
+console.log("WEB_UI_KEY_WARN_OK");
+"""
+        proc = subprocess.run(["node", "-e", node_test], capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, f"Node 前端预检校验失败：{proc.stderr or proc.stdout}"
+        assert "WEB_UI_KEY_WARN_OK" in proc.stdout

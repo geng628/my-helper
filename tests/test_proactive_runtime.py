@@ -57,6 +57,11 @@ class _LoopbackTelegramServer:
         self.sent_messages: list[dict[str, object]] = []
         self.get_me_calls: list[str] = []
         self.get_updates_calls: list[str] = []
+        self.get_updates_payloads: list[dict[str, object]] = []
+        self.proxy_auth_headers: list[str] = []
+        self.updates_response: object = []
+        self.updates_error_status: int | None = None
+        self.updates_error_description: str = ""
         self.block_updates_event: threading.Event | None = None
         self.updates_entered = threading.Event()
         self.block_get_me_event: threading.Event | None = None
@@ -78,6 +83,15 @@ class _LoopbackTelegramServer:
                 length = int(self.headers.get("Content-Length", "0"))
                 raw = self.rfile.read(length) if length > 0 else b"{}"
                 payload = json.loads(raw.decode("utf-8"))
+                proxy_auth = self.headers.get("Proxy-Authorization")
+                if proxy_auth:
+                    with parent._lock:
+                        parent.proxy_auth_headers.append(proxy_auth)
+                    self._reply(
+                        407,
+                        {"ok": False, "description": "Proxy auth failed for p@ssPROXY99 and p%40ssPROXY99"},
+                    )
+                    return
                 if not self.path.startswith("/bot"):
                     self._reply(404, {"ok": False, "description": "Not Found"})
                     return
@@ -115,9 +129,27 @@ class _LoopbackTelegramServer:
                         return
                     elif method == "getUpdates":
                         parent.get_updates_calls.append(token)
+                        parent.get_updates_payloads.append(dict(payload))
                         parent.updates_entered.set()
                         block_ev = parent.block_updates_event
                         hold_sec = parent.updates_hold_seconds
+                        err_status = parent.updates_error_status
+                        err_desc = parent.updates_error_description
+                        raw_updates = parent.updates_response
+                        allowed_types = payload.get("allowed_updates")
+                        if isinstance(raw_updates, list):
+                            if isinstance(allowed_types, list) and allowed_types:
+                                allowed_set = {str(x) for x in allowed_types}
+                                updates_snapshot: object = [
+                                    item
+                                    for item in raw_updates
+                                    if (not isinstance(item, dict))
+                                    or any(k in item for k in allowed_set)
+                                ]
+                            else:
+                                updates_snapshot = list(raw_updates)
+                        else:
+                            updates_snapshot = raw_updates
                 if method == "getMe":
                     if block_me_ev is not None:
                         block_me_ev.wait(timeout=15.0)
@@ -137,7 +169,10 @@ class _LoopbackTelegramServer:
                         block_ev.wait(timeout=15.0)
                     elif hold_sec > 0.0:
                         parent._closing.wait(timeout=hold_sec)
-                    self._reply(200, {"ok": True, "result": []})
+                    if err_status is not None:
+                        self._reply(err_status, {"ok": False, "description": err_desc or f"Error {err_status}"})
+                        return
+                    self._reply(200, {"ok": True, "result": updates_snapshot})
                     return
                 self._reply(404, {"ok": False, "description": f"Unknown method {method}"})
 
@@ -976,6 +1011,151 @@ def test_proactive_runtime_bg_task_push_guard_and_close_unbind(tmp_path: Path) -
         assert len(server.sent_messages) == 1
         runtime.close(timeout=3.0)
         assert app.runtime_status_snapshot()["proactive"] == {"wired": False, "state": "not_wired"}
+    finally:
+        runtime.close(timeout=3.0)
+        app.close()
+        server.close()
+    assert _live_proactive_threads() == []
+
+
+# 测试官方 getUpdates 一键识别 Chat ID（私聊优先/最新消息/群聊回退/空列表引导/409 冲突/运行中提示/保存复用/双形态脱敏）
+def test_detect_telegram_chat_id_and_proactive_runtime_reuse(tmp_path: Path) -> None:
+    from personal_assistant.assistant.proactive_runtime import detect_telegram_chat_id
+
+    tok = "123456789:AAHdetectChatIdSecretToken0001"
+    tok_other = "223456789:AAHdetectChatIdSecretToken0002"
+    server = _LoopbackTelegramServer({tok: "detect_bot", tok_other: "other_bot"})
+    cfg_dir = tmp_path / "user_cfg"
+    app = AssistantApp(
+        data_root=tmp_path / "data",
+        user_config_dir=cfg_dir,
+        auto_consolidate=False,
+        auto_compact=False,
+    )
+    runtime = ProactiveRuntime(app)
+    try:
+        # 1) 空更新列表返回清晰中文引导，且 getUpdates 纯只读（无 offset、timeout=0、limit=20）
+        empty_res = detect_telegram_chat_id(tok, api_base=server.base_url)
+        assert empty_res["ok"] is False
+        assert "Start" in str(empty_res["error"]) and "hi" in str(empty_res["error"])
+        last_payload = server.get_updates_payloads[-1]
+        assert "offset" not in last_payload
+        assert last_payload["timeout"] == 0 and last_payload["limit"] == 20
+
+        # 2) 私聊优先于更新更晚的群聊，且选最新私聊（含 edited_message）
+        server.updates_response = [
+            {"update_id": 1, "message": {"chat": {"id": 11111, "type": "private", "first_name": "Old", "username": "old_u"}}},
+            {"update_id": 2, "edited_message": {"chat": {"id": 22222, "type": "private", "first_name": "Alice", "last_name": "Lin", "username": "alice_tg"}}},
+            {"update_id": 3, "message": {"chat": {"id": -100999, "type": "supergroup", "title": "Team Group"}}},
+        ]
+        priv_res = detect_telegram_chat_id(tok, api_base=server.base_url)
+        assert priv_res == {
+            "ok": True,
+            "chat_id": "22222",
+            "chat_name": "Alice Lin",
+            "username": "alice_tg",
+            "error": "",
+        }
+
+        # 3) 无私聊时回退到最新含整数 chat.id 的群聊会话（遵循 allowed_updates 过滤，拒绝布尔/字符串 id 与畸形结构）
+        server.updates_response = [
+            {"update_id": 4, "message": {"chat": {"id": -100111, "type": "group", "title": "Older Group"}}},
+            {"update_id": 5, "edited_message": {"chat": {"id": -100222, "type": "supergroup", "title": "Team Room"}}},
+            {"update_id": 6, "message": {"chat": {"id": True, "type": "private"}}},
+            {"update_id": 7, "message": {"chat": {"id": "99999", "type": "private"}}},
+            {"update_id": 8, "message": "not-a-dict"},
+            "non-dict-update",
+        ]
+        fallback_res = detect_telegram_chat_id(tok, api_base=server.base_url)
+        assert fallback_res["ok"] is True
+        assert fallback_res["chat_id"] == "-100222"
+        assert fallback_res["chat_name"] == "Team Room"
+
+        # 畸形非列表 result 与全畸形条目均安全收敛为 ok=False（绝不崩溃）
+        server.updates_response = {"not": "a-list"}
+        malformed_res = detect_telegram_chat_id(tok, api_base=server.base_url)
+        assert malformed_res["ok"] is False and tok not in json.dumps(malformed_res, ensure_ascii=False)
+        server.updates_response = [
+            {"update_id": 9, "message": {"chat": "not-a-dict"}},
+            {"update_id": 10, "message": {"chat": {"id": "string-id", "type": "private"}}},
+        ]
+        malformed_items = detect_telegram_chat_id(tok, api_base=server.base_url)
+        assert malformed_items["ok"] is False and "Start" in str(malformed_items["error"])
+        assert detect_telegram_chat_id("")["ok"] is False
+
+        # 4) HTTP 409 冲突给出友好中文提示，且绝不泄漏 bot_token 或 proxy 密码（含原始与解码形态）
+        server.updates_error_status = 409
+        server.updates_error_description = f"Conflict for {tok} proxy p@ssTOPSECRET"
+        conflict_res = detect_telegram_chat_id(tok, api_base=server.base_url)
+        assert conflict_res["ok"] is False
+        assert "409" in str(conflict_res["error"])
+        assert tok not in json.dumps(conflict_res, ensure_ascii=False)
+
+        # SOCKS 代理错误必须严格脱敏 bot_token 及编码/解码双形态代理密码
+        socks_res = detect_telegram_chat_id(
+            tok,
+            proxy_url="socks5://alice:p%40ssTOPSECRET@127.0.0.1:1080",
+            api_base=server.base_url,
+        )
+        assert socks_res["ok"] is False
+        socks_dump = json.dumps(socks_res, ensure_ascii=False)
+        assert tok not in socks_dump and "p@ssTOPSECRET" not in socks_dump and "p%40ssTOPSECRET" not in socks_dump
+
+        # 5) ProactiveRuntime：运行中同令牌提示已绑定 chat_id 且不触发冲突；停用后留空参数复用已存令牌
+        server.updates_error_status = None
+        server.updates_response = [
+            {"update_id": 7, "message": {"chat": {"id": 555666, "type": "private", "first_name": "Crane", "username": "crane"}}},
+        ]
+        runtime.configure_and_apply(
+            TelegramStoredConfig(
+                bot_token=tok,
+                allowed_chat_id="555666",
+                api_base=server.base_url,
+                enabled=True,
+                poll_timeout=1,
+                watch_interval=0,
+            )
+        )
+        running_res = runtime.detect_chat_id()
+        assert running_res["ok"] is False
+        assert running_res["chat_id"] == "555666"
+        assert "轮询中" in str(running_res["error"])
+        assert tok not in json.dumps(running_res, ensure_ascii=False)
+
+        # 停用后省略 bot_token 与 proxy_url 可直接复用已存配置并成功识别
+        runtime.configure_and_apply(
+            TelegramStoredConfig(
+                bot_token=tok,
+                allowed_chat_id="555666",
+                api_base=server.base_url,
+                enabled=False,
+                watch_interval=0,
+            )
+        )
+        reused_res = runtime.detect_chat_id()
+        assert reused_res["ok"] is True and reused_res["chat_id"] == "555666"
+        assert reused_res["username"] == "crane"
+        assert tok not in json.dumps(reused_res, ensure_ascii=False)
+
+        # 保存含账密代理后：省略 proxy_url 复用已存代理并脱敏原始/解码双形态密码，显式 proxy_url="" 覆盖直连成功
+        proxy_port = server._server.server_address[1]
+        runtime.configure_and_apply(
+            TelegramStoredConfig(
+                bot_token=tok,
+                allowed_chat_id="555666",
+                proxy_url=f"http://alice:p%40ssPROXY99@127.0.0.1:{proxy_port}",
+                api_base=server.base_url,
+                enabled=False,
+                watch_interval=0,
+            )
+        )
+        proxied_err = runtime.detect_chat_id(api_base="http://telegram.invalid")
+        assert proxied_err["ok"] is False
+        assert len(server.proxy_auth_headers) == 1
+        proxied_dump = json.dumps(proxied_err, ensure_ascii=False)
+        assert "p@ssPROXY99" not in proxied_dump and "p%40ssPROXY99" not in proxied_dump and tok not in proxied_dump
+        direct_override = runtime.detect_chat_id(proxy_url="")
+        assert direct_override["ok"] is True and direct_override["chat_id"] == "555666"
     finally:
         runtime.close(timeout=3.0)
         app.close()

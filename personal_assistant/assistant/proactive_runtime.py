@@ -21,6 +21,7 @@ from personal_assistant.assistant.telegram_client import (
     DEFAULT_TELEGRAM_API_BASE,
     TelegramAPIError,
     TelegramClient,
+    redact_telegram_secrets,
     redact_telegram_token,
 )
 from personal_assistant.assistant.watchman import (
@@ -38,11 +39,13 @@ from personal_assistant.shared.primitives import (
 )
 
 ProactiveState = Literal["not_configured", "disabled", "running", "error"]
+_DETECT_CHAT_UPDATE_TYPES: tuple[str, ...] = ("message", "edited_message")
 
 __all__ = [
     "ProactiveRuntime",
     "ProactiveState",
     "TelegramStoredConfig",
+    "detect_telegram_chat_id",
     "install_graceful_shutdown",
     "load_telegram_config",
     "save_telegram_config",
@@ -334,6 +337,130 @@ def save_telegram_config(path: Path, cfg: TelegramStoredConfig) -> None:
         json.dumps(cfg.to_dict(), ensure_ascii=False, indent=2) + "\n",
         mode=0o600,
     )
+
+
+# 从单条 Telegram chat 字典提取可读展示名（群名/姓名/用户名）
+def _format_telegram_chat_name(chat: Mapping[str, object]) -> str:
+    title = str(chat.get("title") or "").strip()
+    if title:
+        return title
+    first = str(chat.get("first_name") or "").strip()
+    last = str(chat.get("last_name") or "").strip()
+    full = " ".join(part for part in (first, last) if part)
+    if full:
+        return full
+    username = str(chat.get("username") or "").strip()
+    return f"@{username}" if username else ""
+
+
+# 从单条 Telegram update 对象提取受支持消息承载字段中的 chat 字典与合法整数 chat.id（显式拒绝 bool）
+def _extract_chat_candidate(
+    update: Mapping[str, object],
+    *,
+    private_only: bool,
+) -> tuple[str, str, str] | None:
+    for key in _DETECT_CHAT_UPDATE_TYPES:
+        node = update.get(key)
+        if not isinstance(node, Mapping):
+            continue
+        chat = node.get("chat")
+        if not isinstance(chat, Mapping):
+            continue
+        raw_id = chat.get("id")
+        if isinstance(raw_id, bool) or not isinstance(raw_id, int):
+            continue
+        if private_only and chat.get("type") != "private":
+            continue
+        username = str(chat.get("username") or "").strip()
+        return str(raw_id), _format_telegram_chat_name(chat), username
+    return None
+
+
+# 纯只读调用 Telegram 官方 getUpdates(offset=None, timeout=0, limit=20) 自动识别最新 Chat ID（优先私聊，零消费 offset）
+def detect_telegram_chat_id(
+    bot_token: str,
+    *,
+    proxy_url: str = "",
+    api_base: str = DEFAULT_TELEGRAM_API_BASE,
+) -> dict[str, object]:
+    raw_token = str(bot_token or "").strip()
+    if not raw_token:
+        return {
+            "ok": False,
+            "chat_id": "",
+            "chat_name": "",
+            "username": "",
+            "error": "请先填写 Bot Token，再点击「自动获取 Chat ID」。",
+        }
+    try:
+        client = TelegramClient(
+            raw_token,
+            api_base=api_base,
+            proxy_url=proxy_url,
+            timeout=10.0,
+        )
+        updates = client.get_updates(
+            offset=None,
+            timeout=0,
+            limit=20,
+            allowed_updates=_DETECT_CHAT_UPDATE_TYPES,
+        )
+    except TelegramAPIError as exc:
+        if exc.status_code == 409:
+            return {
+                "ok": False,
+                "chat_id": "",
+                "chat_name": "",
+                "username": "",
+                "error": (
+                    "检测到该机器人正在被其他轮询实例占用（HTTP 409 冲突）："
+                    "请先停用已开启的 Telegram 轮询或 webhook，再点击「自动获取 Chat ID」。"
+                ),
+            }
+        safe_err = redact_telegram_secrets(
+            str(exc), bot_token=raw_token, proxy_url=proxy_url, api_base=api_base
+        )
+        return {
+            "ok": False,
+            "chat_id": "",
+            "chat_name": "",
+            "username": "",
+            "error": safe_err,
+        }
+    except (ValueError, StreamAbortedError) as exc:
+        safe_err = redact_telegram_secrets(
+            str(exc), bot_token=raw_token, proxy_url=proxy_url, api_base=api_base
+        )
+        return {
+            "ok": False,
+            "chat_id": "",
+            "chat_name": "",
+            "username": "",
+            "error": safe_err,
+        }
+
+    for private_only in (True, False):
+        for update in reversed(updates):
+            if not isinstance(update, Mapping):
+                continue
+            found = _extract_chat_candidate(update, private_only=private_only)
+            if found is not None:
+                cid, chat_name, username = found
+                return {
+                    "ok": True,
+                    "chat_id": cid,
+                    "chat_name": chat_name,
+                    "username": username,
+                    "error": "",
+                }
+
+    return {
+        "ok": False,
+        "chat_id": "",
+        "chat_name": "",
+        "username": "",
+        "error": "还没收到你给机器人发的消息：请先在 Telegram 打开你自己的机器人点 Start 并随便发一句 hi，然后再点一次「自动获取」。",
+    }
 
 
 # 将后台沙箱命令完成事件格式化为简洁脱敏的 Telegram 主动通知文本
@@ -733,7 +860,9 @@ class ProactiveRuntime:
                 "error": "",
             }
         except (ValueError, TelegramAPIError, StreamAbortedError) as exc:
-            safe_err = redact_telegram_token(str(exc), raw_token)
+            safe_err = redact_telegram_secrets(
+                str(exc), bot_token=raw_token, proxy_url=proxy_url, api_base=api_base
+            )
             return {
                 "ok": False,
                 "bot_id": bot_id,
@@ -742,6 +871,54 @@ class ProactiveRuntime:
                 "test_message_sent": False,
                 "error": safe_err,
             }
+
+    # 非侵入自动识别 Chat ID：省略 bot_token/proxy_url/api_base 时安全复用已存配置，运行中同令牌给出清晰引导不破坏轮询
+    def detect_chat_id(
+        self,
+        *,
+        bot_token: str = "",
+        proxy_url: str | None = None,
+        api_base: str = "",
+    ) -> dict[str, object]:
+        raw_token = str(bot_token or "").strip()
+        raw_api = str(api_base or "").strip()
+        with self._state_lock:
+            live_cfg = self._config
+            live_state = self._state
+        saved: TelegramStoredConfig | None = live_cfg
+        if saved is None and (not raw_token or proxy_url is None or not raw_api):
+            try:
+                saved = load_telegram_config(self.config_path)
+            except ValueError:
+                saved = None
+        effective_token = raw_token or (saved.bot_token if saved is not None else "")
+        effective_proxy = (
+            proxy_url
+            if proxy_url is not None
+            else (saved.proxy_url if saved is not None else "")
+        )
+        effective_api = raw_api or (saved.api_base if saved is not None else DEFAULT_TELEGRAM_API_BASE)
+        if (
+            live_state == "running"
+            and live_cfg is not None
+            and effective_token
+            and live_cfg.bot_token == effective_token
+        ):
+            return {
+                "ok": False,
+                "chat_id": live_cfg.allowed_chat_id,
+                "chat_name": "",
+                "username": "",
+                "error": (
+                    f"当前机器人正在主动值班轮询中（已绑定 chat_id：{live_cfg.allowed_chat_id}），"
+                    "无法同时调用 getUpdates；如需重新自动获取，请先取消勾选「启用」并保存停用后再试。"
+                ),
+            }
+        return detect_telegram_chat_id(
+            effective_token,
+            proxy_url=effective_proxy,
+            api_base=effective_api,
+        )
 
     # 持有 _state_lock 时构造结构化非机密运行状态快照（避免锁内重入）
     def _snapshot_locked(self) -> dict[str, object]:

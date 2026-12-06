@@ -43,9 +43,29 @@ __all__ = [
     "TelegramAPIError",
     "TelegramClient",
     "encode_multipart_form",
+    "redact_telegram_secrets",
     "redact_telegram_token",
     "split_telegram_message",
 ]
+
+
+# 从代理/反代 URL 中提取原始与 URL 解码双形态密码列表（容错畸形 URL，绝不抛错）
+def _extract_url_secrets(*urls: str) -> tuple[str, ...]:
+    secrets_list: list[str] = []
+    for url_val in urls:
+        clean = str(url_val or "").strip()
+        if not clean:
+            continue
+        try:
+            parsed_url = urlparse(clean)
+            raw_pw = parsed_url.password
+        except ValueError:
+            continue
+        if raw_pw:
+            for candidate in (raw_pw, unquote(raw_pw)):
+                if candidate and candidate not in secrets_list:
+                    secrets_list.append(candidate)
+    return tuple(secrets_list)
 
 
 # 脱敏错误与日志中的 bot_token（含 URL 编码、/bot<token> 与通用令牌形态）、代理/URL 账密及模型 API 密钥
@@ -58,6 +78,25 @@ def redact_telegram_token(text: str, bot_token: str = "") -> str:
         encoded = quote(bot_token, safe="")
         if encoded and encoded != bot_token:
             masked = masked.replace(encoded, "***")
+    return masked
+
+
+# 单源全链路脱敏 bot_token 与代理/反代 URL 内嵌原始及解码双形态凭据
+def redact_telegram_secrets(
+    text: str,
+    *,
+    bot_token: str = "",
+    proxy_url: str = "",
+    api_base: str = "",
+    extra_secrets: tuple[str, ...] = (),
+) -> str:
+    masked = redact_telegram_token(text, bot_token)
+    all_secrets = extra_secrets or _extract_url_secrets(proxy_url, api_base)
+    for secret in all_secrets:
+        masked = masked.replace(secret, "***")
+        enc = quote(secret, safe="")
+        if enc and enc != secret:
+            masked = masked.replace(enc, "***")
     return masked
 
 
@@ -251,26 +290,15 @@ class TelegramClient:
         self._proxies: dict[str, str] = (
             {"http": self.proxy_url, "https": self.proxy_url} if self.proxy_url else {}
         )
-        secrets_list: list[str] = []
-        for url_val in (self.proxy_url, self.api_base):
-            if not url_val:
-                continue
-            parsed_url = urlparse(url_val)
-            if parsed_url.password:
-                for candidate in (parsed_url.password, unquote(parsed_url.password)):
-                    if candidate and candidate not in secrets_list:
-                        secrets_list.append(candidate)
-        self._extra_secrets = tuple(secrets_list)
+        self._extra_secrets = _extract_url_secrets(self.proxy_url, self.api_base)
 
     # 统一脱敏 bot_token、URL 编码令牌及代理/反代内嵌密码
     def _redact(self, text: str) -> str:
-        masked = redact_telegram_token(text, self._bot_token)
-        for secret in self._extra_secrets:
-            masked = masked.replace(secret, "***")
-            enc = quote(secret, safe="")
-            if enc and enc != secret:
-                masked = masked.replace(enc, "***")
-        return masked
+        return redact_telegram_secrets(
+            text,
+            bot_token=self._bot_token,
+            extra_secrets=self._extra_secrets,
+        )
 
     # 解析 Telegram 错误响应体中的 description 与合法有界 429 retry_after 参数
     @staticmethod

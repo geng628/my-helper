@@ -40,6 +40,7 @@ from personal_assistant.assistant.proactive_runtime import (
 )
 from personal_assistant.assistant.telegram_client import (
     DEFAULT_TELEGRAM_API_BASE,
+    redact_telegram_secrets,
     redact_telegram_token,
 )
 from personal_assistant.assistant.watch_store import WatchStoreError
@@ -361,8 +362,8 @@ def _extract_secret_for_redact(body: dict[str, object], key: str) -> str:
 
 
 # 过滤并脱敏错误文本中的多个候选 Telegram 令牌与代理凭据
-def _redact_error_with_tokens(message: str, *tokens: str) -> str:
-    safe = redact_telegram_token(message)
+def _redact_error_with_tokens(message: str, *tokens: str, proxy_url: str = "") -> str:
+    safe = redact_telegram_secrets(message, proxy_url=proxy_url)
     for tok in tokens:
         clean = tok.strip()
         if clean:
@@ -894,7 +895,8 @@ def create_web_server(
                         {"error": "当前未启用主动值班运行时（请使用 --enable-proactive 启动）。"},
                     )
                     return
-                raw_token_for_redact = str(body.get("bot_token") or "")
+                raw_token_for_redact = _extract_secret_for_redact(body, "bot_token")
+                raw_proxy_for_redact = body.get("proxy_url") if isinstance(body.get("proxy_url"), str) else ""
                 saved_token_for_redact = ""
                 try:
                     raw_token = (_opt_str(body, "bot_token") or "").strip()
@@ -925,7 +927,51 @@ def create_web_server(
                 except ValueError as error:
                     self._send_json(
                         HTTPStatus.BAD_REQUEST,
-                        {"error": _redact_error_with_tokens(str(error), raw_token_for_redact, saved_token_for_redact)},
+                        {
+                            "error": _redact_error_with_tokens(
+                                str(error),
+                                raw_token_for_redact,
+                                saved_token_for_redact,
+                                proxy_url=raw_proxy_for_redact,
+                            )
+                        },
+                    )
+                    return
+                self._send_json(HTTPStatus.OK, result)
+                return
+
+            if parsed.path == "/api/telegram/detect-chat-id":
+                if proactive_runtime is None:
+                    self._send_json(
+                        HTTPStatus.SERVICE_UNAVAILABLE,
+                        {"error": "当前未启用主动值班运行时（请使用 --enable-proactive 启动）。"},
+                    )
+                    return
+                raw_token_for_redact = _extract_secret_for_redact(body, "bot_token")
+                raw_proxy_for_redact = body.get("proxy_url") if isinstance(body.get("proxy_url"), str) else ""
+                try:
+                    raw_token = (_opt_str(body, "bot_token") or "").strip()
+                    proxy_opt = (
+                        _opt_str(body, "proxy_url")
+                        if "proxy_url" in body and body["proxy_url"] is not None
+                        else None
+                    )
+                    raw_api = (_opt_str(body, "api_base") or "").strip()
+                    result = proactive_runtime.detect_chat_id(
+                        bot_token=raw_token,
+                        proxy_url=proxy_opt,
+                        api_base=raw_api,
+                    )
+                except ValueError as error:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {
+                            "error": _redact_error_with_tokens(
+                                str(error),
+                                raw_token_for_redact,
+                                proxy_url=raw_proxy_for_redact,
+                            )
+                        },
                     )
                     return
                 self._send_json(HTTPStatus.OK, result)
@@ -938,14 +984,16 @@ def create_web_server(
                         {"error": "当前未启用主动值班运行时（请使用 --enable-proactive 启动）。"},
                     )
                     return
-                raw_token_for_redact = str(body.get("bot_token") or "")
+                raw_token_for_redact = _extract_secret_for_redact(body, "bot_token")
+                raw_proxy_for_redact = body.get("proxy_url") if isinstance(body.get("proxy_url"), str) else ""
+                has_explicit_token = isinstance(body.get("bot_token"), str) and bool(body["bot_token"].strip())
                 saved_token_for_redact = ""
                 try:
                     saved = None
                     try:
                         saved = load_telegram_config(proactive_runtime.config_path)
                     except ValueError:
-                        if not raw_token_for_redact.strip():
+                        if not has_explicit_token:
                             raise
                     if saved is not None:
                         saved_token_for_redact = saved.bot_token
@@ -954,13 +1002,27 @@ def create_web_server(
                 except ValueError as error:
                     self._send_json(
                         HTTPStatus.BAD_REQUEST,
-                        {"error": _redact_error_with_tokens(str(error), raw_token_for_redact, saved_token_for_redact)},
+                        {
+                            "error": _redact_error_with_tokens(
+                                str(error),
+                                raw_token_for_redact,
+                                saved_token_for_redact,
+                                proxy_url=raw_proxy_for_redact,
+                            )
+                        },
                     )
                     return
                 except RuntimeError as error:
                     self._send_json(
                         HTTPStatus.SERVICE_UNAVAILABLE,
-                        {"error": _redact_error_with_tokens(str(error), raw_token_for_redact, saved_token_for_redact)},
+                        {
+                            "error": _redact_error_with_tokens(
+                                str(error),
+                                raw_token_for_redact,
+                                saved_token_for_redact,
+                                proxy_url=raw_proxy_for_redact,
+                            )
+                        },
                     )
                     return
                 self._send_json(
