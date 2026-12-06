@@ -425,3 +425,104 @@ def test_send_file_tool_isolation_limits_and_standalone_fallback(tmp_path: Path)
         assert MAX_ATTACHMENT_BYTES == 20 * 1024 * 1024
     finally:
         app.close()
+
+
+# 回归测试：确定性模拟 lstat 与 os.open 之间的 TOCTOU 竞争（膨胀超限、截断为空、软链 ELOOP、硬链 models.dsl）并断言零 FD 泄漏
+def test_open_safe_regular_file_and_workspace_toctou_guards_zero_fd_leak(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import personal_assistant.assistant.attachments as att_mod
+
+    data_root = tmp_path / "data"
+    ws = data_root / "workspace"
+    cfg = data_root / "config"
+    ws.mkdir(parents=True)
+    cfg.mkdir(parents=True)
+    secret_file = cfg / "models.dsl"
+    secret_file.write_text("use deepseek sk-TOCTOU-SECRET-KEY\n", encoding="utf-8")
+
+    real_open = os.open
+    real_close = os.close
+
+    # 1) 竞态膨胀超 max_bytes：预检通过后 os.open 前文件增大，fstat 必须拦截并精确关闭 fd（零 FD 泄漏）
+    grow_file = ws / "grow.txt"
+    grow_file.write_bytes(b"ok")
+    closed_fds: list[int] = []
+    opened_fds: list[int] = []
+
+    # 包装 os.open：在打开前把目标文件撑大超过 max_bytes 并记录返回的 fd
+    def _open_after_grow(path: object, flags: int, *args: object, **kwargs: object) -> int:
+        grow_file.write_bytes(b"X" * 64)
+        fd = real_open(path, flags, *args, **kwargs)  # type: ignore[arg-type]
+        opened_fds.append(fd)
+        return fd
+
+    # 包装 os.close 记录已释放的 fd
+    def _spy_close(fd: int) -> None:
+        closed_fds.append(fd)
+        real_close(fd)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(att_mod.os, "open", _open_after_grow)
+        mp.setattr(att_mod.os, "close", _spy_close)
+        with pytest.raises(ValueError, match="上限"):
+            open_safe_regular_file(grow_file, max_bytes=16, allow_empty=False)
+    assert len(opened_fds) == 1 and closed_fds == opened_fds
+
+    # 2) 竞态截断为空（allow_empty=False）：fstat 必须拦截并精确关闭 fd（零 FD 泄漏）
+    trunc_file = ws / "trunc.txt"
+    trunc_file.write_bytes(b"non-empty")
+    opened_fds.clear()
+    closed_fds.clear()
+
+    # 在 os.open 前将目标文件截断为 0 字节
+    def _open_after_trunc(path: object, flags: int, *args: object, **kwargs: object) -> int:
+        trunc_file.write_bytes(b"")
+        fd = real_open(path, flags, *args, **kwargs)  # type: ignore[arg-type]
+        opened_fds.append(fd)
+        return fd
+
+    with monkeypatch.context() as mp:
+        mp.setattr(att_mod.os, "open", _open_after_trunc)
+        mp.setattr(att_mod.os, "close", _spy_close)
+        with pytest.raises(ValueError, match="为空"):
+            open_safe_regular_file(trunc_file, max_bytes=64, allow_empty=False)
+    assert len(opened_fds) == 1 and closed_fds == opened_fds
+
+    # 3) 竞态替换为符号链接：O_NOFOLLOW 触发 ELOOP 并被收口为 ValueError（未打开任何 fd）
+    sym_swap = ws / "sym_swap.txt"
+    sym_swap.write_bytes(b"safe")
+
+    # 在 os.open 前将普通文件替换为指向受保护文件的符号链接
+    def _open_after_symlink_swap(path: object, flags: int, *args: object, **kwargs: object) -> int:
+        sym_swap.unlink()
+        os.symlink(secret_file, sym_swap)
+        return real_open(path, flags, *args, **kwargs)  # type: ignore[arg-type]
+
+    with monkeypatch.context() as mp:
+        mp.setattr(att_mod.os, "open", _open_after_symlink_swap)
+        with pytest.raises(ValueError, match="无法打开文件"):
+            open_safe_regular_file(sym_swap, max_bytes=1024)
+
+    # 4) open_workspace_file 竞态硬链替换：预检通过后在 os.open 前将工作区文件替换为 data/config/models.dsl 硬链接，
+    #    打开后 fstat(fd) 必须复核 (st_dev, st_ino) 并拦截且精确关闭 fd，绝不泄漏 SECRET
+    victim = ws / "report.txt"
+    victim.write_text("harmless", encoding="utf-8")
+    opened_fds.clear()
+    closed_fds.clear()
+
+    # 在 os.open 前将工作区文件替换为受保护凭据文件的硬链接
+    def _open_after_hardlink_swap(path: object, flags: int, *args: object, **kwargs: object) -> int:
+        victim.unlink()
+        os.link(secret_file, victim)
+        fd = real_open(path, flags, *args, **kwargs)  # type: ignore[arg-type]
+        opened_fds.append(fd)
+        return fd
+
+    with monkeypatch.context() as mp:
+        mp.setattr(att_mod.os, "open", _open_after_hardlink_swap)
+        mp.setattr(att_mod.os, "close", _spy_close)
+        with pytest.raises(ValueError, match="硬链接|受保护"):
+            open_workspace_file(ws, "report.txt", data_root=data_root)
+    assert len(opened_fds) == 1 and closed_fds == opened_fds

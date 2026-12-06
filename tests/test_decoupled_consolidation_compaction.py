@@ -742,3 +742,56 @@ def test_separated_read_write_metrics_cache_and_telemetry(tmp_path: Path) -> Non
         assert e2e_by_kind["compaction"]["prompt_tokens"] == 150
     finally:
         app.close()
+
+
+# 回归测试：SQLite 写竞争超时后全部写入口必须立即 rollback，绝不泄漏 in_transaction 或触发永久 SQLITE_BUSY_SNAPSHOT
+def test_state_store_write_contention_rolls_back_all_mutators_without_snapshot_poisoning(tmp_path: Path) -> None:
+    import sqlite3
+
+    db_path = tmp_path / "state" / "contention.db"
+    store = StateStore(db_path)
+    ext = sqlite3.connect(db_path, isolation_level=None)
+    try:
+        # 先写入基线行，确保 reset_compaction_degraded 等 UPDATE 路径命中真实存在记录
+        store.append_message("s1", "user", "seed")
+        store.save_compaction("s1", "基线摘要", 1)
+        store.conn.execute("PRAGMA busy_timeout=10").close()
+
+        mutators = [
+            ("append_message", lambda: store.append_message("s1", "user", "blocked")),
+            ("append_proactive_message", lambda: store.append_proactive_message("s1", "blocked-pro")),
+            ("append_turn", lambda: store.append_turn("s1", "u-blocked", "a-blocked")),
+            ("save_compaction", lambda: store.save_compaction("s1", "new-summary", 2)),
+            ("record_compaction_failure", lambda: store.record_compaction_failure("s1", retry_budget=2)),
+            ("reset_compaction_degraded", lambda: store.reset_compaction_degraded("s1")),
+            ("advance_consolidation_cursor", lambda: store.advance_consolidation_cursor("s1", 2)),
+        ]
+
+        # 外部连接持有 BEGIN IMMEDIATE 写锁并提交新行，验证每个写入口失败后均不残留悬挂事务与 WAL 阻塞
+        for idx, (label, fn) in enumerate(mutators, start=1):
+            ext.execute("BEGIN IMMEDIATE")
+            try:
+                with pytest.raises(sqlite3.OperationalError):
+                    fn()
+                assert store.conn.in_transaction is False, f"{label} 写失败后泄漏 in_transaction=True"
+                ext.execute(
+                    "INSERT INTO messages (chat_id, role, content, created_at, source) VALUES (?, ?, ?, ?, ?)",
+                    ("s1", "user", f"ext-{idx}", "2026-12-06T10:00:00+00:00", "chat"),
+                )
+                ext.execute("COMMIT")
+            except BaseException:
+                if ext.in_transaction:
+                    ext.execute("ROLLBACK")
+                raise
+
+            # 若前一次失败泄漏悬挂事务，此处会卡在陈旧快照、WAL busy=1 且后续写永久报 SQLITE_BUSY_SNAPSHOT
+            assert store.conn.in_transaction is False, f"{label} 后连接仍滞留事务"
+            assert store.count_messages("s1") == 1 + idx * 2 - 1, f"{label} 后读取被陈旧快照阻塞"
+            ckpt = store.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            assert ckpt is not None and int(ckpt[0]) == 0, f"{label} 后 WAL checkpoint busy={ckpt!r}"
+            new_id = store.append_message("s1", "assistant", f"after-{label}")
+            assert new_id > 0
+            assert store.conn.in_transaction is False
+    finally:
+        ext.close()
+        store.close()

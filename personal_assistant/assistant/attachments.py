@@ -11,7 +11,7 @@ import tempfile
 import threading
 import unicodedata
 import uuid
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -319,13 +319,14 @@ def save_uploaded_bytes(
     )
 
 
-# 单源安全打开普通文件原语：先 lstat 校验再 O_NOFOLLOW|O_NONBLOCK 打开并 fstat 复核（零 TOCTOU、统一收口 OSError）
+# 单源安全打开普通文件原语：先 lstat 校验再 O_NOFOLLOW|O_NONBLOCK 打开并 fstat 复核（含受保护 Inode 复核、零 TOCTOU 与异常关 FD）
 def open_safe_regular_file(
     path: Path | str,
     *,
     max_bytes: int = MAX_ATTACHMENT_BYTES,
     allow_empty: bool = True,
     label: str = "",
+    protected_inodes: Collection[tuple[int, int]] | None = None,
 ) -> tuple[BinaryIO, int]:
     limit = require_positive_int(max_bytes, "max_bytes")
     target = Path(os.path.abspath(Path(path)))
@@ -342,6 +343,8 @@ def open_safe_regular_file(
         raise ValueError(f"目标路径是目录而非普通文件：{display}")
     if not stat.S_ISREG(st.st_mode):
         raise ValueError(f"目标路径不是普通文件（拒绝管道、设备或特殊文件）：{display}")
+    if protected_inodes and (st.st_dev, st.st_ino) in protected_inodes:
+        raise ValueError(f"禁止访问指向受保护目录或凭据文件的硬链接：{display}")
     if not allow_empty and st.st_size <= 0:
         raise ValueError(f"文件内容为空，拒绝操作：{display}")
     if st.st_size > limit:
@@ -359,6 +362,8 @@ def open_safe_regular_file(
         fst = os.fstat(fd)
         if not stat.S_ISREG(fst.st_mode):
             raise ValueError(f"目标路径不是普通文件：{display}")
+        if protected_inodes and (fst.st_dev, fst.st_ino) in protected_inodes:
+            raise ValueError(f"禁止访问指向受保护目录或凭据文件的硬链接：{display}")
         if not allow_empty and fst.st_size <= 0:
             raise ValueError(f"文件内容为空，拒绝操作：{display}")
         if fst.st_size > limit:
@@ -471,6 +476,7 @@ def open_workspace_file(
         max_bytes=limit,
         allow_empty=True,
         label=rel_posix,
+        protected_inodes=protected_inodes,
     )
     try:
         head = stream.read(16)
