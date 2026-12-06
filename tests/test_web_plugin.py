@@ -727,3 +727,56 @@ def test_web_plugin_ssrf_ipv6_dns_pinning_proxy_redirect_deadline_and_charset(
     assert wt._extract_charset("text/html; charset=base64") == "utf-8"
     assert wt._extract_charset("text/html; charset=nonexistent-enc-99") == "utf-8"
 
+
+# 回归测试：Tavily/Brave 返回非字典 JSON（如列表、字符串或 {"web": "bad"}）时须安全返回 is_error=True 而非未捕获 AttributeError
+def test_web_search_malformed_non_dict_json_payloads_return_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    policy = WebPolicy(max_results=5)
+
+    # 1) Tavily 返回列表、字符串、None 等非 dict JSON 载荷均安全收敛为 is_error=True
+    monkeypatch.setenv("TAVILY_API_KEY", "tvly-malformed-test")
+    monkeypatch.delenv("BRAVE_API_KEY", raising=False)
+    for bad_tavily in (["err"], "plain-string", 42, None):
+        res = execute_web_search(
+            "test query",
+            policy,
+            http_post_json=lambda _u, _p, _h, _t, val=bad_tavily: val,  # type: ignore[misc,return-value]
+        )
+        assert res.is_error is True
+        assert res.content.startswith("错误：")
+
+    # 2) Brave 返回非 dict 根节点或非 dict 的 web 字段（如 {"web": "bad"} / {"web": []}）均返回 is_error=True
+    monkeypatch.delenv("TAVILY_API_KEY", raising=False)
+    monkeypatch.setenv("BRAVE_API_KEY", "brave-malformed-test")
+    for raw_payload in (b'["err"]', b'"oops"', b"null", b'{"web": "bad"}', b'{"web": [1, 2]}'):
+        res_b = execute_web_search(
+            "test brave",
+            policy,
+            http_get=lambda u, _h, _t, _m, body=raw_payload: (u, "application/json", body),
+        )
+        assert res_b.is_error is True
+        assert res_b.content.startswith("错误：")
+
+    # Brave 合法空结果（{} 或 {"web": null}）仍正常返回非错误空提示
+    for empty_payload in (b"{}", b'{"web": null}'):
+        res_empty = execute_web_search(
+            "empty brave",
+            policy,
+            http_get=lambda u, _h, _t, _m, body=empty_payload: (u, "application/json", body),
+        )
+        assert res_empty.is_error is False
+        assert "未搜索到" in res_empty.content
+
+    # 3) Bing RSS 损坏 XML 同样安全返回 is_error=True
+    monkeypatch.delenv("BRAVE_API_KEY", raising=False)
+    res_xml = execute_web_search(
+        "corrupt rss",
+        policy,
+        http_get=lambda u, _h, _t, _m: (
+            (u, "text/html", b"<html></html>")
+            if "duckduckgo" in u
+            else (u, "application/xml", b"<rss><broken")
+        ),
+    )
+    assert res_xml.is_error is True
+    assert res_xml.content.startswith("错误：")
+

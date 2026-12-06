@@ -1072,3 +1072,96 @@ def test_scheduler_delayed_notify_annotation_boundary_and_chat_filter(tmp_path: 
     assert ("web-abc1", "[延迟触发，原定 12-05 08:30] 晨会提醒") in delivered
     assert delivered == projected
     assert store.get_job(job_foreign.job_id).status == "active"
+
+
+# 回归测试：外部投递成功后若 append_proactive（SQLite 锁）或 mark_fired（磁盘满）失败，绝不崩溃且恢复后零重复推送
+def test_scheduler_post_delivery_append_proactive_and_mark_fired_idempotency(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sqlite3
+
+    clock = {"now": _sh(2026, 12, 6, 10, 0)}
+    store = ScheduleStore(tmp_path / "state" / "schedules.json", now_fn=lambda: clock["now"])
+    job_db_fail = store.add_job(
+        chat_id="telegram:777",
+        kind="notify",
+        schedule_type="once",
+        spec="2026-12-06 10:05",
+        payload="SQLite 锁测试提醒",
+    )
+    job_disk_fail = store.add_job(
+        chat_id="telegram:777",
+        kind="notify",
+        schedule_type="once",
+        spec="2026-12-06 10:10",
+        payload="磁盘满测试提醒",
+    )
+
+    deliveries: list[tuple[str, str]] = []
+    projections: list[tuple[str, str]] = []
+    fail_db = {"on": True}
+    fail_mark = {"on": False}
+
+    # 模拟偶发 SQLite 锁失败的主动消息落库
+    def _append_proactive(cid: str, text: str, _ts: str) -> int:
+        if fail_db["on"]:
+            raise sqlite3.OperationalError("database is locked sk-secret-db")
+        projections.append((cid, text))
+        return len(projections)
+
+    real_mark_fired = store.mark_fired
+
+    # 模拟偶发磁盘满导致的 mark_fired 失败
+    def _flaky_mark_fired(*args: object, **kwargs: object) -> object:
+        if fail_mark["on"]:
+            raise OSError("No space left on device sk-secret-disk")
+        return real_mark_fired(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(store, "mark_fired", _flaky_mark_fired)
+    engine = SchedulerEngine(
+        store=store,
+        is_busy=lambda _cid: False,
+        deliver=lambda cid, text: deliveries.append((cid, text)),
+        append_proactive=_append_proactive,
+        run_background_turn=lambda *a, **kw: BackgroundTurnResult(
+            purpose="scheduled_run", target_chat_id="telegram:777", internal_reply=""
+        ),
+        now_fn=lambda: clock["now"],
+        retry_base_seconds=5.0,
+        retry_max_seconds=30.0,
+    )
+
+    # 1) 场景 A：deliver 成功但 append_proactive 抛 OperationalError -> 退避 + 脱敏 last_error，恢复后零重复 deliver 且补齐投影
+    clock["now"] = _sh(2026, 12, 6, 10, 5)
+    out1 = engine.tick()
+    assert len(out1) == 1 and out1[0].action == "failed"
+    assert deliveries == [("telegram:777", "SQLite 锁测试提醒")]
+    assert projections == []
+    assert "sk-secret-db" not in store.get_job(job_db_fail.job_id).last_error
+    # 退避期内跳过
+    clock["now"] = _sh(2026, 12, 6, 10, 5, 2)
+    assert engine.tick() == []
+    # SQLite 恢复后重试：绝不二次 deliver，仅补齐 append_proactive + mark_fired
+    fail_db["on"] = False
+    clock["now"] = _sh(2026, 12, 6, 10, 5, 6)
+    out2 = engine.tick()
+    assert len(out2) == 1 and out2[0].action == "fired"
+    assert deliveries == [("telegram:777", "SQLite 锁测试提醒")]
+    assert projections == [("telegram:777", "SQLite 锁测试提醒")]
+    assert store.get_job(job_db_fail.job_id).status == "completed"
+
+    # 2) 场景 B：deliver 与 append_proactive 均成功但 store.mark_fired 抛 OSError -> 退避，恢复后零重复 deliver 且零重复投影
+    fail_mark["on"] = True
+    clock["now"] = _sh(2026, 12, 6, 10, 10)
+    out3 = engine.tick()
+    assert len(out3) == 1 and out3[0].action == "failed"
+    assert len(deliveries) == 2 and len(projections) == 2
+    assert "sk-secret-disk" not in out3[0].detail
+    # 磁盘恢复后重试：既不二次 deliver 也不二次 append_proactive，仅补齐 mark_fired
+    fail_mark["on"] = False
+    clock["now"] = _sh(2026, 12, 6, 10, 10, 6)
+    out4 = engine.tick()
+    assert len(out4) == 1 and out4[0].action == "fired"
+    assert len(deliveries) == 2 and len(projections) == 2
+    assert store.get_job(job_disk_fail.job_id).status == "completed"

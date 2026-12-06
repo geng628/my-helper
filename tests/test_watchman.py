@@ -637,3 +637,170 @@ def test_watchman_320_step_shadow_oracle_difftest(tmp_path: Path) -> None:
         assert bg_wake_calls == sum(oracle_wakes.values())
     finally:
         app.close()
+
+
+# 回归测试：值班唤醒与晚间复盘真实外发后遇 inbox.md OSError/软链篡改或状态盘 OSError 绝不崩溃、绝不重复刷屏
+def test_watchman_post_delivery_oserror_and_daily_review_idempotency(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import shutil
+
+    clock = {"now": _sh(2026, 12, 6, 14, 0)}
+    app = AssistantApp(
+        data_root=tmp_path / "data",
+        auto_consolidate=False,
+        auto_compact=False,
+        today_fn=lambda: clock["now"].date(),
+    )
+    store = app.watch_store
+    store.ensure_workspace()
+
+    # 1) 混合 wake + inbox 批次：唤醒真实送达 1 条后将 inbox.md 替换为目录（触发 OSError: IsADirectoryError），
+    #    tick 必须捕获 OSError、保底提交游标与唤醒配额且返回 failed，后续 tick 零重推
+    ev1 = store.emit(WatchEventDraft(source="rss:tech", title="关键警报"), now=clock["now"])
+    ev2 = store.emit(WatchEventDraft(source="rss:tech", title="次要待看"), now=clock["now"])
+    assert ev1 is not None and ev2 is not None
+
+    delivered_msgs: list[str] = []
+    wake_calls = 0
+
+    # 在真实推送一次后故意将 inbox.md 替换为目录以触发后续 commit_watch_batch OSError
+    def _bg_wake_then_break_inbox(prompt: str, **kwargs: object) -> BackgroundTurnResult:
+        nonlocal wake_calls
+        del prompt
+        wake_calls += 1
+        deliver_fn = kwargs["deliver"]
+        assert callable(deliver_fn)
+        deliver_fn("紧急告警推送")
+        if store.inbox_file.exists() and store.inbox_file.is_file():
+            store.inbox_file.unlink()
+        store.inbox_file.mkdir(exist_ok=True)
+        return BackgroundTurnResult(
+            purpose="watch_wake",
+            target_chat_id=str(kwargs["target_chat_id"]),
+            internal_reply="done",
+            pushed_messages=(PushedMessage(text="紧急告警推送", message_id=1, created_at=clock["now"].isoformat()),),
+        )
+
+    watch_llm = _ScriptedWatchLLM(
+        [
+            json.dumps(
+                [
+                    {"id": ev1.id, "action": "wake", "reason": "必须立刻处理"},
+                    {"id": ev2.id, "action": "inbox", "reason": "稍后待看"},
+                ],
+                ensure_ascii=False,
+            )
+        ]
+    )
+    engine = WatchmanEngine(
+        store=store,
+        watch_llm=watch_llm,
+        memory=app.memory,
+        state=app.state,
+        cache_monitor=CacheMonitor(),
+        target_chat_id="telegram:777",
+        is_busy=lambda _cid: False,
+        deliver=lambda text: delivered_msgs.append(text),
+        run_background_turn=_bg_wake_then_break_inbox,
+        now_fn=lambda: clock["now"],
+    )
+    try:
+        out_dir = engine.tick(now=clock["now"])
+        assert out_dir.status == "failed"
+        assert out_dir.pushed == 1
+        assert store.event_cursor == ev2.seq
+        assert store.get_daily_wake_count(clock["now"].date()) == 1
+        assert delivered_msgs == ["紧急告警推送"]
+        # 恢复 inbox.md 后再次 tick：事件已消费，绝不重复推送
+        shutil.rmtree(store.inbox_file)
+        assert engine.tick(now=clock["now"]).status == "empty"
+        assert delivered_msgs == ["紧急告警推送"]
+        assert wake_calls == 1
+
+        # 2) 纯 wake 批次真实送达后若 watch_state.json 磁盘满（OSError）：不崩溃且内存游标防重推，磁盘恢复后自动补齐落盘
+        ev3 = store.emit(WatchEventDraft(source="rss:tech", title="第二次关键告警"), now=clock["now"])
+        assert ev3 is not None
+        engine._watch_llm_source = _ScriptedWatchLLM(
+            [json.dumps([{"id": ev3.id, "action": "wake", "reason": "紧急"}], ensure_ascii=False)]
+        )
+
+        # 仅推送消息不破坏 inbox.md 的唤醒替身
+        def _bg_wake_ok(prompt: str, **kwargs: object) -> BackgroundTurnResult:
+            nonlocal wake_calls
+            del prompt
+            wake_calls += 1
+            deliver_fn = kwargs["deliver"]
+            assert callable(deliver_fn)
+            deliver_fn("第二次告警推送")
+            return BackgroundTurnResult(
+                purpose="watch_wake",
+                target_chat_id=str(kwargs["target_chat_id"]),
+                internal_reply="done",
+                pushed_messages=(PushedMessage(text="第二次告警推送", message_id=2, created_at=clock["now"].isoformat()),),
+            )
+
+        engine._run_background_turn = _bg_wake_ok
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                store,
+                "_commit_state_locked",
+                lambda _cand: (_ for _ in ()).throw(OSError("No space left on device")),
+            )
+            out_full = engine.tick(now=clock["now"])
+            assert out_full.status == "failed"
+            assert out_full.pushed == 1
+            # 磁盘仍满时再次 tick：绝不二次唤醒刷屏
+            out_still_full = engine.tick(now=clock["now"])
+            assert out_still_full.status == "failed"
+            assert wake_calls == 2
+            assert len(delivered_msgs) == 2
+
+        # 磁盘恢复后下一次 tick 自动补齐游标与唤醒计数落盘，且仍零重推
+        assert engine.tick(now=clock["now"]).status == "empty"
+        assert store.event_cursor == ev3.seq
+        assert store.get_daily_wake_count(clock["now"].date()) == 2
+        assert wake_calls == 2
+        assert len(delivered_msgs) == 2
+
+        # 3) 每日复盘真实推送后 mark_daily_review_done 抛 OSError：不崩溃、不重复推、磁盘恢复后补齐日期
+        review_now = _sh(2026, 12, 6, 21, 35)
+        review_pushes: list[str] = []
+
+        # 推送晚间复盘消息后正常返回
+        def _bg_review_ok(prompt: str, **kwargs: object) -> BackgroundTurnResult:
+            del prompt
+            deliver_fn = kwargs["deliver"]
+            assert callable(deliver_fn)
+            deliver_fn("今晚复盘总结")
+            return BackgroundTurnResult(
+                purpose="daily_review",
+                target_chat_id=str(kwargs["target_chat_id"]),
+                internal_reply="done",
+                pushed_messages=(PushedMessage(text="今晚复盘总结", message_id=3, created_at=review_now.isoformat()),),
+            )
+
+        engine._deliver = lambda text: review_pushes.append(text)
+        engine._run_background_turn = _bg_review_ok
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                store,
+                "mark_daily_review_done",
+                lambda _day: (_ for _ in ()).throw(OSError("disk full during review")),
+            )
+            rev_fail = engine.maybe_run_daily_review(now=review_now)
+            assert rev_fail.status == "failed"
+            assert rev_fail.pushed == 1
+            # 磁盘仍满时再触发：绝不二次推送晚间复盘
+            rev_dedupe = engine.maybe_run_daily_review(now=review_now)
+            assert rev_dedupe.status == "not_due"
+            assert review_pushes == ["今晚复盘总结"]
+
+        # 磁盘恢复后自动补落盘 last_daily_review_date 且绝不重推
+        rev_after = engine.maybe_run_daily_review(now=review_now)
+        assert rev_after.status == "not_due"
+        assert store.last_daily_review_date == "2026-12-06"
+        assert review_pushes == ["今晚复盘总结"]
+    finally:
+        app.close()

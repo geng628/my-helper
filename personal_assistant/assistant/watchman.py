@@ -3,11 +3,12 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 import threading
 from collections.abc import Callable, Sequence
 from contextlib import closing
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Literal, TextIO
 
 from personal_assistant.ai import (
@@ -275,6 +276,7 @@ class WatchmanEngine:
         run_background_turn: Callable[..., BackgroundTurnResult],
         policy: WatchmanPolicy | None = None,
         now_fn: Callable[[], datetime] | None = None,
+        log_stream: TextIO | None = None,
     ) -> None:
         clean_chat = str(target_chat_id or "").strip()
         if not clean_chat:
@@ -290,7 +292,11 @@ class WatchmanEngine:
         self._run_background_turn = run_background_turn
         self.policy = policy if policy is not None else WatchmanPolicy()
         self._now_fn = now_fn if now_fn is not None else store.now
+        self._log_stream = log_stream if log_stream is not None else sys.stderr
         self._tick_lock = threading.Lock()
+        # 投递后落盘失败的内存保底待提交态，防止磁盘恢复前无限重试刷屏 Telegram
+        self._pending_wake_commit: tuple[int, date, int] | None = None
+        self._pending_review_day: date | None = None
 
     # 返回当前值班引擎使用的规范化北京时间（供 WatchDaemon 统一采集故障日志时间戳）
     def now(self) -> datetime:
@@ -402,6 +408,65 @@ class WatchmanEngine:
         except (OSError, WatchStoreError):
             pass
 
+    # 尝试补提交上轮唤醒已外发但状态盘落盘失败的游标与唤醒配额；若仍失败则返回 failed 阻断重复唤醒
+    def _flush_pending_wake_commit(self, *, ref_now: datetime) -> WatchTickOutcome | None:
+        pending = self._pending_wake_commit
+        if pending is None:
+            return None
+        cursor_seq, wake_day, wake_inc = pending
+        if self.store.event_cursor >= cursor_seq:
+            self._pending_wake_commit = None
+            return None
+        try:
+            self.store.commit_watch_batch(
+                cursor_seq=cursor_seq,
+                wake_day=wake_day,
+                wake_increment=wake_inc,
+                now=ref_now,
+            )
+            self._pending_wake_commit = None
+            return None
+        except (OSError, WatchStoreError) as exc:
+            safe_err = redact_error_tokens(f"{type(exc).__name__}: {exc}")
+            print(
+                f"[watch] 补提交上次唤醒游标（seq={cursor_seq}）仍失败，已暂停新轮唤醒防刷屏：{safe_err}",
+                file=self._log_stream,
+                flush=True,
+            )
+            return WatchTickOutcome(status="failed", detail=safe_err)
+
+    # 尽力持久化每日复盘完成日期；落盘失败时写入内存保底并记录脱敏日志，绝不崩溃或重复推送
+    def _commit_daily_review_done_safe(
+        self,
+        ref_day: date,
+        *,
+        ref_now: datetime,
+        pushed: int,
+        detail: str = "",
+        extra_log: str = "",
+    ) -> DailyReviewOutcome:
+        try:
+            self.store.mark_daily_review_done(ref_day)
+            if self._pending_review_day is not None and self._pending_review_day <= ref_day:
+                self._pending_review_day = None
+        except (OSError, WatchStoreError) as exc:
+            if self._pending_review_day is None or ref_day > self._pending_review_day:
+                self._pending_review_day = ref_day
+            safe_err = redact_error_tokens(f"{type(exc).__name__}: {exc}")
+            print(
+                f"[watch] 每日复盘已执行但写入完成日期失败（已启用内存防重推）：{safe_err}",
+                file=self._log_stream,
+                flush=True,
+            )
+            self._safe_append_log(
+                f"- 每日晚间复盘已完成（已推送 {pushed} 条）但状态落盘失败（已启用内存防重推）：{safe_err}",
+                now=ref_now,
+            )
+            return DailyReviewOutcome(status="failed", pushed=pushed, detail=safe_err)
+        if extra_log:
+            self._safe_append_log(extra_log, now=ref_now)
+        return DailyReviewOutcome(status="ok", pushed=pushed, detail=detail)
+
     # 执行单次值班评判与分发：忙时零调用让位、失败不前进游标、静默/超限降级 inbox、单锁原子提交待看与游标
     def tick(
         self,
@@ -417,6 +482,9 @@ class WatchmanEngine:
                 return WatchTickOutcome(status="aborted", detail=abort_signal.reason or "值班巡检等待锁期间已取消")
             ref_now = to_shanghai_datetime(now if now is not None else self._now_fn())
             ref_day = ref_now.date()
+            pending_fail = self._flush_pending_wake_commit(ref_now=ref_now)
+            if pending_fail is not None:
+                return pending_fail
             batch = self.store.read_unconsumed_events(limit=self.policy.max_events_per_tick)
             if not batch:
                 return WatchTickOutcome(status="empty", detail="无未消费观察事件")
@@ -550,18 +618,38 @@ class WatchmanEngine:
                     inbox_items=inbox_drafts,
                     now=ref_now,
                 )
-            except WatchStoreError as exc:
-                # 若唤醒已真实外发但待看文件在并发中被篡改，仍提交游标与配额防止无限重试刷屏 Telegram
-                if wake_increment > 0 and inbox_drafts:
+            except (WatchStoreError, OSError) as exc:
+                # 若唤醒已真实外发但待看文件/状态盘写入失败，立即兜底提交或记内存游标防无限重推刷屏
+                if wake_increment > 0:
                     safe_err = redact_error_tokens(f"{type(exc).__name__}: {exc}")
-                    self.store.commit_watch_batch(
-                        cursor_seq=batch[-1].seq,
-                        wake_day=ref_day,
-                        wake_increment=wake_increment,
-                        now=ref_now,
-                    )
+                    committed_fallback = False
+                    if inbox_drafts:
+                        try:
+                            self.store.commit_watch_batch(
+                                cursor_seq=batch[-1].seq,
+                                wake_day=ref_day,
+                                wake_increment=wake_increment,
+                                now=ref_now,
+                            )
+                            committed_fallback = True
+                        except (WatchStoreError, OSError) as fallback_exc:
+                            fallback_err = redact_error_tokens(
+                                f"{type(fallback_exc).__name__}: {fallback_exc}"
+                            )
+                            print(
+                                f"[watch] 唤醒后保底提交游标亦失败（已启用内存游标防重推）：{fallback_err}",
+                                file=self._log_stream,
+                                flush=True,
+                            )
+                    if not committed_fallback:
+                        self._pending_wake_commit = (batch[-1].seq, ref_day, wake_increment)
+                        print(
+                            f"[watch] 唤醒后提交状态盘失败（已启用内存游标 seq={batch[-1].seq} 防重推）：{safe_err}",
+                            file=self._log_stream,
+                            flush=True,
+                        )
                     self._safe_append_log(
-                        f"- 值班唤醒已提交但写入 inbox.md 失败（已保底推进游标防重复推送）：{safe_err}",
+                        f"- 值班唤醒已送达但状态/待看落盘失败（已防重复推送）：{safe_err}",
                         now=ref_now,
                     )
                     return WatchTickOutcome(
@@ -607,7 +695,22 @@ class WatchmanEngine:
             review_hour, review_min, _ = parsed_time
             if (ref_now.hour, ref_now.minute) < (review_hour, review_min):
                 return DailyReviewOutcome(status="not_due", detail="未到每日复盘时间")
-            if self.store.last_daily_review_date >= ref_day.isoformat():
+            if self._pending_review_day is not None:
+                try:
+                    self.store.mark_daily_review_done(self._pending_review_day)
+                    self._pending_review_day = None
+                except (OSError, WatchStoreError) as exc:
+                    safe_err = redact_error_tokens(f"{type(exc).__name__}: {exc}")
+                    print(
+                        f"[watch] 补写每日复盘日期（{self._pending_review_day.isoformat()}）仍失败：{safe_err}",
+                        file=self._log_stream,
+                        flush=True,
+                    )
+            effective_review_day = max(
+                self.store.last_daily_review_date,
+                self._pending_review_day.isoformat() if self._pending_review_day is not None else "",
+            )
+            if effective_review_day >= ref_day.isoformat():
                 return DailyReviewOutcome(status="not_due", detail="今日已完成每日复盘")
             if is_quiet_hour(
                 ref_now,
@@ -654,12 +757,15 @@ class WatchmanEngine:
             except Exception as exc:  # noqa: BLE001
                 safe_err = redact_error_tokens(f"{type(exc).__name__}: {exc}")
                 if delivered_during_review > 0:
-                    self.store.mark_daily_review_done(ref_day)
-                    self._safe_append_log(
-                        f"- 完成每日晚间复盘（已推送 {delivered_during_review} 条，收尾异常已记录防重推：{safe_err}）",
-                        now=ref_now,
+                    return self._commit_daily_review_done_safe(
+                        ref_day,
+                        ref_now=ref_now,
+                        pushed=delivered_during_review,
+                        detail=safe_err,
+                        extra_log=(
+                            f"- 完成每日晚间复盘（已推送 {delivered_during_review} 条，收尾异常已记录防重推：{safe_err}）"
+                        ),
                     )
-                    return DailyReviewOutcome(status="ok", pushed=delivered_during_review, detail=safe_err)
                 self._safe_append_log(f"- 每日复盘执行失败：{safe_err}", now=ref_now)
                 return DailyReviewOutcome(status="failed", detail=safe_err)
             if res.busy_skipped or res.busy_deferred_push:
@@ -667,10 +773,13 @@ class WatchmanEngine:
             if res.aborted and not res.pushed_messages and delivered_during_review == 0:
                 return DailyReviewOutcome(status="aborted", detail=res.abort_reason or "每日复盘已中止")
 
-            self.store.mark_daily_review_done(ref_day)
             pushed = max(len(res.pushed_messages), delivered_during_review)
-            self._safe_append_log(f"- 完成每日晚间复盘（实际推送 {pushed} 条）", now=ref_now)
-            return DailyReviewOutcome(status="ok", pushed=pushed)
+            return self._commit_daily_review_done_safe(
+                ref_day,
+                ref_now=ref_now,
+                pushed=pushed,
+                extra_log=f"- 完成每日晚间复盘（实际推送 {pushed} 条）",
+            )
 
 
 # 独立非阻塞值班守护线程：周期执行观察源采集、只读值班判断与晚间复盘，支持毫秒级停机协同取消

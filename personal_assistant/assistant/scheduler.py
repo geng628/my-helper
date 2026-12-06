@@ -1,6 +1,7 @@
 """Layer 3 定时调度执行引擎、非阻塞守护线程与聊天工具集（schedule_job / list_jobs / cancel_job）。"""
 from __future__ import annotations
 
+import sys
 import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -82,6 +83,7 @@ class SchedulerEngine:
         now_fn: Callable[[], datetime] | None = None,
         retry_base_seconds: float = DEFAULT_RETRY_BASE_SECONDS,
         retry_max_seconds: float = DEFAULT_RETRY_MAX_SECONDS,
+        log_stream: TextIO | None = None,
     ) -> None:
         self.store = store
         self._is_busy = is_busy
@@ -95,9 +97,12 @@ class SchedulerEngine:
         self._retry_max = require_non_negative_float(retry_max_seconds, "retry_max_seconds")
         if self._retry_base <= 0 or self._retry_max < self._retry_base:
             raise ValueError("retry_base_seconds 必须 > 0 且 <= retry_max_seconds。")
+        self._log_stream = log_stream if log_stream is not None else sys.stderr
         self._tick_lock = threading.Lock()
         self._retry_lock = threading.Lock()
         self._retry_state: dict[str, tuple[int, datetime]] = {}
+        # 记录已成功外发但尚未完成落库/标记的槽位：job_id -> (due_key, pending_proactive_text, needs_proactive)
+        self._delivered_slots: dict[str, tuple[str, str, bool]] = {}
 
     # 失败时记录退避截止时刻与连续失败次数（指数位封顶防溢出，防止瞬态故障紧循环猛撞接口）
     def _record_backoff(self, job_id: str, ref_now: datetime) -> None:
@@ -108,23 +113,33 @@ class SchedulerEngine:
             delay = min(self._retry_max, self._retry_base * (1 << exp))
             self._retry_state[job_id] = (failures, ref_now + timedelta(seconds=delay))
 
-    # 清理已不再活跃任务的退避状态，避免长期运行后内存表缓慢增长
+    # 清理已不再活跃任务的退避与已投递幂等状态，避免长期运行后内存表缓慢增长
     def _prune_retry_state(self, active_ids: set[str]) -> None:
         with self._retry_lock:
             stale = [jid for jid in self._retry_state if jid not in active_ids]
             for jid in stale:
                 del self._retry_state[jid]
+            stale_slots = [jid for jid in self._delivered_slots if jid not in active_ids]
+            for jid in stale_slots:
+                del self._delivered_slots[jid]
 
-    # 统一失败收口：先写内存退避（绝不被满盘阻断），再尽力落盘脱敏错误信息
+    # 统一失败收口：先写内存退避（绝不被满盘阻断），再尽力落盘脱敏错误信息并可选记脱敏日志
     def _handle_job_failure(
         self,
         job: ScheduledJob,
         exc: Exception,
         *,
         ref_now: datetime,
+        log_context: str = "",
     ) -> SchedulerTickOutcome:
         self._record_backoff(job.job_id, ref_now)
         err_msg = redact_error_tokens(f"{type(exc).__name__}: {exc}")
+        if log_context:
+            print(
+                f"[scheduler] 任务 `{job.job_id}` {log_context}：{err_msg}",
+                file=self._log_stream,
+                flush=True,
+            )
         try:
             self.store.record_error(job.job_id, err_msg)
         except (OSError, ScheduleStoreError):
@@ -137,10 +152,31 @@ class SchedulerEngine:
             detail=err_msg,
         )
 
-    # 成功触发后清理该任务的瞬态退避记录
+    # 成功触发后清理该任务的瞬态退避与已投递幂等记录
     def _clear_backoff(self, job_id: str) -> None:
         with self._retry_lock:
             self._retry_state.pop(job_id, None)
+            self._delivered_slots.pop(job_id, None)
+
+    # 记录已成功外发的槽位状态，防止投递后 SQLite/磁盘故障重试时重复推送刷屏
+    def _record_delivered_slot(
+        self,
+        job_id: str,
+        due_key: str,
+        *,
+        pending_text: str,
+        needs_proactive: bool,
+    ) -> None:
+        with self._retry_lock:
+            self._delivered_slots[job_id] = (due_key, pending_text, needs_proactive)
+
+    # 读取指定任务在当前 due_key 槽位是否已完成外部投递，返回 (pending_text, needs_proactive) 或 None
+    def _get_delivered_slot(self, job_id: str, due_key: str) -> tuple[str, bool] | None:
+        with self._retry_lock:
+            entry = self._delivered_slots.get(job_id)
+            if entry is not None and entry[0] == due_key:
+                return entry[1], entry[2]
+            return None
 
     # 判断任务当前是否处于失败退避冷却期内
     def _in_backoff(self, job_id: str, ref_now: datetime) -> bool:
@@ -202,7 +238,7 @@ class SchedulerEngine:
                 )
             return outcomes
 
-    # 执行单条已到期任务：notify 先送达后投影再提交，run 走隔离后台回合，任何失败先写退避防紧循环重发
+    # 执行单条已到期任务：notify 先送达后投影再提交，run 走隔离后台回合；投递后若落盘失败则记住槽位防二次推送刷屏
     def _execute_due_job(
         self,
         job: ScheduledJob,
@@ -212,45 +248,95 @@ class SchedulerEngine:
         abort_signal: AbortSignal | None,
     ) -> SchedulerTickOutcome:
         due_key = job.next_run_at
+        delivered_slot = self._get_delivered_slot(job.job_id, due_key)
 
-        if job.kind == "notify":
+        if delivered_slot is not None:
+            pending_text, needs_proactive = delivered_slot
+            if needs_proactive:
+                try:
+                    self._append_proactive(job.chat_id, pending_text, ref_now.isoformat())
+                except Exception as exc:  # noqa: BLE001
+                    return self._handle_job_failure(
+                        job,
+                        exc,
+                        ref_now=ref_now,
+                        log_context="投递后补写主动消息落库仍失败（已跳过重复外发）",
+                    )
+                self._record_delivered_slot(
+                    job.job_id, due_key, pending_text="", needs_proactive=False
+                )
+        elif job.kind == "notify":
             due_dt = parse_shanghai_datetime(job.next_run_at, field_name="next_run_at")
             notify_text = format_notify_payload(job.payload, due_dt=due_dt, ref_now=ref_now)
             try:
                 self._deliver(job.chat_id, notify_text)
             except Exception as exc:  # noqa: BLE001
                 return self._handle_job_failure(job, exc, ref_now=ref_now)
+            self._record_delivered_slot(
+                job.job_id, due_key, pending_text=notify_text, needs_proactive=True
+            )
             try:
                 self._append_proactive(job.chat_id, notify_text, ref_now.isoformat())
             except Exception as exc:  # noqa: BLE001
-                return self._handle_job_failure(job, exc, ref_now=ref_now)
+                return self._handle_job_failure(
+                    job,
+                    exc,
+                    ref_now=ref_now,
+                    log_context="外部投递成功后写入主动消息失败（后续仅重试落库，绝不重复推送）",
+                )
+            self._record_delivered_slot(
+                job.job_id, due_key, pending_text="", needs_proactive=False
+            )
         else:
+            delivered_in_run = 0
+
+            # 追踪后台 run 回合真实外发次数，确保已送达后若收尾抛错不再重跑重推
+            def _tracked_run_deliver(text: str, cid: str = job.chat_id) -> None:
+                nonlocal delivered_in_run
+                self._deliver(cid, text)
+                delivered_in_run += 1
+
             try:
                 res = self._run_background_turn(
                     job.payload,
                     target_chat_id=job.chat_id,
-                    deliver=lambda text, cid=job.chat_id: self._deliver(cid, text),
+                    deliver=_tracked_run_deliver,
                     purpose="scheduled_run",
                     skip_if_busy=True,
                     abort_signal=abort_signal,
                 )
             except Exception as exc:  # noqa: BLE001
-                return self._handle_job_failure(job, exc, ref_now=ref_now)
-            if res.busy_skipped or res.busy_deferred_push:
-                return SchedulerTickOutcome(
-                    job_id=job.job_id,
-                    chat_id=job.chat_id,
-                    kind=job.kind,
-                    action="deferred_busy",
-                    detail="后台回合检测到主会话忙碌，已让位",
-                )
-            if res.aborted and not res.pushed_messages:
-                return SchedulerTickOutcome(
-                    job_id=job.job_id,
-                    chat_id=job.chat_id,
-                    kind=job.kind,
-                    action="aborted",
-                    detail=res.abort_reason or "守护进程停机中止",
+                if delivered_in_run > 0:
+                    safe_err = redact_error_tokens(f"{type(exc).__name__}: {exc}")
+                    print(
+                        f"[scheduler] 后台任务 `{job.job_id}` 已推送 {delivered_in_run} 条后收尾异常（直接提交防重推）：{safe_err}",
+                        file=self._log_stream,
+                        flush=True,
+                    )
+                    self._record_delivered_slot(
+                        job.job_id, due_key, pending_text="", needs_proactive=False
+                    )
+                else:
+                    return self._handle_job_failure(job, exc, ref_now=ref_now)
+            else:
+                if res.busy_skipped or res.busy_deferred_push:
+                    return SchedulerTickOutcome(
+                        job_id=job.job_id,
+                        chat_id=job.chat_id,
+                        kind=job.kind,
+                        action="deferred_busy",
+                        detail="后台回合检测到主会话忙碌，已让位",
+                    )
+                if res.aborted and not res.pushed_messages and delivered_in_run == 0:
+                    return SchedulerTickOutcome(
+                        job_id=job.job_id,
+                        chat_id=job.chat_id,
+                        kind=job.kind,
+                        action="aborted",
+                        detail=res.abort_reason or "守护进程停机中止",
+                    )
+                self._record_delivered_slot(
+                    job.job_id, due_key, pending_text="", needs_proactive=False
                 )
 
         completion_now = max(ref_now, to_shanghai_datetime(self._now_fn())) if wall_clock else ref_now
@@ -268,7 +354,12 @@ class SchedulerEngine:
                     completed=False,
                 )
         except Exception as exc:  # noqa: BLE001
-            return self._handle_job_failure(job, exc, ref_now=completion_now)
+            return self._handle_job_failure(
+                job,
+                exc,
+                ref_now=completion_now,
+                log_context="投递成功后 mark_fired 落盘失败（后续仅重试标记，绝不重复推送）",
+            )
         self._clear_backoff(job.job_id)
         return SchedulerTickOutcome(job_id=job.job_id, chat_id=job.chat_id, kind=job.kind, action="fired")
 
