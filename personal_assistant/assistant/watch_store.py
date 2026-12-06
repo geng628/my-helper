@@ -281,6 +281,7 @@ class WatchStore:
         now_fn: Callable[[], datetime] | None = None,
         event_retention_days: int = DEFAULT_EVENT_RETENTION_DAYS,
         inbox_retention_days: int = DEFAULT_INBOX_RETENTION_DAYS,
+        on_change: Callable[[str, dict[str, object]], None] | None = None,
     ) -> None:
         raw_root = Path(data_root)
         if raw_root.is_symlink():
@@ -298,9 +299,23 @@ class WatchStore:
         self._now_fn = now_fn if now_fn is not None else now_shanghai
         self.event_retention_days = require_positive_int(event_retention_days, "event_retention_days")
         self.inbox_retention_days = require_positive_int(inbox_retention_days, "inbox_retention_days")
+        self._on_change = on_change
         self._lock = threading.RLock()
         self._state: _WatchState = self._load_state_from_disk()
         self._reconcile_events_tail_locked()
+
+    # 在落盘提交且释放内部锁后 fail-open 广播值班状态失效元数据（绝不携带正文或敏感链接）
+    def _notify_change(self, action: str, extra: dict[str, object] | None = None) -> None:
+        cb = self._on_change
+        if cb is None:
+            return
+        payload: dict[str, object] = {"action": action}
+        if extra:
+            payload.update(extra)
+        try:
+            cb("watch_updated", payload)
+        except Exception:  # noqa: BLE001
+            pass
 
     # 校验状态目录与 watch_state.json 均不含符号链接（必须在 exists() 之前调用，阻断悬空符号链接绕过）
     def _assert_safe_state_path(self) -> None:
@@ -590,7 +605,15 @@ class WatchStore:
                     except (OSError, WatchStoreError):
                         pass
                 raise
-            return cursor_seq, new_count
+        self._notify_change(
+            "batch_committed",
+            {
+                "cursor_seq": cursor_seq,
+                "wake_increment": wake_increment,
+                "inbox_added": len(formatted_lines),
+            },
+        )
+        return cursor_seq, new_count
 
     # 单调记录每日晚间复盘已完成日期（防止同日重复触发与跨日倒退）
     def mark_daily_review_done(self, day: date) -> str:
@@ -603,7 +626,8 @@ class WatchStore:
             if self._state.last_daily_review_date == day_str:
                 return day_str
             self._commit_state_locked(replace(self._state, last_daily_review_date=day_str))
-            return day_str
+        self._notify_change("daily_review_done", {"day": day_str})
+        return day_str
 
     # 返回当前观察存储使用的规范化北京时间
     def now(self) -> datetime:
@@ -745,7 +769,11 @@ class WatchStore:
                 except OSError:
                     pass
                 raise
-            return accepted
+        self._notify_change(
+            "events_emitted",
+            {"count": len(accepted), "latest_seq": accepted[-1].seq},
+        )
+        return accepted
 
     # 按序读取所有尚未被游标消费的事件（仅返回 seq > event_cursor，遇到损坏日志或重复 seq 立即 fail-loud）
     def read_unconsumed_events(self, *, limit: int = 100) -> list[WatchEvent]:
@@ -812,6 +840,7 @@ class WatchStore:
             if self.watch_file.exists() and not self.watch_file.is_file():
                 raise WatchStoreError(f"WATCH.md 不是普通文件：{self.watch_file}")
             atomic_write_text(self.watch_file, normalized)
+        self._notify_change("instructions_updated")
         return normalized
 
     # 读取 inbox.md 待看正文
@@ -854,6 +883,7 @@ class WatchStore:
             existing = self.inbox_file.read_text(encoding="utf-8") if self.inbox_file.exists() else _INBOX_STARTER
             body = existing.rstrip("\n") + "\n" + line + "\n"
             atomic_write_text(self.inbox_file, body)
+        self._notify_change("inbox_appended")
         return line
 
     # 自动清理 inbox.md 中超过保留期（默认 14 天）的历史待看条目，返回移除条数（PRO-006）
@@ -877,7 +907,9 @@ class WatchStore:
                 kept.append(line)
             if removed > 0:
                 atomic_write_text(self.inbox_file, "\n".join(kept).rstrip("\n") + "\n")
-            return removed
+        if removed > 0:
+            self._notify_change("inbox_pruned", {"removed": removed})
+        return removed
 
     # 将 WATCH.md 中已过期的列表项嘱托（跳过标题与代码块，仅处理 - / * 列表项）归档至 archive/YYYY-MM.md（PRO-006）
     def archive_expired_watches(self, *, today: date | None = None) -> int:
@@ -915,7 +947,9 @@ class WatchStore:
             archived_block = f"\n## 归档于 {ref_day.isoformat()}\n" + "\n".join(expired) + "\n"
             atomic_write_text(archive_path, existing_archive.rstrip("\n") + "\n" + archived_block)
             atomic_write_text(self.watch_file, "\n".join(kept).rstrip("\n") + "\n")
-            return len(expired)
+            archived_count = len(expired)
+        self._notify_change("watches_archived", {"archived": archived_count})
+        return archived_count
 
     # 向当日 watch/log/YYYY-MM-DD.md 追加一条可读值班判断记录（PRO-005）
     def append_log(self, entry: str, *, now: datetime | None = None) -> Path:
@@ -931,6 +965,7 @@ class WatchStore:
             existing = log_path.read_text(encoding="utf-8") if log_path.exists() else f"# 值班日志（{day_str}）\n"
             block = f"\n## {hm_str}\n{clean}\n"
             atomic_write_text(log_path, existing.rstrip("\n") + "\n" + block)
+        self._notify_change("log_appended", {"day": day_str})
         return log_path
 
     # 滚动清理早于保留期的按日事件日志文件与过期 seen_keys，返回删除的文件数量

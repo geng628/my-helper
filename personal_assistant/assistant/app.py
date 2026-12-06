@@ -82,6 +82,12 @@ from personal_assistant.assistant.context import (
     ContextAssembler,
 )
 from personal_assistant.assistant.db import StateStore
+from personal_assistant.assistant.event_bus import (
+    EVENT_BACKGROUND_TASK_DONE,
+    EVENT_MEMORY_UPDATED,
+    EVENT_MODEL_CHANGED,
+    RuntimeEventBus,
+)
 from personal_assistant.shared.files_policy import FilesPolicy
 from personal_assistant.assistant.memory import MemoryStore
 from personal_assistant.assistant.scheduler import (
@@ -241,14 +247,20 @@ class AssistantApp:
             retriever = self.tools_config.build_retriever()
             self.memory = MemoryStore(self.data_root, policy=policy, retriever=retriever)
 
-        self.state = state or StateStore(self.data_root / "state" / "chat_history.sqlite3")
+        self.event_bus = RuntimeEventBus()
+        self.state = state or StateStore(
+            self.data_root / "state" / "chat_history.sqlite3",
+            on_change=self._on_store_change,
+        )
         self.schedule_store = ScheduleStore(
             self.data_root / "state" / "schedules.json",
             now_fn=self._scheduler_now,
+            on_change=self._on_store_change,
         )
         self.watch_store = WatchStore(
             self.data_root,
             now_fn=self._scheduler_now,
+            on_change=self._on_store_change,
         )
         if user_config_dir is not None:
             if isinstance(user_config_dir, str):
@@ -367,13 +379,32 @@ class AssistantApp:
         )
         self._tool_registry = self._build_base_registry()
 
-    # 安全向所有已装配观测插件广播运行期事件，确保任何插件异常不拖垮微内核
+    # 将底层持久化存储锁外提交后的变更元数据 fail-open 转发至进程内事件总线
+    def _on_store_change(self, kind: str, payload: Mapping[str, object]) -> None:
+        raw_chat = payload.get("chat_id")
+        chat_id = raw_chat if isinstance(raw_chat, str) else ""
+        self.event_bus.publish(kind, payload, chat_id=chat_id)
+
+    # 安全向所有已装配观测插件广播运行期事件，并在后台记忆沉淀或压缩成功完成时推送 memory_updated
     def _emit_event(self, session_key: str, event: RuntimeEvent) -> None:
         for observer in self.observers:
             try:
                 observer.on_event(session_key, event)
             except Exception:  # noqa: BLE001
                 continue
+        if (
+            isinstance(event, TaskEvent)
+            and event.kind in {"consolidation", "compaction"}
+            and event.error is None
+        ):
+            self.event_bus.publish(
+                EVENT_MEMORY_UPDATED,
+                {
+                    "task_kind": event.kind,
+                    "duration_ms": round(max(0.0, float(event.duration_ms)), 1),
+                },
+                chat_id=session_key,
+            )
 
     # 安全读取各观测插件的只读快照，故障插件记录 error 字段而不阻断 /status
     def _collect_telemetry(self, *, session_key: str | None = None) -> dict[str, object]:
@@ -398,7 +429,80 @@ class AssistantApp:
             "llm_configured": not isinstance(self.llm, NoopModelClient),
         }
 
-    # 按最新 models.dsl / models.json 原子热切换当前运行中的主模型、后台沉淀与值班 ModelInvoker（单次编译，失败零污染）
+    # 在已持有 _llm_lock 时原子热切换主模型、后台沉淀与值班 ModelInvoker，返回待锁外广播的脱敏摘要
+    def _reload_llm_locked(
+        self,
+        model_name: str | None = None,
+        *,
+        consolidator_model: str | None = None,
+        watch_model: str | None = None,
+        models_cfg: ModelsConfig | None = None,
+    ) -> dict[str, object]:
+        next_cons_model = (
+            self._consolidator_model
+            if consolidator_model is None
+            else (consolidator_model.strip() or None)
+        )
+        next_watch_model = (
+            self._watch_model
+            if watch_model is None
+            else (watch_model.strip() or None)
+        )
+        cfg_dir = self.user_config_dir
+        resolved_cfg = (
+            models_cfg
+            if models_cfg is not None
+            else self.tools_config.load_models_config(cfg_dir)
+        )
+        new_llm = self.tools_config.build_llm(
+            cfg_dir,
+            model_name=model_name,
+            models_cfg=resolved_cfg,
+        )
+        need_bg_llm = not self._custom_consolidator_llm or not self._custom_compactor_llm
+        resolved_bg_llm = (
+            self.tools_config.build_consolidator_llm(
+                cfg_dir,
+                fallback_llm=new_llm,
+                model_name=next_cons_model,
+                models_cfg=resolved_cfg,
+            )
+            if need_bg_llm
+            else None
+        )
+        watch_fallback = (
+            self.consolidator.llm
+            if self._custom_consolidator_llm
+            else (resolved_bg_llm if resolved_bg_llm is not None else new_llm)
+        )
+        resolved_watch_llm = (
+            None
+            if self._custom_watch_llm
+            else self.tools_config.build_watch_llm(
+                cfg_dir,
+                fallback_llm=watch_fallback,
+                model_name=next_watch_model,
+                models_cfg=resolved_cfg,
+            )
+        )
+        self._consolidator_model = next_cons_model
+        self._watch_model = next_watch_model
+        self.llm = new_llm
+        active_profile = _resolve_model_profile(new_llm)
+        self.compactor.set_model_profile(active_profile)
+        if not self._custom_consolidator_llm and resolved_bg_llm is not None:
+            self.consolidator.llm = resolved_bg_llm
+        if not self._custom_compactor_llm and resolved_bg_llm is not None:
+            self.compactor.llm = resolved_bg_llm
+        if not self._custom_watch_llm and resolved_watch_llm is not None:
+            self.watch_llm = resolved_watch_llm
+        self.context_assembler.reset_session()
+        return {
+            "llm_configured": not isinstance(new_llm, NoopModelClient),
+            "active_model": _redacted_profile_summary(active_profile),
+        }
+
+    # 按最新 models.dsl / models.json 原子热切换当前运行中的主模型、后台沉淀与值班 ModelInvoker，并在锁外广播 model_changed
     def reload_llm(
         self,
         model_name: str | None = None,
@@ -408,64 +512,13 @@ class AssistantApp:
         models_cfg: ModelsConfig | None = None,
     ) -> None:
         with self._llm_lock:
-            next_cons_model = (
-                self._consolidator_model
-                if consolidator_model is None
-                else (consolidator_model.strip() or None)
-            )
-            next_watch_model = (
-                self._watch_model
-                if watch_model is None
-                else (watch_model.strip() or None)
-            )
-            cfg_dir = self.user_config_dir
-            resolved_cfg = (
-                models_cfg
-                if models_cfg is not None
-                else self.tools_config.load_models_config(cfg_dir)
-            )
-            new_llm = self.tools_config.build_llm(
-                cfg_dir,
+            payload = self._reload_llm_locked(
                 model_name=model_name,
-                models_cfg=resolved_cfg,
+                consolidator_model=consolidator_model,
+                watch_model=watch_model,
+                models_cfg=models_cfg,
             )
-            need_bg_llm = not self._custom_consolidator_llm or not self._custom_compactor_llm
-            resolved_bg_llm = (
-                self.tools_config.build_consolidator_llm(
-                    cfg_dir,
-                    fallback_llm=new_llm,
-                    model_name=next_cons_model,
-                    models_cfg=resolved_cfg,
-                )
-                if need_bg_llm
-                else None
-            )
-            watch_fallback = (
-                self.consolidator.llm
-                if self._custom_consolidator_llm
-                else (resolved_bg_llm if resolved_bg_llm is not None else new_llm)
-            )
-            resolved_watch_llm = (
-                None
-                if self._custom_watch_llm
-                else self.tools_config.build_watch_llm(
-                    cfg_dir,
-                    fallback_llm=watch_fallback,
-                    model_name=next_watch_model,
-                    models_cfg=resolved_cfg,
-                )
-            )
-            self._consolidator_model = next_cons_model
-            self._watch_model = next_watch_model
-            self.llm = new_llm
-            self.compactor.set_model_profile(_resolve_model_profile(new_llm))
-            if not self._custom_consolidator_llm and resolved_bg_llm is not None:
-                self.consolidator.llm = resolved_bg_llm
-            if not self._custom_compactor_llm and resolved_bg_llm is not None:
-                self.compactor.llm = resolved_bg_llm
-            if not self._custom_watch_llm and resolved_watch_llm is not None:
-                self.watch_llm = resolved_watch_llm
-            self.context_assembler.reset_session()
+        self.event_bus.publish(EVENT_MODEL_CHANGED, payload)
 
     # 非侵入模型连通性测试：复同源校验与 Layer 1 隔离客户端发极简探测，零写盘、零改动运行中 self.llm、全链路脱敏
     def test_model_connection(
@@ -610,7 +663,7 @@ class AssistantApp:
                     name=name,
                     temperature=temperature,
                 )
-                self.reload_llm(
+                payload = self._reload_llm_locked(
                     model_name=models_cfg.default,
                     consolidator_model="",
                     watch_model="",
@@ -618,7 +671,9 @@ class AssistantApp:
                 )
             except ValueError as exc:
                 raise ValueError(_redact_model_secret(str(exc), api_key)) from None
-            return models_cfg.redacted_dict()
+            redacted = models_cfg.redacted_dict()
+        self.event_bus.publish(EVENT_MODEL_CHANGED, payload)
+        return redacted
 
     # 等待所有在途后台沉淀任务完成（供退出收尾或测试调用）
     def wait_for_consolidation(self, timeout: float = 15.0) -> None:
@@ -659,10 +714,23 @@ class AssistantApp:
         with self._llm_lock:
             self._bg_task_notifier = callback
 
-    # 安全分发后台沙箱命令完成事件（任何外部回调异常绝不影响进程回收线程）
+    # 安全分发后台沙箱命令完成事件：无论是否开启 Telegram，始终先向事件总线发布脱敏摘要，再按需通知外部回调
     def _notify_background_task_complete(self, result: Mapping[str, object]) -> None:
         with self._llm_lock:
             notifier = self._bg_task_notifier
+        raw_chat_id = str(result.get("chat_id") or "").strip()
+        cmd_preview = redact_telegram_token(" ".join(str(result.get("command") or "").split()))[:80]
+        self.event_bus.publish(
+            EVENT_BACKGROUND_TASK_DONE,
+            {
+                "execution_id": result.get("execution_id"),
+                "status": str(result.get("status") or "completed"),
+                "exit_code": result.get("exit_code"),
+                "duration_ms": result.get("duration_ms"),
+                "command_preview": cmd_preview,
+            },
+            chat_id=raw_chat_id,
+        )
         if notifier is None:
             return
         try:
@@ -670,9 +738,10 @@ class AssistantApp:
         except Exception:  # noqa: BLE001
             pass
 
-    # 先中止所有在途前台回合、等待双后台线程收尾，再按所有权关闭已加载插件生命周期，最后关闭底层状态存储资源
+    # 先关闭事件总线唤醒订阅端、中止所有在途前台回合、等待双后台线程收尾，再按所有权关闭插件并释放底层状态存储
     def close(self) -> None:
         self.set_background_task_notifier(None)
+        self.event_bus.close()
         self.session_runtime.abort_all(reason="服务正在关闭")
         try:
             self.background_consolidator.wait(timeout=15.0)

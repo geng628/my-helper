@@ -15,6 +15,7 @@ from typing import Literal, TextIO
 
 from personal_assistant.ai import AbortController, StreamAbortedError
 from personal_assistant.assistant.app import AssistantApp
+from personal_assistant.assistant.event_bus import EVENT_PROACTIVE_STATUS
 from personal_assistant.assistant.scheduler import SchedulerDaemon
 from personal_assistant.assistant.telegram_bot import TelegramBotConfig, TelegramBotRunner
 from personal_assistant.assistant.telegram_client import (
@@ -555,6 +556,21 @@ class ProactiveRuntime:
                 raise RuntimeError("ProactiveRuntime 已关闭。")
             return self._stop_epoch
 
+    # 在释放 _state_lock 后向事件总线发布脱敏主动通道状态摘要（绝不携带令牌、代理凭据或授权会话号）
+    def _publish_status_event(self, snapshot: Mapping[str, object]) -> None:
+        self.app.event_bus.publish(
+            EVENT_PROACTIVE_STATUS,
+            {
+                "available": True,
+                "state": str(snapshot.get("state") or "not_configured"),
+                "bot_username": str(snapshot.get("bot_username") or ""),
+                "proxy_configured": bool(snapshot.get("proxy_configured", False)),
+                "watch_interval": snapshot.get("watch_interval"),
+                "daily_review_time": str(snapshot.get("daily_review_time") or ""),
+                "last_error": redact_telegram_token(str(snapshot.get("last_error") or "")),
+            },
+        )
+
     # 在后台守护线程运行 Telegram 长轮询，捕获意外致命异常后回收同批定时/值班守护并记录脱敏 error 状态
     def _run_poll_loop(self, runner: TelegramBotRunner, bot_token: str) -> None:
         try:
@@ -562,6 +578,7 @@ class ProactiveRuntime:
         except Exception as exc:  # noqa: BLE001
             safe_err = redact_telegram_token(f"{type(exc).__name__}: {exc}", bot_token)
             failed_active: _ActiveDaemons | None = None
+            status_snap: dict[str, object] | None = None
             with self._state_lock:
                 if self._active is not None and self._active.runner is runner and not self._closed:
                     failed_active = self._active
@@ -569,12 +586,16 @@ class ProactiveRuntime:
                     self._state = "error"
                     self._bot_username = ""
                     self._last_error = safe_err
+                    status_snap = self._snapshot_locked()
             if failed_active is not None:
                 failed_active.join_all(timeout=5.0)
+            if status_snap is not None:
+                self._publish_status_event(status_snap)
 
     # 持有 _op_lock 时停止并回收当前全部活跃守护线程，同时清理 running 状态与 bot_username 防止慢重载期间状态失真
-    def _stop_active_locked(self, *, timeout: float = 5.0) -> None:
+    def _stop_active_locked(self, *, timeout: float = 5.0, emit_event: bool = True) -> None:
         self.app.set_background_task_notifier(None)
+        status_snap: dict[str, object] | None = None
         with self._state_lock:
             active = self._active
             self._active = None
@@ -582,10 +603,14 @@ class ProactiveRuntime:
             self._bot_username = ""
             if self._state == "running":
                 self._state = "disabled" if self._config is not None else "not_configured"
+                if emit_event:
+                    status_snap = self._snapshot_locked()
         if startup_abort is not None:
             startup_abort.abort("ProactiveRuntime 正在停止或重载")
         if active is not None:
             active.join_all(timeout=timeout)
+        if status_snap is not None:
+            self._publish_status_event(status_snap)
 
     # 持有 _op_lock 时校验停机纪元与远端连通，拉起 Telegram 轮询、定时与可选值班守护，局部失败自动回滚零泄漏线程
     def _start_with_config_locked(
@@ -595,6 +620,7 @@ class ProactiveRuntime:
         entry_epoch: int,
     ) -> dict[str, object]:
         startup_abort = AbortController()
+        early_snap: dict[str, object] | None = None
         with self._state_lock:
             if self._closed:
                 raise RuntimeError("ProactiveRuntime 已关闭。")
@@ -603,8 +629,12 @@ class ProactiveRuntime:
                 self._state = "disabled"
                 self._bot_username = ""
                 self._last_error = ""
-                return self._snapshot_locked()
-            self._startup_abort = startup_abort
+                early_snap = self._snapshot_locked()
+            else:
+                self._startup_abort = startup_abort
+        if early_snap is not None:
+            self._publish_status_event(early_snap)
+            return early_snap
 
         bot_cfg = cfg.to_bot_config()
         watch_policy = cfg.to_watch_policy()
@@ -622,7 +652,9 @@ class ProactiveRuntime:
                     self._state = "disabled"
                     self._bot_username = ""
                     self._last_error = ""
-                return self.status()
+                    snap = self._snapshot_locked()
+                self._publish_status_event(snap)
+                return snap
             except TelegramAPIError as exc:
                 safe_err = redact_telegram_token(str(exc), cfg.bot_token)
                 with self._state_lock:
@@ -630,7 +662,9 @@ class ProactiveRuntime:
                     self._state = "error"
                     self._bot_username = ""
                     self._last_error = safe_err
-                return self.status()
+                    snap = self._snapshot_locked()
+                self._publish_status_event(snap)
+                return snap
 
             runner: TelegramBotRunner | None = None
             scheduler_daemon: SchedulerDaemon | None = None
@@ -686,18 +720,23 @@ class ProactiveRuntime:
                     watch_daemon=watch_daemon,
                 )
                 username = str(me.get("username") or me.get("id") or "")
+                aborted_snap: dict[str, object] | None = None
                 with self._state_lock:
                     if self._closed or startup_abort.signal.aborted or self._stop_epoch != entry_epoch:
                         self._config = cfg
                         self._state = "disabled"
                         self._bot_username = ""
                         self._last_error = ""
-                        return self._snapshot_locked()
-                    self._active = active
-                    self._config = cfg
-                    self._state = "running"
-                    self._bot_username = username
-                    self._last_error = ""
+                        aborted_snap = self._snapshot_locked()
+                    else:
+                        self._active = active
+                        self._config = cfg
+                        self._state = "running"
+                        self._bot_username = username
+                        self._last_error = ""
+                if aborted_snap is not None:
+                    self._publish_status_event(aborted_snap)
+                    return aborted_snap
 
                 scheduler_daemon.start()
                 if watch_daemon is not None:
@@ -718,7 +757,9 @@ class ProactiveRuntime:
                         print(f"[proactive] 后台命令完成通知发送失败：{safe_err}", file=self._log_stream, flush=True)
 
                 self.app.set_background_task_notifier(_push_bg_task_summary)
-                return self.status()
+                running_snap = self.status()
+                self._publish_status_event(running_snap)
+                return running_snap
             except Exception as exc:  # noqa: BLE001
                 if active is not None:
                     active.join_all(timeout=5.0)
@@ -742,6 +783,8 @@ class ProactiveRuntime:
                     self._state = "error"
                     self._bot_username = ""
                     self._last_error = safe_err
+                    err_snap = self._snapshot_locked()
+                self._publish_status_event(err_snap)
                 raise
         finally:
             with self._state_lock:
@@ -752,7 +795,7 @@ class ProactiveRuntime:
     def start_from_saved_or_env(self) -> dict[str, object]:
         with self._op_lock:
             entry_epoch = self._ensure_open_and_epoch()
-            self._stop_active_locked()
+            self._stop_active_locked(emit_event=False)
             try:
                 saved = load_telegram_config(self.config_path)
             except ValueError as exc:
@@ -762,6 +805,8 @@ class ProactiveRuntime:
                     self._state = "error"
                     self._bot_username = ""
                     self._last_error = safe_err
+                    err_snap = self._snapshot_locked()
+                self._publish_status_event(err_snap)
                 raise ValueError(safe_err) from None
 
             if saved is not None:
@@ -771,7 +816,9 @@ class ProactiveRuntime:
                         self._state = "disabled"
                         self._bot_username = ""
                         self._last_error = ""
-                    return self.status()
+                        snap = self._snapshot_locked()
+                    self._publish_status_event(snap)
+                    return snap
                 return self._start_with_config_locked(saved, entry_epoch=entry_epoch)
 
             raw_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -782,7 +829,9 @@ class ProactiveRuntime:
                     self._state = "not_configured"
                     self._bot_username = ""
                     self._last_error = ""
-                return self.status()
+                    snap = self._snapshot_locked()
+                self._publish_status_event(snap)
+                return snap
 
             try:
                 env_cfg = TelegramStoredConfig.from_env()
@@ -793,7 +842,9 @@ class ProactiveRuntime:
                     self._state = "error"
                     self._bot_username = ""
                     self._last_error = safe_err
-                return self.status()
+                    snap = self._snapshot_locked()
+                self._publish_status_event(snap)
+                return snap
             return self._start_with_config_locked(env_cfg, entry_epoch=entry_epoch)
 
     # 原子持久化 0600 telegram.json 并并发热停旧守护后按新配置热启或停用
@@ -803,14 +854,16 @@ class ProactiveRuntime:
         with self._op_lock:
             entry_epoch = self._ensure_open_and_epoch()
             save_telegram_config(self.config_path, cfg)
-            self._stop_active_locked()
+            self._stop_active_locked(emit_event=False)
             if not cfg.enabled:
                 with self._state_lock:
                     self._config = cfg
                     self._state = "disabled"
                     self._bot_username = ""
                     self._last_error = ""
-                return self.status()
+                    snap = self._snapshot_locked()
+                self._publish_status_event(snap)
+                return snap
             return self._start_with_config_locked(cfg, entry_epoch=entry_epoch)
 
     # 非侵入连通测试：调用 getMe（可选发送测试消息），全链路异常与账密严格脱敏

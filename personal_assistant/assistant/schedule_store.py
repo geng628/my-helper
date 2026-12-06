@@ -289,12 +289,34 @@ class ScheduleStore:
         *,
         now_fn: Callable[[], datetime] | None = None,
         max_active_jobs: int = DEFAULT_MAX_ACTIVE_JOBS,
+        on_change: Callable[[str, dict[str, object]], None] | None = None,
     ) -> None:
         self.path = Path(path)
         self._now_fn = now_fn if now_fn is not None else now_shanghai
         self._max_active_jobs = require_positive_int(max_active_jobs, "max_active_jobs")
+        self._on_change = on_change
         self._lock = threading.RLock()
         self._jobs: list[ScheduledJob] = self._load_from_disk()
+
+    # 在候选落盘且释放内部锁后 fail-open 广播定时任务变更元数据（绝不携带任务正文）
+    def _notify_change(self, action: str, job: ScheduledJob) -> None:
+        cb = self._on_change
+        if cb is None:
+            return
+        is_tg = job.chat_id.strip().lower().startswith("telegram:")
+        payload: dict[str, object] = {
+            "action": action,
+            "job_id": job.job_id,
+            "status": job.status,
+            "kind": job.kind,
+            "channel": "telegram" if is_tg else "web",
+        }
+        if not is_tg:
+            payload["chat_id"] = job.chat_id
+        try:
+            cb("jobs_updated", payload)
+        except Exception:  # noqa: BLE001
+            pass
 
     # 解析并严格校验单条磁盘任务记录：严禁静默强转类型，并将全部时间戳与规则归一化为标准北京时间串
     def _parse_disk_job(self, raw: object, index: int) -> ScheduledJob:
@@ -395,13 +417,14 @@ class ScheduleStore:
         atomic_write_text(self.path, serialized)
         self._jobs = candidate
 
-    # 通用单条目候选更新辅助：定位 job_id、通过 updater 生成新快照并先写盘后换内存
+    # 通用单条目候选更新辅助：定位 job_id、通过 updater 生成新快照并先写盘后换内存，锁外通知变更
     def _update_job(
         self,
         job_id: str,
         updater: Callable[[ScheduledJob], ScheduledJob],
         *,
         missing_exc: type[Exception] = KeyError,
+        action: str = "updated",
     ) -> ScheduledJob:
         with self._lock:
             candidate: list[ScheduledJob] = []
@@ -415,7 +438,8 @@ class ScheduleStore:
             if updated is None:
                 raise missing_exc(f"未找到定时任务：{job_id!r}")
             self._commit_candidate_locked(candidate)
-            return updated
+        self._notify_change(action, updated)
+        return updated
 
     # 返回全部或指定会话的任务列表快照
     def list_jobs(self, *, chat_id: str | None = None, active_only: bool = False) -> list[ScheduledJob]:
@@ -480,7 +504,8 @@ class ScheduleStore:
                 created_at=ref_now.isoformat(),
             )
             self._commit_candidate_locked([*self._jobs, new_job])
-            return new_job
+        self._notify_change("added", new_job)
+        return new_job
 
     # 取消指定会话拥有的活跃定时任务（严格校验 chat_id 归属权并按候选提交落盘）
     def cancel_job(self, job_id: str, *, chat_id: str) -> ScheduledJob:
@@ -495,7 +520,7 @@ class ScheduleStore:
                 raise ValueError(f"任务 {clean_id!r} 当前状态为 {job.status}，无需重复取消。")
             return replace(job, status="cancelled")
 
-        return self._update_job(clean_id, _cancel, missing_exc=ValueError)
+        return self._update_job(clean_id, _cancel, missing_exc=ValueError, action="cancelled")
 
     # 在真实触发成功后推进任务的幂等触发键、下次运行时间或完成态并清空历史报错
     def mark_fired(
@@ -518,9 +543,9 @@ class ScheduleStore:
                 last_error="",
             )
 
-        return self._update_job(job_id, _mark)
+        return self._update_job(job_id, _mark, action="fired")
 
     # 记录最近一次触发失败的脱敏错误原因（绝不推进 next_run_at 或 last_fired_key）
     def record_error(self, job_id: str, error_text: str) -> ScheduledJob:
         clean_err = redact_error_tokens(str(error_text or "").strip())[:300]
-        return self._update_job(job_id, lambda job: replace(job, last_error=clean_err))
+        return self._update_job(job_id, lambda job: replace(job, last_error=clean_err), action="error")

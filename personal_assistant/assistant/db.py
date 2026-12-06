@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 import sqlite3
 import threading
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -128,11 +128,27 @@ def init_schema(conn: sqlite3.Connection) -> None:
 # 线程安全的对话历史与压缩游标存储类
 class StateStore:
     # 初始化数据库连接、可重入锁并确保表结构存在
-    def __init__(self, db_path: Path | str) -> None:
+    def __init__(
+        self,
+        db_path: Path | str,
+        *,
+        on_change: Callable[[str, dict[str, object]], None] | None = None,
+    ) -> None:
         self.db_path = Path(db_path)
+        self._on_change = on_change
         self._lock = threading.RLock()
         self.conn = connect_sqlite(self.db_path)
         init_schema(self.conn)
+
+    # 在事务提交且释放内部锁后 fail-open 触发变更回调，绝不阻断或拖垮数据库写入
+    def _notify_change(self, kind: str, payload: dict[str, object]) -> None:
+        cb = self._on_change
+        if cb is None:
+            return
+        try:
+            cb(kind, payload)
+        except Exception:  # noqa: BLE001
+            pass
 
     # 关闭底层 SQLite 连接
     def close(self) -> None:
@@ -184,7 +200,12 @@ class StateStore:
         with self._lock:
             msg_id = self._insert_message(chat_id, role, content, stamp, source=valid_source)
             self.conn.commit()
-            return msg_id
+        kind = "proactive_message" if valid_source == "proactive" else "chat_updated"
+        self._notify_change(
+            kind,
+            {"chat_id": chat_id, "source": valid_source, "message_id": msg_id},
+        )
+        return msg_id
 
     # 在真实通道送达后向目标会话投影一条主动助手消息（source='proactive'），返回自增编号
     def append_proactive_message(
@@ -223,7 +244,16 @@ class StateStore:
             except BaseException:
                 self.conn.rollback()
                 raise
-            return user_id, assistant_id
+        self._notify_change(
+            "chat_updated",
+            {
+                "chat_id": chat_id,
+                "source": "chat",
+                "user_message_id": user_id,
+                "message_id": assistant_id,
+            },
+        )
+        return user_id, assistant_id
 
     # 返回当前 messages 表的最大自增编号（空表返回 0），供流前锁定历史检索快照边界
     def max_message_id(self) -> int:
