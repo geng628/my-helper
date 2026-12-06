@@ -548,7 +548,7 @@ def create_web_server(
                 raise ValueError("请求体必须是 JSON 对象。")
             return parsed
 
-        # 处理页面加载与只读查询接口（/、/api/auth/status、/api/status、/api/history、/api/memory、/api/telegram、/api/watch、/api/jobs）
+        # 处理页面加载与只读查询接口（/、/api/auth/status、/api/status、/api/sessions、/api/history、/api/memory、/api/telegram、/api/watch、/api/jobs）
         def do_GET(self) -> None:
             parsed = urlparse(self.path)
             is_static_shell = parsed.path in {"/", "/index.html"}
@@ -587,6 +587,23 @@ def create_web_server(
                 return
             if parsed.path == "/api/models":
                 self._send_json(HTTPStatus.OK, app.models_overview())
+                return
+            if parsed.path == "/api/sessions":
+                qs = parse_qs(parsed.query)
+                raw_limit = (qs.get("limit") or ["50"])[0].strip()
+                try:
+                    limit = int(raw_limit)
+                except ValueError:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "limit 必须是正整数。"})
+                    return
+                if limit <= 0:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "limit 必须是正整数。"})
+                    return
+                sessions = app.state.list_sessions(
+                    limit=min(limit, 100),
+                    exclude_prefixes=("telegram:",),
+                )
+                self._send_json(HTTPStatus.OK, {"sessions": sessions})
                 return
             if parsed.path == "/api/history":
                 qs = parse_qs(parsed.query)
