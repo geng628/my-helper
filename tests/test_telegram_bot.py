@@ -35,6 +35,7 @@ from personal_assistant.assistant.app import AssistantApp
 from personal_assistant.assistant.telegram_bot import (
     TelegramBotConfig,
     TelegramBotRunner,
+    TelegramIncomingMessage,
     load_update_offset,
     save_update_offset,
 )
@@ -549,7 +550,7 @@ def test_telegram_runner_interruptible_long_poll_stop_race_and_script_parser(
             assert elapsed < 2.0
 
             # 2) stop() 之后的新入队直接拒绝，绝不再启动工作线程
-            assert runner._enqueue_user_message("停机后不该执行") is False
+            assert runner._enqueue_user_message(TelegramIncomingMessage(text="停机后不该执行")) is False
         finally:
             runner.stop()
             app.close()
@@ -922,7 +923,7 @@ def test_telegram_bot_runner_concurrent_storm_fuzz_and_invariants(tmp_path: Path
             # 不变式 1：零未捕获异常，全部线程干净退出，停机后拒绝入队
             assert thread_errors == []
             assert not serve_thread.is_alive()
-            assert runner._enqueue_user_message("after-stop") is False
+            assert runner._enqueue_user_message(TelegramIncomingMessage(text="after-stop")) is False
 
             # 不变式 2：零未授权外发，零密钥/令牌泄漏
             with mock._lock:

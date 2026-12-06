@@ -5,26 +5,44 @@ import http.client
 import json
 import math
 import re
+import secrets
 import urllib.error
 import urllib.request
-from urllib.parse import quote, urlparse
+from pathlib import Path
+from typing import BinaryIO
+from urllib.parse import quote, unquote, urlparse
 
 from personal_assistant.ai import AbortSignal, StreamAbortedError
 from personal_assistant.ai.providers.http import open_http_request, raise_if_aborted, redact_error_tokens
-from personal_assistant.shared.primitives import require_non_negative_float, require_positive_int
+from personal_assistant.assistant.attachments import (
+    MAX_ATTACHMENT_BYTES,
+    detect_media_type,
+    open_safe_regular_file,
+    sanitize_attachment_filename,
+)
+from personal_assistant.shared.primitives import (
+    require_non_negative_float,
+    require_positive_int,
+)
 
 DEFAULT_TELEGRAM_API_BASE = "https://api.telegram.org"
 TELEGRAM_MAX_MESSAGE_LEN = 4096
+TELEGRAM_MAX_CAPTION_LEN = 1024
+TELEGRAM_MAX_PHOTO_BYTES = 10 * 1024 * 1024
 MAX_TELEGRAM_ERROR_BODY_BYTES = 65536
 MAX_TELEGRAM_RETRY_AFTER_SECONDS = 300.0
+_DOWNLOAD_CHUNK_BYTES = 64 * 1024
 _BOT_PATH_TOKEN_RE = re.compile(r"(/bot)[^\s/?#]+")
 _TELEGRAM_TOKEN_RE = re.compile(r"\b\d{5,}(?::|%3[aA])[A-Za-z0-9_-]{12,}\b")
 
 __all__ = [
     "DEFAULT_TELEGRAM_API_BASE",
+    "TELEGRAM_MAX_CAPTION_LEN",
     "TELEGRAM_MAX_MESSAGE_LEN",
+    "TELEGRAM_MAX_PHOTO_BYTES",
     "TelegramAPIError",
     "TelegramClient",
+    "encode_multipart_form",
     "redact_telegram_token",
     "split_telegram_message",
 ]
@@ -112,6 +130,89 @@ def split_telegram_message(text: str, max_len: int = TELEGRAM_MAX_MESSAGE_LEN) -
     return chunks
 
 
+# 用纯标准库拼装防碰撞边界与 UTF-8 文件名安全的 multipart/form-data 请求体
+def encode_multipart_form(
+    fields: dict[str, str],
+    *,
+    file_field: str,
+    filename: str,
+    file_bytes: bytes,
+    media_type: str = "application/octet-stream",
+) -> tuple[bytes, str]:
+    clean_file_field = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(file_field or "").strip()) or "file"
+    safe_name = sanitize_attachment_filename(filename)
+    encoded_name = quote(safe_name, safe="")
+    clean_mime = str(media_type or "application/octet-stream").split(";", 1)[0].strip() or "application/octet-stream"
+    clean_mime = re.sub(r"[\r\n]", "", clean_mime)
+
+    encoded_fields = [
+        (re.sub(r"[\r\n\"\\]", "", str(key)), str(val).encode("utf-8"))
+        for key, val in fields.items()
+    ]
+    collision_haystacks = [file_bytes, *(val_bytes for _, val_bytes in encoded_fields)]
+    boundary = f"----MyHelperBoundary{secrets.token_hex(16)}"
+    while any(boundary.encode("ascii") in hay for hay in collision_haystacks):
+        boundary = f"----MyHelperBoundary{secrets.token_hex(16)}"
+
+    chunks: list[bytes] = []
+    for clean_key, val_bytes in encoded_fields:
+        chunks.append(
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="{clean_key}"\r\n\r\n'.encode("utf-8")
+        )
+        chunks.append(val_bytes)
+        chunks.append(b"\r\n")
+    chunks.append(
+        (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="{clean_file_field}"; '
+            f'filename="{safe_name}"; filename*=UTF-8\'\'{encoded_name}\r\n'
+            f"Content-Type: {clean_mime}\r\n\r\n"
+        ).encode("utf-8")
+    )
+    chunks.append(file_bytes)
+    chunks.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
+    return b"".join(chunks), f"multipart/form-data; boundary={boundary}"
+
+
+# 校验 Telegram 远端文件相对路径（拒绝空值、控制符、查询串与 .. 穿越），返回 URL 编码路径
+def _validate_remote_file_path(file_path: str) -> str:
+    raw = str(file_path or "").strip()
+    if not raw or any(bad in raw for bad in ("\x00", "\r", "\n", "\\", "?", "#", "://")):
+        raise ValueError("Telegram 远端 file_path 非法。")
+    clean = raw.lstrip("/")
+    if not clean:
+        raise ValueError("Telegram 远端 file_path 不能为空。")
+    parts = clean.split("/")
+    if any(not seg or seg in {".", ".."} for seg in parts):
+        raise ValueError("Telegram 远端 file_path 不能包含空段或 .. 路径穿越。")
+    return "/".join(quote(seg, safe="._-") for seg in parts)
+
+
+# 区分 Telegram 远端下载明确触发的大小上限异常，便于与底层任意 ValueError 隔离并全链路脱敏
+class _DownloadLimitError(ValueError):
+    pass
+
+
+# 复用单源 open_safe_regular_file 或已验证二进制流读取有界非空待上传字节
+def _read_upload_source(file_source: Path | str | BinaryIO, *, max_bytes: int) -> tuple[str, bytes]:
+    limit = require_positive_int(max_bytes, "max_bytes")
+    if isinstance(file_source, (str, Path)):
+        stream, _ = open_safe_regular_file(file_source, max_bytes=limit, allow_empty=False)
+        with stream:
+            raw = stream.read(limit + 1)
+        default_name = Path(file_source).name
+    else:
+        raw = file_source.read(limit + 1)
+        raw_name = getattr(file_source, "name", "")
+        default_name = Path(raw_name).name if isinstance(raw_name, str) and raw_name else "file.bin"
+    if not raw:
+        raise ValueError(f"上传文件为空，拒绝发送：{default_name}")
+    if len(raw) > limit:
+        raise ValueError(f"上传文件大小超过上限（最大 {limit} 字节）。")
+    return default_name, raw
+
+
 # Telegram Bot API 异常：携带可选 HTTP 状态码、限流 retry_after 与已脱敏错误描述
 class TelegramAPIError(RuntimeError):
     # 初始化已脱敏的 API 异常信息、方法名、HTTP 状态码与限流等待秒数
@@ -150,6 +251,26 @@ class TelegramClient:
         self._proxies: dict[str, str] = (
             {"http": self.proxy_url, "https": self.proxy_url} if self.proxy_url else {}
         )
+        secrets_list: list[str] = []
+        for url_val in (self.proxy_url, self.api_base):
+            if not url_val:
+                continue
+            parsed_url = urlparse(url_val)
+            if parsed_url.password:
+                for candidate in (parsed_url.password, unquote(parsed_url.password)):
+                    if candidate and candidate not in secrets_list:
+                        secrets_list.append(candidate)
+        self._extra_secrets = tuple(secrets_list)
+
+    # 统一脱敏 bot_token、URL 编码令牌及代理/反代内嵌密码
+    def _redact(self, text: str) -> str:
+        masked = redact_telegram_token(text, self._bot_token)
+        for secret in self._extra_secrets:
+            masked = masked.replace(secret, "***")
+            enc = quote(secret, safe="")
+            if enc and enc != secret:
+                masked = masked.replace(enc, "***")
+        return masked
 
     # 解析 Telegram 错误响应体中的 description 与合法有界 429 retry_after 参数
     @staticmethod
@@ -173,6 +294,76 @@ class TelegramClient:
             ):
                 retry_after = min(float(raw_retry), MAX_TELEGRAM_RETRY_AFTER_SECONDS)
         return desc, retry_after
+
+    # 读取并关闭 HTTPError 响应体，转换为已脱敏的 TelegramAPIError
+    def _http_error_to_api_error(self, exc: urllib.error.HTTPError, method: str) -> TelegramAPIError:
+        raw_err = b""
+        try:
+            if hasattr(exc, "read"):
+                raw_err = exc.read(MAX_TELEGRAM_ERROR_BODY_BYTES)
+        except (OSError, http.client.HTTPException):
+            raw_err = b""
+        finally:
+            try:
+                exc.close()
+            except (OSError, ValueError, AttributeError):
+                pass
+        desc, retry_after = self._parse_error_body(raw_err)
+        detail = self._redact(desc or str(exc.reason))
+        return TelegramAPIError(
+            f"Telegram API {method} 返回 HTTP {exc.code}：{detail}",
+            method=method,
+            status_code=exc.code,
+            retry_after=retry_after,
+        )
+
+    # 统一执行返回 Telegram Bot API JSON 响应的可中断 HTTP 请求（JSON 与 Multipart 共享单源错误处理与脱敏）
+    def _execute_json_request(
+        self,
+        method: str,
+        request: urllib.request.Request,
+        *,
+        timeout: float,
+        abort_signal: AbortSignal | None = None,
+    ) -> object:
+        try:
+            with open_http_request(
+                request,
+                timeout=timeout,
+                abort_signal=abort_signal,
+                proxies=self._proxies,
+            ) as response:
+                raw = response.read()
+                raise_if_aborted(abort_signal)
+        except StreamAbortedError:
+            raise
+        except urllib.error.HTTPError as exc:
+            raise self._http_error_to_api_error(exc, method) from None
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
+            if abort_signal is not None and abort_signal.aborted:
+                raise StreamAbortedError(abort_signal.reason or "请求已取消") from None
+            detail = self._redact(str(exc))
+            raise TelegramAPIError(
+                f"Telegram API {method} 网络请求失败：{detail}",
+                method=method,
+            ) from None
+
+        try:
+            decoded = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            detail = self._redact(str(exc))
+            raise TelegramAPIError(
+                f"Telegram API {method} 响应不是合法 JSON：{detail}",
+                method=method,
+            ) from None
+        if not isinstance(decoded, dict) or decoded.get("ok") is not True:
+            desc = str(decoded.get("description") if isinstance(decoded, dict) else decoded)
+            detail = self._redact(desc)
+            raise TelegramAPIError(
+                f"Telegram API {method} 调用失败：{detail}",
+                method=method,
+            )
+        return decoded.get("result")
 
     # 向指定 Telegram Bot API 方法发起可中断 JSON POST 请求并返回 result 字段（异常统一脱敏）
     def call(
@@ -198,62 +389,12 @@ class TelegramClient:
             },
             method="POST",
         )
-        try:
-            with open_http_request(
-                request,
-                timeout=req_timeout,
-                abort_signal=abort_signal,
-                proxies=self._proxies,
-            ) as response:
-                raw = response.read()
-                raise_if_aborted(abort_signal)
-        except StreamAbortedError:
-            raise
-        except urllib.error.HTTPError as exc:
-            raw_err = b""
-            try:
-                if hasattr(exc, "read"):
-                    raw_err = exc.read(MAX_TELEGRAM_ERROR_BODY_BYTES)
-            except (OSError, http.client.HTTPException):
-                raw_err = b""
-            finally:
-                try:
-                    exc.close()
-                except (OSError, ValueError, AttributeError):
-                    pass
-            desc, retry_after = self._parse_error_body(raw_err)
-            detail = redact_telegram_token(desc or str(exc.reason), self._bot_token)
-            raise TelegramAPIError(
-                f"Telegram API {clean_method} 返回 HTTP {exc.code}：{detail}",
-                method=clean_method,
-                status_code=exc.code,
-                retry_after=retry_after,
-            ) from None
-        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
-            if abort_signal is not None and abort_signal.aborted:
-                raise StreamAbortedError(abort_signal.reason or "请求已取消") from None
-            detail = redact_telegram_token(str(exc), self._bot_token)
-            raise TelegramAPIError(
-                f"Telegram API {clean_method} 网络请求失败：{detail}",
-                method=clean_method,
-            ) from None
-
-        try:
-            decoded = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            detail = redact_telegram_token(str(exc), self._bot_token)
-            raise TelegramAPIError(
-                f"Telegram API {clean_method} 响应不是合法 JSON：{detail}",
-                method=clean_method,
-            ) from None
-        if not isinstance(decoded, dict) or decoded.get("ok") is not True:
-            desc = str(decoded.get("description") if isinstance(decoded, dict) else decoded)
-            detail = redact_telegram_token(desc, self._bot_token)
-            raise TelegramAPIError(
-                f"Telegram API {clean_method} 调用失败：{detail}",
-                method=clean_method,
-            )
-        return decoded.get("result")
+        return self._execute_json_request(
+            clean_method,
+            request,
+            timeout=req_timeout,
+            abort_signal=abort_signal,
+        )
 
     # 校验 Bot 凭据并返回机器人身份信息字典
     def get_me(self, *, abort_signal: AbortSignal | None = None) -> dict[str, object]:
@@ -326,3 +467,172 @@ class TelegramClient:
             abort_signal=abort_signal,
         )
         return bool(res)
+
+    # 调用 getFile 获取 Telegram 远端文件下载路径与元信息
+    def get_file(
+        self,
+        file_id: str,
+        *,
+        abort_signal: AbortSignal | None = None,
+    ) -> dict[str, object]:
+        clean_id = str(file_id or "").strip()
+        if not clean_id:
+            raise ValueError("file_id 不能为空。")
+        result = self.call("getFile", {"file_id": clean_id}, abort_signal=abort_signal)
+        if not isinstance(result, dict) or not str(result.get("file_path") or "").strip():
+            raise TelegramAPIError("Telegram getFile 返回缺少有效 file_path。", method="getFile")
+        return result
+
+    # 流式有界下载 Telegram 远端文件（支持代理、Content-Length 预检与 max_bytes+1 截停防 OOM，全错误脱敏）
+    def download_file(
+        self,
+        file_path: str,
+        *,
+        max_bytes: int = MAX_ATTACHMENT_BYTES,
+        timeout: float | None = None,
+        abort_signal: AbortSignal | None = None,
+    ) -> bytes:
+        limit = require_positive_int(max_bytes, "max_bytes")
+        encoded_path = _validate_remote_file_path(file_path)
+        req_timeout = self.timeout if timeout is None else _require_positive_timeout(timeout, "timeout")
+        url = f"{self.api_base}/file/bot{self._bot_token}/{encoded_path}"
+        request = urllib.request.Request(url, method="GET")
+        try:
+            with open_http_request(
+                request,
+                timeout=req_timeout,
+                abort_signal=abort_signal,
+                proxies=self._proxies,
+            ) as response:
+                raw_cl = response.headers.get("Content-Length") if hasattr(response, "headers") else None
+                if raw_cl is not None:
+                    try:
+                        declared_len = int(str(raw_cl).strip())
+                    except ValueError:
+                        declared_len = -1
+                    if declared_len > limit:
+                        raise _DownloadLimitError(
+                            f"Telegram 文件大小（{declared_len} 字节）超过上限（最大 {limit} 字节）。"
+                        )
+                buf = bytearray()
+                while True:
+                    raise_if_aborted(abort_signal)
+                    read_size = min(_DOWNLOAD_CHUNK_BYTES, limit - len(buf) + 1)
+                    chunk = response.read(read_size)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    if len(buf) > limit:
+                        raise _DownloadLimitError(f"Telegram 文件下载大小超过上限（最大 {limit} 字节）。")
+                raise_if_aborted(abort_signal)
+                return bytes(buf)
+        except (StreamAbortedError, _DownloadLimitError):
+            raise
+        except ValueError as exc:
+            raise ValueError(self._redact(str(exc))) from None
+        except urllib.error.HTTPError as exc:
+            raise self._http_error_to_api_error(exc, "downloadFile") from None
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
+            if abort_signal is not None and abort_signal.aborted:
+                raise StreamAbortedError(abort_signal.reason or "请求已取消") from None
+            detail = self._redact(str(exc))
+            raise TelegramAPIError(
+                f"Telegram 文件下载网络请求失败：{detail}",
+                method="downloadFile",
+            ) from None
+
+    # 共享 multipart 媒体上传底层实现（供 send_document 与 send_photo 复用，支持路径或已打开流零 TOCTOU 发送）
+    def _send_media(
+        self,
+        method: str,
+        file_field: str,
+        chat_id: str | int,
+        file_path: Path | str | BinaryIO,
+        *,
+        caption: str = "",
+        filename: str | None = None,
+        max_bytes: int = MAX_ATTACHMENT_BYTES,
+        timeout: float | None = None,
+        abort_signal: AbortSignal | None = None,
+    ) -> dict[str, object]:
+        req_timeout = max(self.timeout, 30.0) if timeout is None else _require_positive_timeout(timeout, "timeout")
+        disk_name, raw_bytes = _read_upload_source(file_path, max_bytes=max_bytes)
+        display_name = sanitize_attachment_filename(filename or disk_name)
+        media_type = detect_media_type(display_name, raw_bytes[:16])
+        fields: dict[str, str] = {"chat_id": str(chat_id)}
+        clean_caption = str(caption or "").strip()[:TELEGRAM_MAX_CAPTION_LEN]
+        if clean_caption:
+            fields["caption"] = clean_caption
+
+        body, content_type = encode_multipart_form(
+            fields,
+            file_field=file_field,
+            filename=display_name,
+            file_bytes=raw_bytes,
+            media_type=media_type,
+        )
+        url = f"{self.api_base}/bot{self._bot_token}/{method}"
+        request = urllib.request.Request(
+            url,
+            data=body,
+            headers={
+                "Content-Type": content_type,
+                "Accept": "application/json",
+            },
+            method="POST",
+        )
+        result = self._execute_json_request(
+            method,
+            request,
+            timeout=req_timeout,
+            abort_signal=abort_signal,
+        )
+        if not isinstance(result, dict):
+            raise TelegramAPIError(f"Telegram {method} 返回格式异常。", method=method)
+        return result
+
+    # 通过 multipart/form-data 向指定 chat_id 发送本地文档或已打开流（最大 20 MiB，异常全链路脱敏）
+    def send_document(
+        self,
+        chat_id: str | int,
+        file_path: Path | str | BinaryIO,
+        *,
+        caption: str = "",
+        filename: str | None = None,
+        timeout: float | None = None,
+        abort_signal: AbortSignal | None = None,
+    ) -> dict[str, object]:
+        return self._send_media(
+            "sendDocument",
+            "document",
+            chat_id,
+            file_path,
+            caption=caption,
+            filename=filename,
+            max_bytes=MAX_ATTACHMENT_BYTES,
+            timeout=timeout,
+            abort_signal=abort_signal,
+        )
+
+    # 通过 multipart/form-data 向指定 chat_id 发送本地图片或已打开流（最大 10 MiB，异常全链路脱敏）
+    def send_photo(
+        self,
+        chat_id: str | int,
+        file_path: Path | str | BinaryIO,
+        *,
+        caption: str = "",
+        filename: str | None = None,
+        timeout: float | None = None,
+        abort_signal: AbortSignal | None = None,
+    ) -> dict[str, object]:
+        return self._send_media(
+            "sendPhoto",
+            "photo",
+            chat_id,
+            file_path,
+            caption=caption,
+            filename=filename,
+            max_bytes=TELEGRAM_MAX_PHOTO_BYTES,
+            timeout=timeout,
+            abort_signal=abort_signal,
+        )
