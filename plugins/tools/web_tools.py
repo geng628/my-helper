@@ -257,7 +257,10 @@ def _default_http_post_json(
         if resp is not None:
             resp.close()
         conn.close()
-    return json.loads(raw_bytes[:max_bytes].decode("utf-8", errors="replace"))
+    decoded = json.loads(raw_bytes[:max_bytes].decode("utf-8", errors="replace"))
+    if not isinstance(decoded, dict):
+        raise ValueError(f"远端接口返回非 JSON 对象：{type(decoded).__name__}")
+    return decoded
 
 
 # 抓取公开网页并提取标题与纯文本正文，返回结构化 ToolExecutionResult（取消、SSRF、HTTP 与类型错误标为 is_error）
@@ -460,6 +463,8 @@ def execute_web_search(
                 policy.timeout,
             )
             _raise_if_web_aborted(abort_signal)
+            if not isinstance(data, dict):
+                raise ValueError("Tavily 搜索响应格式异常（预期 JSON 对象）。")
             items = _extract_json_items(data.get("results"), "content", policy.max_results)
             return ToolExecutionResult(
                 content=_format_search_results(clean_query, "tavily", items, policy.max_output_bytes),
@@ -474,7 +479,13 @@ def execute_web_search(
             )
             _raise_if_web_aborted(abort_signal)
             data = json.loads(raw.decode("utf-8", errors="replace"))
-            items = _extract_json_items((data.get("web") or {}).get("results"), "description", policy.max_results)
+            if not isinstance(data, dict):
+                raise ValueError("Brave 搜索响应格式异常（预期 JSON 对象）。")
+            web_section = data.get("web")
+            if web_section is not None and not isinstance(web_section, dict):
+                raise ValueError("Brave 搜索响应 web 字段格式异常（预期 JSON 对象）。")
+            results_node = web_section.get("results") if isinstance(web_section, dict) else None
+            items = _extract_json_items(results_node, "description", policy.max_results)
             return ToolExecutionResult(
                 content=_format_search_results(clean_query, "brave", items, policy.max_output_bytes),
                 is_error=False,
