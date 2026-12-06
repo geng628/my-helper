@@ -44,6 +44,38 @@ from personal_assistant.shared.primitives import (
 COMMAND_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{2,40}$")
 PLACEHOLDER_RE = re.compile(r"^\{([a-z][a-z0-9_]*)\}$")
 FORBIDDEN_CHARS_RE = re.compile(r"[\x00\r\n]")
+_API_KEY_URL_PREFIXES = (
+    "http://",
+    "https://",
+    "socks://",
+    "socks4://",
+    "socks4a://",
+    "socks5://",
+    "socks5h://",
+    "ws://",
+    "wss://",
+)
+_TELEGRAM_BOT_TOKEN_RE = re.compile(r"^\d{6,}:[A-Za-z0-9_-]{20,}$")
+
+
+# 单源校验模型 API Key（供配置保存与连通测试共用）：拦截网址/代理地址、Telegram 机器人 Token 及空白/控制字符
+def validate_model_api_key(api_key: str) -> str:
+    if not isinstance(api_key, str):
+        raise ValueError("API Key 必须是字符串。")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in api_key):
+        raise ValueError("API Key 不能包含换行、制表符或控制字符，请重新粘贴纯密钥。")
+    clean = api_key.strip(" ")
+    if not clean:
+        return ""
+    if any(ch.isspace() for ch in clean):
+        raise ValueError("API Key 不能包含空白字符，请重新粘贴纯密钥。")
+    if clean.lower().startswith(_API_KEY_URL_PREFIXES):
+        raise ValueError(
+            "填的像是网址或代理地址，不是模型 API Key；代理地址请填在「Telegram 主动值班」里。"
+        )
+    if _TELEGRAM_BOT_TOKEN_RE.fullmatch(clean):
+        raise ValueError("填的像是 Telegram 机器人 Token，不是模型 API Key。")
+    return clean
 
 
 # 固定命令模板中单个占位符参数的约束规则（描述、枚举白名单、正则格式）
@@ -435,6 +467,63 @@ class ToolsConfig:
         compiler = self.plugin_manager.compilers.get("models_dsl")
         return list(compiler.presets()) if compiler is not None else []
 
+    # 校验 API Key 防误填并在内存中编译候选模型配置（零写盘，供保存与连通性测试单源复用）
+    def compile_model_setup(
+        self,
+        *,
+        preset: str,
+        api_key: str = "",
+        model: str = "",
+        base_url: str = "",
+        name: str = "",
+        temperature: float = 0.2,
+    ) -> tuple[str, dict[str, object], ModelsConfig]:
+        compiler = self.plugin_manager.compilers.get("models_dsl")
+        if compiler is None:
+            raise ValueError("未加载 models_dsl 配置插件，无法自动生成模型配置。")
+        clean_key = validate_model_api_key(api_key)
+        dsl_text = compiler.render(
+            preset=preset,
+            api_key=clean_key,
+            model=model,
+            base_url=base_url,
+            name=name,
+            temperature=temperature,
+        )
+        compiled = compiler.compile(dsl_text, "models.dsl")
+        models_cfg = ModelsConfig.from_dict(compiled)
+        return dsl_text, compiled, models_cfg
+
+    # 在留空 api_key 时按同模型别名且同 base_url 安全解析已存密钥（避免把旧密钥发往新地址）
+    def resolve_saved_api_key(
+        self,
+        config_dir: Path | None,
+        *,
+        preset: str,
+        base_url: str = "",
+        name: str = "",
+    ) -> str:
+        if config_dir is None:
+            return ""
+        try:
+            saved_cfg = self.load_models_config(config_dir)
+        except ValueError:
+            return ""
+        if saved_cfg is None:
+            return ""
+        matched = self._match_preset(preset)
+        preset_id = str(matched.get("id") or "").strip().lower() if matched is not None else ""
+        target_name = name.strip(" \t").lower() or preset_id or "custom"
+        saved_profile = saved_cfg.models.get(target_name)
+        if saved_profile is None:
+            return ""
+        candidate_url = (
+            base_url.strip() or (str(matched.get("base_url") or "").strip() if matched is not None else "")
+        ).rstrip("/")
+        if not candidate_url or saved_profile.base_url.rstrip("/") != candidate_url:
+            return ""
+        return saved_profile.resolve_api_key()
+
     # 自动生成极简 config/models.dsl 并编译落盘为 0600 权限的 config/models.json（零手写代码）
     def save_model_setup(
         self,
@@ -447,10 +536,7 @@ class ToolsConfig:
         name: str = "",
         temperature: float = 0.2,
     ) -> ModelsConfig:
-        compiler = self.plugin_manager.compilers.get("models_dsl")
-        if compiler is None:
-            raise ValueError("未加载 models_dsl 配置插件，无法自动生成模型配置。")
-        dsl_text = compiler.render(
+        dsl_text, compiled, models_cfg = self.compile_model_setup(
             preset=preset,
             api_key=api_key,
             model=model,
@@ -458,9 +544,6 @@ class ToolsConfig:
             name=name,
             temperature=temperature,
         )
-        # 先在内存中编译校验，确认无任何语法或语义错误后再校验目录/文件非软链并以 0700/0600 权限原子落盘
-        compiled = compiler.compile(dsl_text, "models.dsl")
-        models_cfg = ModelsConfig.from_dict(compiled)
         cfg_dir = ensure_private_dir(config_dir, label="用户配置目录")
         dsl_path = cfg_dir / "models.dsl"
         json_path = cfg_dir / "models.json"

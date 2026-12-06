@@ -17,6 +17,7 @@ CACHE_RETENTIONS: tuple[CacheRetention, ...] = ("none", "short", "long")
 StopReason = Literal["stop", "length", "toolUse", "error", "aborted"]
 DoneReason = Literal["stop", "length", "toolUse"]
 ErrorReason = Literal["error", "aborted"]
+StreamErrorKind = Literal["", "aborted", "http", "timeout", "network", "other"]
 
 THINKING_BUDGETS: dict[ThinkingLevel, int] = {
     "off": 0,
@@ -368,13 +369,15 @@ class StreamDone:
     latency_ms: float = 0.0
 
 
-# 流式事件 12：流异常终止（将传输/HTTP/解析错误收敛为统一事件，不破坏流式协议）
+# 流式事件 12：流异常终止（将传输/HTTP/解析错误收敛为统一事件，并携带结构化状态码与错误分类）
 @dataclass(frozen=True)
 class StreamError:
     reason: ErrorReason
     message: AssistantMessage
     error_message: str
     latency_ms: float = 0.0
+    status_code: int | None = None
+    error_kind: StreamErrorKind = ""
 
 
 AssistantMessageEvent = (

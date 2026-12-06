@@ -21,6 +21,7 @@ from personal_assistant.ai.protocol import (
     ErrorReason,
     StreamAbortedError,
     StreamError,
+    StreamErrorKind,
     TokenUsage,
 )
 
@@ -140,6 +141,8 @@ def build_stream_error(
         if isinstance(exc, HTTPError):
             _close_quietly(exc)
         reason: ErrorReason = "aborted"
+        status_code: int | None = None
+        error_kind: StreamErrorKind = "aborted"
         raw_msg = (
             (abort_signal.reason if abort_signal is not None and abort_signal.reason else "")
             or str(exc)
@@ -148,10 +151,24 @@ def build_stream_error(
         err_msg = redact_error_tokens(raw_msg)
     else:
         reason = "error"
+        status_code = None
         if isinstance(exc, HTTPError):
+            status_code = exc.code
+            error_kind = "http"
             _, diag = format_http_error(exc)
             err_msg = f"HTTP {exc.code}: {diag}" if diag else f"HTTP {exc.code}"
         else:
+            if isinstance(exc, TimeoutError) or (
+                isinstance(exc, URLError) and isinstance(exc.reason, TimeoutError)
+            ):
+                error_kind = "timeout"
+            elif isinstance(
+                exc,
+                (URLError, ConnectionError, ssl.SSLError, http.client.HTTPException, OSError),
+            ):
+                error_kind = "network"
+            else:
+                error_kind = "other"
             err_msg = redact_error_tokens(f"{type(exc).__name__}: {exc}")
     err_msg_obj = AssistantMessage(
         blocks=tuple(blocks),
@@ -164,6 +181,8 @@ def build_stream_error(
         message=err_msg_obj,
         error_message=err_msg,
         latency_ms=round((time.perf_counter() - started_at) * 1000, 3),
+        status_code=status_code,
+        error_kind=error_kind,
     )
 
 
