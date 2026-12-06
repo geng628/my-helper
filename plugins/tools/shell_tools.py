@@ -1,6 +1,7 @@
 """受控白名单 Shell 命令插件（档位 1）：shlex 解析 + shell=False + 程序/路径/子命令白名单。"""
 from __future__ import annotations
 
+import codecs
 import fnmatch
 import os
 import re
@@ -765,9 +766,14 @@ def _build_isolated_env(safe_path: str, isolated_home: str) -> dict[str, str]:
     }
 
 
-# 在守护线程中流式读取管道字节，超过硬上限即停止缓冲并唤醒主线程强杀进程组
+# 在守护线程中流式读取管道字节，超过硬上限即停止缓冲并唤醒主线程强杀进程组，可选 fail-open 转发增量块
 def _read_pipe_limited(
-    pipe: IO[bytes] | None, limit: int, chunks: list[bytes], overflow: threading.Event, wake: threading.Event
+    pipe: IO[bytes] | None,
+    limit: int,
+    chunks: list[bytes],
+    overflow: threading.Event,
+    wake: threading.Event,
+    on_chunk: Callable[[bytes], None] | None = None,
 ) -> None:
     if pipe is None:
         return
@@ -776,8 +782,14 @@ def _read_pipe_limited(
         while block := pipe.read(16384):
             remaining = limit - total
             if remaining > 0:
-                chunks.append(block[:remaining])
-                total += min(len(block), remaining)
+                taken = block[:remaining]
+                chunks.append(taken)
+                total += len(taken)
+                if on_chunk is not None:
+                    try:
+                        on_chunk(taken)
+                    except Exception:  # noqa: BLE001
+                        pass
             if len(block) > remaining:
                 overflow.set()
                 wake.set()
@@ -819,7 +831,7 @@ def _kill_process_group(proc: subprocess.Popen[bytes], *, graceful_timeout: floa
         pass
 
 
-# 以独立进程组、限长流式管道读取、超时强杀与协同取消机制执行单个子进程命令
+# 以独立进程组、限长流式管道读取、超时强杀与协同取消机制执行单个子进程命令，可选限频转发增量输出
 def _run_subprocess_limited(
     cmd_argv: tuple[str, ...],
     *,
@@ -828,6 +840,7 @@ def _run_subprocess_limited(
     env: Mapping[str, str],
     max_capture_bytes: int,
     abort_signal: AbortSignal | None = None,
+    on_tool_update: ToolUpdateCallback | None = None,
 ) -> tuple[int, str, str, str | None]:
     if abort_signal is not None and abort_signal.aborted:
         return -1, "", "", "错误：命令执行已取消。"
@@ -838,6 +851,16 @@ def _run_subprocess_limited(
     out_chunks: list[bytes] = []
     err_chunks: list[bytes] = []
     overflow, wake = threading.Event(), threading.Event()
+    out_emitter = (
+        _ThrottledOutputEmitter(on_tool_update, stream="stdout")
+        if on_tool_update is not None
+        else None
+    )
+    err_emitter = (
+        _ThrottledOutputEmitter(on_tool_update, stream="stderr")
+        if on_tool_update is not None
+        else None
+    )
     unsub: object = None
     threads: tuple[threading.Thread, ...] = ()
 
@@ -861,8 +884,30 @@ def _run_subprocess_limited(
     try:
         unsub = abort_signal.subscribe(wake.set) if abort_signal is not None else None
         threads = (
-            threading.Thread(target=_read_pipe_limited, args=(proc.stdout, max_capture_bytes, out_chunks, overflow, wake), daemon=True),
-            threading.Thread(target=_read_pipe_limited, args=(proc.stderr, max_capture_bytes, err_chunks, overflow, wake), daemon=True),
+            threading.Thread(
+                target=_read_pipe_limited,
+                args=(
+                    proc.stdout,
+                    max_capture_bytes,
+                    out_chunks,
+                    overflow,
+                    wake,
+                    out_emitter.feed_bytes if out_emitter is not None else None,
+                ),
+                daemon=True,
+            ),
+            threading.Thread(
+                target=_read_pipe_limited,
+                args=(
+                    proc.stderr,
+                    max_capture_bytes,
+                    err_chunks,
+                    overflow,
+                    wake,
+                    err_emitter.feed_bytes if err_emitter is not None else None,
+                ),
+                daemon=True,
+            ),
             threading.Thread(target=_wait_proc, daemon=True),
         )
         for th in threads:
@@ -890,6 +935,10 @@ def _run_subprocess_limited(
             return -1, "", "", "错误：命令执行已取消。"
         if overflow.is_set():
             return -1, "", "", f"错误：命令输出超过单流硬上限（>{max_capture_bytes} 字节），已强制终止。"
+        if out_emitter is not None:
+            out_emitter.flush()
+        if err_emitter is not None:
+            err_emitter.flush()
         return (
             proc.returncode if proc.returncode is not None else 0,
             b"".join(out_chunks).decode("utf-8", errors="replace"),
@@ -903,6 +952,10 @@ def _run_subprocess_limited(
                 th.join(timeout=1.0)
         raise
     finally:
+        if out_emitter is not None:
+            out_emitter.detach()
+        if err_emitter is not None:
+            err_emitter.detach()
         if callable(unsub):
             unsub()
         if proc.poll() is None:
@@ -915,6 +968,7 @@ def execute_safe_command(
     policy: ShellPolicy,
     *,
     abort_signal: AbortSignal | None = None,
+    on_tool_update: ToolUpdateCallback | None = None,
 ) -> ToolExecutionResult:
     if abort_signal is not None and abort_signal.aborted:
         return ToolExecutionResult(
@@ -954,6 +1008,7 @@ def execute_safe_command(
                 env=_build_isolated_env(safe_path, isolated_home),
                 max_capture_bytes=_MAX_CAPTURE_BYTES,
                 abort_signal=abort_signal,
+                on_tool_update=on_tool_update,
             )
         except OSError as error:
             return ToolExecutionResult(
@@ -987,6 +1042,8 @@ DEFAULT_SANDBOX_READ_WAIT_S = 5.0
 MAX_SANDBOX_READ_WAIT_S = 60.0
 DEFAULT_SANDBOX_MAX_EXECUTIONS = 32
 DEFAULT_SANDBOX_BUFFER_BYTES = 512 * 1024
+DEFAULT_TOOL_UPDATE_INTERVAL_S = 0.25
+DEFAULT_TOOL_UPDATE_MAX_CHARS = 2048
 _SECRET_ENV_KEY_RE = re.compile(
     r"(?:^|_)(?:API_?KEYS?|SECRETS?|TOKENS?|PASSWORDS?|PASSWD|PRIVATE_KEYS?|CREDENTIALS?|AUTH)(?:$|_)",
     re.IGNORECASE,
@@ -994,6 +1051,89 @@ _SECRET_ENV_KEY_RE = re.compile(
 SandboxStatus = Literal["running", "completed", "failed", "timeout", "stopped"]
 SandboxFinishReason = Literal["", "natural", "timeout", "stopped", "shutdown", "evicted"]
 TaskCompleteCallback = Callable[[dict[str, object]], None]
+ToolUpdateCallback = Callable[..., None]
+
+
+# 限频有界增量输出发射器：按增量 UTF-8 解码与最小时间间隔合并前台子进程输出，并在解绑后静默拒收后续数据
+class _ThrottledOutputEmitter:
+    # 初始化增量回调、目标流名称、节流时间间隔与单块字符上限
+    def __init__(
+        self,
+        callback: ToolUpdateCallback | None,
+        *,
+        stream: str = "stdout",
+        min_interval_s: float = DEFAULT_TOOL_UPDATE_INTERVAL_S,
+        max_chunk_chars: int = DEFAULT_TOOL_UPDATE_MAX_CHARS,
+    ) -> None:
+        self._callback = callback
+        self._stream = stream
+        self._min_interval_s = max(0.0, float(min_interval_s))
+        self._max_chunk_chars = max(64, int(max_chunk_chars))
+        self._lock = threading.Lock()
+        self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self._pending = ""
+        self._last_emit = 0.0
+        self._detached = callback is None
+
+    # 接收管道原始字节：增量 UTF-8 解码后按时间间隔或块大小阈值限频推送至回调（锁外调用、fail-open）
+    def feed_bytes(self, data: bytes) -> None:
+        if not data:
+            return
+        emit_text = ""
+        cb: ToolUpdateCallback | None = None
+        with self._lock:
+            if self._detached or self._callback is None:
+                return
+            decoded = self._decoder.decode(data, final=False)
+            if not decoded:
+                return
+            self._pending += decoded
+            if len(self._pending) > self._max_chunk_chars * 4:
+                self._pending = self._pending[-(self._max_chunk_chars * 2) :]
+            now = time.monotonic()
+            should_emit = (
+                self._last_emit == 0.0
+                or (now - self._last_emit) >= self._min_interval_s
+                or len(self._pending) >= self._max_chunk_chars
+            )
+            if should_emit and self._pending:
+                emit_text = self._pending[-self._max_chunk_chars :]
+                self._pending = ""
+                self._last_emit = now
+                cb = self._callback
+        if emit_text and cb is not None:
+            try:
+                cb(emit_text, stream=self._stream)
+            except Exception:  # noqa: BLE001
+                pass
+
+    # 冲刷缓冲区残留的尾部字符与未闭合多字节序列（仅在前台等待窗口收尾前调用）
+    def flush(self) -> None:
+        emit_text = ""
+        cb: ToolUpdateCallback | None = None
+        with self._lock:
+            if self._detached or self._callback is None:
+                return
+            tail = self._decoder.decode(b"", final=True)
+            if tail:
+                self._pending += tail
+            if self._pending:
+                emit_text = self._pending[-self._max_chunk_chars :]
+                self._pending = ""
+                self._last_emit = time.monotonic()
+                cb = self._callback
+        if emit_text and cb is not None:
+            try:
+                cb(emit_text, stream=self._stream)
+            except Exception:  # noqa: BLE001
+                pass
+
+    # 永久解绑并清空未发缓存，确保命令转入后台 execution_id 或结束后绝不再触发前台进度回调
+    def detach(self) -> None:
+        with self._lock:
+            self._detached = True
+            self._callback = None
+            self._pending = ""
 
 
 # 沙箱统一执行协议结构化返回结果（覆盖短命令终态、长命令 execution_id 句柄与终止结果）
@@ -1078,13 +1218,17 @@ class _ExecutionRecord:
         run_in_background: bool,
         max_buffer_bytes: int,
         on_complete: TaskCompleteCallback | None,
+        chat_id: str = "",
+        on_live_output: Callable[[bytes], None] | None = None,
     ) -> None:
         self.execution_id = execution_id
         self.command = command
         self.cwd = cwd
+        self.chat_id = str(chat_id or "").strip()
         self.proc = proc
         self.run_in_background = run_in_background
         self.on_complete = on_complete
+        self._on_live_output = on_live_output
         self._max_buffer_bytes = max(64, max_buffer_bytes)
         self.started_at = time.monotonic()
         self.last_accessed = self.started_at
@@ -1101,7 +1245,12 @@ class _ExecutionRecord:
         self.timer: threading.Timer | None = None
         self.reader_thread: threading.Thread | None = None
 
-    # 追加新到达的输出字节并按有界上限滚动裁掉最旧头部，同时唤醒等待增量输出的线程
+    # 解绑前台实时输出回调，防止命令切入后台 execution_id 后继续向已结束回合推送增量块
+    def detach_live_output(self) -> None:
+        with self._cond:
+            self._on_live_output = None
+
+    # 追加新到达的输出字节并按有界上限滚动裁掉最旧头部，锁外 fail-open 转发前台实时进度并唤醒等待线程
     def append_bytes(self, data: bytes) -> None:
         if not data:
             return
@@ -1112,7 +1261,13 @@ class _ExecutionRecord:
             if overflow > 0:
                 del self._buffer[:overflow]
                 self._buffer_start_offset += overflow
+            live_cb = self._on_live_output
             self._cond.notify_all()
+        if live_cb is not None:
+            try:
+                live_cb(data)
+            except Exception:  # noqa: BLE001
+                pass
 
     # 标记外部触发的终止原因（仅在尚未记录原因时生效，防止退出线程覆盖 timeout/stopped 标记）
     def mark_finish_reason(self, reason: SandboxFinishReason) -> bool:
@@ -1143,6 +1298,7 @@ class _ExecutionRecord:
                 "execution_id": self.execution_id,
                 "command": self.command,
                 "cwd": self.cwd,
+                "chat_id": self.chat_id,
                 "status": self.status,
                 "exit_code": exit_code,
                 "finish_reason": self.finish_reason,
@@ -1267,7 +1423,7 @@ class SandboxProcessManager:
         if rec.mark_finish_reason("timeout"):
             _kill_process_group(rec.proc, graceful_timeout=0.2)
 
-    # 启动一条沙箱命令：同锁完成容量淘汰、计时器/读线程挂载与入表，等待 yield_time_ms 后返回终态或 execution_id
+    # 启动一条沙箱命令：同锁完成容量淘汰、计时器/读线程挂载与入表，前台等待窗口流式透出进度并在返回/转后台前解绑
     def start_command(
         self,
         command: str,
@@ -1278,6 +1434,8 @@ class SandboxProcessManager:
         run_in_background: bool = False,
         abort_signal: AbortSignal | None = None,
         on_complete: TaskCompleteCallback | None = None,
+        chat_id: str = "",
+        on_tool_update: ToolUpdateCallback | None = None,
     ) -> SandboxExecutionResult:
         if not isinstance(command, str) or not command.strip() or "\x00" in command:
             raise ValueError("command 必须是非空有效命令且不能包含 NUL。")
@@ -1287,6 +1445,11 @@ class SandboxProcessManager:
             if self._closed:
                 raise RuntimeError("沙箱进程管理器已关闭，无法启动新命令。")
 
+        live_emitter = (
+            _ThrottledOutputEmitter(on_tool_update, stream="combined")
+            if (not run_in_background and on_tool_update is not None)
+            else None
+        )
         argv = _resolve_sandbox_shell_argv(command)
         env = _build_sandbox_env()
         proc = subprocess.Popen(
@@ -1325,6 +1488,8 @@ class SandboxProcessManager:
                     run_in_background=run_in_background,
                     max_buffer_bytes=self._max_buffer_bytes,
                     on_complete=on_complete,
+                    chat_id=chat_id,
+                    on_live_output=live_emitter.feed_bytes if live_emitter is not None else None,
                 )
                 if hard_timeout_s > 0.0:
                     timer = threading.Timer(hard_timeout_s, self._on_hard_timeout, args=(rec,))
@@ -1342,6 +1507,8 @@ class SandboxProcessManager:
                 self._records[exec_id] = rec
 
         if rec is None or reader is None:
+            if live_emitter is not None:
+                live_emitter.detach()
             if proc.stdout is not None:
                 try:
                     proc.stdout.close()
@@ -1360,11 +1527,18 @@ class SandboxProcessManager:
                 victim.reader_thread.join(timeout=1.5)
 
         clamped_ms = max(0, min(int(yield_time_ms), MAX_SANDBOX_YIELD_MS))
-        rec.wait_for_update(clamped_ms / 1000.0, abort_signal=abort_signal, wait_until_exit=True)
-        if not run_in_background and abort_signal is not None and abort_signal.aborted and not rec.done_event.is_set():
-            if rec.mark_finish_reason("stopped"):
-                _kill_process_group(rec.proc, graceful_timeout=0.15)
-            reader.join(timeout=1.5)
+        try:
+            rec.wait_for_update(clamped_ms / 1000.0, abort_signal=abort_signal, wait_until_exit=True)
+            if not run_in_background and abort_signal is not None and abort_signal.aborted and not rec.done_event.is_set():
+                if rec.mark_finish_reason("stopped"):
+                    _kill_process_group(rec.proc, graceful_timeout=0.15)
+                reader.join(timeout=1.5)
+        finally:
+            rec.detach_live_output()
+            if live_emitter is not None:
+                if abort_signal is None or not abort_signal.aborted:
+                    live_emitter.flush()
+                live_emitter.detach()
         return self._collect_result(rec)
 
     # 统一消费单条任务的新增输出：严格依据同锁采样的 is_finished 决定出表与终态，杜绝末尾丢字节
@@ -1615,6 +1789,8 @@ def run_command(
     abort_signal: AbortSignal | None = None,
     sandbox_manager: SandboxProcessManager | None = None,
     on_task_complete: TaskCompleteCallback | None = None,
+    chat_id: str | None = None,
+    on_tool_update: ToolUpdateCallback | None = None,
 ) -> ToolExecutionResult:
     try:
         is_bg = _parse_bool_flag(run_in_background, "run_in_background", default=False)
@@ -1635,7 +1811,12 @@ def run_command(
             project_root=project_root or REPO_ROOT,
             offload_dir=offload_dir,
         )
-        return execute_safe_command(command, policy, abort_signal=abort_signal)
+        return execute_safe_command(
+            command,
+            policy,
+            abort_signal=abort_signal,
+            on_tool_update=on_tool_update,
+        )
 
     try:
         parsed_timeout = _parse_optional_non_negative_float(timeout, "timeout")
@@ -1674,6 +1855,8 @@ def run_command(
             run_in_background=is_bg,
             abort_signal=abort_signal,
             on_complete=on_task_complete if is_bg else None,
+            chat_id=chat_id or "",
+            on_tool_update=None if is_bg else on_tool_update,
         )
     except (ValueError, RuntimeError, OSError) as error:
         return ToolExecutionResult(content=f"错误：{error}", is_error=True)

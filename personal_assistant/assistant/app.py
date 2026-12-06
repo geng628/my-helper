@@ -15,6 +15,7 @@ from personal_assistant.agent.react import (
     AgentEvent,
     ToolStart,
     ToolStep,
+    ToolUpdate,
     TurnEnd,
     iter_react,
 )
@@ -934,6 +935,19 @@ class AssistantApp:
                 "arguments": event.arguments,
                 "call_id": event.call_id,
             }
+        if isinstance(event, ToolUpdate):
+            update_frame: dict[str, object] = {
+                "type": "tool_execution_update",
+                "tool": event.tool,
+                "label": event.label,
+                "call_id": event.call_id,
+                "chunk": redact_telegram_token(event.chunk),
+                "stream": event.stream,
+                "elapsed_ms": event.elapsed_ms,
+            }
+            if event.details is not None:
+                update_frame["details"] = dict(event.details)
+            return update_frame
         if isinstance(event, TextDelta) and event.text:
             return {"type": "text_delta", "text": event.text}
         if isinstance(event, ToolStep):

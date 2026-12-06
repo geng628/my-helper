@@ -1,6 +1,9 @@
 """Layer 2 通用 ReAct 核心循环（对标 pi-agent-core）：中立 Context 驱动、只读并发、写路障与协同取消。"""
 from __future__ import annotations
 
+import contextlib
+import queue
+import threading
 from collections import ChainMap
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
@@ -31,7 +34,11 @@ from personal_assistant.ai.protocol import (
 )
 
 ContextTransformer = Callable[[Context], Context]
+ToolUpdateCallback = Callable[..., None]
 DEFAULT_MAX_PARALLEL_TOOLS = 4
+TOOL_UPDATE_CONTEXT_KEY = "on_tool_update"
+_DEFAULT_TOOL_UPDATE_QUEUE_SIZE = 64
+_MAX_TOOL_UPDATE_CHUNK_CHARS = 2048
 
 
 # 单步工具开始执行事件：在工具运行前向外部观察者与界面通知工具名、参数、调用标识与展示标签
@@ -41,6 +48,18 @@ class ToolStart:
     arguments: str
     call_id: str = ""
     label: str = ""
+
+
+# 单步长耗时工具增量进度事件：用于 fail-open 透传运行中工具的有界输出片段与已耗时，绝不干扰工具终态裁决
+@dataclass(frozen=True)
+class ToolUpdate:
+    tool: str
+    call_id: str = ""
+    label: str = ""
+    chunk: str = ""
+    stream: str = "stdout"
+    elapsed_ms: float = 0.0
+    details: Mapping[str, object] | None = None
 
 
 # 单步工具执行完成事件：携带工具名、参数、观察结果、执行耗时、调用标识、错误状态、展示标签与附加细节
@@ -64,7 +83,7 @@ class TurnEnd:
     messages: tuple[Message, ...] = ()
 
 
-AgentEvent = AssistantMessageEvent | ToolStart | ToolStep | TurnEnd
+AgentEvent = AssistantMessageEvent | ToolStart | ToolUpdate | ToolStep | TurnEnd
 
 
 # 校验单批最大并发工具数为正整数（拒绝布尔值与非正整数）
@@ -199,6 +218,236 @@ def _execute_tool_batch(
     return None if aborted else results
 
 
+# 判断已预检的工具是否显式声明接受 on_tool_update 增量进度回调（普通工具走零线程开销快速路径）
+def _supports_tool_update(prepared: PreparedToolCall) -> bool:
+    accepted = prepared.tool.accepted_context_keys
+    return accepted is not None and TOOL_UPDATE_CONTEXT_KEY in accepted
+
+
+# 非阻塞写入有界增量更新队列：满队时丢最旧进度保最新，关闭哨兵 None 强制唤醒主生成器
+def _push_tool_update_nonblocking(
+    target: queue.Queue[ToolUpdate | None],
+    item: ToolUpdate | None,
+) -> None:
+    if item is None:
+        for _ in range(4):
+            try:
+                target.put_nowait(None)
+                return
+            except queue.Full:
+                with contextlib.suppress(queue.Empty):
+                    target.get_nowait()
+        return
+    try:
+        target.put_nowait(item)
+    except queue.Full:
+        try:
+            dropped = target.get_nowait()
+        except queue.Empty:
+            dropped = None
+        else:
+            if dropped is None:
+                with contextlib.suppress(queue.Full):
+                    target.put_nowait(None)
+                return
+        with contextlib.suppress(queue.Full):
+            target.put_nowait(item)
+
+
+# 为单条支持进度流的工具构造 fail-open、有界且可立即解绑的 on_tool_update 回调
+def _make_tool_update_callback(
+    prepared: PreparedToolCall,
+    *,
+    started_at: float,
+    detached: threading.Event,
+    abort_signal: AbortSignal | None,
+    update_queue: queue.Queue[ToolUpdate | None],
+) -> ToolUpdateCallback:
+    # 接收工具增量片段并封装为有界 ToolUpdate 入队，吞掉一切观测异常防止破坏工具执行
+    def _emit_update(
+        chunk: str,
+        *,
+        stream: str = "stdout",
+        details: Mapping[str, object] | None = None,
+    ) -> None:
+        try:
+            if detached.is_set() or (abort_signal is not None and abort_signal.aborted):
+                return
+            text = str(chunk) if chunk is not None else ""
+            if not text:
+                return
+            if len(text) > _MAX_TOOL_UPDATE_CHUNK_CHARS:
+                text = text[-_MAX_TOOL_UPDATE_CHUNK_CHARS:]
+            elapsed_ms = round(max(0.0, (perf_counter() - started_at) * 1000.0), 1)
+            event = ToolUpdate(
+                tool=prepared.tool.name,
+                call_id=prepared.call_id,
+                label=prepared.tool.display_label,
+                chunk=text,
+                stream=str(stream or "stdout"),
+                elapsed_ms=elapsed_ms,
+                details=dict(details) if isinstance(details, Mapping) else None,
+            )
+            _push_tool_update_nonblocking(update_queue, event)
+        except Exception:  # noqa: BLE001
+            return
+
+    return _emit_update
+
+
+# 执行单个工具批次并流式透出 ToolUpdate：非流式批次零开销直通 _execute_tool_batch，流式批次边跑边吐增量进度并按原序返回终态
+def _iter_execute_tool_batch(
+    tools: ToolRegistry,
+    runnable_items: Sequence[PreparedToolCall],
+    *,
+    is_parallel: bool,
+    tool_context: Mapping[str, object] | None,
+    max_parallel_tools: int,
+    abort_signal: AbortSignal | None = None,
+) -> Generator[ToolUpdate, None, list[tuple[ToolExecutionResult, float]] | None]:
+    if abort_signal is not None and abort_signal.aborted:
+        return None
+    if not runnable_items:
+        return []
+    if not any(_supports_tool_update(item) for item in runnable_items):
+        return _execute_tool_batch(
+            tools,
+            runnable_items,
+            is_parallel=is_parallel,
+            tool_context=tool_context,
+            max_parallel_tools=max_parallel_tools,
+            abort_signal=abort_signal,
+        )
+
+    readonly_ctx: Mapping[str, object] | None = (
+        MappingProxyType(dict(tool_context)) if tool_context is not None else None
+    )
+    update_queue: queue.Queue[ToolUpdate | None] = queue.Queue(maxsize=_DEFAULT_TOOL_UPDATE_QUEUE_SIZE)
+    done_event = threading.Event()
+    detach_flags = [threading.Event() for _ in runnable_items]
+    results_slots: list[tuple[ToolExecutionResult, float] | None] = [None] * len(runnable_items)
+    use_parallel = is_parallel and len(runnable_items) > 1 and max_parallel_tools > 1
+    workers = min(len(runnable_items), max_parallel_tools) if use_parallel else 1
+    pool = ThreadPoolExecutor(max_workers=workers)
+    futures: list[Future[None]] = []
+    unsub: Callable[[], None] | None = None
+
+    # 执行单条工具并按需注入可解绑的 fail-open on_tool_update 回调，结束后立刻解绑防止残留推送
+    def _run_indexed(idx: int, prepared: PreparedToolCall) -> None:
+        if abort_signal is not None and abort_signal.aborted:
+            return
+        started_at = perf_counter()
+        if _supports_tool_update(prepared):
+            cb = _make_tool_update_callback(
+                prepared,
+                started_at=started_at,
+                detached=detach_flags[idx],
+                abort_signal=abort_signal,
+                update_queue=update_queue,
+            )
+            item_ctx: Mapping[str, object] = (
+                ChainMap({TOOL_UPDATE_CONTEXT_KEY: cb}, readonly_ctx)
+                if readonly_ctx is not None
+                else MappingProxyType({TOOL_UPDATE_CONTEXT_KEY: cb})
+            )
+        else:
+            item_ctx = readonly_ctx if readonly_ctx is not None else MappingProxyType({})
+        try:
+            results_slots[idx] = _execute_single_tool(tools, prepared, item_ctx)
+        finally:
+            detach_flags[idx].set()
+
+    # 串行批次在单个工作线程按模型发射原序依次执行并最终唤醒主生成器
+    def _run_serial_all() -> None:
+        try:
+            for idx, prepared in enumerate(runnable_items):
+                if abort_signal is not None and abort_signal.aborted:
+                    return
+                _run_indexed(idx, prepared)
+        finally:
+            done_event.set()
+            _push_tool_update_nonblocking(update_queue, None)
+
+    # 并发批次所有 Future 结束时立即置位完成事件并唤醒主生成器
+    remaining_lock = threading.Lock()
+    remaining_count = len(runnable_items)
+
+    # 并发子任务收尾回调：计数归零即唤醒主生成器
+    def _on_parallel_done(_fut: Future[None]) -> None:
+        nonlocal remaining_count
+        with remaining_lock:
+            remaining_count -= 1
+            all_done = remaining_count <= 0
+        if all_done:
+            done_event.set()
+            _push_tool_update_nonblocking(update_queue, None)
+
+    # 收到协同取消信号时立即解绑全部回调、取消排队任务并唤醒队列等待
+    def _on_abort() -> None:
+        for flag in detach_flags:
+            flag.set()
+        for fut in futures:
+            fut.cancel()
+        _push_tool_update_nonblocking(update_queue, None)
+
+    aborted = False
+    try:
+        if use_parallel:
+            for idx, prepared in enumerate(runnable_items):
+                fut = pool.submit(_run_indexed, idx, prepared)
+                fut.add_done_callback(_on_parallel_done)
+                futures.append(fut)
+        else:
+            futures.append(pool.submit(_run_serial_all))
+
+        if abort_signal is not None:
+            unsub = abort_signal.subscribe(_on_abort)
+
+        while not done_event.is_set():
+            if abort_signal is not None and abort_signal.aborted:
+                aborted = True
+                break
+            try:
+                item = update_queue.get(timeout=0.05)
+            except queue.Empty:
+                continue
+            if item is not None:
+                yield item
+
+        if abort_signal is not None and abort_signal.aborted:
+            aborted = True
+        for fut in futures:
+            try:
+                fut.result()
+            except CancelledError:
+                aborted = True
+    finally:
+        for flag in detach_flags:
+            flag.set()
+        if unsub is not None:
+            unsub()
+        pool.shutdown(wait=True, cancel_futures=True)
+
+    if aborted or (abort_signal is not None and abort_signal.aborted):
+        return None
+
+    # 排空工具结束前已入队的最后几段增量更新，确保所有 ToolUpdate 严格先于 ToolStep 到达
+    while True:
+        try:
+            tail_item = update_queue.get_nowait()
+        except queue.Empty:
+            break
+        if tail_item is not None:
+            yield tail_item
+
+    final_results: list[tuple[ToolExecutionResult, float]] = []
+    for slot in results_slots:
+        if slot is None:
+            return None
+        final_results.append(slot)
+    return final_results
+
+
 # 透传单轮模型流式事件，确定性关闭底层流并响应协同取消，返回 (StreamDone, StreamError) 终止态
 def _stream_llm_round(
     llm: ModelInvoker,
@@ -325,8 +574,8 @@ def _iter_react_loop(
                 if isinstance(prepared, PreparedToolCall):
                     runnable_items.append(prepared)
 
-            # 阶段 2（纯执行）：仅将阶段 1 通过的 PreparedToolCall 派发给串行或并发工作线程
-            exec_results = _execute_tool_batch(
+            # 阶段 2（纯执行）：仅将阶段 1 通过的 PreparedToolCall 派发给串行或并发工作线程，流式透出 ToolUpdate
+            exec_results = yield from _iter_execute_tool_batch(
                 tools,
                 runnable_items,
                 is_parallel=is_parallel,
