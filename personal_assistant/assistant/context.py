@@ -305,7 +305,15 @@ class TurnContextProjector:
         self._preview_chars = _require_non_negative_int(preview_chars, "preview_chars")
         self._image_collector = image_collector
         self._injected_images: list[tuple[int, UserMessage]] = []
+        self._vision_disabled = False
         self._folded_until = 0
+
+    # 在当前回合运行期降级为纯文本模式：清空已注入与待注入图片，防止后续 ReAct 步骤重复发送图片块
+    def disable_vision(self) -> None:
+        self._vision_disabled = True
+        self._injected_images.clear()
+        if self._image_collector is not None:
+            self._image_collector.drain_pending()
 
     # 将单条超长 ToolResultMessage 确定性地投影为紧凑卡片（仅提取有界 TOAST 回读指针，并严格保证折叠后更短）
     def _fold_tool_result(self, msg: ToolResultMessage) -> ToolResultMessage:
@@ -338,7 +346,10 @@ class TurnContextProjector:
     def __call__(self, context: Context) -> Context:
         msgs = list(context.messages)
         mutated = False
-        if self._image_collector is not None:
+        if self._vision_disabled:
+            if self._image_collector is not None:
+                self._image_collector.drain_pending()
+        elif self._image_collector is not None:
             pending = self._image_collector.drain_pending()
             if pending:
                 labels = "\n".join(f"- `data/workspace/{rel_path}`" for rel_path, _ in pending)
@@ -376,7 +387,7 @@ class TurnContextProjector:
                     hysteresis = max(1, self._trigger_chars // 2)
                     self._next_trigger_chars = max(self._trigger_chars, post_fold_chars + hysteresis)
 
-        if self._injected_images:
+        if self._injected_images and not self._vision_disabled:
             inject_map: dict[int, list[UserMessage]] = {}
             for pos, img_msg in self._injected_images:
                 clamped = min(pos, len(msgs))
@@ -392,13 +403,18 @@ class TurnContextProjector:
                 tools=context.tools,
             )
 
-        if not mutated:
-            return context
-        return Context(
-            system_prompt=context.system_prompt,
-            messages=tuple(msgs),
-            tools=context.tools,
+        projected = (
+            Context(
+                system_prompt=context.system_prompt,
+                messages=tuple(msgs),
+                tools=context.tools,
+            )
+            if mutated
+            else context
         )
+        if self._vision_disabled and context_has_images(projected):
+            return strip_context_images(projected)
+        return projected
 
 
 # Layer 3 统一上下文装配器：单一持有会话前缀 TTL 冻结、每日过期归档失效、粘性历史切块与三层动静分离组装

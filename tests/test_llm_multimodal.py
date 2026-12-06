@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import json
 from collections.abc import Iterator
+from urllib.error import HTTPError
 
 import pytest
 
@@ -31,7 +33,7 @@ from personal_assistant.ai import (
     from_env,
     serialize_context,
 )
-from personal_assistant.ai.providers.http import redact_error_tokens
+from personal_assistant.ai.providers.http import format_http_error, redact_error_tokens
 
 _PNG_RAW = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR-multimodal-png-payload"
 _JPEG_RAW = b"\xff\xd8\xff\xe0\x00\x10JFIF-multimodal-jpg-payload"
@@ -499,3 +501,41 @@ def test_cache_monitor_and_error_redaction_never_leak_raw_base64() -> None:
     assert "data:image/png;base64,<redacted>" in cleaned
     assert '"data": "<redacted-base64>"' in cleaned
     assert "sk-secret12345" not in cleaned
+
+    # 回归测试 Must-Fix 1：format_http_error 在 1024 字节截断后（无闭合引号）与极短 1x1 PNG（<128 字符）均绝不泄漏 Base64
+    big_png_2k = b"\x89PNG\r\n\x1a\n" + (b"ABCD" * 600)
+    big_b64 = base64.b64encode(big_png_2k).decode("ascii")
+    anth_400_body = json.dumps(
+        {
+            "type": "error",
+            "error": {"type": "invalid_request_error", "message": "bad image"},
+            "source": {"type": "base64", "media_type": "image/png", "data": big_b64},
+        }
+    ).encode("utf-8")
+    assert len(anth_400_body) > 1024
+    _, anth_diag = format_http_error(
+        HTTPError("https://api.anthropic.com/v1/messages", 400, "Bad Request", {}, io.BytesIO(anth_400_body))  # type: ignore[arg-type]
+    )
+    assert big_b64[:32] not in anth_diag
+    assert '"data": "<redacted-base64>' in anth_diag
+
+    # 真实 67 字节 1x1 PNG（Base64 仅 92 字符 < 128）在 Gemini JSON 400 中同样必须彻底脱敏
+    tiny_png_1x1 = (
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+        b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\nIDATx\x9cc\x00\x01"
+        b"\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+    tiny_b64 = base64.b64encode(tiny_png_1x1).decode("ascii")
+    assert len(tiny_b64) < 128
+    gem_400_body = json.dumps(
+        {"error": {"message": "unsupported inlineData"}, "inlineData": {"mimeType": "image/png", "data": tiny_b64}}
+    ).encode("utf-8")
+    _, gem_diag = format_http_error(
+        HTTPError("https://generativelanguage.googleapis.com/v1beta/models/m", 400, "Bad Request", {}, io.BytesIO(gem_400_body))  # type: ignore[arg-type]
+    )
+    assert tiny_b64 not in gem_diag
+    assert '"data": "<redacted-base64>"' in gem_diag
+
+    # 正常 HTTPS URL 与 64 位 SHA-256 摘要不被误杀
+    safe_json = '{"url": "https://api.openai.com/v1/chat/completions", "data": "' + ("a" * 64) + '"}'
+    assert redact_error_tokens(safe_json) == safe_json

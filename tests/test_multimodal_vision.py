@@ -166,13 +166,20 @@ def test_load_workspace_images_limits_graceful_fallback_and_header_extraction(tm
         ws, b"not-real-png", filename="bad.png", media_type="image/png", today=date(2026, 12, 6)
     )
 
-    # 仅提取标准提示头中的 `- 图片：` 行，绝不误提 `- 文件：` 或正文伪造行
+    # 仅提取标准提示头中的 `- 图片：` 行，绝不误提 `- 文件：`、LF 正文伪造行或 CRLF (\r\n\r\n) 正文伪造行
     prompt = build_inbound_attachments_prompt(
         [metas[0], txt_meta, fake_meta],
         "正文里提及 - 图片：`data/workspace/uploads/2026-12-06/injected.png`（不应提取）",
     )
     extracted = extract_inbound_image_paths(prompt)
     assert extracted == (f"data/workspace/{metas[0].rel_path}", f"data/workspace/{fake_meta.rel_path}")
+    crlf_prompt = (
+        "【用户本轮附带以下工作区文件】\r\n"
+        f"- 文件：`data/workspace/{txt_meta.rel_path}`（文件名：note.txt，类型：text/plain，大小：10 B）\r\n"
+        "\r\n"
+        f"- 图片：`data/workspace/{metas[0].rel_path}`（文件名：img0.png，类型：image/png，大小：30 B）"
+    )
+    assert extract_inbound_image_paths(crlf_prompt) == ()
     assert extract_inbound_image_paths("普通用户提问，不含附件头") == ()
 
     # 去重 + 单轮上限 4 张 + 单张伪造/缺失优雅降级不崩
@@ -1062,3 +1069,98 @@ def test_inspect_image_builtin_tool_react_injection_and_guards(tmp_path: Path) -
         assert r_standalone.details is not None and r_standalone.details["injected"] is False
     finally:
         app.close()
+
+    # 回归测试 Must-Fix 3：vision=None 纯文本模型在 Step 1 调用 inspect_image 后，Step 2 遭 HTTP 400 拒绝多模态时应原位降级重试且不重跑 Step 1 工具
+    midturn_payloads: list[dict[str, object]] = []
+    inspect_call_count = 0
+
+    # 模拟未知纯文本模型：Step 1 调 inspect_image，Step 2 遇 image_url 报 HTTP 400，纯文本重试时继续完成回答（且后续步骤不再发图）
+    def _midturn_400_stream(
+        url: str,
+        payload: dict[str, object],
+        headers: dict[str, str],
+        *,
+        abort_signal: object = None,
+    ) -> Iterator[str]:
+        nonlocal inspect_call_count
+        del headers, abort_signal
+        midturn_payloads.append(payload)
+        msgs = payload["messages"]
+        assert isinstance(msgs, list)
+        # 检查是否有任意 user 消息包含图片内容数组
+        has_wire_image = any(isinstance(m.get("content"), list) for m in msgs if isinstance(m, dict))
+        if has_wire_image:
+            raise HTTPError(
+                url,
+                400,
+                "Bad Request",
+                {},  # type: ignore[arg-type]
+                io.BytesIO(b'{"error": {"message": "unknown variant `image_url`, expected `text`"}}'),
+            )
+        if len(midturn_payloads) == 1:
+            inspect_call_count += 1
+            tc = {
+                "index": 0,
+                "id": "call_mid_img",
+                "type": "function",
+                "function": {"name": "inspect_image", "arguments": json.dumps({"path": "charts/revenue.png"})},
+            }
+            yield "data: " + json.dumps({"choices": [{"delta": {"tool_calls": [tc]}, "finish_reason": "tool_calls"}]}) + "\n"
+            yield "data: [DONE]\n"
+            return
+        if len(midturn_payloads) == 3:
+            # 降级重试后验证若模型再次尝试调用 inspect_image，工具会直接返回 vision_enabled=False 拦截，绝不再触发 400
+            tc2 = {
+                "index": 0,
+                "id": "call_mid_img_2",
+                "type": "function",
+                "function": {"name": "inspect_image", "arguments": json.dumps({"path": "charts/revenue.png"})},
+            }
+            yield "data: " + json.dumps({"choices": [{"delta": {"tool_calls": [tc2]}, "finish_reason": "tool_calls"}]}) + "\n"
+            yield "data: [DONE]\n"
+            return
+        yield 'data: {"choices": [{"delta": {"content": "中途降级后平稳完成"}, "finish_reason": "stop"}]}\n'
+        yield "data: [DONE]\n"
+
+    reg_mid = ApiProviderRegistry()
+    reg_mid.register(OpenAICompletionsProvider(post_stream=_midturn_400_stream))
+    mid_client = ModelClient(
+        profile=ModelProfile(
+            name="custom-mid",
+            api="openai-completions",
+            base_url="https://api.example.com/v1",
+            model="custom-text-mid",
+            api_key="sk-mid",
+            vision=None,
+        ),
+        registry=reg_mid,
+    )
+    app_mid = AssistantApp(
+        data_root=data_root,
+        config_path=REPO_ROOT / "config" / "tools.json",
+        project_root=REPO_ROOT,
+        llm=mid_client,
+        auto_consolidate=False,
+        auto_compact=False,
+    )
+    try:
+        res_mid = app_mid.chat("帮我看看 charts/revenue.png", chat_id="mid-400")
+        assert res_mid["reply"] == "中途降级后平稳完成"
+        # 1) Step 1 文本请求 -> 2) Step 2 带图被拒 400 -> 3) Step 2 原位纯文本重试（触发第 2 次 inspect_image 并被禁用拦截）-> 4) Step 3 纯文本收尾
+        assert len(midturn_payloads) == 4
+        assert inspect_call_count == 1
+        assert isinstance(midturn_payloads[1]["messages"][-1]["content"], list)  # type: ignore[index]
+        assert isinstance(midturn_payloads[2]["messages"][-1]["content"], str)  # type: ignore[index]
+        assert "已自动降级为纯文本路径模式" in midturn_payloads[2]["messages"][-1]["content"]  # type: ignore[index]
+        # 第二次调用 inspect_image 因 turn_ctx["vision_enabled"]=False 直接返回结构化错误，且 Step 3 不含图片数组
+        assert len(res_mid["tool_calls"]) == 2  # type: ignore[arg-type]
+        assert res_mid["tool_calls"][0]["is_error"] is False  # type: ignore[index]
+        assert res_mid["tool_calls"][1]["is_error"] is True  # type: ignore[index]
+        assert "不支持多模态" in str(res_mid["tool_calls"][1]["observation"])  # type: ignore[index]
+        assert all(
+            not isinstance(m.get("content"), list)
+            for m in midturn_payloads[3]["messages"]  # type: ignore[attr-defined]
+            if isinstance(m, dict)
+        )
+    finally:
+        app_mid.close()

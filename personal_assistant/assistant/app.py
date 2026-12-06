@@ -5,7 +5,7 @@ import os
 import threading
 import time
 import uuid
-from collections.abc import Callable, Generator, Iterable, Mapping
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from contextlib import closing
 from datetime import date, datetime
 from pathlib import Path
@@ -26,6 +26,8 @@ from personal_assistant.agent.tools import (
 from personal_assistant.ai import (
     AbortController,
     AbortSignal,
+    AssistantMessage,
+    AssistantMessageEvent,
     CacheMonitor,
     Context,
     LLMNotConfigured,
@@ -38,8 +40,10 @@ from personal_assistant.ai import (
     StreamDone,
     StreamError,
     StreamOptions,
+    StreamStart,
     TextDelta,
     ThinkingDelta,
+    TokenUsage,
     UserMessage,
     from_model_profile,
     unwrap_invoker,
@@ -160,6 +164,110 @@ def _is_vision_unsupported_http400(error_text: str) -> bool:
     has_img_kw = any(kw in lowered for kw in ("image_url", "input_image", "inlinedata", "image"))
     has_reject_kw = any(kw in lowered for kw in ("unsupported", "not support", "expected `text`", "expected 'text'"))
     return has_img_kw and has_reject_kw
+
+
+# 单轮作用域的多模态 HTTP 400 自动降级包装器（实现 ModelInvoker）：拦截首轮及 ReAct 中途（如 inspect_image 后）被拒绝的图片载荷并无缝纯文本重试一次
+class _VisionFallbackLLM:
+    # 绑定底层 ModelInvoker 与降级状态通知回调（供关闭轮内 vision_enabled 与投影器图片注入）
+    def __init__(
+        self,
+        inner: ModelInvoker,
+        *,
+        on_degrade: Callable[[], None],
+    ) -> None:
+        self._inner = inner
+        self._on_degrade = on_degrade
+        self._vision_degraded = False
+
+    # 透传底层 ModelInvoker 最近一次成功调用的 Token 用量统计
+    @property
+    def last_usage(self) -> TokenUsage | None:
+        return self._inner.last_usage
+
+    # 流式调用底层模型：若本次投影上下文含图片且在产出正文/工具前明确遭 HTTP 400 拒绝多模态，则剥离图片后原位重试一次（不重跑前置工具）
+    def stream(
+        self,
+        context: Context,
+        options: StreamOptions | None = None,
+    ) -> Iterator[AssistantMessageEvent]:
+        if self._vision_degraded or not context_has_images(context):
+            effective_ctx = (
+                strip_context_images(context)
+                if (self._vision_degraded and context_has_images(context))
+                else context
+            )
+            direct_iter = self._inner.stream(effective_ctx, options)
+            try:
+                yield from direct_iter
+            finally:
+                close_direct = getattr(direct_iter, "close", None)
+                if callable(close_direct):
+                    close_direct()
+            return
+
+        pending_start: StreamStart | None = None
+        emitted_content = False
+        retry_text_only = False
+        raw_iter = self._inner.stream(context, options)
+        try:
+            for event in raw_iter:
+                if isinstance(event, StreamStart) and not emitted_content and pending_start is None:
+                    pending_start = event
+                    continue
+                if (
+                    isinstance(event, StreamError)
+                    and not emitted_content
+                    and event.reason == "error"
+                    and event.error_kind == "http"
+                    and event.status_code == 400
+                    and _is_vision_unsupported_http400(event.error_message)
+                ):
+                    self._vision_degraded = True
+                    self._on_degrade()
+                    retry_text_only = True
+                    break
+                if pending_start is not None:
+                    yield pending_start
+                    pending_start = None
+                emitted_content = True
+                yield event
+            if not retry_text_only and pending_start is not None:
+                yield pending_start
+        finally:
+            close_fn = getattr(raw_iter, "close", None)
+            if callable(close_fn):
+                close_fn()
+
+        if retry_text_only:
+            fallback_ctx = strip_context_images(context, notice=_VISION_400_FALLBACK_NOTICE)
+            retry_iter = self._inner.stream(fallback_ctx, options)
+            try:
+                yield from retry_iter
+            finally:
+                close_retry = getattr(retry_iter, "close", None)
+                if callable(close_retry):
+                    close_retry()
+
+    # 同步调用入口：消费 self.stream() 并返回最终 AssistantMessage
+    def complete(
+        self,
+        context: Context,
+        options: StreamOptions | None = None,
+    ) -> AssistantMessage:
+        event_iter = self.stream(context, options)
+        try:
+            for event in event_iter:
+                if isinstance(event, StreamError):
+                    if event.reason == "aborted":
+                        raise StreamAbortedError(event.error_message or "请求已取消")
+                    raise RuntimeError(event.error_message)
+                if isinstance(event, StreamDone):
+                    return event.message
+        finally:
+            close_fn = getattr(event_iter, "close", None)
+            if callable(close_fn):
+                close_fn()
+        raise RuntimeError("模型流式响应异常终止，未收到 StreamDone 事件。")
 
 
 # 将 ModelProfile 转换为纯脱敏摘要字典（绝不包含 api_key 或带凭据的 base_url）
@@ -1062,93 +1170,67 @@ class AssistantApp:
                         reply = ""
                         aborted_reason: str | None = None
                         start_idx = self.cache_monitor.snapshot_index()
-                        guarded_llm = GuardedTurnLLM(
+                        turn_projector = self.context_assembler.create_turn_projector(
+                            image_collector=image_collector
+                        )
+
+                        # 触发视觉 HTTP 400 降级时同步关闭本轮后续图片工具与投影器注入
+                        def _on_vision_degrade() -> None:
+                            turn_ctx["vision_enabled"] = False
+                            turn_projector.disable_vision()
+
+                        fallback_llm = _VisionFallbackLLM(
                             self.cache_monitor.wrap(active_llm, session_key=chat_id),
+                            on_degrade=_on_vision_degrade,
+                        )
+                        guarded_llm = GuardedTurnLLM(
+                            fallback_llm,
                             max_steps=self.max_turn_steps,
                             max_tokens=self.max_turn_tokens,
                             max_seconds=self.max_turn_seconds,
                             max_repeated_tool_calls=self.max_repeated_tool_calls,
                             clock=self._clock,
                         )
-                        active_context = context
-                        vision_degraded = False
-                        while True:
-                            retry_text_only = False
-                            yielded_any_frame = False
-                            with closing(
-                                iter_react(
-                                    guarded_llm,
-                                    active_context,
-                                    self._tool_registry,
-                                    convert_to_llm=self.context_assembler.create_turn_projector(
-                                        image_collector=image_collector
-                                    ),
-                                    tool_context=turn_ctx,
-                                    before_tool_call=self._make_before_tool_call(),
-                                    options=StreamOptions(
-                                        session_id=chat_id,
-                                        abort_signal=turn_controller.signal,
-                                    ),
+                        with closing(
+                            iter_react(
+                                guarded_llm,
+                                context,
+                                self._tool_registry,
+                                convert_to_llm=turn_projector,
+                                tool_context=turn_ctx,
+                                before_tool_call=self._make_before_tool_call(),
+                                options=StreamOptions(
+                                    session_id=chat_id,
+                                    abort_signal=turn_controller.signal,
+                                ),
+                            )
+                        ) as react_events:
+                            for event in react_events:
+                                if isinstance(event, ToolStart):
+                                    if event.tool == "remember_fact":
+                                        fact_used = True
+                                    guarded_llm.observe_tool_call(event.tool, event.arguments)
+                                self._emit_event(chat_id, event)
+                                if on_event is not None:
+                                    on_event(event)
+                                if isinstance(event, StreamError):
+                                    if event.reason == "aborted":
+                                        aborted_reason = (
+                                            event.error_message
+                                            or turn_controller.signal.reason
+                                            or "请求已取消"
+                                        )
+                                        break
+                                    raise RuntimeError(event.error_message)
+                                if isinstance(event, TurnEnd):
+                                    turn_ended = True
+                                    reply = event.reply
+                                    continue
+                                frame = self._stream_event_to_frame(
+                                    event, thinking_parts=thinking_parts, traces=traces
                                 )
-                            ) as react_events:
-                                for event in react_events:
-                                    if isinstance(event, ToolStart):
-                                        if event.tool == "remember_fact":
-                                            fact_used = True
-                                        guarded_llm.observe_tool_call(event.tool, event.arguments)
-                                    if isinstance(event, StreamError):
-                                        if event.reason == "aborted":
-                                            self._emit_event(chat_id, event)
-                                            if on_event is not None:
-                                                on_event(event)
-                                            aborted_reason = (
-                                                event.error_message
-                                                or turn_controller.signal.reason
-                                                or "请求已取消"
-                                            )
-                                            break
-                                        if (
-                                            not vision_degraded
-                                            and not yielded_any_frame
-                                            and event.error_kind == "http"
-                                            and event.status_code == 400
-                                            and context_has_images(active_context)
-                                            and _is_vision_unsupported_http400(event.error_message)
-                                        ):
-                                            vision_degraded = True
-                                            retry_text_only = True
-                                            turn_ctx["vision_enabled"] = False
-                                            active_context = strip_context_images(
-                                                active_context, notice=_VISION_400_FALLBACK_NOTICE
-                                            )
-                                            guarded_llm = GuardedTurnLLM(
-                                                self.cache_monitor.wrap(active_llm, session_key=chat_id),
-                                                max_steps=self.max_turn_steps,
-                                                max_tokens=self.max_turn_tokens,
-                                                max_seconds=self.max_turn_seconds,
-                                                max_repeated_tool_calls=self.max_repeated_tool_calls,
-                                                clock=self._clock,
-                                            )
-                                            break
-                                        self._emit_event(chat_id, event)
-                                        if on_event is not None:
-                                            on_event(event)
-                                        raise RuntimeError(event.error_message)
-                                    self._emit_event(chat_id, event)
-                                    if on_event is not None:
-                                        on_event(event)
-                                    if isinstance(event, TurnEnd):
-                                        turn_ended = True
-                                        reply = event.reply
-                                        continue
-                                    frame = self._stream_event_to_frame(
-                                        event, thinking_parts=thinking_parts, traces=traces
-                                    )
-                                    if frame is not None:
-                                        yielded_any_frame = True
-                                        yield frame
-                            if not retry_text_only:
-                                break
+                                if frame is not None:
+                                    yield frame
 
                         if aborted_reason is not None or turn_controller.signal.aborted:
                             aborted_payload = {

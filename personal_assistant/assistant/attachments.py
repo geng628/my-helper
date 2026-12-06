@@ -45,6 +45,7 @@ UPLOADS_SUBDIR = "uploads"
 DEFAULT_INBOUND_ATTACHMENT_PROMPT = "我刚刚发送了上述附件，请查看并说明内容或等待我的进一步指示。"
 _INBOUND_ATTACHMENT_HEADER = "【用户本轮附带以下工作区文件】"
 _DATE_ENVELOPE_LINE_RE = re.compile(r"^\[当前日期：[^\]]+\]\r?\n")
+_HEADER_BODY_SPLIT_RE = re.compile(r"\r?\n\r?\n")
 _INBOUND_IMAGE_LINE_RE = re.compile(r"^- 图片：`([^`\r\n]+)`（")
 _MAX_FILENAME_CHARS = 120
 _MAX_CAPTION_CHARS = 1024
@@ -670,14 +671,14 @@ def load_workspace_images(
     return LoadedWorkspaceImages(images=tuple(images), notices=tuple(notices))
 
 
-# 仅从标准入站附件提示头（首段 \n\n 之前）提取图片路径列表，绝不扫描普通对话正文
+# 仅从标准入站附件提示头（首段空行 LF/CRLF 之前）提取图片路径列表，绝不扫描普通对话正文
 def extract_inbound_image_paths(text: str) -> tuple[str, ...]:
     if not isinstance(text, str) or not text:
         return ()
     stripped = _DATE_ENVELOPE_LINE_RE.sub("", text.lstrip())
     if not stripped.startswith(_INBOUND_ATTACHMENT_HEADER):
         return ()
-    header_block = stripped.split("\n\n", 1)[0]
+    header_block = _HEADER_BODY_SPLIT_RE.split(stripped, maxsplit=1)[0]
     found: list[str] = []
     for line in header_block.splitlines()[1:]:
         matched = _INBOUND_IMAGE_LINE_RE.match(line.strip())
