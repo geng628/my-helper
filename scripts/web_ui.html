@@ -1488,6 +1488,38 @@
       }
     }
 
+    function checkApiKeyInputWarning(rawKey) {
+      const text = String(rawKey || "");
+      if (!text) return "";
+      if (/[\x00-\x1f\x7f]/.test(text)) {
+        return "API Key 不能包含空格或换行，请重新粘贴纯密钥。";
+      }
+      const clean = text.replace(/^ +| +$/g, "");
+      if (!clean) return "";
+      if (/\s/.test(clean)) {
+        return "API Key 不能包含空格或换行，请重新粘贴纯密钥。";
+      }
+      if (/^(https?|socks(?:4a?|5h?)?|wss?):\/\//i.test(clean)) {
+        return "填的像是网址或代理地址，不是模型 API Key；代理地址请填在「Telegram 主动值班」里。";
+      }
+      if (/^\d{6,}:[A-Za-z0-9_-]{20,}$/.test(clean)) {
+        return "填的像是 Telegram 机器人 Token，不是模型 API Key。";
+      }
+      return "";
+    }
+
+    function buildModelSetupPayload(presetId, presets, { apiKey = "", model = "", baseUrl = "" } = {}) {
+      const picked = (presets || []).find((p) => p.id === presetId);
+      const needsKey = !picked || Boolean(picked.needs_key);
+      const isCustom = presetId === "custom";
+      return {
+        preset: presetId,
+        api_key: needsKey ? String(apiKey || "").trim() : "",
+        model: String(model || "").trim(),
+        base_url: isCustom ? String(baseUrl || "").trim() : "",
+      };
+    }
+
     async function renderModelsTab({ onboarding = false } = {}) {
       modalBody.textContent = "加载模型预设中…";
       try {
@@ -1516,6 +1548,7 @@
             <label id="apiKeyRow">
               API Key（粘贴即可）
               <input id="apiKeyInput" type="password" autocomplete="off" placeholder="例如 sk-..." />
+              <div id="apiKeyWarn" class="setup-msg err" style="display:none;min-height:0;"></div>
             </label>
             <details id="advancedOptions">
               <summary style="cursor:pointer;color:var(--muted);font-size:12px;">高级选项（一般不用填）</summary>
@@ -1532,7 +1565,8 @@
             </details>
             <div id="setupMsg" class="setup-msg"></div>
             <div class="btn-row">
-              <button type="submit" class="primary">保存并立即生效</button>
+              <button type="button" id="btnModelTest">测试连通</button>
+              <button type="submit" id="btnModelSave" class="primary">保存并立即生效</button>
               ${onboarding ? '<button type="button" id="btnSkipOnboarding">稍后再配</button>' : ""}
             </div>
           </form>
@@ -1540,16 +1574,47 @@
 
         const presetSel = document.getElementById("presetSelect");
         const apiKeyRow = document.getElementById("apiKeyRow");
+        const apiKeyInput = document.getElementById("apiKeyInput");
+        const apiKeyWarn = document.getElementById("apiKeyWarn");
         const baseUrlRow = document.getElementById("baseUrlRow");
         const advancedOptions = document.getElementById("advancedOptions");
+        const setupMsg = document.getElementById("setupMsg");
+        const testModelBtn = document.getElementById("btnModelTest");
+        let configuredModels = (data.configured && data.configured.models) || {};
+
+        const readModelPayload = () => buildModelSetupPayload(presetSel.value, presets, {
+          apiKey: apiKeyInput.value,
+          model: document.getElementById("modelNameInput").value,
+          baseUrl: document.getElementById("baseUrlInput").value,
+        });
+
+        const syncApiKeyWarning = () => {
+          const picked = presets.find((p) => p.id === presetSel.value);
+          if (picked && !picked.needs_key) {
+            apiKeyWarn.style.display = "none";
+            apiKeyWarn.textContent = "";
+            return "";
+          }
+          const warn = checkApiKeyInputWarning(apiKeyInput.value);
+          apiKeyWarn.style.display = warn ? "block" : "none";
+          apiKeyWarn.textContent = warn;
+          return warn;
+        };
+
         const syncVisibility = () => {
           const picked = presets.find((p) => p.id === presetSel.value);
           apiKeyRow.style.display = picked && !picked.needs_key ? "none" : "flex";
           const isCustom = presetSel.value === "custom";
           baseUrlRow.style.display = isCustom ? "flex" : "none";
           if (isCustom) advancedOptions.open = true;
+          const savedEntry = configuredModels[presetSel.value];
+          apiKeyInput.placeholder = savedEntry && savedEntry.api_key_configured
+            ? "已保存（留空可直接点「测试连通」，或粘贴新 Key 覆盖）"
+            : "例如 sk-...";
+          syncApiKeyWarning();
         };
         presetSel.addEventListener("change", syncVisibility);
+        apiKeyInput.addEventListener("input", syncApiKeyWarning);
         syncVisibility();
 
         const skipBtn = document.getElementById("btnSkipOnboarding");
@@ -1557,35 +1622,72 @@
           skipBtn.addEventListener("click", () => modal.classList.remove("open"));
         }
 
+        testModelBtn.addEventListener("click", async () => {
+          const preWarn = syncApiKeyWarning();
+          if (preWarn) {
+            setupMsg.className = "setup-msg err";
+            setupMsg.textContent = preWarn;
+            return;
+          }
+          testModelBtn.disabled = true;
+          setupMsg.className = "setup-msg";
+          setupMsg.textContent = "正在测试模型连通性（最多 15 秒）…";
+          try {
+            const resp = await auth_fetch("/api/models/test", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(readModelPayload()),
+            });
+            const out = await resp.json().catch(() => ({}));
+            if (!resp.ok || !out.ok) {
+              setupMsg.className = "setup-msg err";
+              setupMsg.textContent = out.error || `连通测试失败（HTTP ${resp.status}）`;
+              return;
+            }
+            const lat = typeof out.latency_ms === "number" ? `，延迟 ${formatMs(out.latency_ms)}` : "";
+            setupMsg.className = "setup-msg ok";
+            setupMsg.textContent = `连接成功（${out.model || out.provider}${lat}），可以点击「保存并立即生效」！`;
+          } catch (err) {
+            setupMsg.className = "setup-msg err";
+            setupMsg.textContent = `连通测试请求异常：${err}`;
+          } finally {
+            testModelBtn.disabled = false;
+          }
+        });
+
         document.getElementById("modelSetupForm").addEventListener("submit", async (ev) => {
           ev.preventDefault();
-          const msgEl = document.getElementById("setupMsg");
-          msgEl.className = "setup-msg";
-          msgEl.textContent = "正在生成配置并切换…";
+          const preWarn = syncApiKeyWarning();
+          if (preWarn) {
+            setupMsg.className = "setup-msg err";
+            setupMsg.textContent = preWarn;
+            return;
+          }
+          setupMsg.className = "setup-msg";
+          setupMsg.textContent = "正在生成配置并切换…";
           try {
             const resp = await auth_fetch("/api/models/setup", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                preset: presetSel.value,
-                api_key: document.getElementById("apiKeyInput").value.trim(),
-                model: document.getElementById("modelNameInput").value.trim(),
-                base_url: document.getElementById("baseUrlInput").value.trim(),
-              }),
+              body: JSON.stringify(readModelPayload()),
             });
             const out = await resp.json().catch(() => ({}));
             if (!resp.ok) {
-              msgEl.className = "setup-msg err";
-              msgEl.textContent = out.error || "保存失败";
+              setupMsg.className = "setup-msg err";
+              setupMsg.textContent = out.error || "保存失败";
               return;
             }
-            msgEl.className = "setup-msg ok";
-            msgEl.textContent = `已自动生成配置并热生效（默认模型：${out.configured.default}），现在可以直接对话！`;
-            document.getElementById("apiKeyInput").value = "";
+            if (out.configured && out.configured.models) {
+              configuredModels = out.configured.models;
+            }
+            setupMsg.className = "setup-msg ok";
+            setupMsg.textContent = `已自动生成配置并热生效（默认模型：${out.configured.default}），现在可以直接对话！`;
+            apiKeyInput.value = "";
+            syncVisibility();
             await refreshStatus();
           } catch (err) {
-            msgEl.className = "setup-msg err";
-            msgEl.textContent = `请求异常：${err}`;
+            setupMsg.className = "setup-msg err";
+            setupMsg.textContent = `请求异常：${err}`;
           }
         });
       } catch (err) {
@@ -1638,7 +1740,10 @@
             <div class="form-grid">
               <label>
                 唯一授权 chat_id
-                <input id="tgChatIdInput" type="text" value="${escapeHtml(cfg.allowed_chat_id || tg.allowed_chat_id || "")}" placeholder="纯数字，例如 123456789" />
+                <div style="display:flex;gap:8px;align-items:center;">
+                  <input id="tgChatIdInput" type="text" style="flex:1;min-width:0;" value="${escapeHtml(cfg.allowed_chat_id || tg.allowed_chat_id || "")}" placeholder="点右侧按钮自动获取，或手填纯数字" />
+                  <button type="button" id="btnTgDetectChatId" ${tg.available ? "" : "disabled"} style="white-space:nowrap;">自动获取 Chat ID</button>
+                </div>
               </label>
               <label>
                 HTTP 代理（可选）
@@ -1646,7 +1751,7 @@
               </label>
             </div>
             <div class="setup-hint">
-              容器内若需经宿主机代理访问 Telegram，可填 <code>http://host.docker.internal:7890</code>（并在 compose.yaml 启用 extra_hosts）。
+              先在 Telegram 打开你自己的机器人点 <code>Start</code> 并随便发一句 <code>hi</code>，再点「自动获取 Chat ID」即可一键填入（直接走官方 <code>getUpdates</code>，无需第三方查询机器人）。容器内若需经宿主机代理访问 Telegram，可填 <code>http://host.docker.internal:7890</code>（并在 compose.yaml 启用 extra_hosts）。
             </div>
             <div class="form-grid">
               <label>
@@ -1673,10 +1778,53 @@
         const tgMsg = document.getElementById("tgMsg");
         const tgBadge = document.getElementById("tgStatusBadge");
         const tgProxyInput = document.getElementById("tgProxyInput");
+        const detectChatIdBtn = document.getElementById("btnTgDetectChatId");
         let proxyConfigured = Boolean(cfg.proxy_configured);
         let proxyDirty = false;
         tgProxyInput.addEventListener("input", () => {
           proxyDirty = true;
+        });
+
+        detectChatIdBtn.addEventListener("click", async () => {
+          detectChatIdBtn.disabled = true;
+          tgMsg.className = "setup-msg";
+          tgMsg.textContent = "正在通过 Telegram 官方接口自动获取 Chat ID…";
+          const detectPayload = {
+            bot_token: document.getElementById("tgTokenInput").value.trim(),
+          };
+          if (proxyDirty || !proxyConfigured) {
+            detectPayload.proxy_url = tgProxyInput.value.trim();
+          }
+          try {
+            const resp = await auth_fetch("/api/telegram/detect-chat-id", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(detectPayload),
+            });
+            const out = await resp.json().catch(() => ({}));
+            if (!resp.ok || !out.ok) {
+              tgMsg.className = "setup-msg err";
+              tgMsg.textContent = out.error || `自动获取失败（HTTP ${resp.status}）`;
+              return;
+            }
+            const detectedId = String(out.chat_id || "");
+            if (detectedId) {
+              document.getElementById("tgChatIdInput").value = detectedId;
+            }
+            const whoParts = [];
+            if (out.chat_name) whoParts.push(String(out.chat_name));
+            if (out.username && String(out.chat_name || "") !== `@${out.username}`) {
+              whoParts.push(`@${out.username}`);
+            }
+            const whoLabel = whoParts.length > 0 ? `（${whoParts.join(" / ")}）` : "";
+            tgMsg.className = "setup-msg ok";
+            tgMsg.textContent = `已自动识别并填入 Chat ID：${detectedId}${whoLabel}，可点击「测试连接」或「保存并启动」！`;
+          } catch (err) {
+            tgMsg.className = "setup-msg err";
+            tgMsg.textContent = `自动获取请求异常：${err}`;
+          } finally {
+            detectChatIdBtn.disabled = false;
+          }
         });
 
         document.getElementById("btnTgTest").addEventListener("click", async () => {
