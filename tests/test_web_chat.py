@@ -815,7 +815,12 @@ def test_web_ui_fetch_headers_and_allowed_targets_rules() -> None:
     post_fetches = re.findall(r'fetch\([^)]+method:\s*"POST"[^}]+\}', html, flags=re.DOTALL)
     assert len(post_fetches) >= 10
     for snippet in post_fetches:
-        assert "application/json" in snippet, f"POST fetch 缺少 application/json 请求头：{snippet}"
+        if '"/api/uploads"' in snippet:
+            assert '"X-Filename"' in snippet and '"Content-Type"' in snippet, (
+                f"/api/uploads POST fetch 必须携带 X-Filename 与 Content-Type：{snippet}"
+            )
+        else:
+            assert "application/json" in snippet, f"POST fetch 缺少 application/json 请求头：{snippet}"
     assert "auth_fetch(" in html and "Authorization" in html
     assert "advancedOptions.open = true" in html
     assert "AbortController" in html
@@ -1901,3 +1906,351 @@ def test_web_chat_security_hardening_and_sigterm_inflight_stream_regression(
     assert stream_aborted.is_set(), "SIGTERM 必须通过 abort_all 主动打断在途流式请求"
     assert elapsed < 4.0, f"SIGTERM 停机耗时过长：{elapsed:.2f}s"
 
+
+# 测试网页端 /api/uploads 上传鉴权与限流、/api/chat(/stream) 附件收发与 /api/workspace/file 防 XSS 安全下载
+def test_web_uploads_chat_attachments_and_secure_workspace_file_download(tmp_path: Path) -> None:
+    from urllib.parse import quote
+    from personal_assistant.ai import UserMessage
+    from personal_assistant.assistant.attachments import MAX_ATTACHMENT_BYTES
+
+    repo_root = Path(__file__).resolve().parent.parent
+    data_root = tmp_path / "data"
+    ws = data_root / "workspace"
+    cfg = data_root / "config"
+    mem = data_root / "memory"
+    for d in (ws / "out", cfg, mem):
+        d.mkdir(parents=True)
+    (cfg / "models.dsl").write_text("use deepseek sk-web-secret-999\n", encoding="utf-8")
+    (mem / "MEMORY.md").write_text("# Private Memory\n", encoding="utf-8")
+    (ws / "outside_uploads.txt").write_text("not in uploads\n", encoding="utf-8")
+    (ws / "out" / "结果 报告.html").write_text("<script>alert(1)</script><h1>ok</h1>", encoding="utf-8")
+    os.symlink(cfg / "models.dsl", ws / "sym_secret.txt")
+    os.symlink(cfg, ws / "sym_cfg_dir")
+    fifo_path = ws / "block.fifo"
+    os.mkfifo(fifo_path)
+
+    seen_prompts: list[str] = []
+
+    # 记录每轮用户输入并在首步调用 send_file 回传工作区文件的测试模型
+    class _AttachmentEchoLLM:
+        last_usage: TokenUsage | None = None
+
+        # 按轮次先调用 send_file 再输出回复
+        def __init__(self) -> None:
+            self._step = 0
+
+        # 流式返回工具调用或最终文本
+        def stream(self, context: Context, options: StreamOptions | None = None) -> Iterator[AssistantMessageEvent]:
+            del options
+            if self._step % 2 == 0:
+                for m in reversed(context.messages):
+                    if isinstance(m, UserMessage):
+                        seen_prompts.append(m.content)
+                        break
+                call = ToolCall(
+                    id=f"c_{self._step}",
+                    name="send_file",
+                    arguments=json.dumps({"path": "out/结果 报告.html", "caption": "导出报表"}),
+                )
+                msg = AssistantMessage(blocks=(call,), stop_reason="toolUse")
+                self._step += 1
+                yield StreamDone(reason="toolUse", message=msg)
+                return
+            reply = f"已处理第 {self._step // 2 + 1} 轮附件"
+            msg = AssistantMessage.from_text(reply, stop_reason="stop")
+            self._step += 1
+            yield TextDelta(content_index=0, text=reply, partial=msg)
+            yield StreamDone(reason="stop", message=msg)
+
+    app = AssistantApp(
+        data_root=data_root,
+        config_path=repo_root / "config" / "tools.json",
+        project_root=repo_root,
+        llm=_AttachmentEchoLLM(),
+        auto_consolidate=False,
+        auto_compact=False,
+    )
+    token = "web-attach-secret-token"
+    auth_hdr = {"Authorization": f"Bearer {token}"}
+    server = create_web_server(app, host="127.0.0.1", port=0, auth_token=token)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base_url = f"http://127.0.0.1:{server.server_port}"
+    png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRweb-upload-png"
+
+    try:
+        # 1. /api/uploads 鉴权、CSRF、空体与超大 Content-Length 413 守卫
+        st_noauth, _ = _raw_http_request(
+            base_url, "/api/uploads", method="POST", headers={"X-Filename": "a.png"}, body=png_bytes
+        )
+        assert st_noauth == 401
+
+        st_csrf, _ = _raw_http_request(
+            base_url,
+            "/api/uploads",
+            method="POST",
+            headers={**auth_hdr, "Origin": "https://evil.example", "X-Filename": "a.png"},
+            body=png_bytes,
+        )
+        assert st_csrf == 403
+
+        st_sfs, _ = _raw_http_request(
+            base_url,
+            "/api/uploads",
+            method="POST",
+            headers={**auth_hdr, "Sec-Fetch-Site": "cross-site", "X-Filename": "a.png"},
+            body=png_bytes,
+        )
+        assert st_sfs == 403
+
+        st_no_fname, _ = _raw_http_request(
+            base_url, "/api/uploads", method="POST", headers=auth_hdr, body=png_bytes
+        )
+        assert st_no_fname == 400
+
+        st_empty, _ = _raw_http_request(
+            base_url, "/api/uploads", method="POST", headers={**auth_hdr, "X-Filename": "a.png"}, body=b""
+        )
+        assert st_empty == 400
+
+        st_big, _ = _raw_http_request(
+            base_url,
+            "/api/uploads",
+            method="POST",
+            headers={
+                **auth_hdr,
+                "X-Filename": "huge.bin",
+                "Content-Length": str(MAX_ATTACHMENT_BYTES + 1),
+            },
+            body=b"",
+        )
+        assert st_big == 413
+
+        # 拒绝重复 Content-Length、非法数字/符号 Content-Length 与 Transfer-Encoding
+        for bad_hdrs in (
+            [("Authorization", f"Bearer {token}"), ("X-Filename", "a.bin"), ("Content-Length", "4"), ("Content-Length", "4")],
+            [("Authorization", f"Bearer {token}"), ("X-Filename", "a.bin"), ("Content-Length", "+4")],
+            [("Authorization", f"Bearer {token}"), ("X-Filename", "a.bin"), ("Content-Length", "4"), ("Transfer-Encoding", "chunked")],
+        ):
+            st_bad_cl, _ = _raw_http_request(base_url, "/api/uploads", method="POST", headers=bad_hdrs, body=b"abcd")
+            assert st_bad_cl == 400
+
+        # 截断上传（声明 Content-Length=100 但仅写 10 字节即半关闭连接）必须返回 400 且不落盘脏文件
+        uploads_before = set((ws / "uploads").rglob("*")) if (ws / "uploads").exists() else set()
+        with socket.create_connection(("127.0.0.1", server.server_port), timeout=5) as raw_sock:
+            raw_req = (
+                f"POST /api/uploads HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{server.server_port}\r\n"
+                f"Authorization: Bearer {token}\r\n"
+                f"X-Filename: truncated.bin\r\n"
+                f"Content-Length: 100\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("ascii") + b"0123456789"
+            raw_sock.sendall(raw_req)
+            raw_sock.shutdown(socket.SHUT_WR)
+            resp_bytes = b""
+            while True:
+                part = raw_sock.recv(4096)
+                if not part:
+                    break
+                resp_bytes += part
+        assert resp_bytes.startswith(b"HTTP/1.0 400") or resp_bytes.startswith(b"HTTP/1.1 400")
+        uploads_after = set((ws / "uploads").rglob("*")) if (ws / "uploads").exists() else set()
+        assert [p for p in uploads_after - uploads_before if p.is_file()] == []
+
+        # 2. 合法 UTF-8 文件名上传（URL 编码 X-Filename + PNG 魔数检测）
+        st_up, up_body = _raw_http_request(
+            base_url,
+            "/api/uploads",
+            method="POST",
+            headers={
+                **auth_hdr,
+                "X-Filename": quote("测试 截图.png"),
+                "Content-Type": "application/octet-stream",
+            },
+            body=png_bytes,
+        )
+        assert st_up == 200
+        meta = json.loads(up_body)
+        assert meta["rel_path"].startswith("uploads/")
+        assert meta["filename"] == "测试_截图.png"
+        assert meta["kind"] == "image"
+        assert meta["media_type"] == "image/png"
+        assert meta["size_bytes"] == len(png_bytes)
+
+        # 3. POST /api/chat 与 /api/chat/stream 拒绝指向 uploads/ 以外、越界与 ENAMETOOLONG 附件（均返回 400 而非 500/断连）
+        for bad_att in (
+            ["../config/models.dsl"],
+            ["data/memory/MEMORY.md"],
+            ["outside_uploads.txt"],
+            ["sym_secret.txt"],
+            ["uploads/" + ("a" * 300)],
+            [123],
+        ):
+            for endpoint in ("/api/chat", "/api/chat/stream"):
+                st_bad_att, _ = _raw_http_request(
+                    base_url,
+                    endpoint,
+                    method="POST",
+                    headers={**auth_hdr, "Content-Type": "application/json"},
+                    body=json.dumps({"message": "看图", "attachments": bad_att}).encode("utf-8"),
+                )
+                assert st_bad_att == 400, f"预期 {endpoint} 返回 400，实际 {st_bad_att}（att={bad_att!r}）"
+
+        # 4. POST /api/chat 携带合法已上传附件，校验模型入参提示与返回 files
+        st_chat, chat_body = _raw_http_request(
+            base_url,
+            "/api/chat",
+            method="POST",
+            headers={**auth_hdr, "Content-Type": "application/json"},
+            body=json.dumps({"message": "请分析截图", "chat_id": "web-att-1", "attachments": [meta["rel_path"]]}).encode("utf-8"),
+        )
+        assert st_chat == 200
+        chat_json = json.loads(chat_body)
+        assert "data/workspace/uploads/" in seen_prompts[0] and "请分析截图" in seen_prompts[0]
+        assert len(chat_json["files"]) == 1
+        assert chat_json["files"][0]["rel_path"] == "out/结果 报告.html"
+        assert chat_json["files"][0]["caption"] == "导出报表"
+
+        # 5. POST /api/chat/stream 纯附件无文字消息，验证 done SSE 帧携带 files
+        st_sse, sse_body = _raw_http_request(
+            base_url,
+            "/api/chat/stream",
+            method="POST",
+            headers={**auth_hdr, "Content-Type": "application/json"},
+            body=json.dumps({"message": "", "chat_id": "web-att-2", "attachments": [meta["rel_path"]]}).encode("utf-8"),
+        )
+        assert st_sse == 200
+        sse_frames = [
+            json.loads(line.removeprefix("data:").strip())
+            for line in sse_body.splitlines()
+            if line.startswith("data:")
+        ]
+        done_frame = next(f for f in sse_frames if f["type"] == "done")
+        assert len(done_frame["files"]) == 1
+        assert done_frame["files"][0]["rel_path"] == "out/结果 报告.html"
+
+        # 6. GET /api/workspace/file 鉴权与防存储型 XSS 安全响应头
+        dl_url = f"/api/workspace/file?path={quote('out/结果 报告.html')}"
+        st_dl_unauth, _ = _raw_http_request(base_url, dl_url)
+        assert st_dl_unauth == 401
+
+        st_dl, dl_hdrs, dl_body = _raw_http_request_with_headers(base_url, dl_url, headers=auth_hdr)
+        assert st_dl == 200
+        assert dl_body == "<script>alert(1)</script><h1>ok</h1>"
+        hdr_map = {k.lower(): v for k, v in dl_hdrs}
+        assert hdr_map["x-content-type-options"] == "nosniff"
+        assert hdr_map["content-disposition"].startswith("attachment; filename=")
+        assert "filename*=UTF-8''" in hdr_map["content-disposition"]
+        assert "private" in hdr_map["cache-control"] and "no-store" in hdr_map["cache-control"]
+        assert hdr_map["content-type"] == "application/octet-stream"
+        assert "default-src 'none'" in hdr_map["content-security-policy"]
+
+        # 7. GET /api/workspace/file 拦截路径穿越、config/memory、软链、中间软链目录与 FIFO
+        for bad_q in (
+            "",
+            "../config/models.dsl",
+            "data/config/models.dsl",
+            "data/memory/MEMORY.md",
+            "sym_secret.txt",
+            "sym_cfg_dir/models.dsl",
+            "block.fifo",
+            "out",
+            "does_not_exist.txt",
+        ):
+            st_bad_dl, bad_dl_body = _raw_http_request(
+                base_url,
+                f"/api/workspace/file?path={quote(bad_q)}",
+                headers=auth_hdr,
+            )
+            assert st_bad_dl == 400, f"预期拦截下载路径 {bad_q!r}，实际 HTTP {st_bad_dl}"
+            assert "sk-web-secret-999" not in bad_dl_body
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=3.0)
+        app.close()
+
+
+# 测试 web_ui.html 上传按钮/粘贴图片/下载卡片脚本语法及防 DOM XSS 安全性
+def test_web_ui_upload_and_outbound_files_xss_safety() -> None:
+    import shutil
+    import subprocess
+
+    if shutil.which("node") is None:
+        pytest.skip("本机未安装 node，跳过前端附件渲染单测")
+
+    html = (Path(__file__).resolve().parent.parent / "scripts" / "web_ui.html").read_text(encoding="utf-8")
+    for marker in ("/api/uploads", "/api/workspace/file", "btnUpload", "fileInput", "pendingAttachments", "renderOutboundFiles"):
+        assert marker in html, f"web_ui.html 缺少附件收发标记：{marker}"
+
+    # 1. 全量 <script> 语法校验
+    script_start = html.index("<script>") + len("<script>")
+    script_end = html.rindex("</script>")
+    full_js = html[script_start:script_end]
+    chk = subprocess.run(["node", "--check"], input=full_js, capture_output=True, text=True, check=False)
+    assert chk.returncode == 0, f"web_ui.html JS 语法错误：{chk.stderr}"
+
+    # 2. 在模拟 DOM 下验证 renderOutboundFiles 对恶意文件名与说明文字绝不执行 HTML 注入（纯 textContent）
+    start = html.index("function escapeHtml(")
+    end = html.index("async function refreshStatus(")
+    js_snippet = html[start:end]
+    node_script = f"""
+const assert = require("node:assert/strict");
+function makeElement(tag) {{
+  return {{
+    tagName: tag.toUpperCase(),
+    className: "",
+    textContent: "",
+    innerHTML: "",
+    attrs: {{}},
+    children: [],
+    listeners: {{}},
+    style: {{}},
+    setAttribute(k, v) {{ this.attrs[k] = String(v); }},
+    getAttribute(k) {{ return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }},
+    appendChild(c) {{ this.children.push(c); return c; }},
+    insertBefore(n, r) {{ const i = this.children.indexOf(r); if (i === -1) this.children.push(n); else this.children.splice(i, 0, n); return n; }},
+    addEventListener(ev, fn) {{ this.listeners[ev] = fn; }},
+  }};
+}}
+const document = {{ createElement: makeElement }};
+const chatEl = {{ scrollTop: 0, scrollHeight: 0, appendChild() {{}} }};
+const emptyEl = null;
+const sessionStorage = {{ getItem() {{ return ""; }} }};
+{js_snippet}
+const wrap = makeElement("div");
+const evilName = '<img src=x onerror=alert(1)>.txt';
+const evilCaption = '<script>alert("xss")<\\/script>';
+renderOutboundFiles(wrap, [{{
+  rel_path: "out/a.txt",
+  filename: evilName,
+  kind: "file",
+  media_type: "text/plain",
+  size_bytes: 2048,
+  caption: evilCaption,
+}}]);
+assert.equal(wrap.children.length, 1);
+const listEl = wrap.children[0];
+assert.equal(listEl.className, "file-cards");
+const serialized = JSON.stringify(listEl);
+assert(serialized.includes("textContent"), "should populate textContent");
+function walkNoInnerHtml(node) {{
+  assert.equal(node.innerHTML, "", "file card must never use innerHTML");
+  for (const ch of node.children) walkNoInnerHtml(ch);
+}}
+walkNoInnerHtml(listEl);
+const links = [];
+function collectLinks(node) {{
+  if (node.tagName === "A") links.push(node);
+  for (const ch of node.children) collectLinks(ch);
+}}
+collectLinks(listEl);
+assert.equal(links.length, 1);
+assert.equal(links[0].href, "/api/workspace/file?path=out%2Fa.txt");
+assert.equal(links[0].download, evilName);
+console.log("WEB_UI_FILES_XSS_OK");
+"""
+    proc = subprocess.run(["node", "-e", node_script], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"Node DOM XSS 校验失败：{proc.stderr or proc.stdout}"
+    assert "WEB_UI_FILES_XSS_OK" in proc.stdout
