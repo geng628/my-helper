@@ -33,6 +33,8 @@ from personal_assistant.shared.primitives import (
     parse_iso_date,
     require_non_negative_float,
     require_positive_int,
+    supports_nonreaping_wait,
+    wait_process_exit_without_reaping,
 )
 
 CollectStatus = Literal["ok", "empty", "skipped", "failed"]
@@ -167,7 +169,7 @@ def collect_jsonl_sources(
         return [dir_err] if dir_err is not None else []
     ref_now = to_shanghai_datetime(now) if now is not None else store.now()
     reports: list[SourceCollectReport] = []
-    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
 
     for path in sorted(store.sources_dir.iterdir()):
         if not path.name.endswith(".jsonl"):
@@ -176,12 +178,25 @@ def collect_jsonl_sources(
         if abort_signal is not None and abort_signal.aborted:
             reports.append(SourceCollectReport(source=src, status="skipped", detail="已收到取消信号"))
             break
-        if path.is_symlink():
+        try:
+            lst = os.lstat(path)
+        except OSError as exc:
+            reports.append(SourceCollectReport(source=src, status="failed", detail=f"读取失败：{exc}"))
+            continue
+        if stat.S_ISLNK(lst.st_mode):
             reports.append(SourceCollectReport(source=src, status="failed", detail="拒绝符号链接文件"))
+            continue
+        if not stat.S_ISREG(lst.st_mode):
+            reports.append(SourceCollectReport(source=src, status="failed", detail="拒绝非普通文件"))
             continue
         try:
             fd = os.open(path, open_flags)
-            with os.fdopen(fd, "rb") as fh:
+            try:
+                fh = os.fdopen(fd, "rb")
+            except BaseException:
+                os.close(fd)
+                raise
+            with fh:
                 st = os.fstat(fh.fileno())
                 if not stat.S_ISREG(st.st_mode):
                     reports.append(SourceCollectReport(source=src, status="failed", detail="拒绝非普通文件"))
@@ -254,7 +269,7 @@ def _sanitized_probe_env() -> dict[str, str]:
     return clean
 
 
-# 在独立进程组中执行单个受控探针脚本，支持超时与 AbortSignal 整组强杀，以及有界输出读取防管道死锁
+# 在独立进程组中执行单个受控探针脚本：非回收等待保 PID 钉住、os.read 排空防缓冲锁死锁、回收前整组清孙防泄漏与 PID 复用误杀
 def _run_probe_process(
     argv: list[str],
     *,
@@ -273,68 +288,134 @@ def _run_probe_process(
     )
     out_chunks: list[bytes] = []
     err_chunks: list[bytes] = []
+    wake = threading.Event()
+    reap_lock = threading.Lock()
+    reaped = False
 
-    # 后台读取流并封顶字节数，读完上限后继续排空防止子进程写阻塞
+    # 用底层 os.read 排空管道并由读线程自身收口 close，彻底避开 CPython BufferedReader 跨线程 close 锁竞态
     def _drain(stream: BinaryIO | None, bucket: list[bytes], limit: int) -> None:
         if stream is None:
             return
+        fd = stream.fileno()
         total = 0
-        while True:
-            data = stream.read(4096)
-            if not data:
-                break
-            if total < limit:
-                take = data[: limit - total]
-                bucket.append(take)
-                total += len(take)
-
-    # 强制终止整个探针进程组，杜绝孤儿孙进程残留
-    def _kill_group() -> None:
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        except OSError:
-            proc.kill()
+            while True:
+                try:
+                    data = os.read(fd, 4096)
+                except InterruptedError:
+                    continue
+                except OSError:
+                    break
+                if not data:
+                    break
+                if total < limit:
+                    take = data[: limit - total]
+                    bucket.append(take)
+                    total += len(take)
+        finally:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+    # 仅在主进程尚未被回收（PID 仍钉住）时向进程组发送 SIGKILL，严防回收后 PID 复用误杀
+    def _kill_group() -> None:
+        with reap_lock:
+            if reaped or proc.returncode is not None:
+                return
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+
+    # 在进程组清理完成后原子回收主进程退出码并锁定后续 killpg
+    def _reap_proc(timeout: float = 2.0) -> None:
+        nonlocal reaped
+        with reap_lock:
+            if reaped:
+                return
+            try:
+                proc.wait(timeout=timeout)
+                reaped = True
+            except subprocess.TimeoutExpired:
+                pass
+
+    # 等待探针主进程退出并唤醒主线程（优先非回收等待，让主线程在回收 PID 前彻底清理残留孙进程）
+    def _wait_leader() -> None:
+        try:
+            if supports_nonreaping_wait():
+                wait_process_exit_without_reaping(proc.pid, timeout=None)
+            else:
+                _reap_proc(timeout=timeout_seconds + 2.0)
+        finally:
+            wake.set()
+
+    # 取消信号回调：在 PID 未回收前立即强杀进程组并唤醒主等待线程
+    def _on_abort() -> None:
+        _kill_group()
+        wake.set()
 
     t_out = threading.Thread(target=_drain, args=(proc.stdout, out_chunks, MAX_PROBE_OUTPUT_BYTES), daemon=True)
     t_err = threading.Thread(target=_drain, args=(proc.stderr, err_chunks, 16 * 1024), daemon=True)
-    t_out.start()
-    t_err.start()
-    unsub = abort_signal.subscribe(_kill_group) if abort_signal is not None else None
-    deadline = time.monotonic() + timeout_seconds
+    t_wait = threading.Thread(target=_wait_leader, daemon=True)
+    out_started = False
+    err_started = False
+    wait_started = False
+    unsub = abort_signal.subscribe(_on_abort) if abort_signal is not None else None
     reason = ""
     try:
-        while proc.poll() is None:
-            if abort_signal is not None and abort_signal.aborted:
-                _kill_group()
-                reason = "aborted"
-                break
-            if time.monotonic() >= deadline:
-                _kill_group()
-                reason = "timeout"
-                break
-            time.sleep(0.02)
-        try:
-            proc.wait(timeout=2.0)
-        except subprocess.TimeoutExpired:
+        t_out.start()
+        out_started = True
+        t_err.start()
+        err_started = True
+        t_wait.start()
+        wait_started = True
+
+        waited = wake.wait(timeout=timeout_seconds)
+        if abort_signal is not None and abort_signal.aborted:
             _kill_group()
-            reason = reason or "timeout"
-            try:
-                proc.wait(timeout=1.0)
-            except subprocess.TimeoutExpired:
-                pass
-        if not reason and abort_signal is not None and abort_signal.aborted:
             reason = "aborted"
+        elif not waited:
+            _kill_group()
+            reason = "timeout"
+        else:
+            # 主进程已退出且 PID 仍钉住：给管道读线程短暂收尾窗口，随后无条件清理同组残留孙进程再回收主进程
+            drain_deadline = time.monotonic() + 0.15
+            for th in (t_out, t_err):
+                rem = max(0.0, drain_deadline - time.monotonic())
+                if th.is_alive():
+                    th.join(timeout=rem)
+            _kill_group()
+            if abort_signal is not None and abort_signal.aborted:
+                reason = "aborted"
+        _reap_proc(timeout=2.0)
+    except BaseException:
+        _kill_group()
+        _reap_proc(timeout=2.0)
+        raise
     finally:
         if unsub is not None:
             unsub()
-        t_out.join(timeout=2.0)
-        t_err.join(timeout=2.0)
-        if proc.stdout is not None:
-            proc.stdout.close()
-        if proc.stderr is not None:
-            proc.stderr.close()
+        _kill_group()
+        _reap_proc(timeout=1.0)
+        for th, started in ((t_out, out_started), (t_err, err_started), (t_wait, wait_started)):
+            if started and th.is_alive():
+                th.join(timeout=2.0)
+        if not out_started and proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+        if not err_started and proc.stderr is not None:
+            try:
+                proc.stderr.close()
+            except OSError:
+                pass
     return proc.returncode, b"".join(out_chunks), b"".join(err_chunks), reason
 
 
