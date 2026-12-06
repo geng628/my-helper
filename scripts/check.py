@@ -1,4 +1,4 @@
-"""纯标准库确定性一键体检脚本：收敛单测、覆盖率、离线检索、5 树中文注释、4 树类型忽略、配置/Workflow 卫生、开源隐私防泄漏、隐形怪字符、Markdown 断链、核心文档体积上限与 git diff 守卫。"""
+"""纯标准库确定性一键体检脚本：收敛单测、覆盖率、离线检索、5 树中文注释、4 树类型忽略、配置/Workflow 卫生、开源隐私防泄漏、隐形怪字符、测试卫生防假测试棘轮、Markdown 断链、核心文档体积上限与 git diff 守卫。"""
 from __future__ import annotations
 
 import argparse
@@ -94,6 +94,17 @@ SAFE_HOME_USERNAMES: frozenset[str] = frozenset(
     }
 )
 INVISIBLE_CHAR_ALLOWLIST: frozenset[str] = frozenset()
+_PROD_SOURCE_TREES: tuple[str, ...] = ("personal_assistant", "plugins", "scripts")
+_TEST_TMP_PARAM_NAMES: frozenset[str] = frozenset({"tmp_path", "tmpdir", "tmp_dir", "temp_dir"})
+_ALLOWED_NON_TEST_FILENAMES: frozenset[str] = frozenset({"__init__.py", "conftest.py"})
+# 生产源码文本读取豁免棘轮（文件 -> 允许的最大读取点数）：仅收纳既有架构元守卫与前端 HTML/Node 契约测试，禁止新增且只减不增
+SOURCE_SCRAPING_TEST_RATCHET: dict[str, int] = {
+    "tests/test_architecture.py": 8,
+    "tests/test_cancellation.py": 1,
+    "tests/test_history_plugin.py": 1,
+    "tests/test_step3_memory.py": 4,
+    "tests/test_web_chat.py": 7,
+}
 _URL_STRIP_RE = re.compile(r"""https?://[^\s)\]>'"`]+""")
 _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("私钥 PEM 头", re.compile("-----BEGIN " + r"[A-Z0-9 ]*PRIVATE KEY-----")),
@@ -1149,7 +1160,509 @@ def check_invisible_chars(
     )
 
 
-# 守卫 8：执行 git diff --check 与 git diff --cached --check，拦截尾随空白与冲突标记
+# 判断字符串字面量是否指向受保护的生产源码目录（personal_assistant / plugins / scripts）
+def _str_targets_prod_source(value: str) -> bool:
+    norm = value.replace("\\", "/").lstrip("./")
+    if norm in _PROD_SOURCE_TREES:
+        return True
+    return any(norm.startswith(f"{tree}/") for tree in _PROD_SOURCE_TREES)
+
+
+_TEMPFILE_FACTORIES: frozenset[str] = frozenset(
+    {"TemporaryDirectory", "mkdtemp", "NamedTemporaryFile", "SpooledTemporaryFile"}
+)
+
+
+# 判断 AST 表达式是否源自临时测试目录夹具（避免把 tmp_path 或 TemporaryDirectory 下构造的假源码误判为生产源码读取）
+def _expr_references_tmp(node: ast.AST, tmp_vars: set[str]) -> bool:
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Name) and sub.id in tmp_vars:
+            return True
+        if isinstance(sub, ast.Call):
+            fn = sub.func
+            if isinstance(fn, ast.Attribute) and fn.attr in _TEMPFILE_FACTORIES:
+                return True
+            if isinstance(fn, ast.Name) and fn.id in _TEMPFILE_FACTORIES:
+                return True
+    return False
+
+
+# 判断 AST 表达式是否指向生产源码树路径或生产模块 __file__
+def _expr_targets_prod_source(
+    node: ast.AST,
+    prod_vars: set[str],
+    tmp_vars: set[str],
+    prod_returning_helpers: set[str],
+) -> bool:
+    if _expr_references_tmp(node, tmp_vars):
+        return False
+    if isinstance(node, ast.Name):
+        return node.id in prod_vars
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return _str_targets_prod_source(node.value)
+    if isinstance(node, ast.JoinedStr):
+        for part in node.values:
+            if isinstance(part, ast.Constant) and isinstance(part.value, str):
+                if any(f"{tree}/" in part.value.replace("\\", "/") for tree in _PROD_SOURCE_TREES):
+                    return True
+        return False
+    if isinstance(node, ast.Attribute):
+        if node.attr == "__file__":
+            return True
+        return _expr_targets_prod_source(node.value, prod_vars, tmp_vars, prod_returning_helpers)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+        if _expr_targets_prod_source(node.left, prod_vars, tmp_vars, prod_returning_helpers):
+            return True
+        if isinstance(node.right, ast.Constant) and isinstance(node.right.value, str):
+            return _str_targets_prod_source(node.right.value)
+        return False
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return _expr_targets_prod_source(
+            node.left, prod_vars, tmp_vars, prod_returning_helpers
+        ) or _expr_targets_prod_source(node.right, prod_vars, tmp_vars, prod_returning_helpers)
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        return any(_expr_targets_prod_source(elt, prod_vars, tmp_vars, prod_returning_helpers) for elt in node.elts)
+    if isinstance(node, ast.Dict):
+        return any(
+            val is not None and _expr_targets_prod_source(val, prod_vars, tmp_vars, prod_returning_helpers)
+            for val in node.values
+        )
+    if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp)):
+        return any(
+            _expr_targets_prod_source(gen.iter, prod_vars, tmp_vars, prod_returning_helpers)
+            for gen in node.generators
+        )
+    if isinstance(node, ast.Call):
+        fn = node.func
+        if isinstance(fn, ast.Name):
+            if fn.id in prod_returning_helpers:
+                return True
+            if fn.id in ("Path", "str", "sorted", "list", "tuple", "set", "iter"):
+                return any(
+                    _expr_targets_prod_source(arg, prod_vars, tmp_vars, prod_returning_helpers) for arg in node.args
+                )
+        if isinstance(fn, ast.Attribute):
+            if fn.attr in (
+                "joinpath",
+                "rglob",
+                "glob",
+                "iterdir",
+                "resolve",
+                "with_name",
+                "with_suffix",
+                "items",
+                "values",
+            ):
+                if _expr_targets_prod_source(fn.value, prod_vars, tmp_vars, prod_returning_helpers):
+                    return True
+                if fn.attr == "joinpath":
+                    return any(
+                        isinstance(arg, ast.Constant) and isinstance(arg.value, str) and _str_targets_prod_source(arg.value)
+                        for arg in node.args
+                    )
+            if fn.attr == "join":
+                return any(
+                    _expr_targets_prod_source(arg, prod_vars, tmp_vars, prod_returning_helpers) for arg in node.args
+                )
+            if fn.attr == "Path":
+                return any(
+                    _expr_targets_prod_source(arg, prod_vars, tmp_vars, prod_returning_helpers) for arg in node.args
+                )
+    return False
+
+
+# 判断 open(...) 调用是否属于读模式（省略 mode 或 mode 含 'r' 视为读取，显式写/追加模式跳过）
+def _is_read_open_mode(args: list[ast.expr], keywords: list[ast.keyword], *, mode_pos: int) -> bool:
+    mode_val: str | None = None
+    if len(args) > mode_pos and isinstance(args[mode_pos], ast.Constant) and isinstance(args[mode_pos].value, str):
+        mode_val = args[mode_pos].value
+    for kw in keywords:
+        if kw.arg == "mode" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+            mode_val = kw.value.value
+    return mode_val is None or "r" in mode_val
+
+
+# 提取调用节点的首个位置参数或指定关键字参数（防 open(file=...) 等具名参数绕过）
+def _first_arg_or_kw(node: ast.Call, *kw_names: str) -> ast.AST | None:
+    if node.args:
+        return node.args[0]
+    for kw in node.keywords:
+        if kw.arg in kw_names:
+            return kw.value
+    return None
+
+
+# 识别 AST 调用是否属于文件文本/字节读取或 inspect 源码反射，返回 (类型, 目标表达式)
+def _classify_source_read_call(node: ast.Call) -> tuple[str | None, ast.AST | None]:
+    fn = node.func
+    if isinstance(fn, ast.Attribute) and fn.attr in ("getsource", "getsourcelines", "getsourcefile"):
+        return "inspect", _first_arg_or_kw(node, "object")
+    if isinstance(fn, ast.Name) and fn.id in ("getsource", "getsourcelines", "getsourcefile"):
+        return "inspect", _first_arg_or_kw(node, "object")
+    if isinstance(fn, ast.Attribute) and fn.attr in ("read_text", "read_bytes"):
+        return "path_read", fn.value
+    if isinstance(fn, ast.Attribute) and fn.attr == "open":
+        if isinstance(fn.value, ast.Name) and fn.value.id in ("io", "codecs", "tokenize"):
+            kw_target = "file" if fn.value.id == "io" else "filename"
+            target = _first_arg_or_kw(node, kw_target)
+            if target is not None and (
+                fn.value.id == "tokenize" or _is_read_open_mode(node.args, node.keywords, mode_pos=1)
+            ):
+                return "path_read", target
+            return None, None
+        if _is_read_open_mode(node.args, node.keywords, mode_pos=0):
+            return "path_read", fn.value
+        return None, None
+    if isinstance(fn, ast.Attribute) and fn.attr == "getlines":
+        target = _first_arg_or_kw(node, "filename")
+        if target is not None:
+            return "path_read", target
+    if isinstance(fn, ast.Name) and fn.id == "open":
+        target = _first_arg_or_kw(node, "file")
+        if target is not None and _is_read_open_mode(node.args, node.keywords, mode_pos=1):
+            return "path_read", target
+    return None, None
+
+
+# 扫描单个测试文件 AST，返回所有针对生产源码树的读取位置 (lineno, 摘要)
+def _find_source_scraping_reads(tree: ast.Module) -> list[tuple[int, str]]:
+    mod_prod_vars: set[str] = set()
+    prod_returning_helpers: set[str] = set()
+    reader_helpers: dict[str, tuple[set[int], set[str]]] = {}
+
+    # 第一遍：收集模块级生产路径变量、返回生产路径列表的辅助函数以及读取参数文件的辅助函数
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign):
+            for tgt in stmt.targets:
+                if isinstance(tgt, ast.Name) and _expr_targets_prod_source(
+                    stmt.value, mod_prod_vars, set(), prod_returning_helpers
+                ):
+                    mod_prod_vars.add(tgt.id)
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
+            if _expr_targets_prod_source(stmt.value, mod_prod_vars, set(), prod_returning_helpers):
+                mod_prod_vars.add(stmt.target.id)
+
+    for stmt in tree.body:
+        if not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) or stmt.name.startswith("test_"):
+            continue
+        pos_param_names = [arg.arg for arg in stmt.args.posonlyargs] + [arg.arg for arg in stmt.args.args]
+        kw_param_names = [arg.arg for arg in stmt.args.args] + [arg.arg for arg in stmt.args.kwonlyargs]
+        all_param_names = set(pos_param_names) | set(kw_param_names)
+        local_prod = set(mod_prod_vars)
+        for sub in ast.walk(stmt):
+            if isinstance(sub, ast.Assign):
+                for tgt in sub.targets:
+                    if isinstance(tgt, ast.Name) and _expr_targets_prod_source(
+                        sub.value, local_prod, set(), prod_returning_helpers
+                    ):
+                        local_prod.add(tgt.id)
+            elif isinstance(sub, ast.For):
+                if _expr_targets_prod_source(sub.iter, local_prod, set(), prod_returning_helpers):
+                    for name_node in ast.walk(sub.target):
+                        if isinstance(name_node, ast.Name):
+                            local_prod.add(name_node.id)
+            elif isinstance(sub, ast.Return) and sub.value is not None:
+                if _expr_targets_prod_source(sub.value, local_prod, set(), prod_returning_helpers):
+                    prod_returning_helpers.add(stmt.name)
+            elif isinstance(sub, ast.Call):
+                kind, target = _classify_source_read_call(sub)
+                if kind == "path_read" and isinstance(target, ast.Name) and target.id in all_param_names:
+                    idxs, names = reader_helpers.setdefault(stmt.name, (set(), set()))
+                    if target.id in pos_param_names:
+                        idxs.add(pos_param_names.index(target.id))
+                    if target.id in kw_param_names:
+                        names.add(target.id)
+
+    hits: dict[int, str] = {}
+
+    # 递归扫描语句块中的路径绑定、循环变量与源码读取调用（遵循 Python 函数级作用域，if/with/try/for 共享同一变量集）
+    def _scan_block(stmts: list[ast.stmt], prod_vars: set[str], tmp_vars: set[str]) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if isinstance(stmt, ast.Assign):
+                for tgt in stmt.targets:
+                    if isinstance(tgt, ast.Name):
+                        if _expr_references_tmp(stmt.value, tmp_vars):
+                            tmp_vars.add(tgt.id)
+                            prod_vars.discard(tgt.id)
+                        elif _expr_targets_prod_source(stmt.value, prod_vars, tmp_vars, prod_returning_helpers):
+                            prod_vars.add(tgt.id)
+                            tmp_vars.discard(tgt.id)
+            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
+                if _expr_references_tmp(stmt.value, tmp_vars):
+                    tmp_vars.add(stmt.target.id)
+                    prod_vars.discard(stmt.target.id)
+                elif _expr_targets_prod_source(stmt.value, prod_vars, tmp_vars, prod_returning_helpers):
+                    prod_vars.add(stmt.target.id)
+                    tmp_vars.discard(stmt.target.id)
+            elif isinstance(stmt, ast.For):
+                if _expr_targets_prod_source(stmt.iter, prod_vars, tmp_vars, prod_returning_helpers):
+                    for name_node in ast.walk(stmt.target):
+                        if isinstance(name_node, ast.Name):
+                            prod_vars.add(name_node.id)
+                            tmp_vars.discard(name_node.id)
+                elif _expr_references_tmp(stmt.iter, tmp_vars):
+                    for name_node in ast.walk(stmt.target):
+                        if isinstance(name_node, ast.Name):
+                            tmp_vars.add(name_node.id)
+                            prod_vars.discard(name_node.id)
+            elif isinstance(stmt, ast.With):
+                for item in stmt.items:
+                    if item.optional_vars and isinstance(item.optional_vars, ast.Name):
+                        if _expr_references_tmp(item.context_expr, tmp_vars):
+                            tmp_vars.add(item.optional_vars.id)
+                            prod_vars.discard(item.optional_vars.id)
+
+            # 仅遍历当前语句的表达式节点，避免越界侵入子语句块重复触发或丢失作用域变量
+            _inspect_stmt_expressions(stmt, prod_vars, tmp_vars)
+
+            # Python 中 if/with/try/for 不引入新词法作用域，直接传递当前作用域变量集防跨分支漏报或误报
+            for child_attr in ("body", "orelse", "finalbody"):
+                child = getattr(stmt, child_attr, None)
+                if isinstance(child, list):
+                    _scan_block(child, prod_vars, tmp_vars)
+            if isinstance(stmt, ast.Try):
+                for handler in stmt.handlers:
+                    _scan_block(handler.body, prod_vars, tmp_vars)
+
+    # 在单条语句的表达式子树内检查直接读取、推导式读取与辅助读取函数调用
+    def _inspect_stmt_expressions(stmt: ast.stmt, prod_vars: set[str], tmp_vars: set[str]) -> None:
+        # 遍历表达式节点，不进入子语句列表（body/orelse/finalbody/handlers）与嵌套定义
+        def _walk_expr(node: ast.AST, cur_prod: set[str], cur_tmp: set[str]) -> None:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                return
+            if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
+                comp_prod = set(cur_prod)
+                comp_tmp = set(cur_tmp)
+                for gen in node.generators:
+                    _walk_expr(gen.iter, comp_prod, comp_tmp)
+                    if _expr_targets_prod_source(gen.iter, comp_prod, comp_tmp, prod_returning_helpers):
+                        for name_node in ast.walk(gen.target):
+                            if isinstance(name_node, ast.Name):
+                                comp_prod.add(name_node.id)
+                    elif _expr_references_tmp(gen.iter, comp_tmp):
+                        for name_node in ast.walk(gen.target):
+                            if isinstance(name_node, ast.Name):
+                                comp_tmp.add(name_node.id)
+                    for cond in gen.ifs:
+                        _walk_expr(cond, comp_prod, comp_tmp)
+                if isinstance(node, ast.DictComp):
+                    _walk_expr(node.key, comp_prod, comp_tmp)
+                    _walk_expr(node.value, comp_prod, comp_tmp)
+                else:
+                    _walk_expr(node.elt, comp_prod, comp_tmp)
+                return
+
+            if isinstance(node, ast.Call):
+                kind, target = _classify_source_read_call(node)
+                if kind == "inspect":
+                    hits.setdefault(node.lineno, ast.unparse(node)[:80])
+                elif kind == "path_read" and target is not None:
+                    if _expr_targets_prod_source(target, cur_prod, cur_tmp, prod_returning_helpers):
+                        hits.setdefault(node.lineno, ast.unparse(node)[:80])
+                elif isinstance(node.func, ast.Name) and node.func.id in reader_helpers:
+                    param_idxs, param_names = reader_helpers[node.func.id]
+                    matched = any(
+                        param_idx < len(node.args)
+                        and _expr_targets_prod_source(
+                            node.args[param_idx], cur_prod, cur_tmp, prod_returning_helpers
+                        )
+                        for param_idx in param_idxs
+                    ) or any(
+                        kw.arg in param_names
+                        and _expr_targets_prod_source(kw.value, cur_prod, cur_tmp, prod_returning_helpers)
+                        for kw in node.keywords
+                    )
+                    if matched:
+                        hits.setdefault(node.lineno, ast.unparse(node)[:80])
+
+            for field_name, field_val in ast.iter_fields(node):
+                if isinstance(node, ast.stmt) and field_name in ("body", "orelse", "finalbody", "handlers"):
+                    continue
+                if isinstance(field_val, ast.AST):
+                    _walk_expr(field_val, cur_prod, cur_tmp)
+                elif isinstance(field_val, list):
+                    for item in field_val:
+                        if isinstance(item, ast.AST):
+                            _walk_expr(item, cur_prod, cur_tmp)
+
+        _walk_expr(stmt, prod_vars, tmp_vars)
+
+    # 先扫模块顶层可执行语句，再逐个扫所有函数体（含测试函数与测试类方法）
+    _scan_block(tree.body, set(mod_prod_vars), set(_TEST_TMP_PARAM_NAMES))
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            fn_tmp = set(_TEST_TMP_PARAM_NAMES) | {
+                arg.arg for arg in node.args.args if "tmp" in arg.arg.lower() or "temp" in arg.arg.lower()
+            }
+            _scan_block(node.body, set(mod_prod_vars), fn_tmp)
+
+    return sorted(hits.items())
+
+
+# 按 pytest 收集规则校验测试模块顶层是否至少存在 1 个可收集的 test_* 函数或有效 Test* 类
+def _has_collectible_pytest(tree: ast.Module) -> bool:
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name.startswith("test_"):
+            return True
+        if isinstance(stmt, ast.ClassDef) and stmt.name.startswith("Test"):
+            has_init = any(
+                isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)) and member.name == "__init__"
+                for member in stmt.body
+            )
+            has_test_method = any(
+                isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)) and member.name.startswith("test_")
+                for member in stmt.body
+            )
+            if not has_init and has_test_method:
+                return True
+    return False
+
+
+# 守卫 8：测试卫生与防假测试增量棘轮（拦截 tests/ 孤儿文件、空测试壳与新增生产源码文本抓取测试）
+def check_test_hygiene(
+    repo_root: Path,
+    *,
+    source_read_ratchet: dict[str, int] | None = None,
+    strict_missing_ratchet: bool | None = None,
+) -> CheckResult:
+    started = time.monotonic()
+    tests_dir = repo_root / "tests"
+    if not tests_dir.is_dir():
+        return CheckResult(
+            name="测试卫生与防假测试棘轮守卫",
+            ok=True,
+            summary="无 tests/ 目录，已跳过",
+            skipped=True,
+            duration_sec=time.monotonic() - started,
+        )
+
+    ratchet = SOURCE_SCRAPING_TEST_RATCHET if source_read_ratchet is None else source_read_ratchet
+    enforce_missing = (
+        (repo_root.resolve() == REPO_ROOT.resolve())
+        if strict_missing_ratchet is None
+        else strict_missing_ratchet
+    )
+    py_files = sorted(
+        py_file
+        for py_file in tests_dir.rglob("*.py")
+        if "__pycache__" not in py_file.relative_to(repo_root).parts
+    )
+    issues: list[CheckIssue] = []
+    observed_counts: dict[str, int] = {}
+    checked_test_files = 0
+
+    for py_file in py_files:
+        rel = py_file.relative_to(repo_root).as_posix()
+        name = py_file.name
+        if name in _ALLOWED_NON_TEST_FILENAMES or name.startswith("_"):
+            continue
+
+        if not name.startswith("test_"):
+            issues.append(
+                CheckIssue(
+                    location=rel,
+                    detail="发现孤儿测试文件（未以 test_*.py 命名，pytest 默认不会收集执行）",
+                    fix_hint=f"请将 {rel} 重命名为 test_*.py 纳入 pytest，或改为 _*.py 明确标示为测试辅助模块。",
+                )
+            )
+            continue
+
+        checked_test_files += 1
+        try:
+            text = py_file.read_text(encoding="utf-8")
+            tree = ast.parse(text, filename=rel)
+        except (OSError, SyntaxError) as exc:
+            lineno = getattr(exc, "lineno", None) or 1
+            issues.append(
+                CheckIssue(
+                    location=f"{rel}:{lineno}",
+                    detail=f"测试文件解析失败：{exc}",
+                    fix_hint=f"请先修复 {rel} 第 {lineno} 行的语法或读取错误。",
+                )
+            )
+            continue
+
+        if not _has_collectible_pytest(tree):
+            issues.append(
+                CheckIssue(
+                    location=rel,
+                    detail="测试文件顶层未定义任何可收集的 test_* 函数或含 test_* 方法的 Test* 类",
+                    fix_hint=f"请在 {rel} 顶层补充真实行为测试函数 `def test_...()`，或移出无效空壳文件。",
+                )
+            )
+
+        reads = _find_source_scraping_reads(tree)
+        observed_counts[rel] = len(reads)
+        cap = ratchet.get(rel, 0)
+        if len(reads) > cap:
+            if cap == 0:
+                for lineno, snippet in reads:
+                    issues.append(
+                        CheckIssue(
+                            location=f"{rel}:{lineno}",
+                            detail=f"禁止新增“只读生产源码文本”测试：{snippet}",
+                            fix_hint=(
+                                f"请改写 {rel} 第 {lineno} 行为导入目标模块并断言真实运行行为；"
+                                "若确属架构/AST 元契约检查，请统一收口至 tests/test_architecture.py。"
+                            ),
+                        )
+                    )
+            else:
+                extra_lines = ", ".join(f"L{ln}" for ln, _ in reads)
+                issues.append(
+                    CheckIssue(
+                        location=rel,
+                        detail=f"豁免测试文件的生产源码读取点数已膨胀至 {len(reads)} 处（棘轮上限 {cap}，命中行：{extra_lines}）",
+                        fix_hint=(
+                            f"禁止在 {rel} 中继续新增生产源码文本抓取，请将新增用例改为真实行为测试，"
+                            "并保持存量源码读取只减不增。"
+                        ),
+                    )
+                )
+        elif rel in ratchet and len(reads) < cap:
+            issues.append(
+                CheckIssue(
+                    location=rel,
+                    detail=f"棘轮白名单已过期：{rel} 实际仅剩 {len(reads)} 处生产源码读取（棘轮登记为 {cap}）",
+                    fix_hint=(
+                        f"请同步将 scripts/check.py 中 SOURCE_SCRAPING_TEST_RATCHET[{rel!r}] "
+                        f"收紧至 {len(reads)}（若为 0 则直接删除该条目），确保棘轮只减不增。"
+                    ),
+                )
+            )
+
+    if enforce_missing:
+        for rel_path in sorted(ratchet):
+            if rel_path not in observed_counts:
+                issues.append(
+                    CheckIssue(
+                        location=rel_path,
+                        detail="棘轮白名单中登记的测试文件已不存在",
+                        fix_hint=f"请从 scripts/check.py 的 SOURCE_SCRAPING_TEST_RATCHET 中删除过期条目 {rel_path!r}。",
+                    )
+                )
+
+    duration = time.monotonic() - started
+    ratchet_active = sum(observed_counts.get(k, 0) for k in ratchet if k in observed_counts)
+    if issues:
+        return CheckResult(
+            name="测试卫生与防假测试棘轮守卫",
+            ok=False,
+            summary=f"扫描 {len(py_files)} 个 tests/ 文件，发现 {len(issues)} 处孤儿测试或源码抓取棘轮违规",
+            issues=tuple(issues),
+            duration_sec=duration,
+        )
+    return CheckResult(
+        name="测试卫生与防假测试棘轮守卫",
+        ok=True,
+        summary=f"扫描 {checked_test_files} 个测试文件，0 个孤儿文件，0 处新增源码抓取（存量棘轮 {ratchet_active} 处）",
+        duration_sec=duration,
+    )
+
+
+# 守卫 9：执行 git diff --check 与 git diff --cached --check，拦截尾随空白与冲突标记
 def check_git_diff(repo_root: Path) -> CheckResult:
     started = time.monotonic()
     git_bin = shutil.which("git")
@@ -1337,6 +1850,7 @@ def run_checks(
     results.append(check_config_and_workflows(repo_root))
     results.append(check_oss_privacy(repo_root))
     results.append(check_invisible_chars(repo_root))
+    results.append(check_test_hygiene(repo_root))
     results.append(check_markdown_links(repo_root))
     results.append(check_doc_size_budgets(repo_root))
     results.append(check_git_diff(repo_root))
@@ -1372,7 +1886,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="My Helper v2 确定性一键体检脚本（零第三方依赖）。")
     mode_group = parser.add_mutually_exclusive_group()
     mode_group.add_argument("--quick", action="store_true", help="快速模式：跳过覆盖率与离线检索，只跑 pytest 与全部静态检查。")
-    mode_group.add_argument("--static-only", action="store_true", help="纯静态模式：仅执行注释/类型忽略/配置/Workflow/隐私/隐形字符/断链/文档体积/git 守卫（供 CI 复用）。")
+    mode_group.add_argument("--static-only", action="store_true", help="纯静态模式：仅执行注释/类型忽略/配置/Workflow/隐私/隐形字符/测试卫生/断链/文档体积/git 守卫（供 CI 复用）。")
     parser.add_argument("--repo-root", type=Path, default=REPO_ROOT, help="待检查的仓库根目录（默认为当前仓库）。")
     args = parser.parse_args(argv)
 

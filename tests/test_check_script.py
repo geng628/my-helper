@@ -550,6 +550,167 @@ def test_check_invisible_chars_blocks_bidi_zw_nul_and_respects_allowlist(tmp_pat
     assert allow_res.ok is True
 
 
+# 验证测试卫生与防假测试棘轮守卫拦截孤儿文件、空测试壳、多种生产源码抓取写法与过期棘轮，同时不误伤 tmp_path 与配置文件
+def test_check_test_hygiene_blocks_orphans_source_scraping_and_stale_ratchet(tmp_path: Path) -> None:
+    from scripts.check import check_test_hygiene, main
+
+    (tmp_path / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
+    (tmp_path / "docs").mkdir(parents=True)
+    (tmp_path / "docs" / "dev-log.md").write_text("# DevLog\n", encoding="utf-8")
+    tests_dir = tmp_path / "tests"
+    tests_dir.mkdir(parents=True)
+
+    # 1) 合法基线：conftest.py / __init__.py / _helper.py + 读取 tmp_path / TemporaryDirectory / if 分支临时路径 / Test* 类均全绿
+    (tests_dir / "__init__.py").write_text("", encoding="utf-8")
+    (tests_dir / "conftest.py").write_text("# 公共夹具\n", encoding="utf-8")
+    (tests_dir / "_helpers.py").write_text("# 辅助函数\ndef helper() -> int:\n    return 1\n", encoding="utf-8")
+    (tests_dir / "test_behavior.py").write_text(
+        "from pathlib import Path\n"
+        "from tempfile import TemporaryDirectory\n"
+        "# 读取 tmp_path、分支绑定临时目录、直接导入的 TemporaryDirectory 与配置文件不应触发误报\n"
+        "def test_ok(tmp_path: Path) -> None:\n"
+        "    if True:\n"
+        "        root = tmp_path / 'sub'\n"
+        "    fake = root / 'personal_assistant' / 'demo.py'\n"
+        "    fake.parent.mkdir(parents=True)\n"
+        "    fake.write_text('x = 1\\n', encoding='utf-8')\n"
+        "    assert 'x = 1' in fake.read_text(encoding='utf-8')\n"
+        "    with TemporaryDirectory() as td:\n"
+        "        p2 = Path(td) / 'personal_assistant' / 'a.py'\n"
+        "        p2.parent.mkdir(parents=True)\n"
+        "        p2.write_text('ok\\n', encoding='utf-8')\n"
+        "        assert p2.read_text(encoding='utf-8') == 'ok\\n'\n"
+        "    cfg = (Path(__file__).resolve().parent.parent / 'config' / 'tools.json')\n"
+        "    assert cfg.name == 'tools.json'\n",
+        encoding="utf-8",
+    )
+    (tests_dir / "test_class_ok.py").write_text(
+        "# 合法顶层 Test* 测试类应通过\n"
+        "class TestValid:\n"
+        "    # 含 test_* 方法\n"
+        "    def test_case(self) -> None:\n"
+        "        assert True\n",
+        encoding="utf-8",
+    )
+    assert check_test_hygiene(tmp_path).ok is True
+    assert main(["--static-only", "--repo-root", str(tmp_path)]) == 0
+
+    # 2) 孤儿文件（含子目录）与各类伪空壳（无定义、空 Test* 类、嵌套隐藏 test_*）均必须被拦截
+    (tests_dir / "rogue_checks.py").write_text("# 孤儿测试\ndef test_orphan() -> None:\n    pass\n", encoding="utf-8")
+    (tests_dir / "sub").mkdir()
+    (tests_dir / "sub" / "stray.py").write_text("# 子目录孤儿\nx = 1\n", encoding="utf-8")
+    (tests_dir / "test_empty.py").write_text("# 无任何 test_* 定义\nVALUE = 1\n", encoding="utf-8")
+    (tests_dir / "test_empty_cls.py").write_text("# 空测试类无方法\nclass TestEmpty:\n    pass\n", encoding="utf-8")
+    (tests_dir / "test_nested_only.py").write_text(
+        "# 嵌套 test_* 不会被 pytest 收集\n"
+        "def helper() -> None:\n"
+        "    # 隐藏函数\n"
+        "    def test_hidden() -> None:\n"
+        "        pass\n",
+        encoding="utf-8",
+    )
+
+    orphan_res = check_test_hygiene(tmp_path)
+    assert orphan_res.ok is False
+    orphan_locs = {issue.location for issue in orphan_res.issues}
+    assert orphan_locs == {
+        "tests/rogue_checks.py",
+        "tests/sub/stray.py",
+        "tests/test_empty.py",
+        "tests/test_empty_cls.py",
+        "tests/test_nested_only.py",
+    }
+    assert all("test_*.py" in issue.fix_hint or "test_..." in issue.fix_hint for issue in orphan_res.issues)
+    assert main(["--static-only", "--repo-root", str(tmp_path)]) == 1
+
+    # 清理孤儿与空壳，测试多种新增“只读源码凑数”模式（含 if 跨块赋值、open(file=...) 与辅助函数具名参数绕过）
+    (tests_dir / "rogue_checks.py").unlink()
+    (tests_dir / "sub" / "stray.py").unlink()
+    (tests_dir / "test_empty.py").unlink()
+    (tests_dir / "test_empty_cls.py").unlink()
+    (tests_dir / "test_nested_only.py").unlink()
+
+    (tests_dir / "test_fake_scrape.py").write_text(
+        "import inspect\n"
+        "from pathlib import Path\n"
+        "TOP_SRC = (Path(__file__).resolve().parent.parent / 'scripts' / 'check.py').read_text(encoding='utf-8')\n"
+        "# 读取传入路径的辅助函数\n"
+        "def _read(path: Path) -> str:\n"
+        "    return path.read_text(encoding='utf-8')\n"
+        "# 多种禁止新增的生产源码抓取写法\n"
+        "def test_bad_scrapes() -> None:\n"
+        "    if True:\n"
+        "        p = Path(__file__).resolve().parent.parent / 'personal_assistant' / 'assistant' / 'app.py'\n"
+        "    _ = p.read_text(encoding='utf-8')\n"
+        "    with open(file='plugins/tools/shell_tools.py', encoding='utf-8') as f:\n"
+        "        _ = f.read()\n"
+        "    _ = _read(path=Path('personal_assistant/ai/protocol.py'))\n"
+        "    _ = inspect.getsource(test_bad_scrapes)\n",
+        encoding="utf-8",
+    )
+    scrape_res = check_test_hygiene(tmp_path)
+    assert scrape_res.ok is False
+    scrape_locs = {issue.location for issue in scrape_res.issues}
+    assert scrape_locs == {
+        "tests/test_fake_scrape.py:3",
+        "tests/test_fake_scrape.py:11",
+        "tests/test_fake_scrape.py:12",
+        "tests/test_fake_scrape.py:14",
+        "tests/test_fake_scrape.py:15",
+    }
+    assert all("禁止新增" in issue.detail and "行为" in issue.fix_hint for issue in scrape_res.issues)
+    assert main(["--static-only", "--repo-root", str(tmp_path)]) == 1
+    (tests_dir / "test_fake_scrape.py").unlink()
+
+    # 3) 棘轮机制：恰好匹配上限通过、超出上限失败、低于上限（棘轮过期）失败、白名单文件消失失败
+    meta = tests_dir / "test_meta.py"
+    meta.write_text(
+        "from pathlib import Path\n"
+        "# 模拟存量元契约测试\n"
+        "def test_contract() -> None:\n"
+        "    _ = Path('personal_assistant/ai/protocol.py').read_text(encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    assert check_test_hygiene(tmp_path, source_read_ratchet={"tests/test_meta.py": 1}).ok is True
+
+    over_res = check_test_hygiene(tmp_path, source_read_ratchet={"tests/test_meta.py": 0})
+    assert over_res.ok is False
+    assert over_res.issues[0].location == "tests/test_meta.py:4"
+
+    # 存量文件新增第 2 处读取超出 cap=1 必须拦截
+    meta.write_text(
+        "from pathlib import Path\n"
+        "# 模拟存量元契约测试膨胀\n"
+        "def test_contract() -> None:\n"
+        "    _ = Path('personal_assistant/ai/protocol.py').read_text(encoding='utf-8')\n"
+        "    _ = Path('plugins/telemetry.py').read_text(encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    growth_res = check_test_hygiene(tmp_path, source_read_ratchet={"tests/test_meta.py": 1})
+    assert growth_res.ok is False
+    assert "膨胀至 2 处" in growth_res.issues[0].detail
+
+    # 存量文件降回 1 处但棘轮仍登记 2 处时，过期棘轮必须报警促成收紧
+    meta.write_text(
+        "from pathlib import Path\n"
+        "# 模拟棘轮可收紧\n"
+        "def test_contract() -> None:\n"
+        "    _ = Path('personal_assistant/ai/protocol.py').read_text(encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    stale_res = check_test_hygiene(tmp_path, source_read_ratchet={"tests/test_meta.py": 2})
+    assert stale_res.ok is False
+    assert "已过期" in stale_res.issues[0].detail
+
+    missing_res = check_test_hygiene(
+        tmp_path,
+        source_read_ratchet={"tests/test_meta.py": 1, "tests/test_deleted.py": 1},
+        strict_missing_ratchet=True,
+    )
+    assert missing_res.ok is False
+    assert any(issue.location == "tests/test_deleted.py" for issue in missing_res.issues)
+
+
 # 验证一键体检脚本 --static-only 在当前仓库实际运行全项通过
 def test_check_script_static_only_passes_on_repo() -> None:
     from scripts.check import main
