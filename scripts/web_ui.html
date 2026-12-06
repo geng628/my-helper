@@ -582,7 +582,9 @@
     }
     .bubble h2 { font-size: 18px; }
     .bubble h3 { font-size: 16px; }
-    .bubble h4, .bubble h5 { font-size: 15px; }
+    .bubble h4, .bubble h5, .bubble h6 { font-size: 15px; }
+    .bubble h6 { font-size: 14px; }
+    .bubble del { opacity: 0.72; }
     .bubble h2:first-child, .bubble h3:first-child, .bubble h4:first-child, .bubble p:first-child { margin-top: 0; }
     .bubble p { margin: 8px 0; }
     .bubble p:last-child { margin-bottom: 0; }
@@ -604,9 +606,14 @@
       text-decoration: underline;
       text-underline-offset: 2px;
     }
+    .table-wrap {
+      width: 100%;
+      overflow-x: auto;
+      margin: 10px 0;
+    }
     .bubble table {
       border-collapse: collapse;
-      margin: 10px 0;
+      margin: 0;
       width: 100%;
       font-size: 13px;
       font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
@@ -718,6 +725,21 @@
     }
     .tool-item.pending { color: var(--ak-warn); }
     .tool-name { color: var(--ak-primary); font-weight: 600; }
+    .tool-live-out {
+      margin: 6px 0 2px 0;
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: var(--ak-editing);
+      border: 1px solid var(--ak-rule);
+      color: var(--ak-ink-2);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+      line-height: 1.5;
+      max-height: 180px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
 
     /* 出站附件下载卡片（克制纸面风） */
     .file-cards {
@@ -1117,6 +1139,36 @@
       color: var(--ak-ink-muted);
       line-height: 1.45;
       word-break: break-word;
+    }
+    .job-error {
+      font-size: 11px;
+      color: var(--ak-err);
+      line-height: 1.4;
+      word-break: break-word;
+    }
+    .toast-stack {
+      position: fixed;
+      right: 18px;
+      bottom: 18px;
+      z-index: 90;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      max-width: min(360px, calc(100vw - 32px));
+      pointer-events: none;
+    }
+    .paper-toast {
+      pointer-events: auto;
+      padding: 9px 13px;
+      border-radius: 10px;
+      background: var(--ak-editing);
+      border: 1px solid var(--ak-rule-strong);
+      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.08);
+      color: var(--ak-ink);
+      font-size: 12.5px;
+      line-height: 1.45;
+      word-break: break-word;
+      cursor: pointer;
     }
     .btn-cancel-job {
       flex-shrink: 0;
@@ -1708,6 +1760,8 @@
     </div>
   </div>
 
+  <div id="toastStack" class="toast-stack" aria-live="polite"></div>
+
   <script>
     const rootEl = document.documentElement;
     const chatEl = document.getElementById("chat");
@@ -1747,8 +1801,9 @@
     const loginForm = document.getElementById("loginForm");
     const loginTokenInput = document.getElementById("loginTokenInput");
     const loginMsg = document.getElementById("loginMsg");
+    const toastStackEl = document.getElementById("toastStack");
 
-    let chatId = localStorage.getItem("my_helper_chat_id") || "web";
+    let chatId = safeLocalGet("my_helper_chat_id") || "web";
     let busy = false;
     let authRequired = false;
     let onboardingPrompted = false;
@@ -1756,6 +1811,7 @@
     let pendingAttachments = [];
     let knownSessions = [];
     let currentModelLabel = "";
+    let watchInputDirty = false;
     const MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
 
     function escapeHtml(text) {
@@ -1767,25 +1823,225 @@
         .replace(/'/g, "&#39;");
     }
 
-    function formatBold(text) {
-      return text.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+    const TOOL_LIVE_OUT_MAX_CHARS = 4000;
+    const SMART_SCROLL_THRESHOLD_PX = 80;
+
+    function safeLocalGet(key, fallback = null) {
+      try {
+        if (typeof localStorage === "undefined" || !localStorage) return fallback;
+        const val = localStorage.getItem(key);
+        return val === null ? fallback : val;
+      } catch (_) {
+        return fallback;
+      }
+    }
+
+    function safeLocalSet(key, val) {
+      try {
+        if (typeof localStorage === "undefined" || !localStorage) return;
+        localStorage.setItem(key, String(val));
+      } catch (_) {}
+    }
+
+    function safeSessionGet(key, fallback = "") {
+      try {
+        if (typeof sessionStorage === "undefined" || !sessionStorage) return fallback;
+        const val = sessionStorage.getItem(key);
+        return val === null ? fallback : val;
+      } catch (_) {
+        return fallback;
+      }
+    }
+
+    function safeSessionSet(key, val) {
+      try {
+        if (typeof sessionStorage === "undefined" || !sessionStorage) return;
+        sessionStorage.setItem(key, String(val));
+      } catch (_) {}
+    }
+
+    function safeSessionRemove(key) {
+      try {
+        if (typeof sessionStorage === "undefined" || !sessionStorage) return;
+        sessionStorage.removeItem(key);
+      } catch (_) {}
+    }
+
+    function isNearBottom(el, threshold = SMART_SCROLL_THRESHOLD_PX) {
+      if (!el) return true;
+      const ch = Number(el.clientHeight || 0);
+      if (ch <= 0) return true;
+      const sh = Number(el.scrollHeight || 0);
+      const st = Number(el.scrollTop || 0);
+      return sh - st - ch < threshold;
+    }
+
+    function formatInlineStyles(text) {
+      let out = text.replace(/\*\*([^*\n]+?)\*\*/g, "<strong>$1</strong>");
+      out = out.replace(/~~([^~\n]+?)~~/g, "<del>$1</del>");
+      out = out.replace(/(^|[^*])\*([^*\n]+?)\*(?!\*)/g, "$1<em>$2</em>");
+      return out;
+    }
+
+    function parseBalancedMarkdownLink(text, startIdx) {
+      if (text[startIdx] !== "[") return null;
+      const closeBracket = text.indexOf("]", startIdx + 1);
+      if (closeBracket === -1 || text[closeBracket + 1] !== "(") return null;
+      const label = text.slice(startIdx + 1, closeBracket);
+      if (!label || label.includes("\n")) return null;
+      const urlStart = closeBracket + 2;
+      if (!text.startsWith("http://", urlStart) && !text.startsWith("https://", urlStart)) return null;
+      let depth = 0;
+      let j = urlStart;
+      while (j < text.length) {
+        const ch = text[j];
+        if (/\s/.test(ch)) return null;
+        if (ch === "(") {
+          depth += 1;
+        } else if (ch === ")") {
+          if (depth === 0) {
+            const url = text.slice(urlStart, j);
+            if (url.length <= 8) return null;
+            return { label, url, endIdx: j + 1 };
+          }
+          depth -= 1;
+        }
+        j += 1;
+      }
+      return null;
     }
 
     function renderInlineMarkdown(escapedLine) {
-      return escapedLine
-        .split(/(`[^`\n]+`|\[[^\]]+\]\(https?:\/\/[^\s)]+\))/g)
-        .map((seg) => {
-          if (seg.length >= 2 && seg.startsWith("`") && seg.endsWith("`")) return `<code>${seg.slice(1, -1)}</code>`;
-          const link = seg.match(/^\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)$/);
-          if (link) return `<a href="${link[2]}" target="_blank" rel="noopener noreferrer">${formatBold(link[1])}</a>`;
-          return formatBold(seg);
-        })
-        .join("");
+      const codeSlots = [];
+      const linkSlots = [];
+
+      // 先提取行内代码为占位符，允许粗体/斜体/删除线包裹行内代码而不破坏代码内部字符
+      const withCodeTokens = escapedLine.replace(/`([^`\n]+)`/g, (_, inner) => {
+        const idx = codeSlots.length;
+        codeSlots.push(`<code>${inner}</code>`);
+        return `\u0000C${idx}\u0000`;
+      });
+
+      // 支持 URL 内平衡括号（如 Wikipedia 链接）的链接扫描器
+      let withLinkTokens = "";
+      let cursor = 0;
+      while (cursor < withCodeTokens.length) {
+        if (withCodeTokens[cursor] === "[") {
+          const parsed = parseBalancedMarkdownLink(withCodeTokens, cursor);
+          if (parsed) {
+            const idx = linkSlots.length;
+            const renderedLabel = formatInlineStyles(parsed.label);
+            linkSlots.push(
+              `<a href="${parsed.url}" target="_blank" rel="noopener noreferrer">${renderedLabel}</a>`
+            );
+            withLinkTokens += `\u0000L${idx}\u0000`;
+            cursor = parsed.endIdx;
+            continue;
+          }
+        }
+        withLinkTokens += withCodeTokens[cursor];
+        cursor += 1;
+      }
+
+      let styled = formatInlineStyles(withLinkTokens);
+      styled = styled.replace(/\u0000L(\d+)\u0000/g, (_, idx) => linkSlots[Number(idx)] || "");
+      styled = styled.replace(/\u0000C(\d+)\u0000/g, (_, idx) => codeSlots[Number(idx)] || "");
+      return styled;
     }
 
     function splitPipeRow(line) {
-      const trimmed = line.trim().replace(/^\|/, "").replace(/\|$/, "");
-      return trimmed.split("|").map((cell) => renderInlineMarkdown(escapeHtml(cell.trim())));
+      const trimmed = String(line || "").trim();
+      const cells = [];
+      let cur = "";
+      let inCode = false;
+      for (let idx = 0; idx < trimmed.length; idx += 1) {
+        const ch = trimmed[idx];
+        if (ch === "\\" && !inCode && idx + 1 < trimmed.length && trimmed[idx + 1] === "|") {
+          cur += "|";
+          idx += 1;
+          continue;
+        }
+        if (ch === "`") {
+          inCode = !inCode;
+          cur += ch;
+          continue;
+        }
+        if (ch === "|" && !inCode) {
+          cells.push(cur);
+          cur = "";
+          continue;
+        }
+        cur += ch;
+      }
+      cells.push(cur);
+      if (trimmed.startsWith("|") && cells.length > 0 && cells[0].trim() === "") {
+        cells.shift();
+      }
+      if (
+        trimmed.endsWith("|") &&
+        !trimmed.endsWith("\\|") &&
+        cells.length > 0 &&
+        cells[cells.length - 1].trim() === ""
+      ) {
+        cells.pop();
+      }
+      return cells.map((cell) => renderInlineMarkdown(escapeHtml(cell.trim())));
+    }
+
+    function matchListItem(rawLine) {
+      const expanded = String(rawLine || "").replace(/\t/g, "  ");
+      const ul = expanded.match(/^(\s*)[-*+]\s+(.+)$/);
+      if (ul) return { tag: "ul", indent: ul[1].length, body: ul[2] };
+      const ol = expanded.match(/^(\s*)\d+\.\s+(.+)$/);
+      if (ol) return { tag: "ol", indent: ol[1].length, body: ol[2] };
+      return null;
+    }
+
+    function renderNestedList(lines, startIdx) {
+      const stack = [];
+      const html = [];
+      let i = startIdx;
+      while (i < lines.length) {
+        const item = matchListItem(lines[i]);
+        if (!item) break;
+        if (stack.length === 0) {
+          stack.push({ tag: item.tag, indent: item.indent, hasLi: false });
+          html.push(`<${item.tag}>`);
+        } else {
+          let top = stack[stack.length - 1];
+          if (item.indent > top.indent) {
+            stack.push({ tag: item.tag, indent: item.indent, hasLi: false });
+            html.push(`<${item.tag}>`);
+          } else {
+            while (stack.length > 1 && item.indent < stack[stack.length - 1].indent) {
+              const popped = stack.pop();
+              if (popped.hasLi) html.push("</li>");
+              html.push(`</${popped.tag}>`);
+            }
+            top = stack[stack.length - 1];
+            if (top.tag !== item.tag) {
+              if (top.hasLi) html.push("</li>");
+              html.push(`</${top.tag}>`);
+              stack.pop();
+              stack.push({ tag: item.tag, indent: item.indent, hasLi: false });
+              html.push(`<${item.tag}>`);
+            } else if (top.hasLi) {
+              html.push("</li>");
+              top.hasLi = false;
+            }
+          }
+        }
+        const cur = stack[stack.length - 1];
+        html.push(`<li>${renderInlineMarkdown(escapeHtml(item.body))}`);
+        cur.hasLi = true;
+        i += 1;
+      }
+      while (stack.length > 0) {
+        const popped = stack.pop();
+        if (popped.hasLi) html.push("</li>");
+        html.push(`</${popped.tag}>`);
+      }
+      return { html: html.join(""), nextIdx: i };
     }
 
     function renderMarkdownBlock(blockText) {
@@ -1807,10 +2063,10 @@
           i += 1;
           continue;
         }
-        const hMatch = trimmed.match(/^(#{1,4})\s+(.+)$/);
+        const hMatch = trimmed.match(/^(#{1,6})\s+(.+)$/);
         if (hMatch) {
           flushPara();
-          const lvl = Math.min(5, hMatch[1].length + 1);
+          const lvl = Math.min(6, hMatch[1].length + 1);
           out.push(`<h${lvl}>${renderInlineMarkdown(escapeHtml(hMatch[2]))}</h${lvl}>`);
           i += 1;
           continue;
@@ -1836,33 +2092,20 @@
           const headers = splitPipeRow(trimmed);
           i += 2;
           const rows = [];
-          while (i < lines.length && lines[i].trim().includes("|")) {
+          while (i < lines.length && lines[i].trim() && lines[i].trim().includes("|")) {
             rows.push(splitPipeRow(lines[i]));
             i += 1;
           }
           const thHtml = headers.map((h) => `<th>${h}</th>`).join("");
           const bodyHtml = rows.map((r) => `<tr>${r.map((c) => `<td>${c}</td>`).join("")}</tr>`).join("");
-          out.push(`<table><thead><tr>${thHtml}</tr></thead><tbody>${bodyHtml}</tbody></table>`);
+          out.push(`<div class="table-wrap"><table><thead><tr>${thHtml}</tr></thead><tbody>${bodyHtml}</tbody></table></div>`);
           continue;
         }
-        if (/^[-*+]\s+/.test(trimmed)) {
+        if (matchListItem(line)) {
           flushPara();
-          const items = [];
-          while (i < lines.length && /^[-*+]\s+/.test(lines[i].trim())) {
-            items.push(`<li>${renderInlineMarkdown(escapeHtml(lines[i].trim().replace(/^[-*+]\s+/, "")))}</li>`);
-            i += 1;
-          }
-          out.push(`<ul>${items.join("")}</ul>`);
-          continue;
-        }
-        if (/^\d+\.\s+/.test(trimmed)) {
-          flushPara();
-          const items = [];
-          while (i < lines.length && /^\d+\.\s+/.test(lines[i].trim())) {
-            items.push(`<li>${renderInlineMarkdown(escapeHtml(lines[i].trim().replace(/^\d+\.\s+/, "")))}</li>`);
-            i += 1;
-          }
-          out.push(`<ol>${items.join("")}</ol>`);
+          const listRes = renderNestedList(lines, i);
+          out.push(listRes.html);
+          i = listRes.nextIdx;
           continue;
         }
         para.push(line);
@@ -1874,22 +2117,59 @@
 
     function renderMarkdownLite(text) {
       const norm = String(text || "").replace(/\r\n/g, "\n");
-      const fenceRe = /```([^\n`]*)\n([\s\S]*?)(?:```|$)/g;
+      const lines = norm.split("\n");
       const chunks = [];
-      let cursor = 0;
-      let match;
-      while ((match = fenceRe.exec(norm)) !== null) {
-        if (match.index > cursor) chunks.push(renderMarkdownBlock(norm.slice(cursor, match.index)));
-        const lang = escapeHtml((match[1] || "").trim() || "code");
-        const codeText = escapeHtml(match[2].replace(/\n$/, ""));
+      const plainBuf = [];
+      let inFence = false;
+      let fenceLen = 0;
+      let fenceLang = "code";
+      let codeBuf = [];
+
+      const flushPlain = () => {
+        if (plainBuf.length === 0) return;
+        chunks.push(renderMarkdownBlock(plainBuf.join("\n")));
+        plainBuf.length = 0;
+      };
+      const flushCode = () => {
+        const lang = escapeHtml(fenceLang || "code");
+        const codeText = escapeHtml(codeBuf.join("\n"));
         chunks.push(
           `<div class="code-block"><div class="code-head"><span class="code-lang">${lang}</span>` +
           `<button type="button" class="code-copy-btn">复制</button></div>` +
           `<pre><code>${codeText}</code></pre></div>`
         );
-        cursor = fenceRe.lastIndex;
+        codeBuf = [];
+      };
+
+      for (const line of lines) {
+        if (!inFence) {
+          const openMatch = line.match(/^\s*(`{3,})([^`]*)$/);
+          if (openMatch) {
+            flushPlain();
+            inFence = true;
+            fenceLen = openMatch[1].length;
+            fenceLang = (openMatch[2] || "").trim() || "code";
+            codeBuf = [];
+            continue;
+          }
+          plainBuf.push(line);
+        } else {
+          const closeMatch = line.match(/^\s*(`{3,})\s*$/);
+          if (closeMatch && closeMatch[1].length >= fenceLen) {
+            flushCode();
+            inFence = false;
+            fenceLen = 0;
+            fenceLang = "code";
+            continue;
+          }
+          codeBuf.push(line);
+        }
       }
-      if (cursor < norm.length) chunks.push(renderMarkdownBlock(norm.slice(cursor)));
+      if (inFence) {
+        flushCode();
+      } else {
+        flushPlain();
+      }
       return chunks.join("");
     }
 
@@ -2071,7 +2351,7 @@
         dlLink.download = safeName;
         dlLink.textContent = "下载";
         dlLink.addEventListener("click", async (ev) => {
-          const bearerToken = sessionStorage.getItem("my_helper_web_token") || "";
+          const bearerToken = safeSessionGet("my_helper_web_token", "");
           if (!bearerToken) return;
           ev.preventDefault();
           try {
@@ -2225,7 +2505,44 @@
       item.setAttribute("data-call-id", callId);
       item.innerHTML = `<span class="tool-name">[调用中] ${escapeHtml(toolName)}</span>(${escapeHtml(argsText)}) …`;
       state.details.appendChild(item);
-      state.pending.push({ callId, item });
+      state.pending.push({ callId, toolName, item, livePre: null, liveText: "" });
+    }
+
+    function appendToolUpdate(wrap, bubble, state, ev) {
+      ensureToolsPanel(wrap, bubble, state, { openOnCreate: true });
+      const callId = String(ev.call_id || "");
+      let entry = null;
+      if (state.pending.length > 0) {
+        if (callId) {
+          entry = state.pending.find((p) => p.callId === callId) || null;
+        }
+        if (!entry) {
+          entry = state.pending[state.pending.length - 1];
+        }
+      }
+      if (!entry) return;
+      const chunk = String(ev.chunk || "");
+      if (chunk) {
+        if (!entry.livePre) {
+          const pre = document.createElement("pre");
+          pre.className = "tool-live-out";
+          entry.item.appendChild(pre);
+          entry.livePre = pre;
+        }
+        const stickPre = isNearBottom(entry.livePre, 40);
+        const nextText = entry.liveText + chunk;
+        entry.liveText = nextText.length > TOOL_LIVE_OUT_MAX_CHARS
+          ? nextText.slice(-TOOL_LIVE_OUT_MAX_CHARS)
+          : nextText;
+        entry.livePre.textContent = entry.liveText;
+        if (stickPre) {
+          entry.livePre.scrollTop = entry.livePre.scrollHeight;
+        }
+      }
+      if (state.summary && typeof ev.elapsed_ms === "number" && Number.isFinite(ev.elapsed_ms)) {
+        const label = String(ev.tool || entry.toolName || "工具");
+        state.summary.textContent = `🔧 正在调用 ${label}（${formatMs(ev.elapsed_ms)}）…`;
+      }
     }
 
     function appendToolStep(wrap, bubble, state, step, { openOnCreate = true } = {}) {
@@ -2263,17 +2580,21 @@
     }
 
     function applyStreamEvent(ctx, ev) {
+      const stick = isNearBottom(chatEl, SMART_SCROLL_THRESHOLD_PX);
       if (ev.type === "thinking_delta") {
         appendThinkingDelta(ctx.wrap, ctx.bubble, ctx.thinkingState, ctx.toolState, ev.text);
-        chatEl.scrollTop = chatEl.scrollHeight;
+        if (stick) chatEl.scrollTop = chatEl.scrollHeight;
       } else if (ev.type === "tool_start") {
         markStepBreak(ctx, { runningTool: true });
         startToolStep(ctx.wrap, ctx.bubble, ctx.toolState, ev);
-        chatEl.scrollTop = chatEl.scrollHeight;
+        if (stick) chatEl.scrollTop = chatEl.scrollHeight;
+      } else if (ev.type === "tool_execution_update") {
+        appendToolUpdate(ctx.wrap, ctx.bubble, ctx.toolState, ev);
+        if (stick) chatEl.scrollTop = chatEl.scrollHeight;
       } else if (ev.type === "tool_step") {
         markStepBreak(ctx);
         appendToolStep(ctx.wrap, ctx.bubble, ctx.toolState, ev);
-        chatEl.scrollTop = chatEl.scrollHeight;
+        if (stick) chatEl.scrollTop = chatEl.scrollHeight;
       } else if (ev.type === "text_delta") {
         if (ctx.thinkingState && !ctx.thinkingState.collapsed) {
           collapseThinking(ctx.thinkingState);
@@ -2289,7 +2610,7 @@
           ctx.replyText += piece;
           ctx.bubble.innerHTML = renderMarkdownLite(ctx.replyText);
         }
-        chatEl.scrollTop = chatEl.scrollHeight;
+        if (stick) chatEl.scrollTop = chatEl.scrollHeight;
       } else if (ev.type === "done") {
         if (ctx.thinkingState && !ctx.thinkingState.details && ev.thinking) {
           appendThinkingDelta(ctx.wrap, ctx.bubble, ctx.thinkingState, ctx.toolState, ev.thinking);
@@ -2304,7 +2625,7 @@
         }
         appendReplyActionsRow(ctx.wrap);
         renderMetaRow(ctx.wrap, ev.cache, ev.consolidation_scheduled, ev.compaction_scheduled, ev.telemetry);
-        chatEl.scrollTop = chatEl.scrollHeight;
+        if (stick) chatEl.scrollTop = chatEl.scrollHeight;
       } else if (ev.type === "aborted") {
         collapseThinking(ctx.thinkingState);
         if (ctx.toolState && ctx.toolState.pending && ctx.toolState.pending.length > 0) {
@@ -2324,7 +2645,7 @@
         } else {
           ctx.bubble.textContent = String(ev.reason || "已停止生成");
         }
-        chatEl.scrollTop = chatEl.scrollHeight;
+        if (stick) chatEl.scrollTop = chatEl.scrollHeight;
       } else if (ev.type === "error") {
         ctx.wrap.className = `${ctx.wrap.className} error`.trim();
         ctx.bubble.textContent = String(ev.error || "流式对话失败");
@@ -2387,8 +2708,9 @@
 
       renderMetaRow(wrap, extra.cache, extra.consolidationScheduled, extra.compactionScheduled, extra.telemetry);
 
+      const stick = role === "user" || Boolean(extra.forceScroll) || isNearBottom(chatEl, SMART_SCROLL_THRESHOLD_PX);
       chatEl.appendChild(wrap);
-      chatEl.scrollTop = chatEl.scrollHeight;
+      if (stick) chatEl.scrollTop = chatEl.scrollHeight;
       return wrap;
     }
 
@@ -2452,15 +2774,74 @@
       if (loginTokenInput) loginTokenInput.value = "";
     }
 
+    function showPaperToast(message, { durationMs = 6000 } = {}) {
+      if (!toastStackEl || !message) return null;
+      const toast = document.createElement("div");
+      toast.className = "paper-toast";
+      toast.textContent = String(message);
+      const dismiss = () => {
+        if (toast.parentNode) toast.parentNode.removeChild(toast);
+      };
+      toast.addEventListener("click", dismiss);
+      toastStackEl.appendChild(toast);
+      while (toastStackEl.children.length > 4) {
+        toastStackEl.removeChild(toastStackEl.firstChild);
+      }
+      if (durationMs > 0) setTimeout(dismiss, durationMs);
+      return toast;
+    }
+
+    function formatBackgroundTaskToast(payload) {
+      const p = payload && typeof payload === "object" ? payload : {};
+      const id = p.execution_id != null ? `#${p.execution_id}` : "";
+      const statusMap = {
+        completed: "已完成",
+        failed: "执行失败",
+        timeout: "已超时",
+        stopped: "已停止",
+      };
+      const statusText = statusMap[String(p.status || "completed")] || String(p.status || "已结束");
+      const metaParts = [];
+      if (p.exit_code != null) metaParts.push(`退出码 ${p.exit_code}`);
+      if (typeof p.duration_ms === "number" && Number.isFinite(p.duration_ms)) {
+        metaParts.push(formatMs(p.duration_ms));
+      }
+      const metaStr = metaParts.length > 0 ? `（${metaParts.join("，")}）` : "";
+      const preview = p.command_preview ? ` · ${String(p.command_preview)}` : "";
+      return `后台命令 ${id} ${statusText}${metaStr}${preview}`.replace(/\s+/g, " ").trim();
+    }
+
+    function parseEventStreamBlock(block) {
+      let evName = "";
+      const dataLines = [];
+      for (const rawLine of String(block || "").split("\n")) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith(":")) continue;
+        if (line.startsWith("event:")) {
+          evName = line.slice(6).trim();
+        } else if (line.startsWith("data:")) {
+          dataLines.push(line.slice(5).trim());
+        }
+      }
+      if (dataLines.length === 0) return null;
+      try {
+        const parsed = JSON.parse(dataLines.join("\n"));
+        return { event: evName || String(parsed.kind || ""), data: parsed };
+      } catch (_) {
+        return null;
+      }
+    }
+
     async function auth_fetch(url, options = {}) {
       const headers = { ...(options.headers || {}) };
-      const token = sessionStorage.getItem("my_helper_web_token") || "";
+      const token = safeSessionGet("my_helper_web_token", "");
       if (token && !headers["Authorization"]) {
         headers["Authorization"] = `Bearer ${token}`;
       }
       const res = await fetch(url, { credentials: "same-origin", ...options, headers });
       if (res.status === 401) {
-        sessionStorage.removeItem("my_helper_web_token");
+        safeSessionRemove("my_helper_web_token");
+        if (typeof disconnectRuntimeEvents === "function") disconnectRuntimeEvents();
         showLoginOverlay("会话已失效或尚未登录，请重新登录。", true);
       }
       return res;
@@ -2512,7 +2893,7 @@
     function applyTheme(themeId, { persist = true } = {}) {
       const safe = VALID_THEMES.includes(themeId) ? themeId : "paper-light";
       rootEl.setAttribute("data-theme", safe);
-      if (persist) localStorage.setItem("my_helper_theme", safe);
+      if (persist) safeLocalSet("my_helper_theme", safe);
       for (const btn of document.querySelectorAll("[data-theme-pick]")) {
         btn.classList.toggle("active", btn.getAttribute("data-theme-pick") === safe);
       }
@@ -2521,7 +2902,7 @@
     function applyReadingFont(fontId, { persist = true } = {}) {
       const safe = fontId === "sans" ? "sans" : "serif";
       rootEl.setAttribute("data-reading", safe);
-      if (persist) localStorage.setItem("my_helper_reading_font", safe);
+      if (persist) safeLocalSet("my_helper_reading_font", safe);
       for (const btn of document.querySelectorAll("[data-font-pick]")) {
         btn.classList.toggle("active", btn.getAttribute("data-font-pick") === safe);
       }
@@ -2710,7 +3091,7 @@
       renderPendingAttachments();
       setUploadStatus("", false);
       chatId = nextChatId;
-      localStorage.setItem("my_helper_chat_id", chatId);
+      safeLocalSet("my_helper_chat_id", chatId);
       if (window.innerWidth < 768) {
         mobileLeftOpen = false;
         syncLeftRail();
@@ -2733,7 +3114,7 @@
       const stamp = new Date().toTimeString().slice(0, 8).replace(/:/g, "");
       const rand = Math.random().toString(36).slice(2, 6);
       chatId = `web-${stamp}-${rand}`;
-      localStorage.setItem("my_helper_chat_id", chatId);
+      safeLocalSet("my_helper_chat_id", chatId);
       if (window.innerWidth < 768) {
         mobileLeftOpen = false;
         syncLeftRail();
@@ -2768,6 +3149,277 @@
       return { ok: res.ok, status: res.status, data };
     }
 
+    /* ============ /api/events 实时广播客户端（Cookie 走 EventSource，Bearer 走 fetch 流，后台挂起与重连同步） ============ */
+    const RUNTIME_EVENT_TYPES = [
+      "chat_updated",
+      "proactive_message",
+      "jobs_updated",
+      "watch_updated",
+      "proactive_status",
+      "model_changed",
+      "memory_updated",
+      "background_task_done",
+    ];
+    const HIDDEN_SSE_SUSPEND_MS = 60000;
+    const REFRESH_DEBOUNCE_MS = 250;
+    let runtimeSseSource = null;
+    let runtimeSseFetchController = null;
+    let runtimeSseReconnectTimer = null;
+    let runtimeSseHiddenTimer = null;
+    let runtimeSseBackoffMs = 1500;
+    let runtimeSseActive = false;
+    let runtimeSseHadDisconnect = false;
+    let runtimeSseSuspendedForHidden = false;
+    const debouncedRefreshTimers = {};
+
+    function scheduleDebouncedRefresh(key, fn, delayMs = REFRESH_DEBOUNCE_MS) {
+      if (debouncedRefreshTimers[key]) {
+        clearTimeout(debouncedRefreshTimers[key]);
+      }
+      debouncedRefreshTimers[key] = setTimeout(() => {
+        delete debouncedRefreshTimers[key];
+        fn();
+      }, delayMs);
+    }
+
+    function resyncAllAfterReconnect() {
+      scheduleDebouncedRefresh("status", () => refreshStatus(), 50);
+      scheduleDebouncedRefresh("telegram", () => refreshTelegramStatus(), 50);
+      scheduleDebouncedRefresh("sessions", () => refreshSessions(), 50);
+      if (!busy) {
+        scheduleDebouncedRefresh("history", () => {
+          if (!busy) loadHistory();
+        }, 80);
+      }
+      if (wbOpen) {
+        if (wbActiveTab === "watch") {
+          scheduleDebouncedRefresh("wb_watch", () => loadWorkbenchWatch({ forceWatchInput: false }), 80);
+        } else {
+          scheduleDebouncedRefresh("wb_memory", () => loadWorkbenchMemory(), 80);
+        }
+      }
+    }
+
+    function handleRuntimeEvent(kind, rawEvent) {
+      const ev = rawEvent && typeof rawEvent === "object" ? rawEvent : {};
+      const evKind = String(kind || ev.kind || "");
+      const payload = ev.payload && typeof ev.payload === "object" ? ev.payload : {};
+      const evChatId = String(ev.chat_id || payload.chat_id || "");
+
+      if (evKind === "connected") {
+        runtimeSseBackoffMs = 1500;
+        if (runtimeSseHadDisconnect) {
+          runtimeSseHadDisconnect = false;
+          resyncAllAfterReconnect();
+        }
+        return;
+      }
+
+      if (evKind === "chat_updated" || evKind === "proactive_message") {
+        scheduleDebouncedRefresh("status", () => refreshStatus());
+        if (!evChatId || !evChatId.startsWith("telegram:")) {
+          scheduleDebouncedRefresh("sessions", () => refreshSessions());
+        }
+        if (evChatId && evChatId === chatId && !busy) {
+          scheduleDebouncedRefresh("history", () => {
+            if (!busy && chatId === evChatId) loadHistory();
+          });
+        }
+        if (evKind === "proactive_message" && wbOpen && wbActiveTab === "watch") {
+          scheduleDebouncedRefresh("wb_watch", () => loadWorkbenchWatch({ forceWatchInput: false }));
+        }
+        return;
+      }
+
+      if (evKind === "jobs_updated" || evKind === "watch_updated") {
+        if (watchDotEl) watchDotEl.classList.add("visible");
+        scheduleDebouncedRefresh("status", () => refreshStatus());
+        if (wbOpen && wbActiveTab === "watch") {
+          scheduleDebouncedRefresh("wb_watch", () => loadWorkbenchWatch({ forceWatchInput: false }));
+        }
+        return;
+      }
+
+      if (evKind === "proactive_status") {
+        updateTelegramRailStatus(payload);
+        if (modal && modal.classList.contains("open")) {
+          const tgBadge = document.getElementById("tgStatusBadge");
+          if (tgBadge && typeof renderTelegramBadgeInto === "function") {
+            renderTelegramBadgeInto(tgBadge, payload);
+          }
+        }
+        return;
+      }
+
+      if (evKind === "model_changed") {
+        scheduleDebouncedRefresh("status", () => refreshStatus());
+        return;
+      }
+
+      if (evKind === "memory_updated") {
+        scheduleDebouncedRefresh("status", () => refreshStatus());
+        if (wbOpen && wbActiveTab === "memory") {
+          scheduleDebouncedRefresh("wb_memory", () => loadWorkbenchMemory());
+        }
+        return;
+      }
+
+      if (evKind === "background_task_done") {
+        showPaperToast(formatBackgroundTaskToast(payload));
+        scheduleDebouncedRefresh("status", () => refreshStatus());
+      }
+    }
+
+    function closeRuntimeEventTransports() {
+      if (runtimeSseReconnectTimer) {
+        clearTimeout(runtimeSseReconnectTimer);
+        runtimeSseReconnectTimer = null;
+      }
+      if (runtimeSseSource) {
+        try { runtimeSseSource.close(); } catch (_) {}
+        runtimeSseSource = null;
+      }
+      if (runtimeSseFetchController) {
+        try { runtimeSseFetchController.abort(); } catch (_) {}
+        runtimeSseFetchController = null;
+      }
+    }
+
+    function disconnectRuntimeEvents() {
+      runtimeSseActive = false;
+      runtimeSseSuspendedForHidden = false;
+      if (runtimeSseHiddenTimer) {
+        clearTimeout(runtimeSseHiddenTimer);
+        runtimeSseHiddenTimer = null;
+      }
+      closeRuntimeEventTransports();
+    }
+
+    function scheduleRuntimeEventReconnect(overrideDelayMs = null) {
+      if (!runtimeSseActive || runtimeSseSuspendedForHidden) return;
+      if (runtimeSseReconnectTimer) return;
+      const delay = overrideDelayMs != null ? overrideDelayMs : runtimeSseBackoffMs;
+      runtimeSseBackoffMs = Math.min(15000, Math.round(runtimeSseBackoffMs * 1.8));
+      runtimeSseReconnectTimer = setTimeout(() => {
+        runtimeSseReconnectTimer = null;
+        if (runtimeSseActive && !runtimeSseSuspendedForHidden) {
+          openRuntimeEventTransport();
+        }
+      }, delay);
+    }
+
+    async function openRuntimeEventFetchStream(token) {
+      const controller = new AbortController();
+      runtimeSseFetchController = controller;
+      try {
+        const res = await fetch("/api/events", {
+          method: "GET",
+          credentials: "same-origin",
+          headers: {
+            Accept: "text/event-stream",
+            Authorization: `Bearer ${token}`,
+          },
+          signal: controller.signal,
+        });
+        if (runtimeSseFetchController !== controller) return;
+        if (res.status === 401) {
+          safeSessionRemove("my_helper_web_token");
+          disconnectRuntimeEvents();
+          showLoginOverlay("会话已失效或尚未登录，请重新登录。", true);
+          return;
+        }
+        if (res.status === 503) {
+          const retrySec = Number(res.headers.get("Retry-After") || "5");
+          runtimeSseHadDisconnect = true;
+          runtimeSseFetchController = null;
+          scheduleRuntimeEventReconnect(Math.max(1500, (Number.isFinite(retrySec) ? retrySec : 5) * 1000));
+          return;
+        }
+        if (!res.ok || !res.body) {
+          runtimeSseHadDisconnect = true;
+          runtimeSseFetchController = null;
+          scheduleRuntimeEventReconnect();
+          return;
+        }
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder("utf-8");
+        let buffer = "";
+        while (runtimeSseActive && runtimeSseFetchController === controller) {
+          const { value, done } = await reader.read();
+          if (value) {
+            buffer += decoder.decode(value, { stream: !done }).replace(/\r\n/g, "\n");
+            let sep;
+            while ((sep = buffer.indexOf("\n\n")) !== -1) {
+              const block = buffer.slice(0, sep);
+              buffer = buffer.slice(sep + 2);
+              const parsed = parseEventStreamBlock(block);
+              if (parsed) handleRuntimeEvent(parsed.event, parsed.data);
+            }
+          }
+          if (done) break;
+        }
+        if (runtimeSseActive && runtimeSseFetchController === controller) {
+          runtimeSseHadDisconnect = true;
+          runtimeSseFetchController = null;
+          scheduleRuntimeEventReconnect();
+        }
+      } catch (err) {
+        if (runtimeSseFetchController === controller) {
+          runtimeSseFetchController = null;
+          if (runtimeSseActive && (!err || err.name !== "AbortError")) {
+            runtimeSseHadDisconnect = true;
+            scheduleRuntimeEventReconnect();
+          }
+        }
+      }
+    }
+
+    function openRuntimeEventTransport() {
+      closeRuntimeEventTransports();
+      if (!runtimeSseActive || runtimeSseSuspendedForHidden) return;
+      const bearerToken = safeSessionGet("my_helper_web_token", "");
+      if (bearerToken || typeof EventSource !== "function") {
+        if (bearerToken) {
+          openRuntimeEventFetchStream(bearerToken);
+        }
+        return;
+      }
+      const es = new EventSource("/api/events");
+      runtimeSseSource = es;
+      es.addEventListener("connected", (msgEv) => {
+        if (runtimeSseSource !== es) return;
+        let data = {};
+        try { data = JSON.parse(msgEv.data || "{}"); } catch (_) {}
+        handleRuntimeEvent("connected", data);
+      });
+      for (const kind of RUNTIME_EVENT_TYPES) {
+        es.addEventListener(kind, (msgEv) => {
+          if (runtimeSseSource !== es) return;
+          let data = {};
+          try { data = JSON.parse(msgEv.data || "{}"); } catch (_) {}
+          handleRuntimeEvent(kind, data);
+        });
+      }
+      es.onerror = () => {
+        if (runtimeSseSource !== es) return;
+        try { es.close(); } catch (_) {}
+        runtimeSseSource = null;
+        runtimeSseHadDisconnect = true;
+        scheduleRuntimeEventReconnect();
+      };
+    }
+
+    function connectRuntimeEvents() {
+      if (runtimeSseHiddenTimer) {
+        clearTimeout(runtimeSseHiddenTimer);
+        runtimeSseHiddenTimer = null;
+      }
+      runtimeSseActive = true;
+      runtimeSseSuspendedForHidden = false;
+      runtimeSseBackoffMs = 1500;
+      openRuntimeEventTransport();
+    }
+
     async function enterAuthenticatedApp() {
       hideLoginOverlay();
       if (logoutBtn) logoutBtn.classList.toggle("hidden", !authRequired);
@@ -2780,6 +3432,7 @@
       if (wbOpen) {
         renderWorkbenchState({ loadData: true });
       }
+      connectRuntimeEvents();
       if (statusData && statusData.llm_configured === false && !onboardingPrompted) {
         onboardingPrompted = true;
         openSettingsModal("models", { onboarding: true });
@@ -2789,14 +3442,14 @@
     }
 
     async function bootstrapApp() {
-      desktopLeftCollapsed = localStorage.getItem("my_helper_left_collapsed") === "1";
-      wbOpen = window.innerWidth >= 1024 && localStorage.getItem("my_helper_wb_open") === "1";
-      wbActiveTab = localStorage.getItem("my_helper_wb_tab") === "memory" ? "memory" : "watch";
-      wbWidth = clampWorkbenchWidth(localStorage.getItem("my_helper_wb_width"));
+      desktopLeftCollapsed = safeLocalGet("my_helper_left_collapsed") === "1";
+      wbOpen = window.innerWidth >= 1024 && safeLocalGet("my_helper_wb_open") === "1";
+      wbActiveTab = safeLocalGet("my_helper_wb_tab") === "memory" ? "memory" : "watch";
+      wbWidth = clampWorkbenchWidth(safeLocalGet("my_helper_wb_width"));
 
       const prefersDark = Boolean(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
-      applyTheme(resolveInitialTheme(localStorage.getItem("my_helper_theme"), prefersDark), { persist: false });
-      applyReadingFont(resolveInitialReadingFont(localStorage.getItem("my_helper_reading_font")), { persist: false });
+      applyTheme(resolveInitialTheme(safeLocalGet("my_helper_theme"), prefersDark), { persist: false });
+      applyReadingFont(resolveInitialReadingFont(safeLocalGet("my_helper_reading_font")), { persist: false });
       syncLeftRail();
       renderWorkbenchState({ loadData: false });
 
@@ -2815,7 +3468,7 @@
       }
 
       try {
-        const token = sessionStorage.getItem("my_helper_web_token") || "";
+        const token = safeSessionGet("my_helper_web_token", "");
         const headers = token ? { Authorization: `Bearer ${token}` } : {};
         const statusRes = await fetch("/api/auth/status", { credentials: "same-origin", headers });
         if (!statusRes.ok) {
@@ -3033,12 +3686,14 @@
         stopBtn.classList.add("hidden");
         stopBtn.disabled = false;
         stopBtn.textContent = "停止";
-        inputEl.focus();
-        refreshStatus();
+        if (!loginOverlay || !loginOverlay.classList.contains("open")) {
+          inputEl.focus();
+          refreshStatus();
+        }
         if (turnSucceeded) {
           refreshSessions();
           if (wbOpen) {
-            if (wbActiveTab === "watch") loadWorkbenchWatch();
+            if (wbActiveTab === "watch") loadWorkbenchWatch({ forceWatchInput: false });
             else loadWorkbenchMemory();
           }
         }
@@ -3046,7 +3701,7 @@
     }
 
     /* ============ 右侧工作台：值班与提醒（WATCH.md / 定时任务 / 待看） ============ */
-    async function loadWorkbenchWatch() {
+    async function loadWorkbenchWatch({ forceWatchInput = false } = {}) {
       const metaEl = document.getElementById("wbWatchMeta");
       const watchInput = document.getElementById("watchInstructionsInput");
       const jobsListEl = document.getElementById("jobsList");
@@ -3083,7 +3738,10 @@
           metaEl.appendChild(pill);
         }
 
-        watchInput.value = watchData.watch_md || "";
+        if (forceWatchInput || (!watchInputDirty && document.activeElement !== watchInput)) {
+          watchInput.value = watchData.watch_md || "";
+          if (forceWatchInput) watchInputDirty = false;
+        }
         const rawInbox = String(watchData.inbox_md || "").trim();
         inboxPre.textContent = rawInbox || "（暂无待看事项）";
         askInboxBtn.classList.toggle("hidden", !rawInbox);
@@ -3130,6 +3788,12 @@
             const nextStr = String(j.next_run_at || "").slice(0, 16).replace("T", " ");
             meta.textContent = `${String(j.schedule_type || "")} ${String(j.spec || "")} · ${String(j.kind || "")}${nextStr ? ` · 下次 ${nextStr}` : ""}`;
             info.appendChild(meta);
+            if (j.last_error) {
+              const errLine = document.createElement("div");
+              errLine.className = "job-error";
+              errLine.textContent = `最近失败：${String(j.last_error)}`;
+              info.appendChild(errLine);
+            }
             row.appendChild(info);
 
             if (isActive && j.job_id) {
@@ -3771,7 +4435,7 @@
     btnCollapseLeft.addEventListener("click", () => {
       if (window.innerWidth >= 768) {
         desktopLeftCollapsed = true;
-        localStorage.setItem("my_helper_left_collapsed", "1");
+        safeLocalSet("my_helper_left_collapsed", "1");
       } else {
         mobileLeftOpen = false;
       }
@@ -3780,7 +4444,7 @@
     btnExpandLeft.addEventListener("click", () => {
       if (window.innerWidth >= 768) {
         desktopLeftCollapsed = false;
-        localStorage.setItem("my_helper_left_collapsed", "0");
+        safeLocalSet("my_helper_left_collapsed", "0");
       } else {
         mobileLeftOpen = true;
         wbOpen = false;
@@ -3813,22 +4477,22 @@
           }
         }
         if (window.innerWidth >= 1024) {
-          localStorage.setItem("my_helper_wb_open", wbOpen ? "1" : "0");
+          safeLocalSet("my_helper_wb_open", wbOpen ? "1" : "0");
         }
-        localStorage.setItem("my_helper_wb_tab", wbActiveTab);
+        safeLocalSet("my_helper_wb_tab", wbActiveTab);
         renderWorkbenchState({ loadData: true });
       });
     }
     for (const tab of document.querySelectorAll("[data-wb-tab]")) {
       tab.addEventListener("click", () => {
         wbActiveTab = tab.getAttribute("data-wb-tab") === "memory" ? "memory" : "watch";
-        localStorage.setItem("my_helper_wb_tab", wbActiveTab);
+        safeLocalSet("my_helper_wb_tab", wbActiveTab);
         renderWorkbenchState({ loadData: true });
       });
     }
     document.getElementById("btnCloseWorkbench").addEventListener("click", () => {
       wbOpen = false;
-      if (window.innerWidth >= 1024) localStorage.setItem("my_helper_wb_open", "0");
+      if (window.innerWidth >= 1024) safeLocalSet("my_helper_wb_open", "0");
       renderWorkbenchState({ loadData: false });
     });
 
@@ -3850,7 +4514,7 @@
       resizingWb = false;
       wbSplitterEl.classList.remove("dragging");
       document.body.style.userSelect = "";
-      localStorage.setItem("my_helper_wb_width", String(wbWidth));
+      safeLocalSet("my_helper_wb_width", String(wbWidth));
     });
 
     // 侧栏会话点击切换（事件委托）
@@ -3886,6 +4550,12 @@
     });
 
     // 工作台表单与按钮
+    const watchInputEl = document.getElementById("watchInstructionsInput");
+    if (watchInputEl) {
+      watchInputEl.addEventListener("input", () => {
+        watchInputDirty = true;
+      });
+    }
     document.getElementById("watchForm").addEventListener("submit", async (ev) => {
       ev.preventDefault();
       const watchInput = document.getElementById("watchInstructionsInput");
@@ -3905,6 +4575,7 @@
           return;
         }
         watchInput.value = out.watch_md || "";
+        watchInputDirty = false;
         watchMsg.className = "setup-msg ok";
         watchMsg.textContent = "WATCH.md 已保存。";
         refreshStatus();
@@ -3913,7 +4584,7 @@
         watchMsg.textContent = `保存异常：${err}`;
       }
     });
-    document.getElementById("btnReloadWatch").addEventListener("click", loadWorkbenchWatch);
+    document.getElementById("btnReloadWatch").addEventListener("click", () => loadWorkbenchWatch({ forceWatchInput: true }));
     document.getElementById("btnAskInbox").addEventListener("click", () => {
       inputEl.value = "帮我梳理一下待看清单（inbox.md）里的事项，看看哪些需要今天优先处理。";
       inputEl.style.height = "auto";
@@ -3995,7 +4666,7 @@
         });
         const info = await bearerCheck.json().catch(() => ({}));
         if (bearerCheck.ok && info.authenticated) {
-          sessionStorage.setItem("my_helper_web_token", raw);
+          safeSessionSet("my_helper_web_token", raw);
           await enterAuthenticatedApp();
           return;
         }
@@ -4046,6 +4717,49 @@
       }
     });
 
+    // 拦截整页误拖放文件导致浏览器跳离当前工作台，仅由输入区接管实际上传
+    window.addEventListener("dragover", (ev) => {
+      if (ev.dataTransfer && Array.from(ev.dataTransfer.types || []).includes("Files")) {
+        ev.preventDefault();
+      }
+    });
+    window.addEventListener("drop", (ev) => {
+      if (ev.dataTransfer && Array.from(ev.dataTransfer.types || []).includes("Files")) {
+        ev.preventDefault();
+      }
+    });
+
+    // 页面卸载关闭实时流，后台隐藏 60 秒后挂起以防 HTTP/1.1 6 连接池枯竭，恢复可见时自动重连并同步
+    window.addEventListener("pagehide", () => {
+      disconnectRuntimeEvents();
+    });
+    document.addEventListener("visibilitychange", () => {
+      if (!runtimeSseActive) return;
+      if (document.hidden) {
+        if (!runtimeSseHiddenTimer && !runtimeSseSuspendedForHidden) {
+          runtimeSseHiddenTimer = setTimeout(() => {
+            runtimeSseHiddenTimer = null;
+            if (document.hidden && runtimeSseActive) {
+              runtimeSseSuspendedForHidden = true;
+              closeRuntimeEventTransports();
+            }
+          }, HIDDEN_SSE_SUSPEND_MS);
+        }
+      } else {
+        if (runtimeSseHiddenTimer) {
+          clearTimeout(runtimeSseHiddenTimer);
+          runtimeSseHiddenTimer = null;
+        }
+        if (runtimeSseSuspendedForHidden || (!runtimeSseSource && !runtimeSseFetchController)) {
+          runtimeSseSuspendedForHidden = false;
+          runtimeSseHadDisconnect = false;
+          runtimeSseBackoffMs = 1500;
+          openRuntimeEventTransport();
+          resyncAllAfterReconnect();
+        }
+      }
+    });
+
     let composerDragDepth = 0;
     composerBoxEl.addEventListener("dragenter", (ev) => {
       if (ev.dataTransfer && Array.from(ev.dataTransfer.types || []).includes("Files")) {
@@ -4091,6 +4805,7 @@
     btnTgStatus.addEventListener("click", () => openSettingsModal("telegram", { onboarding: false }));
 
     logoutBtn.addEventListener("click", async () => {
+      disconnectRuntimeEvents();
       try {
         await fetch("/api/auth/logout", {
           method: "POST",
@@ -4099,7 +4814,7 @@
           body: JSON.stringify({}),
         });
       } catch (_) {}
-      sessionStorage.removeItem("my_helper_web_token");
+      safeSessionRemove("my_helper_web_token");
       modal.classList.remove("open");
       showLoginOverlay("已退出登录。", false);
     });

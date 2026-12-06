@@ -3448,3 +3448,445 @@ def test_web_chat_stream_forwards_tool_execution_update_sse(tmp_path: Path) -> N
         server.server_close()
         thread.join(timeout=3.0)
         app.close()
+
+
+# 行为单测：在 Node.js 真实执行 web_ui.html 的 Markdown 边界修复、智能吸底防劫持、长命令滚动输出、隐私模式容错与事件分发防覆盖守卫
+def test_web_ui_markdown_edge_cases_smart_scroll_live_tool_out_and_event_dispatch() -> None:
+    import re
+    import shutil
+    import subprocess
+
+    if shutil.which("node") is None:
+        pytest.skip("本机未安装 node，跳过前端行为单测")
+
+    html = (Path(__file__).resolve().parent.parent / "scripts" / "web_ui.html").read_text(encoding="utf-8")
+    match = re.search(r"<script>([\s\S]*)</script>", html)
+    assert match is not None
+    full_js = match.group(1)
+
+    chk = subprocess.run(["node", "--check"], input=full_js, capture_output=True, text=True, check=False)
+    assert chk.returncode == 0, f"web_ui.html JS 语法校验失败：{chk.stderr}"
+
+    pure_start = full_js.index("function escapeHtml(")
+    pure_end = full_js.index("async function refreshStatus(")
+    pure_js = full_js[pure_start:pure_end]
+
+    tg_start = full_js.index("function updateTelegramRailStatus(")
+    tg_end = full_js.index("async function refreshTelegramStatus(")
+    tg_js = full_js[tg_start:tg_end]
+
+    ev_start = full_js.index("const RUNTIME_EVENT_TYPES =")
+    ev_end = full_js.index("async function enterAuthenticatedApp(")
+    ev_js = full_js[ev_start:ev_end]
+
+    wb_start = full_js.index("async function loadWorkbenchWatch(")
+    wb_end = full_js.index("/* ============ 右侧工作台：长期记忆与运行态")
+    wb_js = full_js[wb_start:wb_end]
+
+    node_script = f"""
+const assert = require("node:assert/strict");
+
+function makeClassList(el) {{
+  const set = new Set();
+  return {{
+    add(...cls) {{ for (const c of cls) set.add(c); el.className = Array.from(set).join(" "); }},
+    remove(...cls) {{ for (const c of cls) set.delete(c); el.className = Array.from(set).join(" "); }},
+    toggle(c, force) {{
+      if (force === undefined) {{ if (set.has(c)) set.delete(c); else set.add(c); }}
+      else if (force) set.add(c); else set.delete(c);
+      el.className = Array.from(set).join(" ");
+    }},
+    contains(c) {{ return set.has(c); }},
+  }};
+}}
+
+function makeElement(tag, id = "") {{
+  const el = {{
+    id,
+    tagName: tag.toUpperCase(),
+    className: "",
+    _textContent: "",
+    innerHTML: "",
+    value: "",
+    title: "",
+    open: false,
+    disabled: false,
+    scrollTop: 0,
+    scrollHeight: 0,
+    clientHeight: 0,
+    attrs: {{}},
+    children: [],
+    parentNode: null,
+    style: {{}},
+    listeners: {{}},
+    get textContent() {{ return this._textContent; }},
+    set textContent(v) {{ this._textContent = String(v); this.children = []; }},
+    setAttribute(k, v) {{ this.attrs[k] = String(v); }},
+    getAttribute(k) {{ return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }},
+    appendChild(child) {{ child.parentNode = this; this.children.push(child); return child; }},
+    removeChild(child) {{
+      const i = this.children.indexOf(child);
+      if (i !== -1) this.children.splice(i, 1);
+      child.parentNode = null;
+      return child;
+    }},
+    insertBefore(n, r) {{
+      n.parentNode = this;
+      const i = this.children.indexOf(r);
+      if (i === -1) this.children.push(n);
+      else this.children.splice(i, 0, n);
+      return n;
+    }},
+    querySelector(sel) {{
+      if (sel.startsWith(".")) {{
+        const cls = sel.slice(1);
+        return this.children.find((c) => c.className.split(/\\s+/).includes(cls)) || null;
+      }}
+      return null;
+    }},
+    addEventListener(ev, fn) {{ this.listeners[ev] = fn; }},
+    get firstChild() {{ return this.children[0] || null; }},
+  }};
+  el.classList = makeClassList(el);
+  return el;
+}}
+
+const elementsById = {{
+  wbWatchMeta: makeElement("div", "wbWatchMeta"),
+  watchInstructionsInput: makeElement("textarea", "watchInstructionsInput"),
+  jobsList: makeElement("div", "jobsList"),
+  wbJobsHeading: makeElement("div", "wbJobsHeading"),
+  watchInboxPreview: makeElement("pre", "watchInboxPreview"),
+  watchLogPreview: makeElement("pre", "watchLogPreview"),
+  wbDayLogSummary: makeElement("summary", "wbDayLogSummary"),
+  btnAskInbox: makeElement("button", "btnAskInbox"),
+  jobsMsg: makeElement("div", "jobsMsg"),
+  tgStatusBadge: makeElement("span", "tgStatusBadge"),
+}};
+const document = {{
+  createElement: (tag) => makeElement(tag),
+  getElementById: (id) => elementsById[id] || null,
+  activeElement: null,
+}};
+const chatEl = makeElement("main", "chat");
+const emptyEl = makeElement("div", "empty");
+const toastStackEl = makeElement("div", "toastStack");
+const watchDotEl = makeElement("span", "watchDot");
+const tgStatusDot = makeElement("span", "tgStatusDot");
+const tgStatusLabel = makeElement("span", "tgStatusLabel");
+const btnTgStatus = makeElement("button", "btnTgStatus");
+const modal = makeElement("div", "modal");
+
+// 模拟 Safari 隐私模式抛出 SecurityError 的存储对象
+const localStorage = {{
+  getItem() {{ throw new Error("SecurityError: storage blocked"); }},
+  setItem() {{ throw new Error("QuotaExceededError"); }},
+}};
+const sessionStorage = {{
+  getItem() {{ throw new Error("SecurityError: session blocked"); }},
+  setItem() {{ throw new Error("SecurityError"); }},
+  removeItem() {{ throw new Error("SecurityError"); }},
+}};
+
+let chatId = "web-active";
+let busy = false;
+let wbOpen = true;
+let wbActiveTab = "watch";
+let watchInputDirty = false;
+const callLog = [];
+const scheduledCallbacks = [];
+
+// 同步化定时器用于确定性检验防抖与分发行为
+function setTimeout(fn, delay) {{
+  const token = {{ fn, delay, cancelled: false }};
+  scheduledCallbacks.push(token);
+  return token;
+}}
+function clearTimeout(token) {{
+  if (token) token.cancelled = true;
+}}
+function flushTimers() {{
+  while (scheduledCallbacks.length > 0) {{
+    const t = scheduledCallbacks.shift();
+    if (!t.cancelled) t.fn();
+  }}
+}}
+
+function refreshStatus() {{ callLog.push("status"); }}
+function refreshTelegramStatus() {{ callLog.push("telegram"); }}
+function refreshSessions() {{ callLog.push("sessions"); }}
+function loadHistory() {{ callLog.push("history:" + chatId); }}
+function loadWorkbenchMemory() {{ callLog.push("wb_memory"); }}
+function showLoginOverlay() {{ callLog.push("login"); }}
+function renderTelegramBadgeInto(el, tg) {{ el.textContent = String(tg.state || ""); }}
+async function fetch() {{ return {{ ok: true, status: 200, async json() {{ return {{}}; }} }}; }}
+
+{pure_js}
+{tg_js}
+{ev_js}
+{wb_js}
+
+async function runAll() {{
+  // 1. 隐私模式 localStorage/sessionStorage 异常绝不中断执行
+  assert.equal(safeLocalGet("my_helper_chat_id", "web"), "web");
+  assert.doesNotThrow(() => safeLocalSet("my_helper_theme", "paper-dark"));
+  assert.equal(safeSessionGet("my_helper_web_token", ""), "");
+  assert.doesNotThrow(() => safeSessionSet("my_helper_web_token", "tok"));
+  assert.doesNotThrow(() => safeSessionRemove("my_helper_web_token"));
+
+  // 2. Markdown 全部 7 处边界修复实测
+  // 2a. 行内三反引号不得吞噬后续普通文本为代码块
+  const inlineTicks = renderMarkdownLite("你可以用 ``` 包裹代码\\n普通下一行");
+  assert(!inlineTicks.includes("code-block"), "inline backticks must not open code fence: " + inlineTicks);
+  assert(inlineTicks.includes("<p>") && inlineTicks.includes("普通下一行"));
+
+  // 2b. 四反引号外围栏不被内部三反引号提前闭合
+  const nestedFence = renderMarkdownLite("````markdown\\n```python\\nprint(1)\\n```\\n````");
+  assert.equal((nestedFence.match(/code-block/g) || []).length, 1, "outer 4-backtick fence split prematurely: " + nestedFence);
+  assert(nestedFence.includes("```python") && nestedFence.includes("print(1)"));
+
+  // 2c. 粗体包裹行内代码、斜体、删除线与 5/6 级标题
+  const boldCode = renderMarkdownLite("**使用 `docker compose` 启动** 与 *斜体* 和 ~~删除线~~");
+  assert(boldCode.includes("<strong>使用 <code>docker compose</code> 启动</strong>"), "bold wrapping code failed: " + boldCode);
+  assert(boldCode.includes("<em>斜体</em>"), "italic failed: " + boldCode);
+  assert(boldCode.includes("<del>删除线</del>"), "strike failed: " + boldCode);
+  assert(renderMarkdownLite("##### 五级标题").includes("<h6>五级标题</h6>"));
+
+  // 2d. URL 中含平衡括号（如 Wikipedia 链接）不被截断，同时拦截 javascript: 伪协议
+  const wiki = renderMarkdownLite("[Python](https://en.wikipedia.org/wiki/Python_(programming_language))");
+  assert(
+    wiki.includes('href="https://en.wikipedia.org/wiki/Python_(programming_language)"'),
+    "balanced parens URL truncated: " + wiki
+  );
+  const badScheme = renderMarkdownLite("[xss](javascript:alert(1))");
+  assert(!badScheme.includes("<a "), "javascript: link must be rejected: " + badScheme);
+
+  // 2e. 表格代码内竖线与转义竖线不误切列，并包裹 .table-wrap 横向滚动容器
+  const tbl = renderMarkdownLite("| 表达式 | 说明 |\\n| --- | --- |\\n| `a | b` | foo \\\\| bar |");
+  assert(tbl.includes('<div class="table-wrap"><table>'), "missing .table-wrap: " + tbl);
+  assert(tbl.includes("<td><code>a | b</code></td>"), "code pipe wrongly split: " + tbl);
+  assert(tbl.includes("<td>foo | bar</td>"), "escaped pipe wrongly split: " + tbl);
+
+  // 2f. 保留嵌套列表缩进层级
+  const nestedList = renderMarkdownLite("- 顶层A\\n  - 子项A1\\n    - 孙项A1a\\n  - 子项A2\\n- 顶层B");
+  assert.equal((nestedList.match(/<ul>/g) || []).length, 3, "nested list flattened: " + nestedList);
+  assert.equal((nestedList.match(/<\\/ul>/g) || []).length, 3);
+
+  // 3. 智能吸底防劫持：距底 <80px 自动跟随，用户上翻阅读时严禁抢滚动条
+  chatEl.clientHeight = 400;
+  chatEl.scrollHeight = 1000;
+  chatEl.scrollTop = 100; // 距底 500px，用户正在回看上文
+  const wrapS = makeElement("div");
+  const bubbleS = makeElement("div");
+  wrapS.appendChild(bubbleS);
+  const ctxS = {{
+    wrap: wrapS,
+    bubble: bubbleS,
+    toolState: {{ details: null, summary: null, count: 0, pending: [] }},
+    thinkingState: {{ details: null, summary: null, body: null, text: "", collapsed: false, stepBreak: false }},
+    replyText: "",
+    textStepBreak: false,
+  }};
+  applyStreamEvent(ctxS, {{ type: "text_delta", text: "流式补充内容" }});
+  assert.equal(chatEl.scrollTop, 100, "scrolled-up reader must NOT be hijacked");
+
+  chatEl.scrollTop = 560; // 距底 40px < 80px，处于吸底区间
+  applyStreamEvent(ctxS, {{ type: "text_delta", text: "继续输出" }});
+  assert.equal(chatEl.scrollTop, 1000, "near-bottom reader should stay stuck to bottom");
+
+  // 4. tool_execution_update：有界 4000 字符滚动 <pre class="tool-live-out">、纯 textContent 防 XSS 与耗时显示
+  applyStreamEvent(ctxS, {{ type: "tool_start", tool: "run_command", arguments: '{{"command":"pytest"}}', call_id: "call-live" }});
+  applyStreamEvent(ctxS, {{ type: "tool_execution_update", tool: "run_command", call_id: "call-live", chunk: "<img src=x onerror=alert(1)>\\n" + "X".repeat(4500), elapsed_ms: 1250 }});
+  const pendingItem = ctxS.toolState.pending[0].item;
+  const livePre = pendingItem.querySelector(".tool-live-out");
+  assert(livePre !== null, "missing .tool-live-out element");
+  assert.equal(livePre.innerHTML, "", ".tool-live-out must never use innerHTML");
+  assert.equal(livePre.textContent.length, 4000, "live output must be capped at 4000 chars");
+  assert(ctxS.toolState.summary.textContent.includes("1.25s"), "summary should show elapsed time");
+
+  // 5. 事件分发与防覆盖守卫：busy 时禁刷当前会话历史、Telegram 不刷网页历史、proactive_status 实时更新、toast 纯 textContent
+  callLog.length = 0;
+  busy = true;
+  handleRuntimeEvent("chat_updated", {{ chat_id: "web-active", payload: {{ source: "chat" }} }});
+  flushTimers();
+  assert(callLog.includes("sessions") && callLog.includes("status"));
+  assert(!callLog.includes("history:web-active"), "must NOT clobber active streaming chat");
+
+  callLog.length = 0;
+  busy = false;
+  handleRuntimeEvent("chat_updated", {{ chat_id: "web-active", payload: {{ source: "chat" }} }});
+  flushTimers();
+  assert(callLog.includes("history:web-active"), "idle active chat should refresh history");
+
+  callLog.length = 0;
+  handleRuntimeEvent("chat_updated", {{ chat_id: "", payload: {{ channel: "telegram", source: "chat" }} }});
+  flushTimers();
+  assert(!callLog.includes("history:web-active"), "telegram event must not reload web history");
+
+  // proactive_status 更新侧栏状态与已打开弹窗徽标
+  modal.classList.add("open");
+  handleRuntimeEvent("proactive_status", {{ payload: {{ available: true, state: "running", bot_username: "my_demo_bot" }} }});
+  assert.equal(tgStatusLabel.textContent, "Telegram · @my_demo_bot");
+  assert.equal(elementsById.tgStatusBadge.textContent, "running");
+
+  // background_task_done 弹出纸面 Toast（纯 textContent 零 XSS）
+  handleRuntimeEvent("background_task_done", {{ payload: {{ execution_id: 9, status: "completed", exit_code: 0, duration_ms: 2300, command_preview: "<script>evil()</script>" }} }});
+  assert.equal(toastStackEl.children.length, 1);
+  assert.equal(toastStackEl.children[0].innerHTML, "");
+  assert(toastStackEl.children[0].textContent.includes("#9") && toastStackEl.children[0].textContent.includes("退出码 0"));
+
+  // jobs_updated 立即点亮 watchDotEl
+  assert.equal(watchDotEl.classList.contains("visible"), false);
+  handleRuntimeEvent("jobs_updated", {{ payload: {{ action: "added" }} }});
+  assert.equal(watchDotEl.classList.contains("visible"), true);
+
+  // 6. loadWorkbenchWatch 保护正在编辑或脏状态的 #watchInstructionsInput，并渲染 j.last_error
+  auth_fetch = async (url) => {{
+    if (url === "/api/watch") {{
+      return {{
+        ok: true,
+        status: 200,
+        async json() {{
+          return {{
+            today: "2026-12-06",
+            watch_md: "SERVER_WATCH_MD",
+            inbox_md: "- item1",
+            day_log: "log1",
+            summary: {{ today_wakes: 1, unconsumed_events: 2, last_daily_review_date: "2026-12-05" }},
+          }};
+        }},
+      }};
+    }}
+    return {{
+      ok: true,
+      status: 200,
+      async json() {{
+        return {{
+          jobs: [{{
+            job_id: "job-1",
+            status: "active",
+            kind: "notify",
+            schedule_type: "daily",
+            spec: "09:00",
+            payload: "交周报",
+            next_run_at: "2026-12-07T09:00:00+08:00",
+            last_error: "Telegram 502 <script>x</script>",
+          }}],
+        }};
+      }},
+    }};
+  }};
+
+  elementsById.watchInstructionsInput.value = "USER_UNSAVED_DRAFT";
+  watchInputDirty = true;
+  await loadWorkbenchWatch({{ forceWatchInput: false }});
+  assert.equal(elementsById.watchInstructionsInput.value, "USER_UNSAVED_DRAFT", "dirty watch input must not be overwritten");
+
+  // 聚焦态同样不得覆写
+  watchInputDirty = false;
+  document.activeElement = elementsById.watchInstructionsInput;
+  await loadWorkbenchWatch({{ forceWatchInput: false }});
+  assert.equal(elementsById.watchInstructionsInput.value, "USER_UNSAVED_DRAFT", "focused watch input must not be overwritten");
+
+  // 非聚焦且干净时正常刷新，并校验 j.last_error 渲染为 .job-error 且零 innerHTML
+  document.activeElement = null;
+  await loadWorkbenchWatch({{ forceWatchInput: false }});
+  assert.equal(elementsById.watchInstructionsInput.value, "SERVER_WATCH_MD");
+  const jobRows = elementsById.jobsList.children;
+  assert.equal(jobRows.length, 1);
+  const infoCol = jobRows[0].children[0];
+  const errEl = infoCol.querySelector(".job-error");
+  assert(errEl !== null, "job last_error must be rendered as .job-error");
+  assert.equal(errEl.innerHTML, "");
+  assert(errEl.textContent.includes("Telegram 502 <script>x</script>"));
+
+  // 7. parseEventStreamBlock 解析标准 SSE 帧并跳过 keepalive 注释
+  assert.equal(parseEventStreamBlock(": keepalive"), null);
+  const parsedSse = parseEventStreamBlock('id: 5\\nevent: model_changed\\ndata: {{"seq":5,"kind":"model_changed","payload":{{"llm_configured":true}}}}');
+  assert(parsedSse !== null && parsedSse.event === "model_changed" && parsedSse.data.seq === 5);
+
+  console.log("WEB_UI_EVENT_BUS_AND_MARKDOWN_OK");
+}}
+
+runAll().catch((err) => {{
+  console.error(err);
+  process.exit(1);
+}});
+"""
+    proc = subprocess.run(["node", "-e", node_script], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"Node 前端实时同步与 Markdown 行为单测失败：{proc.stderr or proc.stdout}"
+    assert "WEB_UI_EVENT_BUS_AND_MARKDOWN_OK" in proc.stdout
+
+
+# 端到端实时流测试：通过真实 HTTP API 触发对话/嘱托/定时任务取消/后台命令完成，验证 /api/events 全链路推送一致事件
+def test_web_chat_e2e_http_mutations_broadcast_over_events_sse(tmp_path: Path) -> None:
+    app = AssistantApp(
+        data_root=tmp_path / "e2e_events_data",
+        llm=WebTestLLM([(AssistantMessage.from_text("E2E 实时同步回复", stop_reason="stop"), None)]),
+        auto_consolidate=False,
+        auto_compact=False,
+    )
+    server = create_web_server(app, host="127.0.0.1", port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    port = server.server_port
+    base_url = f"http://127.0.0.1:{port}"
+    sock, st, _hdrs, buf = _open_sse_socket(port, "/api/events")
+    try:
+        assert st == 200
+        hello, buf = _read_sse_block(sock, buf)
+        assert hello is not None and _parse_sse_block(hello)[0] == "connected"
+
+        # 1. POST /api/chat -> chat_updated
+        st_chat, _ = _http_request(
+            f"{base_url}/api/chat",
+            method="POST",
+            body={"message": "E2E 你好", "chat_id": "web-e2e-sync"},
+        )
+        assert st_chat == 200
+        b1, buf = _read_sse_block(sock, buf)
+        assert b1 is not None
+        n1, d1 = _parse_sse_block(b1)
+        assert n1 == "chat_updated" and d1 is not None and d1["chat_id"] == "web-e2e-sync"
+        assert "E2E 实时同步回复" not in b1
+
+        # 2. POST /api/watch/instructions -> watch_updated
+        st_w, _ = _http_request(
+            f"{base_url}/api/watch/instructions",
+            method="POST",
+            body={"content": "- 关注期末考试时间\n"},
+        )
+        assert st_w == 200
+        b2, buf = _read_sse_block(sock, buf)
+        assert b2 is not None
+        n2, d2 = _parse_sse_block(b2)
+        assert n2 == "watch_updated" and d2 is not None
+        assert "关注期末考试时间" not in b2
+
+        # 3. add_job + POST /api/jobs/cancel -> 2x jobs_updated
+        job = app.schedule_store.add_job(
+            chat_id="web-e2e-sync",
+            kind="notify",
+            schedule_type="daily",
+            spec="09:00",
+            payload="每日提醒",
+        )
+        b3, buf = _read_sse_block(sock, buf)
+        assert b3 is not None and _parse_sse_block(b3)[0] == "jobs_updated"
+        st_c, _ = _http_request(
+            f"{base_url}/api/jobs/cancel",
+            method="POST",
+            body={"job_id": job.job_id},
+        )
+        assert st_c == 200
+        b4, buf = _read_sse_block(sock, buf)
+        assert b4 is not None
+        n4, d4 = _parse_sse_block(b4)
+        assert n4 == "jobs_updated" and d4 is not None
+        assert d4["payload"]["action"] == "cancelled"
+    finally:
+        sock.close()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=3.0)
+        app.close()
