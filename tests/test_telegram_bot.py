@@ -1213,3 +1213,110 @@ def test_telegram_watch_commands_watch_daemon_e2e_and_script_watch_flags(
         assert rc_off == 0
     finally:
         live_mock.close()
+
+
+# 验证独立脚本 scripts/telegram_bot.py 启动期 getMe 有界退避重试、401 永久错误快速失败与停机中断
+def test_telegram_bot_script_boot_get_me_bounded_retry_and_abort() -> None:
+    import scripts.telegram_bot as script_mod
+    from personal_assistant.ai import AbortController
+
+    secret_tok = "666666:BOOT-RETRY-SECRET-999"
+    cfg = TelegramBotConfig(
+        bot_token=secret_tok,
+        allowed_chat_id="777",
+        proxy_url="http://user:p@ssBoot99@127.0.0.1:7890",
+    )
+
+    # 模拟可控返回序列的 TelegramClient 替身
+    class _FakeBootClient:
+        # 初始化每次 get_me 调用的结果队列（dict 或待抛异常）
+        def __init__(self, responses: list[object]) -> None:
+            self._responses = list(responses)
+            self.calls = 0
+
+        # 按序返回成功结果或抛出预设异常
+        def get_me(self, *, abort_signal: object = None) -> dict[str, object]:
+            del abort_signal
+            self.calls += 1
+            item = self._responses.pop(0)
+            if isinstance(item, BaseException):
+                raise item
+            assert isinstance(item, dict)
+            return item
+
+    # 1) 503 + 429(retry_after=0.01) 后第 3 次成功，日志彻底脱敏令牌与代理密码
+    log1 = io.StringIO()
+    c_ok = _FakeBootClient(
+        [
+            TelegramAPIError(f"HTTP 503 for {secret_tok} p@ssBoot99", method="getMe", status_code=503),
+            TelegramAPIError("HTTP 429", method="getMe", status_code=429, retry_after=0.01),
+            {"id": 1, "username": "boot_ok_bot"},
+        ]
+    )
+    me = script_mod._connect_get_me_with_retry(
+        c_ok,  # type: ignore[arg-type]
+        config=cfg,
+        max_attempts=4,
+        retry_base_seconds=0.01,
+        retry_max_seconds=0.05,
+        log_stream=log1,
+    )
+    assert me == {"id": 1, "username": "boot_ok_bot"}
+    assert c_ok.calls == 3
+    assert secret_tok not in log1.getvalue() and "p@ssBoot99" not in log1.getvalue()
+
+    # 2) 401 永久鉴权错误立即失败（仅调用 1 次，绝不空转重试）
+    log2 = io.StringIO()
+    c_401 = _FakeBootClient([TelegramAPIError(f"HTTP 401 {secret_tok}", method="getMe", status_code=401)])
+    with pytest.raises(TelegramAPIError) as exc_401:
+        script_mod._connect_get_me_with_retry(
+            c_401,  # type: ignore[arg-type]
+            config=cfg,
+            max_attempts=5,
+            retry_base_seconds=0.01,
+            retry_max_seconds=0.05,
+            log_stream=log2,
+        )
+    assert exc_401.value.status_code == 401
+    assert c_401.calls == 1
+    assert secret_tok not in log2.getvalue()
+
+    # 3) 持续 500 耗尽有界次数后抛出异常（精确重试 max_attempts 次）
+    c_exhaust = _FakeBootClient(
+        [TelegramAPIError("HTTP 500", method="getMe", status_code=500) for _ in range(3)]
+    )
+    with pytest.raises(TelegramAPIError):
+        script_mod._connect_get_me_with_retry(
+            c_exhaust,  # type: ignore[arg-type]
+            config=cfg,
+            max_attempts=3,
+            retry_base_seconds=0.01,
+            retry_max_seconds=0.02,
+            log_stream=io.StringIO(),
+        )
+    assert c_exhaust.calls == 3
+
+    # 4) 退避睡眠期间收到 AbortSignal 立即中断并返回 None（绝不睡满退避时长）
+    abort_ctrl = AbortController()
+    c_abort = _FakeBootClient([TelegramAPIError("network down", method="getMe", status_code=None)])
+
+    # 50ms 后触发取消信号唤醒退避等待
+    def _fire_abort() -> None:
+        time.sleep(0.05)
+        abort_ctrl.abort("SIGTERM")
+
+    t_ab = threading.Thread(target=_fire_abort, daemon=True)
+    t_ab.start()
+    t0 = time.monotonic()
+    res_ab = script_mod._connect_get_me_with_retry(
+        c_abort,  # type: ignore[arg-type]
+        config=cfg,
+        abort_signal=abort_ctrl.signal,
+        max_attempts=5,
+        retry_base_seconds=30.0,
+        retry_max_seconds=60.0,
+        log_stream=io.StringIO(),
+    )
+    t_ab.join(timeout=2.0)
+    assert res_ab is None
+    assert (time.monotonic() - t0) < 1.5

@@ -26,6 +26,7 @@ _PROACTIVE_THREAD_NAMES = frozenset(
     {
         "my-helper-telegram-poll",
         "my-helper-telegram-turn-worker",
+        "my-helper-telegram-reconnect",
         "my-helper-scheduler-daemon",
         "my-helper-watch-daemon",
     }
@@ -68,6 +69,7 @@ class _LoopbackTelegramServer:
         self.get_me_entered = threading.Event()
         self._closing = threading.Event()
         self.fail_get_me_token: str | None = None
+        self.get_me_error_queue: list[tuple[int, dict[str, object]]] = []
         self.fail_send_message = False
         self._lock = threading.Lock()
         parent = self
@@ -114,6 +116,10 @@ class _LoopbackTelegramServer:
                         parent.get_me_calls.append(token)
                         parent.get_me_entered.set()
                         block_me_ev = parent.block_get_me_event
+                        if block_me_ev is None and parent.get_me_error_queue:
+                            err_code, err_body = parent.get_me_error_queue.pop(0)
+                            self._reply(err_code, err_body)
+                            return
                         if block_me_ev is None and parent.fail_get_me_token == token:
                             self._reply(500, {"ok": False, "description": f"Server boom for {token}"})
                             return
@@ -416,9 +422,9 @@ def test_proactive_runtime_loopback_hot_start_reload_disable_and_fast_stop(tmp_p
     )
     runtime = ProactiveRuntime(app, log_stream=log_buf)
     try:
-        # 1) 零配置空闲启动 + test_connection（含 send_message 失败时脱敏与保留 bot_username）
+        # 1) 零配置空闲启动：Telegram 保持 not_configured，但本地定时提醒守护必须就绪
         assert runtime.start_from_saved_or_env()["state"] == "not_configured"
-        assert _live_proactive_threads() == []
+        assert sorted(t.name for t in _live_proactive_threads()) == ["my-helper-scheduler-daemon"]
 
         server.fail_send_message = True
         send_fail = runtime.test_connection(
@@ -480,7 +486,7 @@ def test_proactive_runtime_loopback_hot_start_reload_disable_and_fast_stop(tmp_p
             "my-helper-telegram-poll",
         ]
 
-        # 4) enabled=False 热停机：全部守护退出、持久化保留 enabled=False
+        # 4) enabled=False 热停机：Telegram 轮询/值班守护退出，持久化保留 enabled=False，本地定时守护仍保持在线
         cfg_disabled = TelegramStoredConfig(
             bot_token=tok_b,
             allowed_chat_id="2002",
@@ -490,7 +496,7 @@ def test_proactive_runtime_loopback_hot_start_reload_disable_and_fast_stop(tmp_p
         )
         st_off = runtime.configure_and_apply(cfg_disabled)
         assert st_off["state"] == "disabled"
-        assert _live_proactive_threads() == []
+        assert sorted(t.name for t in _live_proactive_threads()) == ["my-helper-scheduler-daemon"]
         saved_off = load_telegram_config(runtime.config_path)
         assert saved_off is not None and saved_off.enabled is False
 
@@ -713,13 +719,17 @@ def test_proactive_runtime_100_step_seeded_state_machine_and_concurrency_stress(
                 assert secret not in snapshot_json, f"step={step} 状态快照泄漏凭据 {secret!r}"
 
             live = sorted(t.name for t in _live_proactive_threads())
-            if oracle_state == "running":
+            if op == "stop":
+                assert live == [], f"step={step} op={op} stop() 后不应残留线程：{live}"
+            elif oracle_state == "running":
                 expected_threads = ["my-helper-scheduler-daemon", "my-helper-telegram-poll"]
                 if oracle_saved_cfg is not None and oracle_saved_cfg.watch_interval > 0.0:
                     expected_threads.append("my-helper-watch-daemon")
                 assert live == sorted(expected_threads), f"step={step} op={op} 线程集合异常：{live}"
             else:
-                assert live == [], f"step={step} op={op} 非运行态残留线程：{live}"
+                assert live == ["my-helper-scheduler-daemon"], (
+                    f"step={step} op={op} Telegram 离线态应仅保活本地定时守护：{live}"
+                )
 
         # 并发压力测试：多线程同时触发 configure_and_apply / stop / test_connection / status，无死锁、无异常、零泄漏
         stress_done = threading.Event()
@@ -901,7 +911,7 @@ def test_proactive_runtime_fault_injection_save_failure_partial_start_poll_crash
         assert tok_b not in str(st_watch_err["last_error"])
         assert _live_proactive_threads() == []
 
-        # 5) 轮询线程意外崩溃：自动清空 bot_username、置 state=error、脱敏日志并级联停止 scheduler/watch 守护
+        # 5) 轮询线程意外崩溃：自动清空 bot_username、置 state=error、脱敏日志并回收 Telegram/值班守护，本地定时守护保持存活
         with monkeypatch.context() as mp:
             # 模拟 serve_forever 意外抛出未捕获异常
             def _boom_poll(self: TelegramBotRunner) -> None:
@@ -910,12 +920,16 @@ def test_proactive_runtime_fault_injection_save_failure_partial_start_poll_crash
 
             mp.setattr(TelegramBotRunner, "serve_forever", _boom_poll)
             runtime.configure_and_apply(cfg_a)
-            assert _wait_until(lambda: runtime.status()["state"] == "error" and _live_proactive_threads() == [], timeout=3.0)
+            assert _wait_until(
+                lambda: runtime.status()["state"] == "error"
+                and sorted(t.name for t in _live_proactive_threads()) == ["my-helper-scheduler-daemon"],
+                timeout=3.0,
+            )
         st_crash = runtime.status()
         assert st_crash["state"] == "error"
         assert st_crash["bot_username"] == ""
         assert tok_a not in str(st_crash["last_error"])
-        assert _live_proactive_threads() == []
+        assert sorted(t.name for t in _live_proactive_threads()) == ["my-helper-scheduler-daemon"]
 
         # 6) stop() 在 configure_and_apply 刚持有 _op_lock、尚未进入 getMe 前触发：停机纪元必须立即拦截 getMe 且零线程启动
         save_entered = threading.Event()
@@ -1161,3 +1175,303 @@ def test_detect_telegram_chat_id_and_proactive_runtime_reuse(tmp_path: Path) -> 
         app.close()
         server.close()
     assert _live_proactive_threads() == []
+
+
+# 测试启动瞬断自动重连：瞬态/永久错误分类、429 retry_after 与指数退避自愈、遇 401 停试、stop/configure 即时取消零泄漏
+def test_proactive_runtime_boot_transient_reconnect_and_permanent_stop(tmp_path: Path) -> None:
+    from personal_assistant.assistant.telegram_client import TelegramAPIError, is_transient_telegram_error
+
+    # 1) 瞬态 vs 永久错误单源分类校验
+    assert is_transient_telegram_error(TelegramAPIError("net", status_code=None)) is True
+    assert is_transient_telegram_error(TelegramAPIError("timeout", status_code=408)) is True
+    assert is_transient_telegram_error(TelegramAPIError("rate", status_code=429, retry_after=1.0)) is True
+    assert is_transient_telegram_error(TelegramAPIError("srv", status_code=500)) is True
+    assert is_transient_telegram_error(TelegramAPIError("gw", status_code=502)) is True
+    assert is_transient_telegram_error(TelegramAPIError("unavail", status_code=503)) is True
+    assert is_transient_telegram_error(TelegramAPIError("unauth", status_code=401)) is False
+    assert is_transient_telegram_error(TelegramAPIError("forbid", status_code=403)) is False
+    assert is_transient_telegram_error(TelegramAPIError("notfound", status_code=404)) is False
+    assert is_transient_telegram_error(TelegramAPIError("badreq", status_code=400)) is False
+
+    tok = "701:RECONNECT-SECRET-TOKEN"
+    server = _LoopbackTelegramServer({tok: "recover_bot"}, updates_hold_seconds=0.05)
+    log_buf = io.StringIO()
+    data_dir = tmp_path / "data"
+    app = AssistantApp(
+        data_root=data_dir,
+        user_config_dir=data_dir / "config",
+        auto_consolidate=False,
+        auto_compact=False,
+    )
+    runtime = ProactiveRuntime(
+        app,
+        log_stream=log_buf,
+        scheduler_interval=0.05,
+        reconnect_base_seconds=0.03,
+        reconnect_max_seconds=0.12,
+    )
+    cfg = TelegramStoredConfig(
+        bot_token=tok,
+        allowed_chat_id="8801",
+        api_base=server.base_url,
+        enabled=True,
+        poll_timeout=5,
+        scheduler_interval=0.05,
+        watch_interval=0.0,
+        daily_review_time="",
+    )
+    save_telegram_config(runtime.config_path, cfg)
+
+    try:
+        # 2) 启动期连续 503 + 429(retry_after=0.02) 后恢复 200：先返回 error（后台自动重连中…），随后自动自愈为 running
+        server.get_me_error_queue = [
+            (503, {"ok": False, "description": f"Upstream 503 for {tok}"}),
+            (429, {"ok": False, "description": "Too Many Requests", "parameters": {"retry_after": 0.02}}),
+        ]
+        st_boot = runtime.start_from_saved_or_env()
+        assert st_boot["state"] == "error"
+        assert "后台自动重连中" in str(st_boot["last_error"])
+        assert tok not in str(st_boot["last_error"])
+
+        assert _wait_until(lambda: runtime.status()["state"] == "running", timeout=3.0)
+        st_ok = runtime.status()
+        assert st_ok["bot_username"] == "recover_bot"
+        assert st_ok["last_error"] == ""
+        assert len(server.get_me_calls) >= 3
+        assert _wait_until(
+            lambda: "my-helper-telegram-reconnect" not in [t.name for t in _live_proactive_threads()],
+            timeout=2.0,
+        )
+
+        # 3) 瞬断重连途中遇到永久 401：立即停止重连并清除「后台自动重连中…」后缀，不再继续发请求
+        runtime.stop(timeout=3.0)
+        server.get_me_calls.clear()
+        server.get_me_error_queue = [
+            (502, {"ok": False, "description": "Bad Gateway"}),
+            (401, {"ok": False, "description": f"Unauthorized {tok}"}),
+        ]
+        st_502 = runtime.start_from_saved_or_env()
+        assert st_502["state"] == "error"
+        assert "后台自动重连中" in str(st_502["last_error"])
+        assert _wait_until(
+            lambda: "my-helper-telegram-reconnect" not in [t.name for t in _live_proactive_threads()]
+            and "后台自动重连中" not in str(runtime.status()["last_error"]),
+            timeout=3.0,
+        )
+        assert runtime.status()["state"] == "error"
+        assert "401" in str(runtime.status()["last_error"])
+        assert tok not in str(runtime.status()["last_error"])
+        calls_after_401 = len(server.get_me_calls)
+        assert calls_after_401 == 2
+
+        # 4) 在慢退避等待期间调用 stop() 与 configure_and_apply()：必须毫秒级取消重连线程且零残留
+        runtime_slow = ProactiveRuntime(
+            app,
+            config_path=runtime.config_path,
+            log_stream=log_buf,
+            scheduler_interval=0.05,
+            reconnect_base_seconds=30.0,
+            reconnect_max_seconds=60.0,
+        )
+        try:
+            server.fail_get_me_token = tok
+            st_wait = runtime_slow.start_from_saved_or_env()
+            assert st_wait["state"] == "error"
+            assert "后台自动重连中" in str(st_wait["last_error"])
+            assert "my-helper-telegram-reconnect" in [t.name for t in _live_proactive_threads()]
+            t0 = time.monotonic()
+            runtime_slow.stop(timeout=3.0)
+            assert (time.monotonic() - t0) < 1.5
+            assert "my-helper-telegram-reconnect" not in [t.name for t in _live_proactive_threads()]
+            assert "后台自动重连中" not in str(runtime_slow.status()["last_error"])
+            server.fail_get_me_token = None
+        finally:
+            runtime_slow.close(timeout=3.0)
+    finally:
+        runtime.close(timeout=3.0)
+        app.close()
+        server.close()
+
+    assert _live_proactive_threads() == []
+    assert tok not in log_buf.getvalue()
+
+
+# 测试单人拥有者定时路由：无 Telegram/停用/离线时网页提醒照常触发落库+inbox.md；在线时同步推 Telegram；外源 telegram:* 硬拒绝
+def test_proactive_runtime_web_scheduled_reminders_and_single_owner_routing(tmp_path: Path) -> None:
+    from datetime import datetime, timedelta
+
+    from personal_assistant.assistant.proactive_runtime import is_local_owner_chat_id
+    from personal_assistant.shared.primitives import SHANGHAI_TZ
+
+    assert is_local_owner_chat_id("web") is True
+    assert is_local_owner_chat_id("web-20261206-ab12") is True
+    assert is_local_owner_chat_id("default") is True
+    assert is_local_owner_chat_id("web-") is False
+    assert is_local_owner_chat_id("telegram:999") is False
+    assert is_local_owner_chat_id("other") is False
+
+    clock = {"now": datetime(2026, 12, 6, 8, 0, tzinfo=SHANGHAI_TZ)}
+    tok = "801:WEB-SCHED-SECRET"
+    server = _LoopbackTelegramServer({tok: "web_sched_bot"}, updates_hold_seconds=0.05)
+    log_buf = io.StringIO()
+    data_dir = tmp_path / "data"
+    app = AssistantApp(
+        data_root=data_dir,
+        user_config_dir=data_dir / "config",
+        auto_consolidate=False,
+        auto_compact=False,
+        today_fn=lambda: clock["now"].date(),
+    )
+    app._scheduler_now = lambda: clock["now"]  # 统一调度器逻辑时钟实现毫秒级确定性触发
+    runtime = ProactiveRuntime(
+        app,
+        log_stream=log_buf,
+        scheduler_interval=0.02,
+        reconnect_base_seconds=30.0,
+        reconnect_max_seconds=60.0,
+    )
+    try:
+        # 1) 未配置 Telegram（not_configured）：web / web-* / default 定时提醒照常触发，外源 telegram:999 绝不触发
+        assert runtime.start_from_saved_or_env()["state"] == "not_configured"
+        j_web = app.schedule_store.add_job(
+            chat_id="web",
+            kind="notify",
+            schedule_type="once",
+            spec="2026-12-06 08:05",
+            payload="交周报提醒",
+            now=clock["now"],
+        )
+        j_web_tab = app.schedule_store.add_job(
+            chat_id="web-20261206-x1",
+            kind="notify",
+            schedule_type="once",
+            spec="2026-12-06 08:05",
+            payload="子会话定时提醒",
+            now=clock["now"],
+        )
+        j_default = app.schedule_store.add_job(
+            chat_id="default",
+            kind="notify",
+            schedule_type="once",
+            spec="2026-12-06 08:05",
+            payload="默认会话提醒",
+            now=clock["now"],
+        )
+        j_foreign = app.schedule_store.add_job(
+            chat_id="telegram:999",
+            kind="notify",
+            schedule_type="once",
+            spec="2026-12-06 08:05",
+            payload="外源会话绝不触发",
+            now=clock["now"],
+        )
+        j_owner_tg = app.schedule_store.add_job(
+            chat_id="telegram:1001",
+            kind="notify",
+            schedule_type="once",
+            spec="2026-12-06 08:05",
+            payload="离线待发 Telegram 提醒",
+            now=clock["now"],
+        )
+
+        clock["now"] = datetime(2026, 12, 6, 8, 6, tzinfo=SHANGHAI_TZ)
+        assert _wait_until(
+            lambda: all(
+                app.schedule_store.get_job(jid).status == "completed"
+                for jid in (j_web.job_id, j_web_tab.job_id, j_default.job_id)
+            ),
+            timeout=3.0,
+        )
+        # 三条本地会话均已投影为 proactive 消息，且写入 inbox.md
+        assert any(
+            m["source"] == "proactive" and m["content"] == "交周报提醒"
+            for m in app.state.active_messages("web")
+        )
+        assert any(
+            m["source"] == "proactive" and m["content"] == "子会话定时提醒"
+            for m in app.state.active_messages("web-20261206-x1")
+        )
+        assert any(
+            m["source"] == "proactive" and m["content"] == "默认会话提醒"
+            for m in app.state.active_messages("default")
+        )
+        inbox_text = app.watch_store.read_inbox()
+        assert "交周报提醒" in inbox_text and "子会话定时提醒" in inbox_text and "[scheduler]" in inbox_text
+        # 外源 telegram:999 与尚未启用的 telegram:1001 均保持 active、零误消费
+        assert app.schedule_store.get_job(j_foreign.job_id).status == "active"
+        assert app.schedule_store.get_job(j_owner_tg.job_id).status == "active"
+
+        # 2) Telegram 在线后：授权 telegram:1001 自动补发（延迟 20 分钟带延迟标注），新增 web-live 同步推送 Telegram，外源仍拒收
+        clock["now"] = clock["now"] + timedelta(minutes=20)
+        cfg = TelegramStoredConfig(
+            bot_token=tok,
+            allowed_chat_id="1001",
+            api_base=server.base_url,
+            enabled=True,
+            poll_timeout=5,
+            scheduler_interval=0.02,
+            watch_interval=0.0,
+            daily_review_time="",
+        )
+        assert runtime.configure_and_apply(cfg)["state"] == "running"
+        assert _wait_until(
+            lambda: app.schedule_store.get_job(j_owner_tg.job_id).status == "completed",
+            timeout=3.0,
+        )
+        assert any(
+            "[延迟触发，原定 12-06 08:05] 离线待发 Telegram 提醒" in str(m.get("text", ""))
+            for m in server.sent_messages
+        )
+
+        j_web_live = app.schedule_store.add_job(
+            chat_id="web-live",
+            kind="notify",
+            schedule_type="once",
+            spec="2026-12-06 08:30",
+            payload="在线双写网页提醒",
+            now=clock["now"],
+        )
+        clock["now"] = datetime(2026, 12, 6, 8, 31, tzinfo=SHANGHAI_TZ)
+        assert _wait_until(
+            lambda: app.schedule_store.get_job(j_web_live.job_id).status == "completed",
+            timeout=3.0,
+        )
+        assert any(
+            m["source"] == "proactive" and m["content"] == "在线双写网页提醒"
+            for m in app.state.active_messages("web-live")
+        )
+        assert any(str(m.get("text", "")) == "在线双写网页提醒" for m in server.sent_messages)
+
+        # 3) Telegram 推送失败时，本地会话提醒自动降级落盘 inbox.md 且仍完成 SQLite 投影；外源 telegram:999 直接调用硬拒绝
+        server.fail_send_message = True
+        j_web_fb = app.schedule_store.add_job(
+            chat_id="web-fallback",
+            kind="notify",
+            schedule_type="once",
+            spec="2026-12-06 08:35",
+            payload="推送失败降级待看",
+            now=clock["now"],
+        )
+        clock["now"] = datetime(2026, 12, 6, 8, 36, tzinfo=SHANGHAI_TZ)
+        assert _wait_until(
+            lambda: app.schedule_store.get_job(j_web_fb.job_id).status == "completed",
+            timeout=3.0,
+        )
+        assert "推送失败降级待看" in app.watch_store.read_inbox()
+        assert any(
+            m["source"] == "proactive" and m["content"] == "推送失败降级待看"
+            for m in app.state.active_messages("web-fallback")
+        )
+        server.fail_send_message = False
+
+        sent_before = len(server.sent_messages)
+        with pytest.raises(ValueError, match="拒绝跨会话投递"):
+            runtime._deliver_scheduled("telegram:999", "越权内容")
+        assert len(server.sent_messages) == sent_before
+        assert app.schedule_store.get_job(j_foreign.job_id).status == "active"
+    finally:
+        runtime.close(timeout=3.0)
+        app.close()
+        server.close()
+    assert _live_proactive_threads() == []
+    assert tok not in log_buf.getvalue()

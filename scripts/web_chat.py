@@ -1173,6 +1173,52 @@ def main(argv: list[str] | None = None) -> int:
     shutdown_requested = False
     active_server: ThreadingHTTPServer | None = None
     server: ThreadingHTTPServer | None = None
+    proactive_boot_thread: threading.Thread | None = None
+
+    # 在后台非阻塞拉起主动运行时并将启动状态/脱敏错误清晰记录到 stderr，避免慢代理 getMe 阻塞端口监听与健康检查
+    def _boot_proactive_runtime() -> None:
+        assert proactive_runtime is not None
+        with shutdown_lock:
+            if shutdown_requested:
+                return
+        try:
+            st = proactive_runtime.start_from_saved_or_env()
+        except ValueError as error:
+            safe_err = redact_telegram_token(str(error))
+            print(
+                f"[proactive] 已存 Telegram 配置异常，将在网页设置页展示错误：{safe_err}",
+                file=sys.stderr,
+                flush=True,
+            )
+            return
+        except RuntimeError as error:
+            with shutdown_lock:
+                if shutdown_requested:
+                    return
+            safe_err = redact_telegram_token(str(error))
+            print(f"[proactive] 主动运行时启动异常：{safe_err}", file=sys.stderr, flush=True)
+            return
+        except Exception as error:  # noqa: BLE001
+            safe_err = redact_telegram_token(f"{type(error).__name__}: {error}")
+            print(f"[proactive] 主动运行时启动失败：{safe_err}", file=sys.stderr, flush=True)
+            return
+
+        state_val = str(st.get("state") or "")
+        if state_val == "running":
+            username = str(st.get("bot_username") or "")
+            allowed = str(st.get("allowed_chat_id") or "")
+            print(
+                f"[proactive] Telegram 已连接 @{username}（chat_id={allowed}），定时与值班守护运行中。",
+                file=sys.stderr,
+                flush=True,
+            )
+        elif state_val == "error":
+            safe_err = redact_telegram_token(str(st.get("last_error") or "未知错误"))
+            print(f"[proactive] Telegram 启动失败：{safe_err}", file=sys.stderr, flush=True)
+        elif state_val == "disabled":
+            print("[proactive] Telegram 已停用，本地定时提醒守护运行中。", file=sys.stderr, flush=True)
+        else:
+            print("[proactive] 未配置 Telegram，本地定时提醒守护运行中。", file=sys.stderr, flush=True)
 
     # 收到 SIGINT/SIGTERM 时先取消在途对话、关闭主动守护并唤醒 HTTP 主循环，彻底避免 server_close 死锁
     def _on_shutdown() -> None:
@@ -1188,22 +1234,6 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         with install_graceful_shutdown(_on_shutdown, label="web"):
-            if proactive_runtime is not None:
-                try:
-                    proactive_runtime.start_from_saved_or_env()
-                except ValueError as error:
-                    safe_err = redact_telegram_token(str(error))
-                    print(
-                        f"[proactive] 已存 Telegram 配置异常，将在网页设置页展示错误：{safe_err}",
-                        file=sys.stderr,
-                        flush=True,
-                    )
-                except RuntimeError:
-                    with shutdown_lock:
-                        if shutdown_requested:
-                            return 0
-                    raise
-
             with shutdown_lock:
                 if shutdown_requested:
                     return 0
@@ -1237,6 +1267,14 @@ def main(argv: list[str] | None = None) -> int:
                     return 0
                 active_server = server
 
+            if proactive_runtime is not None:
+                proactive_boot_thread = threading.Thread(
+                    target=_boot_proactive_runtime,
+                    name="my-helper-proactive-boot",
+                    daemon=True,
+                )
+                proactive_boot_thread.start()
+
             try:
                 server.serve_forever()
             except KeyboardInterrupt:
@@ -1245,6 +1283,8 @@ def main(argv: list[str] | None = None) -> int:
         app.session_runtime.abort_all(reason="服务正在关闭")
         if proactive_runtime is not None:
             proactive_runtime.close(timeout=5.0)
+        if proactive_boot_thread is not None and proactive_boot_thread.is_alive():
+            proactive_boot_thread.join(timeout=3.0)
         if server is not None:
             server.server_close()
         app.close()
