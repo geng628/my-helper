@@ -369,6 +369,21 @@
   - 实模评测口径：本次不改动检索算法、记忆沉淀或系统提示词前缀，模型连通探测使用隔离 `ModelClient` 并关闭缓存写入，沿用既有实模基线。
 - **已知边界与下一步**：当本机 `ProactiveRuntime` 已启用同一 Bot Token 长轮询时，为避免打断活跃轮询与触发 Telegram HTTP 409，界面会直接提示当前已绑定的 `allowed_chat_id` 并指引先停用再重新探测；用户亦可随时手动粘贴纯数字 `chat_id`。
 
+### [2026-12-06] 落地一键自检脚本 scripts/check.py、端到端用户旅程测试、ADR 决策目录与主干分支保护（Issue `#155`，分支 `chore/issue-155-blueprint-check-adrs-e2e`）
+- **背景与目标**：将日常质量验收、文档体系与端到端回归测试收敛为可持续演进的单一真相源——（1）开启 GitHub `main` 分支保护（强制 `verify` 与 `docker-sandbox` 必过，`enforce_admins: true`，禁强推与删分支）；（2）新增纯标准库 `scripts/check.py` 统一本地与 CI 静态体检并输出精确到文件/行号的中文修复提示；（3）补齐零外网、全链路离线端到端新手用户旅程数字孪生测试；（4）落地轻量 `docs/decisions/` 短 ADR 目录并瘦身刷新 `AGENTS.md`。
+- **核心改动**：
+  - **Commit 1（`0186a59`）— 确定性一键体检脚本、CI 复用与单测（[../scripts/check.py](../scripts/check.py)、[../.github/workflows/test.yml](../.github/workflows/test.yml)、[../tests/test_check_script.py](../tests/test_check_script.py)）**：纯标准库实现 `scripts/check.py`（支持默认全量、`--quick` 与 `--static-only`），按确定性顺序覆盖 pytest、多线程覆盖率（`>= 90%`）、离线检索 `fts5_bm25`（`>= 90%`，结构化解析 JSON 通过率与 Recall/MRR）、5 棵目录树 AST 中文 `#` 注释守卫（校验装饰器正上方与真实中文字符）、4 棵非测试树 `0` 处 `# type: ignore`、TOML/JSON/YAML 校验（支持列表项块标量缩进、普通标量撇号、注释剥离与 PyYAML 冲突拦截）与 CI 内嵌 `bash -n` 语法校验、孤立/叠加 `docker compose config`、受管 Markdown 0 断链审计（含多反引号行内代码、尖括号参考链接与越界路径拦截）与 `git diff --check`，任一失败项均输出精确位置与中文修复建议；在 `.github/workflows/test.yml` 的 `verify` Job 中复用 `uv run python scripts/check.py --static-only`（保持 `verify` 与 `docker-sandbox` 检查名完全不变且零重复跑 pytest）；补齐 9 项单元测试覆盖核心守卫函数与回归边界。
+  - **Commit 2（`c7a2a26`）— 离线端到端新手用户旅程数字孪生测试（[../tests/test_user_journey_e2e.py](../tests/test_user_journey_e2e.py)）**：在 `tmp_path` 中以纯本机回环拉起真实 `WebChatHandler`（`WebAuthStore` 鉴权）+ `AssistantApp`（`MY_HELPER_SANDBOX_SHELL=1`）+ `ProactiveRuntime` + OpenAI 兼容 SSE 模拟服务 + Telegram Bot API 模拟服务，1.2 秒内完整验真「未认证 401 拦截与 10 分钟 `#t=` 票据兑换 `HttpOnly` Cookie/防重放 → 误填代理 URL 拒写 `models.dsl` → `POST /api/models/test` 连通探测与 `0600` 热重载 → `POST /api/telegram/detect-chat-id` 自动识别与热启 `ProactiveRuntime` → Telegram 上传 `numbers.csv` 落盘 `uploads/` 后经 `run_command` 真实 Python 处理 + `edit_file` 修订 + `send_file` 经 `sendDocument` 回传 → `get_runtime_status` 精准汇报 `deepseek-chat` 与 `docker-sandbox` 且全链路零明文密钥/令牌泄漏 → 优雅关闭零 `my-helper-*` / `sandbox-shell-*` 线程泄漏」。
+  - **Commit 3（本次提交）— 轻量 ADR 目录、瘦身 `AGENTS.md` 与文档同步（[decisions/README.md](decisions/README.md)、[decisions/0001-docker-sandbox-full-shell.md](decisions/0001-docker-sandbox-full-shell.md)、[decisions/0002-channel-attachments-and-runtime-introspection.md](decisions/0002-channel-attachments-and-runtime-introspection.md)、[../AGENTS.md](../AGENTS.md)、[../README.md](../README.md)、[dev-log.md](dev-log.md)）**：建立 `docs/decisions/` 短 ADR 目录记录 Docker 沙箱双模式执行与附件/自省/防误填决策；将 `AGENTS.md` 精简至 36 行，移除过时的全环境只读 Shell 一刀切描述与脆弱文件计数，指向 `uv run python scripts/check.py` 与 `docs/decisions/`；同步更新 `README.md` 与本开发日志。
+- **验证与同口径对比（`06694f3` → 本次提交）**：
+  - 确定性一键体检（`uv run python scripts/check.py`）：8/8 项全绿；
+  - 单元测试：`380 passed → 390 passed`（`tests/test_user_journey_e2e.py` 连续多遍 ~1.2s 稳定全绿）；
+  - 多线程语句覆盖率：`92.95%`（`covered=12800/13771, miss=971`，门禁 `>= 90%`）；
+  - 离线检索（`fts5_bm25`）：保持 `38/40 (95.0%), recall=0.9483, MRR=0.9483`；
+  - 静态守卫：5 树 AST 中文 `#` 注释缺失 **`0`**（125 个文件），4 树 `# type: ignore` 为 **`0`**（73 个文件），TOML/JSON/4 YAML/9 bash/docker-compose 全部合法，9 篇受管 Markdown（532 条相对链接）断链 **`0`**，`git diff --check` 零告警；
+  - 实模评测口径：本次未改动生产运行时逻辑、检索算法或提示词，沿用既有实模基线。
+- **已知边界与下一步**：`docker-publish`（`build-and-publish`）因按路径过滤保持可选检查，避免纯文档 PR 卡在未触发的构建检查上；`main` 分支保护已强制锁定 `verify` 与 `docker-sandbox` 双必过门禁。
+
 ---
 
 ## 六、后续迭代追加记录模板
