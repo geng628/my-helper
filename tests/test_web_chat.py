@@ -3057,3 +3057,164 @@ console.log("WEB_UI_PAPER_WORKBENCH_OK");
     proc = subprocess.run(["node", "-e", node_script], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"Node 纸面工作台单测失败：{proc.stderr or proc.stdout}"
     assert "WEB_UI_PAPER_WORKBENCH_OK" in proc.stdout
+
+
+# 回归测试：scripts/web_chat.py 启动期阻塞 getMe 绝不阻断端口监听与健康检查，且损坏 telegram.json 优雅记脱敏 stderr 并可正常停机
+def test_web_chat_main_non_blocking_proactive_boot_and_corrupt_telegram_log(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import signal
+    import time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from personal_assistant.assistant.proactive_runtime import TelegramStoredConfig, save_telegram_config
+    from scripts.web_chat import main as web_main
+
+    # 1) 构造阻塞 getMe 的本地回环 Telegram 桩，验证 HTTP 端口在 getMe 未返回前即可立即响应 /api/auth/status
+    block_get_me = threading.Event()
+    get_me_entered = threading.Event()
+    tok = "901:SLOW-BOOT-SECRET-999"
+
+    # 最小阻塞 getMe 模拟处理器
+    class _SlowGetMeHandler(BaseHTTPRequestHandler):
+        # 静音默认日志
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+        # 阻塞 getMe 直至外部事件释放
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length > 0:
+                self.rfile.read(length)
+            get_me_entered.set()
+            block_get_me.wait(timeout=10.0)
+            body = json.dumps({"ok": True, "result": {"id": 1, "username": "slow_bot"}}).encode("utf-8")
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except OSError:
+                pass
+
+    tg_srv = ThreadingHTTPServer(("127.0.0.1", 0), _SlowGetMeHandler)
+    tg_thread = threading.Thread(target=tg_srv.serve_forever, daemon=True)
+    tg_thread.start()
+
+    probe_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    probe_sock.bind(("127.0.0.1", 0))
+    web_port = probe_sock.getsockname()[1]
+    probe_sock.close()
+
+    data_dir = tmp_path / "nonblock_data"
+    user_cfg_dir = data_dir / "config"
+    save_telegram_config(
+        user_cfg_dir / "telegram.json",
+        TelegramStoredConfig(
+            bot_token=tok,
+            allowed_chat_id="4242",
+            api_base=f"http://127.0.0.1:{tg_srv.server_address[1]}",
+            enabled=True,
+            watch_interval=0.0,
+            daily_review_time="",
+        ),
+    )
+
+    boot_app = AssistantApp(
+        data_root=data_dir,
+        user_config_dir=user_cfg_dir,
+        llm=WebTestLLM([]),
+        auto_consolidate=False,
+        auto_compact=False,
+    )
+    monkeypatch.setattr("scripts.web_chat.build_app", lambda **_kw: boot_app)
+    monkeypatch.setattr("scripts.web_chat.create_web_server", create_web_server)
+
+    health_ok = threading.Event()
+    client_errors: list[BaseException] = []
+
+    # 在主线程运行 web_main 期间立即探测 /api/auth/status（此时 getMe 仍阻塞），通过后发 SIGTERM 优雅停机
+    def _probe_then_stop() -> None:
+        try:
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                try:
+                    st, raw = _http_request(f"http://127.0.0.1:{web_port}/api/auth/status")
+                    if st == 200 and json.loads(raw)["auth_required"] is False:
+                        health_ok.set()
+                        break
+                except OSError:
+                    time.sleep(0.02)
+            assert health_ok.is_set(), "慢 getMe 阻塞了 HTTP 端口监听"
+            assert get_me_entered.wait(timeout=3.0), "后台启动线程未发起 getMe"
+            assert not block_get_me.is_set(), "健康检查应早于 getMe 释放完成"
+            os.kill(os.getpid(), signal.SIGTERM)
+        except BaseException as exc:  # noqa: BLE001
+            client_errors.append(exc)
+            if health_ok.is_set():
+                os.kill(os.getpid(), signal.SIGTERM)
+
+    driver = threading.Thread(target=_probe_then_stop, daemon=True)
+    driver.start()
+    try:
+        t0 = time.monotonic()
+        rc = web_main(["--host", "127.0.0.1", "--port", str(web_port), "--enable-proactive"])
+        elapsed = time.monotonic() - t0
+        driver.join(timeout=3.0)
+        assert not client_errors, f"探测线程异常：{client_errors!r}"
+        assert rc == 0
+        assert elapsed < 3.0
+    finally:
+        block_get_me.set()
+        tg_srv.shutdown()
+        tg_srv.server_close()
+        tg_thread.join(timeout=2.0)
+
+    # 2) 损坏 telegram.json 时 web_main 绝不崩溃，将脱敏 [proactive] 报错写入 stderr 并正常响应停机
+    corrupt_dir = tmp_path / "corrupt_data"
+    corrupt_cfg = corrupt_dir / "config"
+    corrupt_cfg.mkdir(parents=True, exist_ok=True)
+    leaked_tok = "123456789:AAH_CORRUPT_SECRET_TOKEN_XYZ"
+    (corrupt_cfg / "telegram.json").write_text(
+        json.dumps({"bot_token": "123", "allowed_chat_id": leaked_tok}),
+        encoding="utf-8",
+    )
+    corrupt_app = AssistantApp(
+        data_root=corrupt_dir,
+        user_config_dir=corrupt_cfg,
+        llm=WebTestLLM([]),
+        auto_consolidate=False,
+        auto_compact=False,
+    )
+    probe2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    probe2.bind(("127.0.0.1", 0))
+    corrupt_port = probe2.getsockname()[1]
+    probe2.close()
+
+    monkeypatch.setattr("scripts.web_chat.build_app", lambda **_kw: corrupt_app)
+    capsys.readouterr()
+
+    # 等待服务就绪且主动配置异常写入状态后触发 SIGTERM
+    def _stop_corrupt_server() -> None:
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            try:
+                st, raw = _http_request(f"http://127.0.0.1:{corrupt_port}/api/telegram")
+                if st == 200 and json.loads(raw).get("state") == "error":
+                    break
+            except OSError:
+                pass
+            time.sleep(0.02)
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    stopper = threading.Thread(target=_stop_corrupt_server, daemon=True)
+    stopper.start()
+    rc2 = web_main(["--host", "127.0.0.1", "--port", str(corrupt_port), "--enable-proactive"])
+    stopper.join(timeout=3.0)
+    err_out = capsys.readouterr().err
+    assert rc2 == 0
+    assert "[proactive]" in err_out
+    assert leaked_tok not in err_out

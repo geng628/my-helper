@@ -515,7 +515,12 @@ def test_scheduler_200_step_shadow_oracle_difftest(tmp_path: Path) -> None:
                 else:
                     expected_actions[jid] = "fired"
                     if oj["kind"] == "notify":
-                        expected_notify_deliveries.append((str(oj["chat_id"]), str(oj["payload"])))
+                        expected_payload = str(oj["payload"])
+                        if ref_now - due_dt > timedelta(minutes=15):
+                            expected_payload = (
+                                f"[延迟触发，原定 {due_dt.strftime('%m-%d %H:%M')}] {expected_payload}"
+                            )
+                        expected_notify_deliveries.append((str(oj["chat_id"]), expected_payload))
 
             delivered_before = len(delivered_log)
             outcomes = engine.tick()
@@ -1008,3 +1013,62 @@ def test_assistant_app_scheduler_chat_and_engine_e2e(tmp_path: Path) -> None:
         assert app.schedule_store.get_job(abort_after_push_job.job_id).status == "completed"
     finally:
         app.close()
+
+
+# 验证停机/重启后 notify 提醒超过 15 分钟自动附带 [延迟触发，原定 MM-DD HH:MM] 标注（15 分钟内不加前缀）
+def test_scheduler_delayed_notify_annotation_boundary_and_chat_filter(tmp_path: Path) -> None:
+    from personal_assistant.assistant.scheduler import format_notify_payload
+
+    due_at = _sh(2026, 12, 5, 9, 0)
+    assert format_notify_payload("喝水", due_dt=due_at, ref_now=_sh(2026, 12, 5, 9, 15, 0)) == "喝水"
+    assert (
+        format_notify_payload("喝水", due_dt=due_at, ref_now=_sh(2026, 12, 5, 9, 15, 1))
+        == "[延迟触发，原定 12-05 09:00] 喝水"
+    )
+
+    clock = {"now": _sh(2026, 12, 5, 8, 0)}
+    store = ScheduleStore(tmp_path / "state" / "schedules.json", now_fn=lambda: clock["now"])
+    job_ontime = store.add_job(
+        chat_id="web",
+        kind="notify",
+        schedule_type="once",
+        spec="2026-12-05 09:00",
+        payload="交周报",
+    )
+    job_delayed = store.add_job(
+        chat_id="web-abc1",
+        kind="notify",
+        schedule_type="once",
+        spec="2026-12-05 08:30",
+        payload="晨会提醒",
+    )
+    job_foreign = store.add_job(
+        chat_id="telegram:999",
+        kind="notify",
+        schedule_type="once",
+        spec="2026-12-05 08:30",
+        payload="陌生外部会话",
+    )
+
+    delivered: list[tuple[str, str]] = []
+    projected: list[tuple[str, str]] = []
+    engine = SchedulerEngine(
+        store=store,
+        is_busy=lambda _cid: False,
+        deliver=lambda cid, text: delivered.append((cid, text)),
+        append_proactive=lambda cid, text, _ts: projected.append((cid, text)) or len(projected),
+        run_background_turn=lambda *a, **kw: BackgroundTurnResult(
+            purpose="scheduled_run", target_chat_id="web", internal_reply=""
+        ),
+        chat_filter=lambda cid: cid in {"web", "default"} or cid.startswith("web-"),
+        now_fn=lambda: clock["now"],
+    )
+
+    # 停机至 09:10 恢复：09:00 任务延迟 10 分钟不加前缀，08:30 任务延迟 40 分钟带原定时间标注，陌生 telegram:999 被过滤
+    clock["now"] = _sh(2026, 12, 5, 9, 10)
+    outcomes = engine.tick()
+    assert {o.job_id for o in outcomes} == {job_ontime.job_id, job_delayed.job_id}
+    assert ("web", "交周报") in delivered
+    assert ("web-abc1", "[延迟触发，原定 12-05 08:30] 晨会提醒") in delivered
+    assert delivered == projected
+    assert store.get_job(job_foreign.job_id).status == "active"

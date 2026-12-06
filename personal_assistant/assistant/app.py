@@ -1165,6 +1165,7 @@ class AssistantApp:
         *,
         deliver: Callable[[str, str], None],
         chat_id: str | None = None,
+        chat_filter: Callable[[str], bool] | None = None,
         now_fn: Callable[[], datetime] | None = None,
     ) -> SchedulerEngine:
         return SchedulerEngine(
@@ -1176,6 +1177,7 @@ class AssistantApp:
             ),
             run_background_turn=self.run_background_turn,
             chat_id=chat_id,
+            chat_filter=chat_filter,
             now_fn=now_fn if now_fn is not None else self._scheduler_now,
         )
 

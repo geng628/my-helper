@@ -3,18 +3,25 @@ from __future__ import annotations
 
 import argparse
 import sys
+import threading
 from pathlib import Path
+from typing import TextIO
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from personal_assistant.ai import StreamAbortedError
+from personal_assistant.ai import AbortSignal, StreamAbortedError
 from personal_assistant.assistant.app import build_app
 from personal_assistant.assistant.proactive_runtime import install_graceful_shutdown
 from personal_assistant.assistant.scheduler import SchedulerDaemon
 from personal_assistant.assistant.telegram_bot import TelegramBotConfig, TelegramBotRunner
-from personal_assistant.assistant.telegram_client import TelegramClient
+from personal_assistant.assistant.telegram_client import (
+    TelegramAPIError,
+    TelegramClient,
+    is_transient_telegram_error,
+    redact_telegram_secrets,
+)
 from personal_assistant.assistant.watchman import (
     DEFAULT_DAILY_REVIEW_TIME,
     DEFAULT_MAX_WAKES_PER_DAY,
@@ -22,7 +29,70 @@ from personal_assistant.assistant.watchman import (
     WatchDaemon,
     WatchmanPolicy,
 )
-from personal_assistant.shared.primitives import load_dotenv, require_non_negative_float
+from personal_assistant.shared.primitives import (
+    load_dotenv,
+    require_non_negative_float,
+    require_positive_int,
+)
+
+DEFAULT_BOOT_GET_ME_MAX_ATTEMPTS = 5
+DEFAULT_BOOT_RETRY_BASE_SECONDS = 2.0
+DEFAULT_BOOT_RETRY_MAX_SECONDS = 30.0
+
+
+# 带瞬态有界退避重试与可中断等待的启动 getMe 连接校验（永久 401/403/404 立即失败，停机取消返回 None）
+def _connect_get_me_with_retry(
+    client: TelegramClient,
+    *,
+    config: TelegramBotConfig,
+    abort_signal: AbortSignal | None = None,
+    max_attempts: int = DEFAULT_BOOT_GET_ME_MAX_ATTEMPTS,
+    retry_base_seconds: float = DEFAULT_BOOT_RETRY_BASE_SECONDS,
+    retry_max_seconds: float = DEFAULT_BOOT_RETRY_MAX_SECONDS,
+    log_stream: TextIO | None = None,
+) -> dict[str, object] | None:
+    attempts = require_positive_int(max_attempts, "max_attempts")
+    base = require_non_negative_float(retry_base_seconds, "retry_base_seconds")
+    cap = require_non_negative_float(retry_max_seconds, "retry_max_seconds")
+    stream = log_stream if log_stream is not None else sys.stderr
+    stop_ev = threading.Event()
+    unsub = abort_signal.subscribe(stop_ev.set) if abort_signal is not None else None
+    backoff = base
+    try:
+        for attempt in range(1, attempts + 1):
+            if stop_ev.is_set() or (abort_signal is not None and abort_signal.aborted):
+                return None
+            try:
+                return client.get_me(abort_signal=abort_signal)
+            except StreamAbortedError:
+                return None
+            except TelegramAPIError as exc:
+                safe_err = redact_telegram_secrets(
+                    str(exc),
+                    bot_token=config.bot_token,
+                    proxy_url=config.proxy_url,
+                    api_base=config.api_base,
+                )
+                if not is_transient_telegram_error(exc) or attempt >= attempts:
+                    print(
+                        f"[telegram] 启动连接失败（第 {attempt}/{attempts} 次，停止重试）：{safe_err}",
+                        file=stream,
+                        flush=True,
+                    )
+                    raise
+                wait_sec = exc.retry_after if exc.retry_after is not None else backoff
+                print(
+                    f"[telegram] 启动连接瞬态失败（第 {attempt}/{attempts} 次，{wait_sec:.1f}s 后重试）：{safe_err}",
+                    file=stream,
+                    flush=True,
+                )
+                if wait_sec > 0.0 and stop_ev.wait(timeout=wait_sec):
+                    return None
+                backoff = min(cap, max(base, backoff * 2.0))
+    finally:
+        if unsub is not None:
+            unsub()
+    return None
 
 
 # 解析 Telegram 常驻守护进程的命令行覆盖参数
@@ -137,9 +207,12 @@ def main(argv: list[str] | None = None) -> int:
             )
 
         with install_graceful_shutdown(_stop_all, label="telegram"):
-            try:
-                me = client.get_me(abort_signal=runner.poll_abort_signal)
-            except StreamAbortedError:
+            me = _connect_get_me_with_retry(
+                client,
+                config=config,
+                abort_signal=runner.poll_abort_signal,
+            )
+            if me is None:
                 return 0
             username = str(me.get("username") or me.get("id") or "bot")
             watch_desc = (

@@ -31,9 +31,11 @@ from personal_assistant.shared.primitives import (
 TickAction = Literal["fired", "deferred_busy", "aborted", "failed"]
 DEFAULT_RETRY_BASE_SECONDS = 10.0
 DEFAULT_RETRY_MAX_SECONDS = 300.0
+DELAYED_NOTIFY_THRESHOLD = timedelta(minutes=15)
 _MAX_BACKOFF_EXP = 30
 
 __all__ = [
+    "DELAYED_NOTIFY_THRESHOLD",
     "ScheduleStore",
     "ScheduledJob",
     "SchedulerDaemon",
@@ -41,7 +43,17 @@ __all__ = [
     "SchedulerTickOutcome",
     "SchedulerToolsetProvider",
     "format_jobs_list",
+    "format_notify_payload",
 ]
+
+
+# 当 notify 提醒因停机/重启延迟超过 15 分钟时，自动前置原定北京时间标注，避免用户误判语义
+def format_notify_payload(payload: str, *, due_dt: datetime, ref_now: datetime) -> str:
+    due_local = to_shanghai_datetime(due_dt)
+    now_local = to_shanghai_datetime(ref_now)
+    if now_local - due_local > DELAYED_NOTIFY_THRESHOLD:
+        return f"[延迟触发，原定 {due_local.strftime('%m-%d %H:%M')}] {payload}"
+    return payload
 
 
 # 单次调度 tick 对某条到期任务的执行结果记录
@@ -66,6 +78,7 @@ class SchedulerEngine:
         append_proactive: Callable[[str, str, str], int],
         run_background_turn: Callable[..., BackgroundTurnResult],
         chat_id: str | None = None,
+        chat_filter: Callable[[str], bool] | None = None,
         now_fn: Callable[[], datetime] | None = None,
         retry_base_seconds: float = DEFAULT_RETRY_BASE_SECONDS,
         retry_max_seconds: float = DEFAULT_RETRY_MAX_SECONDS,
@@ -76,6 +89,7 @@ class SchedulerEngine:
         self._append_proactive = append_proactive
         self._run_background_turn = run_background_turn
         self._chat_id = (chat_id.strip() or None) if chat_id is not None else None
+        self._chat_filter = chat_filter
         self._now_fn = now_fn if now_fn is not None else now_shanghai
         self._retry_base = require_non_negative_float(retry_base_seconds, "retry_base_seconds")
         self._retry_max = require_non_negative_float(retry_max_seconds, "retry_max_seconds")
@@ -144,10 +158,10 @@ class SchedulerEngine:
         wall_clock = now is None
         with self._tick_lock:
             ref_now = to_shanghai_datetime(now if now is not None else self._now_fn())
-            active_jobs = sorted(
-                self.store.list_jobs(chat_id=self._chat_id, active_only=True),
-                key=lambda j: (j.next_run_at, j.job_id),
-            )
+            raw_active = self.store.list_jobs(chat_id=self._chat_id, active_only=True)
+            if self._chat_filter is not None:
+                raw_active = [j for j in raw_active if self._chat_filter(j.chat_id)]
+            active_jobs = sorted(raw_active, key=lambda j: (j.next_run_at, j.job_id))
             self._prune_retry_state({j.job_id for j in active_jobs})
             outcomes: list[SchedulerTickOutcome] = []
 
@@ -159,6 +173,8 @@ class SchedulerEngine:
                 except KeyError:
                     continue
                 if current.status != "active":
+                    continue
+                if self._chat_filter is not None and not self._chat_filter(current.chat_id):
                     continue
                 due_dt = parse_shanghai_datetime(current.next_run_at, field_name="next_run_at")
                 if due_dt > ref_now or current.last_fired_key == current.next_run_at:
@@ -198,12 +214,14 @@ class SchedulerEngine:
         due_key = job.next_run_at
 
         if job.kind == "notify":
+            due_dt = parse_shanghai_datetime(job.next_run_at, field_name="next_run_at")
+            notify_text = format_notify_payload(job.payload, due_dt=due_dt, ref_now=ref_now)
             try:
-                self._deliver(job.chat_id, job.payload)
+                self._deliver(job.chat_id, notify_text)
             except Exception as exc:  # noqa: BLE001
                 return self._handle_job_failure(job, exc, ref_now=ref_now)
             try:
-                self._append_proactive(job.chat_id, job.payload, ref_now.isoformat())
+                self._append_proactive(job.chat_id, notify_text, ref_now.isoformat())
             except Exception as exc:  # noqa: BLE001
                 return self._handle_job_failure(job, exc, ref_now=ref_now)
         else:

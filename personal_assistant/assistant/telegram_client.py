@@ -43,6 +43,7 @@ __all__ = [
     "TelegramAPIError",
     "TelegramClient",
     "encode_multipart_form",
+    "is_transient_telegram_error",
     "redact_telegram_secrets",
     "redact_telegram_token",
     "split_telegram_message",
@@ -267,6 +268,12 @@ class TelegramAPIError(RuntimeError):
         self.method = method
         self.status_code = status_code
         self.retry_after = retry_after
+
+
+# 区分瞬态网络/限流/服务端异常（可自动重连）与永久鉴权/配置错误（401/403/404 等，须立即停试）
+def is_transient_telegram_error(exc: TelegramAPIError) -> bool:
+    code = exc.status_code
+    return code is None or code in {408, 429} or code >= 500
 
 
 # 纯标准库可中断 Telegram Bot HTTP 客户端（直连或显式 HTTP/HTTPS 代理，支持 AbortSignal 毫秒级关停阻塞轮询）
