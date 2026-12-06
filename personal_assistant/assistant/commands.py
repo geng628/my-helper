@@ -616,6 +616,8 @@ class ToolsConfig:
                 merged["LLM_API_KEY"] = str(preset.get("id") or "local")
             if not merged.get("LLM_CONTEXT_WINDOW", "").strip() and preset.get("context_window"):
                 merged["LLM_CONTEXT_WINDOW"] = str(preset["context_window"])
+            if not merged.get("LLM_VISION", "").strip() and preset.get("vision") is not None:
+                merged["LLM_VISION"] = "true" if preset["vision"] else "false"
         else:
             merged["LLM_MODEL"] = clean_name
         return from_env(merged, registry=registry)

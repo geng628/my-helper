@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import BinaryIO, Literal
 from urllib.parse import quote
 
+from personal_assistant.ai import ImageBlock
 from personal_assistant.shared.files_policy import (
     DEFAULT_REJECT_PATHS,
     DEFAULT_REJECT_SEGMENTS,
@@ -36,8 +37,15 @@ from personal_assistant.shared.primitives import (
 
 MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
 MAX_OUTBOUND_FILES_PER_TURN = 10
+MAX_VISION_IMAGE_BYTES = 5 * 1024 * 1024
+MAX_VISION_IMAGES_PER_TURN = 4
+MAX_VISION_IMAGES_PER_CONTEXT = 4
+MAX_VISION_HISTORY_TURNS = 2
 UPLOADS_SUBDIR = "uploads"
 DEFAULT_INBOUND_ATTACHMENT_PROMPT = "我刚刚发送了上述附件，请查看并说明内容或等待我的进一步指示。"
+_INBOUND_ATTACHMENT_HEADER = "【用户本轮附带以下工作区文件】"
+_DATE_ENVELOPE_LINE_RE = re.compile(r"^\[当前日期：[^\]]+\]\r?\n")
+_INBOUND_IMAGE_LINE_RE = re.compile(r"^- 图片：`([^`\r\n]+)`（")
 _MAX_FILENAME_CHARS = 120
 _MAX_CAPTION_CHARS = 1024
 _STREAM_CHUNK_BYTES = 64 * 1024
@@ -46,21 +54,31 @@ _MIME_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9.!#$&^_+-]*/[a-z0-9][a-z0-9.!#$&^_
 __all__ = [
     "AttachmentMeta",
     "DEFAULT_INBOUND_ATTACHMENT_PROMPT",
+    "LoadedWorkspaceImages",
     "MAX_ATTACHMENT_BYTES",
     "MAX_OUTBOUND_FILES_PER_TURN",
+    "MAX_VISION_HISTORY_TURNS",
+    "MAX_VISION_IMAGES_PER_CONTEXT",
+    "MAX_VISION_IMAGES_PER_TURN",
+    "MAX_VISION_IMAGE_BYTES",
     "OutboundFile",
     "OutboundFileCollector",
+    "TurnImageCollector",
     "UPLOADS_SUBDIR",
     "build_inbound_attachments_prompt",
     "detect_media_type",
+    "extract_inbound_image_paths",
     "format_content_disposition_attachment",
     "format_inbound_attachments_note",
+    "load_workspace_image",
+    "load_workspace_images",
     "open_safe_regular_file",
     "open_workspace_file",
     "resolve_workspace_outbound_file",
     "sanitize_attachment_filename",
     "save_uploaded_bytes",
     "save_uploaded_stream",
+    "sniff_image_magic",
 ]
 
 
@@ -130,6 +148,47 @@ class OutboundFileCollector:
             return tuple(self._items)
 
 
+# 批量加载工作区图片的结构化结果：已校验多模态图片块与优雅降级提示元组
+@dataclass(frozen=True)
+class LoadedWorkspaceImages:
+    images: tuple[ImageBlock, ...] = ()
+    notices: tuple[str, ...] = ()
+
+
+# 单回合作用域的线程安全工作区图片收集器（供 inspect_image 在 ReAct 轮内注入多模态图片，严防跨会话串图）
+class TurnImageCollector:
+    # 初始化单轮图片张数上限、互斥锁与待注入队列
+    def __init__(self, *, max_images: int = MAX_VISION_IMAGES_PER_TURN) -> None:
+        self._max_images = require_positive_int(max_images, "max_images")
+        self._lock = threading.Lock()
+        self._total = 0
+        self._pending: list[tuple[str, ImageBlock]] = []
+
+    # 返回当前回合已累计收集的图片总数
+    @property
+    def count(self) -> int:
+        with self._lock:
+            return self._total
+
+    # 校验单轮上限后将工作区图片加入待注入队列，返回当前累计张数
+    def add(self, rel_path: str, image: ImageBlock) -> int:
+        with self._lock:
+            if self._total >= self._max_images:
+                raise ValueError(f"单轮最多加载 {self._max_images} 张工作区图片，已达上限。")
+            self._total += 1
+            self._pending.append((rel_path, image))
+            return self._total
+
+    # 原子取出并清空当前轮次新收集的待注入图片列表（供 TurnContextProjector 消费）
+    def drain_pending(self) -> tuple[tuple[str, ImageBlock], ...]:
+        with self._lock:
+            if not self._pending:
+                return ()
+            items = tuple(self._pending)
+            self._pending.clear()
+            return items
+
+
 # 严格净化上传或下载文件名：剥离目录与控制字符、消除引号/特殊符号与连续点，保留安全 Unicode 词干并回退 file.bin
 def sanitize_attachment_filename(raw_name: str | None, *, fallback: str = "file.bin") -> str:
     text = str(raw_name or "")
@@ -175,8 +234,8 @@ def format_content_disposition_attachment(filename: str) -> str:
     return f'attachment; filename="{ascii_name}"; filename*=UTF-8\'\'{encoded}'
 
 
-# 基于图片文件头魔数、声明类型与扩展名推断规范 MIME 类型（优先识别真实 PNG/JPEG/GIF/WEBP）
-def detect_media_type(filename: str, head: bytes, declared_media_type: str = "") -> str:
+# 严格按文件头魔数识别受支持的多模态图片 MIME（仅 PNG/JPEG/GIF/WEBP，绝不信任扩展名或声明头）
+def sniff_image_magic(head: bytes) -> str | None:
     if head.startswith(b"\x89PNG\r\n\x1a\n"):
         return "image/png"
     if head.startswith(b"\xff\xd8\xff"):
@@ -185,6 +244,14 @@ def detect_media_type(filename: str, head: bytes, declared_media_type: str = "")
         return "image/gif"
     if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
         return "image/webp"
+    return None
+
+
+# 基于图片文件头魔数、声明类型与扩展名推断规范 MIME 类型（优先识别真实 PNG/JPEG/GIF/WEBP）
+def detect_media_type(filename: str, head: bytes, declared_media_type: str = "") -> str:
+    magic = sniff_image_magic(head)
+    if magic is not None:
+        return magic
 
     clean_declared = str(declared_media_type or "").split(";", 1)[0].strip().lower()
     if (
@@ -516,11 +583,116 @@ def resolve_workspace_outbound_file(
     return outbound
 
 
+# 安全加载单张工作区图片为中立 ImageBlock：复用 open_workspace_file 安全边界 + 5 MiB 上限 + 严格魔数校验
+def load_workspace_image(
+    workspace_root: Path | str,
+    path: str,
+    *,
+    max_bytes: int = MAX_VISION_IMAGE_BYTES,
+    data_root: Path | None = None,
+    require_uploads_prefix: bool = False,
+) -> ImageBlock:
+    limit = require_positive_int(max_bytes, "max_bytes")
+    stream, outbound = open_workspace_file(
+        workspace_root,
+        path,
+        max_bytes=limit,
+        data_root=data_root,
+        require_uploads_prefix=require_uploads_prefix,
+    )
+    try:
+        with stream:
+            data = stream.read(limit + 1)
+    except OSError as exc:
+        raise ValueError(f"读取图片文件失败：{outbound.rel_path}") from exc
+    if not data:
+        raise ValueError(f"图片文件内容为空：{outbound.rel_path}")
+    if len(data) > limit:
+        raise ValueError(f"图片大小超过多模态上限（最大 {limit} 字节）：{outbound.rel_path}")
+    magic_mime = sniff_image_magic(data[:16])
+    if magic_mime is None:
+        raise ValueError("文件头魔数校验未通过，仅支持真实的 PNG、JPEG、WEBP 或 GIF 图片。")
+    return ImageBlock.from_bytes(data, magic_mime, filename=outbound.filename)
+
+
+# 归一化用于去重的工作区图片路径键（剥离可选 data/workspace/ 前缀，保留原始展示串）
+def _dedup_workspace_path_key(raw_path: str) -> str:
+    cleaned = raw_path.strip().replace("\\", "/")
+    if cleaned.startswith("data/workspace/"):
+        return cleaned[len("data/workspace/") :]
+    return cleaned
+
+
+# 批量安全加载工作区图片：严格限流与魔数校验，单张缺失/伪造/超限/越界均优雅降级为可读提示而不崩溃回合
+def load_workspace_images(
+    workspace_root: Path | str,
+    paths: Sequence[str],
+    *,
+    max_images: int = MAX_VISION_IMAGES_PER_TURN,
+    max_bytes: int = MAX_VISION_IMAGE_BYTES,
+    data_root: Path | None = None,
+    require_uploads_prefix: bool = False,
+) -> LoadedWorkspaceImages:
+    cap = require_positive_int(max_images, "max_images")
+    limit = require_positive_int(max_bytes, "max_bytes")
+    unique_paths: list[str] = []
+    seen_keys: set[str] = set()
+    for raw in paths:
+        clean = str(raw or "").strip()
+        if not clean:
+            continue
+        key = _dedup_workspace_path_key(clean)
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        unique_paths.append(clean)
+
+    images: list[ImageBlock] = []
+    notices: list[str] = []
+    if len(unique_paths) > cap:
+        excess = len(unique_paths) - cap
+        notices.append(f"[图片数量超出上限（最多 {cap} 张），其余 {excess} 张仅以路径保留]")
+        unique_paths = unique_paths[:cap]
+
+    for item_path in unique_paths:
+        try:
+            block = load_workspace_image(
+                workspace_root,
+                item_path,
+                max_bytes=limit,
+                data_root=data_root,
+                require_uploads_prefix=require_uploads_prefix,
+            )
+        except ValueError as exc:
+            notices.append(f"[图片不可读取/已移除: {item_path}（{exc}）]")
+            continue
+        images.append(block)
+    return LoadedWorkspaceImages(images=tuple(images), notices=tuple(notices))
+
+
+# 仅从标准入站附件提示头（首段 \n\n 之前）提取图片路径列表，绝不扫描普通对话正文
+def extract_inbound_image_paths(text: str) -> tuple[str, ...]:
+    if not isinstance(text, str) or not text:
+        return ()
+    stripped = _DATE_ENVELOPE_LINE_RE.sub("", text.lstrip())
+    if not stripped.startswith(_INBOUND_ATTACHMENT_HEADER):
+        return ()
+    header_block = stripped.split("\n\n", 1)[0]
+    found: list[str] = []
+    for line in header_block.splitlines()[1:]:
+        matched = _INBOUND_IMAGE_LINE_RE.match(line.strip())
+        if matched is not None:
+            candidate = matched.group(1).strip()
+            if candidate:
+                found.append(candidate)
+    return tuple(found)
+
+
 # 将入站附件列表格式化为附着在当轮用户消息前的简洁中文说明，指引模型路径与可用处理方式
 def format_inbound_attachments_note(items: Sequence[AttachmentMeta | OutboundFile]) -> str:
     if not items:
         return ""
-    lines = ["【用户本轮附带以下工作区文件】"]
+    lines = [_INBOUND_ATTACHMENT_HEADER]
     for item in items:
         kind_label = "图片" if item.kind == "image" else "文件"
         lines.append(
@@ -528,7 +700,8 @@ def format_inbound_attachments_note(items: Sequence[AttachmentMeta | OutboundFil
             f"（文件名：{item.filename}，类型：{item.media_type}，大小：{_format_size_bytes(item.size_bytes)}）"
         )
     lines.append(
-        "提示：文本/代码文件可用 `read_markdown` 查看，二进制/表格/图片可用脚本或 `run_command` 处理；"
+        "提示：支持视觉的模型可直接查看本轮附带图片；文本/代码文件可用 `read_markdown` 查看，"
+        "二进制/表格/图片也可用脚本或 `run_command` 处理；"
         "如需把生成的结果文件直接发回给用户，请调用 `send_file`。"
     )
     return "\n".join(lines)

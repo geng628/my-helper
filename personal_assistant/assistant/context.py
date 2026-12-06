@@ -3,19 +3,29 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import date, datetime
 
 from personal_assistant.agent.tools import ToolRegistry
 from personal_assistant.ai import (
     AssistantMessage,
     Context,
+    ImageBlock,
     Message,
     TextBlock,
     ThinkingBlock,
     ToolCall,
     ToolResultMessage,
     UserMessage,
+)
+from personal_assistant.assistant.attachments import (
+    MAX_VISION_HISTORY_TURNS,
+    MAX_VISION_IMAGES_PER_CONTEXT,
+    MAX_VISION_IMAGES_PER_TURN,
+    MAX_VISION_IMAGE_BYTES,
+    TurnImageCollector,
+    extract_inbound_image_paths,
+    load_workspace_images,
 )
 from personal_assistant.shared.primitives import (
     SHANGHAI_TZ,
@@ -154,7 +164,43 @@ def message_shanghai_date(raw_created_at: object) -> date | None:
     return parse_iso_date(raw_created_at)
 
 
-# 向中立消息列表追加对话消息，遇到连续同角色纯文本消息时安全合并以防严格交替协议报错
+_VISION_UNSUPPORTED_NOTICE = (
+    "[提示：当前模型不支持多模态图片直传，已跳过图片像素注入；"
+    "图片已保存在工作区路径，如需直接看图请切换支持视觉的模型或在模型配置中开启 vision true。]"
+)
+
+
+# 判断中立 Context 内是否存在任意多模态图片块
+def context_has_images(context: Context) -> bool:
+    return any(isinstance(msg, UserMessage) and bool(msg.images) for msg in context.messages)
+
+
+# 纯函数剥离中立 Context 内全部多模态图片块并在末条含图用户消息追加可选降级提示（供不支持视觉接口的 HTTP 400 回退）
+def strip_context_images(context: Context, *, notice: str = "") -> Context:
+    last_img_idx = -1
+    for idx, msg in enumerate(context.messages):
+        if isinstance(msg, UserMessage) and msg.images:
+            last_img_idx = idx
+    if last_img_idx == -1:
+        return context
+    clean_notice = notice.strip()
+    stripped: list[Message] = []
+    for idx, msg in enumerate(context.messages):
+        if isinstance(msg, UserMessage) and msg.images:
+            content = msg.content
+            if idx == last_img_idx and clean_notice:
+                content = f"{content}\n\n{clean_notice}" if content else clean_notice
+            stripped.append(UserMessage(content=content))
+        else:
+            stripped.append(msg)
+    return Context(
+        system_prompt=context.system_prompt,
+        messages=tuple(stripped),
+        tools=context.tools,
+    )
+
+
+# 向中立消息列表追加对话消息，遇到连续同角色消息时安全合并并完整保留多模态图片元组
 def append_alternating_message(
     messages: list[Message],
     message: Message,
@@ -169,7 +215,7 @@ def append_alternating_message(
             if (prev.content and message.content)
             else (prev.content or message.content)
         )
-        messages[-1] = UserMessage(content=merged)
+        messages[-1] = UserMessage(content=merged, images=(*prev.images, *message.images))
         return
     if (
         isinstance(prev, AssistantMessage)
@@ -187,10 +233,14 @@ def append_alternating_message(
     messages.append(message)
 
 
-# 将持久化历史记录转换为中立消息列表：按记录日期还原用户信封并合并异常连续同角色，保持前缀字节级稳定
-def build_history_messages(history: list[dict[str, object]]) -> list[Message]:
+# 将持久化历史记录转换为中立消息列表：按记录日期还原用户信封、按索引挂载近期按需图片并合并异常连续同角色
+def build_history_messages(
+    history: list[dict[str, object]],
+    *,
+    history_images: dict[int, tuple[tuple[ImageBlock, ...], tuple[str, ...]]] | None = None,
+) -> list[Message]:
     result: list[Message] = []
-    for msg in history:
+    for idx, msg in enumerate(history):
         role = str(msg.get("role") or "")
         if role not in {"user", "assistant"}:
             continue
@@ -200,7 +250,12 @@ def build_history_messages(history: list[dict[str, object]]) -> list[Message]:
         if role == "user":
             msg_day = message_shanghai_date(msg.get("created_at"))
             rendered = format_user_envelope(content, today=msg_day) if msg_day is not None else content
-            item: Message = UserMessage(content=rendered)
+            attached_imgs: tuple[ImageBlock, ...] = ()
+            if history_images is not None and idx in history_images:
+                attached_imgs, notices = history_images[idx]
+                if notices:
+                    rendered = f"{rendered}\n\n" + "\n".join(notices)
+            item: Message = UserMessage(content=rendered, images=attached_imgs)
         else:
             item = AssistantMessage.from_text(content)
         append_alternating_message(result, item)
@@ -231,9 +286,9 @@ def _require_non_negative_int(value: object, name: str) -> int:
     return value
 
 
-# 轮内粘性高水位非破坏性上下文投影器（接入 react.iter_react 的 convert_to_llm 钩子）：带动态滞回水位防抖，绝不放大原输出
+# 轮内粘性高水位非破坏性上下文投影器（接入 react.iter_react 的 convert_to_llm 钩子）：带动态滞回水位防抖，并承载轮内工具图片稳定注入
 class TurnContextProjector:
-    # 初始化触发高水位字符阈值、动态下次触发水位、尾部原文保护条数与单条大输出折叠阈值
+    # 初始化触发高水位字符阈值、动态下次触发水位、尾部原文保护条数、大输出折叠阈值与可选轮内图片收集器
     def __init__(
         self,
         *,
@@ -241,12 +296,15 @@ class TurnContextProjector:
         keep_tail_messages: int = DEFAULT_FOLD_KEEP_TAIL_MESSAGES,
         min_result_chars: int = DEFAULT_FOLD_MIN_RESULT_CHARS,
         preview_chars: int = DEFAULT_FOLD_PREVIEW_CHARS,
+        image_collector: TurnImageCollector | None = None,
     ) -> None:
         self._trigger_chars = require_positive_int(trigger_chars, "trigger_chars")
         self._next_trigger_chars = self._trigger_chars
         self._keep_tail_messages = _require_non_negative_int(keep_tail_messages, "keep_tail_messages")
         self._min_result_chars = _require_non_negative_int(min_result_chars, "min_result_chars")
         self._preview_chars = _require_non_negative_int(preview_chars, "preview_chars")
+        self._image_collector = image_collector
+        self._injected_images: list[tuple[int, UserMessage]] = []
         self._folded_until = 0
 
     # 将单条超长 ToolResultMessage 确定性地投影为紧凑卡片（仅提取有界 TOAST 回读指针，并严格保证折叠后更短）
@@ -276,10 +334,20 @@ class TurnContextProjector:
             is_error=msg.is_error,
         )
 
-    # 按粘性边界与动态滞回水位投影当前轮 Context：不改写原始 history，无实际折叠不推边界，折叠后抬高下次触发水位防每步抖动
+    # 按粘性边界与动态滞回水位投影当前轮 Context：折叠大工具输出并将轮内新加载图片按原位稳定插入以保护 KV Cache 前缀
     def __call__(self, context: Context) -> Context:
         msgs = list(context.messages)
         mutated = False
+        if self._image_collector is not None:
+            pending = self._image_collector.drain_pending()
+            if pending:
+                labels = "\n".join(f"- `data/workspace/{rel_path}`" for rel_path, _ in pending)
+                injected = UserMessage(
+                    content=f"【工作区图片已加载（本轮工具查看）】\n{labels}",
+                    images=tuple(img for _, img in pending),
+                )
+                self._injected_images.append((len(msgs), injected))
+
         locked = min(self._folded_until, len(msgs))
         for idx in range(locked):
             item = msgs[idx]
@@ -307,6 +375,22 @@ class TurnContextProjector:
                     post_fold_chars = sum(_message_char_len(m) for m in msgs)
                     hysteresis = max(1, self._trigger_chars // 2)
                     self._next_trigger_chars = max(self._trigger_chars, post_fold_chars + hysteresis)
+
+        if self._injected_images:
+            inject_map: dict[int, list[UserMessage]] = {}
+            for pos, img_msg in self._injected_images:
+                clamped = min(pos, len(msgs))
+                inject_map.setdefault(clamped, []).append(img_msg)
+            out_msgs: list[Message] = list(inject_map.get(0, ()))
+            for idx, item in enumerate(msgs):
+                out_msgs.append(item)
+                for extra_msg in inject_map.get(idx + 1, ()):
+                    out_msgs.append(extra_msg)
+            return Context(
+                system_prompt=context.system_prompt,
+                messages=tuple(out_msgs),
+                tools=context.tools,
+            )
 
         if not mutated:
             return context
@@ -452,7 +536,7 @@ class ContextAssembler:
         )
         return selected, elision_notice
 
-    # 按变化频率分层组装中立 Context：静态 system 前缀 -> <system-reminder> 隔离前情摘要/省略提示 + 稳定历史 -> 带日期信封的当前提问
+    # 按变化频率分层组装中立 Context，并按需安全加载当轮与近期历史的工作区图片（SQLite 零存 Base64）
     def assemble(
         self,
         *,
@@ -463,12 +547,95 @@ class ContextAssembler:
         registry: ToolRegistry,
         today: date | None = None,
         elision_notice: str = "",
+        extra_image_paths: Sequence[str] = (),
+        vision_enabled: bool = True,
+        max_images_per_turn: int = MAX_VISION_IMAGES_PER_TURN,
+        max_image_history_turns: int = MAX_VISION_HISTORY_TURNS,
+        max_image_bytes: int = MAX_VISION_IMAGE_BYTES,
     ) -> Context:
+        turn_cap = require_positive_int(max_images_per_turn, "max_images_per_turn")
+        hist_turn_cap = _require_non_negative_int(max_image_history_turns, "max_image_history_turns")
+        size_cap = require_positive_int(max_image_bytes, "max_image_bytes")
+        total_budget = max(turn_cap, MAX_VISION_IMAGES_PER_CONTEXT)
+
+        inbound_paths = extract_inbound_image_paths(user_text)
+        explicit_paths = tuple(p.strip() for p in extra_image_paths if isinstance(p, str) and p.strip())
+        current_images: list[ImageBlock] = []
+        current_notices: list[str] = []
+        history_images: dict[int, tuple[tuple[ImageBlock, ...], tuple[str, ...]]] = {}
+
+        if not vision_enabled:
+            if inbound_paths or explicit_paths:
+                current_notices.append(_VISION_UNSUPPORTED_NOTICE)
+        else:
+            if inbound_paths:
+                loaded_inbound = load_workspace_images(
+                    self._memory.workspace_dir,
+                    inbound_paths,
+                    max_images=turn_cap,
+                    max_bytes=size_cap,
+                    data_root=self._memory.data_root,
+                    require_uploads_prefix=True,
+                )
+                current_images.extend(loaded_inbound.images)
+                current_notices.extend(loaded_inbound.notices)
+
+            if explicit_paths:
+                seen_inbound = {
+                    p.strip().replace("\\", "/").removeprefix("data/workspace/")
+                    for p in inbound_paths
+                }
+                filtered_explicit = [
+                    p
+                    for p in explicit_paths
+                    if p.strip().replace("\\", "/").removeprefix("data/workspace/") not in seen_inbound
+                ]
+                rem_turn = turn_cap - len(current_images)
+                if filtered_explicit and rem_turn > 0:
+                    loaded_explicit = load_workspace_images(
+                        self._memory.workspace_dir,
+                        filtered_explicit,
+                        max_images=rem_turn,
+                        max_bytes=size_cap,
+                        data_root=self._memory.data_root,
+                        require_uploads_prefix=False,
+                    )
+                    current_images.extend(loaded_explicit.images)
+                    current_notices.extend(loaded_explicit.notices)
+                elif filtered_explicit:
+                    current_notices.append(
+                        f"[图片数量超出上限（最多 {turn_cap} 张），其余 {len(filtered_explicit)} 张仅以路径保留]"
+                    )
+
+            remaining_budget = max(0, total_budget - len(current_images))
+            if remaining_budget > 0 and hist_turn_cap > 0 and history:
+                user_indices = [
+                    idx for idx, msg in enumerate(history) if str(msg.get("role") or "") == "user"
+                ]
+                for idx in reversed(user_indices[-hist_turn_cap:]):
+                    if remaining_budget <= 0:
+                        break
+                    hist_paths = extract_inbound_image_paths(str(history[idx].get("content") or ""))
+                    if not hist_paths:
+                        continue
+                    slot_limit = min(turn_cap, remaining_budget)
+                    loaded_hist = load_workspace_images(
+                        self._memory.workspace_dir,
+                        hist_paths[:slot_limit],
+                        max_images=slot_limit,
+                        max_bytes=size_cap,
+                        data_root=self._memory.data_root,
+                        require_uploads_prefix=True,
+                    )
+                    if loaded_hist.images or loaded_hist.notices:
+                        history_images[idx] = (loaded_hist.images, loaded_hist.notices)
+                        remaining_budget -= len(loaded_hist.images)
+
         messages: list[Message] = []
         rendered_summary = format_compaction_summary(summary_text, elision_notice=elision_notice)
         if rendered_summary:
             messages.append(UserMessage(content=rendered_summary))
-        for msg in build_history_messages(history):
+        for msg in build_history_messages(history, history_images=history_images or None):
             append_alternating_message(messages, msg)
         if messages and isinstance(messages[0], AssistantMessage):
             messages.insert(
@@ -482,13 +649,25 @@ class ContextAssembler:
                 ),
             )
         envelope = format_user_envelope(user_text, today=today or today_shanghai())
-        append_alternating_message(messages, UserMessage(content=envelope))
+        if current_notices:
+            envelope = f"{envelope}\n\n" + "\n".join(current_notices)
+        append_alternating_message(
+            messages,
+            UserMessage(content=envelope, images=tuple(current_images)),
+        )
         return Context(
             system_prompt=system_prompt,
             messages=tuple(messages),
             tools=registry.schemas(),
         )
 
-    # 为单轮 ReAct 循环构造独立非破坏性轮内上下文投影器
-    def create_turn_projector(self) -> TurnContextProjector:
-        return TurnContextProjector(trigger_chars=self.max_turn_context_chars)
+    # 为单轮 ReAct 循环构造独立非破坏性轮内上下文投影器（可选挂载轮内图片收集器）
+    def create_turn_projector(
+        self,
+        *,
+        image_collector: TurnImageCollector | None = None,
+    ) -> TurnContextProjector:
+        return TurnContextProjector(
+            trigger_chars=self.max_turn_context_chars,
+            image_collector=image_collector,
+        )

@@ -24,6 +24,7 @@ _ALLOWED_FIELDS = frozenset(
         "context_window",
         "reasoning",
         "cache_retention",
+        "vision",
     }
 )
 
@@ -39,6 +40,7 @@ class ModelPreset:
     aliases: tuple[str, ...] = ()
     api: str = "openai-completions"
     context_window: int | None = None
+    vision: bool | None = None
 
     # 导出给终端向导与网页下拉框使用的展示字典
     def to_dict(self) -> dict[str, object]:
@@ -50,12 +52,22 @@ class ModelPreset:
             "needs_key": self.needs_key,
             "api": self.api,
             "context_window": self.context_window,
+            "vision": self.vision,
             "aliases": list(self.aliases),
         }
 
 
 MODEL_PRESETS: tuple[ModelPreset, ...] = (
-    ModelPreset("deepseek", "DeepSeek（推荐）", "https://api.deepseek.com/v1", "deepseek-chat", True, ("ds",), context_window=65536),
+    ModelPreset(
+        "deepseek",
+        "DeepSeek（推荐）",
+        "https://api.deepseek.com/v1",
+        "deepseek-chat",
+        True,
+        ("ds",),
+        context_window=65536,
+        vision=False,
+    ),
     ModelPreset(
         "deepseek-reasoner",
         "DeepSeek Reasoner (R1 深度推理)",
@@ -65,6 +77,7 @@ MODEL_PRESETS: tuple[ModelPreset, ...] = (
         ("deepseek_reasoner", "ds-r1", "reasoner", "r1"),
         "openai-reasoning",
         context_window=65536,
+        vision=False,
     ),
     ModelPreset(
         "anthropic",
@@ -75,6 +88,7 @@ MODEL_PRESETS: tuple[ModelPreset, ...] = (
         ("claude",),
         "anthropic-messages",
         context_window=200000,
+        vision=True,
     ),
     ModelPreset(
         "gemini",
@@ -85,6 +99,7 @@ MODEL_PRESETS: tuple[ModelPreset, ...] = (
         ("google",),
         "google-generative-ai",
         context_window=1048576,
+        vision=True,
     ),
     ModelPreset(
         "qwen",
@@ -94,10 +109,38 @@ MODEL_PRESETS: tuple[ModelPreset, ...] = (
         True,
         ("tongyi", "千问", "通义千问", "dashscope"),
         context_window=131072,
+        vision=False,
     ),
-    ModelPreset("kimi", "Kimi (Moonshot)", "https://api.moonshot.cn/v1", "moonshot-v1-8k", True, ("moonshot",), context_window=8192),
-    ModelPreset("glm", "智谱 GLM", "https://open.bigmodel.cn/api/paas/v4", "glm-4-flash", True, ("zhipu", "智谱"), context_window=131072),
-    ModelPreset("openai", "OpenAI", "https://api.openai.com/v1", "gpt-4o-mini", True, ("gpt",), context_window=128000),
+    ModelPreset(
+        "kimi",
+        "Kimi (Moonshot)",
+        "https://api.moonshot.cn/v1",
+        "moonshot-v1-8k",
+        True,
+        ("moonshot",),
+        context_window=8192,
+        vision=False,
+    ),
+    ModelPreset(
+        "glm",
+        "智谱 GLM",
+        "https://open.bigmodel.cn/api/paas/v4",
+        "glm-4-flash",
+        True,
+        ("zhipu", "智谱"),
+        context_window=131072,
+        vision=False,
+    ),
+    ModelPreset(
+        "openai",
+        "OpenAI",
+        "https://api.openai.com/v1",
+        "gpt-4o-mini",
+        True,
+        ("gpt",),
+        context_window=128000,
+        vision=True,
+    ),
     ModelPreset(
         "siliconflow",
         "硅基流动 (SiliconFlow)",
@@ -106,8 +149,18 @@ MODEL_PRESETS: tuple[ModelPreset, ...] = (
         True,
         ("硅基流动",),
         context_window=65536,
+        vision=False,
     ),
-    ModelPreset("ollama", "本地 Ollama（免费免密钥）", "http://127.0.0.1:11434/v1", "qwen2.5:7b", False, ("local",), context_window=32768),
+    ModelPreset(
+        "ollama",
+        "本地 Ollama（免费免密钥）",
+        "http://127.0.0.1:11434/v1",
+        "qwen2.5:7b",
+        False,
+        ("local",),
+        context_window=32768,
+        vision=False,
+    ),
 )
 
 
@@ -153,6 +206,7 @@ def render_models_dsl(
     max_tokens: int | None = None,
     cache_retention: str = "",
     context_window: int | None = None,
+    vision: bool | None = None,
 ) -> str:
     header = "# 由 My Helper 自动生成（已默认 .gitignore + 0600 权限 + 沙箱屏蔽保护）\n"
     matched = resolve_preset(preset)
@@ -179,6 +233,8 @@ def render_models_dsl(
         raise ValueError("max_tokens 必须是正整数。")
     if context_window is not None and (isinstance(context_window, bool) or not isinstance(context_window, int) or context_window < 1):
         raise ValueError("context_window 必须是正整数。")
+    if vision is not None and not isinstance(vision, bool):
+        raise ValueError("vision 必须是布尔值。")
 
     final_api = clean_api or (matched.api if matched else "openai-completions")
     has_advanced = bool(
@@ -190,6 +246,7 @@ def render_models_dsl(
         or max_tokens is not None
         or (clean_cache and clean_cache != "short")
         or context_window is not None
+        or vision is not None
     )
 
     if matched is not None and not has_advanced:
@@ -256,6 +313,8 @@ def render_models_dsl(
         lines.append(f"  reasoning {clean_reasoning}")
     if clean_cache and clean_cache != "short":
         lines.append(f"  cache_retention {clean_cache}")
+    if vision is not None:
+        lines.append(f"  vision {'true' if vision else 'false'}")
     lines.append("}")
     return "\n".join(lines) + "\n"
 
@@ -561,6 +620,8 @@ class _DSLParser:
         }
         if preset.context_window is not None and model_val == preset.default_model:
             fields["context_window"] = (str(preset.context_window), preset_tok.line, preset_tok.col)
+        if preset.vision is not None and model_val == preset.default_model:
+            fields["vision"] = ("true" if preset.vision else "false", preset_tok.line, preset_tok.col)
         return ModelDecl(name=preset.id, fields=fields, line=preset_tok.line, col=preset_tok.col), is_default
 
     # 解析单个 `model <name> { ... }` 高级代码块
@@ -765,6 +826,20 @@ def compile_models_dsl(text: str, source: str = "models.dsl") -> dict[str, objec
                     col=c_col,
                 )
             entry["cache_retention"] = norm_cache
+        if "vision" in decl.fields:
+            raw_vision, v_line, v_col = decl.fields["vision"]
+            norm_vision = raw_vision.strip().lower()
+            if norm_vision in {"true", "yes", "on", "1"}:
+                entry["vision"] = True
+            elif norm_vision in {"false", "no", "off", "0"}:
+                entry["vision"] = False
+            else:
+                raise DSLCompileError(
+                    f"vision 取值非法：{raw_vision!r}（允许：true 或 false）。",
+                    source=source,
+                    line=v_line,
+                    col=v_col,
+                )
         emitted_models[decl.name] = entry
 
     if program.default_model is not None:
@@ -836,6 +911,7 @@ class ModelsDSLCompiler:
         max_tokens: int | None = None,
         cache_retention: str = "",
         context_window: int | None = None,
+        vision: bool | None = None,
     ) -> str:
         return render_models_dsl(
             preset=preset,
@@ -850,6 +926,7 @@ class ModelsDSLCompiler:
             max_tokens=max_tokens,
             cache_retention=cache_retention,
             context_window=context_window,
+            vision=vision,
         )
 
 

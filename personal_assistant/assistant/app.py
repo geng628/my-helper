@@ -44,7 +44,11 @@ from personal_assistant.ai import (
     from_model_profile,
     unwrap_invoker,
 )
-from personal_assistant.assistant.attachments import OutboundFile, OutboundFileCollector
+from personal_assistant.assistant.attachments import (
+    OutboundFile,
+    OutboundFileCollector,
+    TurnImageCollector,
+)
 from personal_assistant.assistant.telegram_client import redact_telegram_token
 from personal_assistant.assistant.background_turn import (
     DEFAULT_BACKGROUND_MAX_PUSHES,
@@ -80,6 +84,8 @@ from personal_assistant.assistant.context import (
     DEFAULT_FOLD_TRIGGER_CHARS,
     DEFAULT_PROMPT_CACHE_TTL_SECONDS,
     ContextAssembler,
+    context_has_images,
+    strip_context_images,
 )
 from personal_assistant.assistant.db import StateStore
 from personal_assistant.shared.files_policy import FilesPolicy
@@ -111,6 +117,51 @@ def _resolve_model_profile(invoker: ModelInvoker) -> ModelProfile | None:
     return current.profile if isinstance(current, ModelClient) else None
 
 
+_VISION_400_CONTEXT_LIMIT_MARKERS = (
+    "context_length",
+    "maximum context",
+    "too many tokens",
+    "token limit",
+    "max_tokens",
+    "maximum token",
+)
+_VISION_400_EXACT_MARKERS = (
+    "unknown variant `image_url`",
+    "unknown variant 'image_url'",
+    'unknown variant "image_url"',
+    "chatcompletionrequestcontent",
+    "does not support image",
+    "does not support vision",
+    "does not support multimodal",
+    "not support image",
+    "not support vision",
+    "not support multimodal",
+    "image input not supported",
+    "image inputs are not supported",
+    "images are not supported",
+    "multimodal is not supported",
+    "vision is not supported",
+    "invalid content type",
+)
+_VISION_400_FALLBACK_NOTICE = (
+    "[提示：当前模型接口拒绝多模态图片输入（HTTP 400），已自动降级为纯文本路径模式继续回答。]"
+)
+
+
+# 判断 HTTP 400 错误文本是否明确表示上游接口拒绝多模态图片输入（严格排除上下文超长等其他 400 错误）
+def _is_vision_unsupported_http400(error_text: str) -> bool:
+    lowered = str(error_text or "").lower()
+    if not lowered:
+        return False
+    if any(marker in lowered for marker in _VISION_400_CONTEXT_LIMIT_MARKERS):
+        return False
+    if any(marker in lowered for marker in _VISION_400_EXACT_MARKERS):
+        return True
+    has_img_kw = any(kw in lowered for kw in ("image_url", "input_image", "inlinedata", "image"))
+    has_reject_kw = any(kw in lowered for kw in ("unsupported", "not support", "expected `text`", "expected 'text'"))
+    return has_img_kw and has_reject_kw
+
+
 # 将 ModelProfile 转换为纯脱敏摘要字典（绝不包含 api_key 或带凭据的 base_url）
 def _redacted_profile_summary(profile: ModelProfile | None) -> dict[str, object] | None:
     if profile is None:
@@ -122,6 +173,7 @@ def _redacted_profile_summary(profile: ModelProfile | None) -> dict[str, object]
         "reasoning": profile.reasoning,
         "context_window": profile.context_window,
         "max_tokens": profile.max_tokens,
+        "vision": profile.vision,
     }
 
 
@@ -788,13 +840,15 @@ class AssistantApp:
             abort_signal=abort_signal,
         )
 
-    # 采样本轮逻辑时钟与上下文快照，组装模型输入 Context、独立出站文件收集器与工具执行期上下文
+    # 采样本轮逻辑时钟与上下文快照，组装模型输入 Context、独立出站文件/图片收集器与工具执行期上下文
     def _prepare_turn_context(
         self,
         chat_id: str,
         clean_text: str,
         turn_tag: str,
-    ) -> tuple[Context, dict[str, object], OutboundFileCollector, str, int]:
+        *,
+        vision_enabled: bool = True,
+    ) -> tuple[Context, dict[str, object], OutboundFileCollector, TurnImageCollector, str, int]:
         turn_day, turn_created_at = self._turn_clock_stamp()
         self.context_assembler.maybe_archive_expired(turn_day)
         compaction, active_all = self.state.get_context_snapshot(chat_id)
@@ -804,6 +858,7 @@ class AssistantApp:
 
         registry = self._tool_registry
         outbound_collector = OutboundFileCollector()
+        image_collector = TurnImageCollector()
         turn_ctx: dict[str, object] = {
             "chat_id": chat_id,
             "user_text": clean_text,
@@ -812,6 +867,8 @@ class AssistantApp:
             "today": turn_day,
             "history_db_path": self.state.db_path,
             "outbound_collector": outbound_collector,
+            "image_collector": image_collector,
+            "vision_enabled": vision_enabled,
         }
         system_prompt = self.get_session_system_prompt(chat_id, registry)
         summary_text = str(compaction.get("summary") or "").strip()
@@ -823,8 +880,9 @@ class AssistantApp:
             registry=registry,
             today=turn_day,
             elision_notice=elision_notice,
+            vision_enabled=vision_enabled,
         )
-        return context, turn_ctx, outbound_collector, turn_created_at, snapshot_compacted_until
+        return context, turn_ctx, outbound_collector, image_collector, turn_created_at, snapshot_compacted_until
 
     # 构造单轮前置工具调用安全钩子：追踪网络工具污染并阻断同轮后续全局行为规则保存
     @staticmethod
@@ -983,16 +1041,27 @@ class AssistantApp:
                             "chat_id": chat_id,
                         }
                     else:
-                        context, turn_ctx, outbound_collector, turn_created_at, snapshot_compacted_until = (
-                            self._prepare_turn_context(chat_id, clean_text, turn_tag)
+                        with self._llm_lock:
+                            active_llm = self.llm
+                        active_profile = _resolve_model_profile(active_llm)
+                        vision_enabled = (
+                            active_profile.vision is not False if active_profile is not None else True
+                        )
+                        (
+                            context,
+                            turn_ctx,
+                            outbound_collector,
+                            image_collector,
+                            turn_created_at,
+                            snapshot_compacted_until,
+                        ) = self._prepare_turn_context(
+                            chat_id, clean_text, turn_tag, vision_enabled=vision_enabled
                         )
                         traces: list[dict[str, object]] = []
                         thinking_parts: list[str] = []
                         reply = ""
                         aborted_reason: str | None = None
                         start_idx = self.cache_monitor.snapshot_index()
-                        with self._llm_lock:
-                            active_llm = self.llm
                         guarded_llm = GuardedTurnLLM(
                             self.cache_monitor.wrap(active_llm, session_key=chat_id),
                             max_steps=self.max_turn_steps,
@@ -1001,46 +1070,85 @@ class AssistantApp:
                             max_repeated_tool_calls=self.max_repeated_tool_calls,
                             clock=self._clock,
                         )
-                        with closing(
-                            iter_react(
-                                guarded_llm,
-                                context,
-                                self._tool_registry,
-                                convert_to_llm=self.context_assembler.create_turn_projector(),
-                                tool_context=turn_ctx,
-                                before_tool_call=self._make_before_tool_call(),
-                                options=StreamOptions(
-                                    session_id=chat_id,
-                                    abort_signal=turn_controller.signal,
-                                ),
-                            )
-                        ) as react_events:
-                            for event in react_events:
-                                if isinstance(event, ToolStart):
-                                    if event.tool == "remember_fact":
-                                        fact_used = True
-                                    guarded_llm.observe_tool_call(event.tool, event.arguments)
-                                self._emit_event(chat_id, event)
-                                if on_event is not None:
-                                    on_event(event)
-                                if isinstance(event, StreamError):
-                                    if event.reason == "aborted":
-                                        aborted_reason = (
-                                            event.error_message
-                                            or turn_controller.signal.reason
-                                            or "请求已取消"
-                                        )
-                                        break
-                                    raise RuntimeError(event.error_message)
-                                if isinstance(event, TurnEnd):
-                                    turn_ended = True
-                                    reply = event.reply
-                                    continue
-                                frame = self._stream_event_to_frame(
-                                    event, thinking_parts=thinking_parts, traces=traces
+                        active_context = context
+                        vision_degraded = False
+                        while True:
+                            retry_text_only = False
+                            yielded_any_frame = False
+                            with closing(
+                                iter_react(
+                                    guarded_llm,
+                                    active_context,
+                                    self._tool_registry,
+                                    convert_to_llm=self.context_assembler.create_turn_projector(
+                                        image_collector=image_collector
+                                    ),
+                                    tool_context=turn_ctx,
+                                    before_tool_call=self._make_before_tool_call(),
+                                    options=StreamOptions(
+                                        session_id=chat_id,
+                                        abort_signal=turn_controller.signal,
+                                    ),
                                 )
-                                if frame is not None:
-                                    yield frame
+                            ) as react_events:
+                                for event in react_events:
+                                    if isinstance(event, ToolStart):
+                                        if event.tool == "remember_fact":
+                                            fact_used = True
+                                        guarded_llm.observe_tool_call(event.tool, event.arguments)
+                                    if isinstance(event, StreamError):
+                                        if event.reason == "aborted":
+                                            self._emit_event(chat_id, event)
+                                            if on_event is not None:
+                                                on_event(event)
+                                            aborted_reason = (
+                                                event.error_message
+                                                or turn_controller.signal.reason
+                                                or "请求已取消"
+                                            )
+                                            break
+                                        if (
+                                            not vision_degraded
+                                            and not yielded_any_frame
+                                            and event.error_kind == "http"
+                                            and event.status_code == 400
+                                            and context_has_images(active_context)
+                                            and _is_vision_unsupported_http400(event.error_message)
+                                        ):
+                                            vision_degraded = True
+                                            retry_text_only = True
+                                            turn_ctx["vision_enabled"] = False
+                                            active_context = strip_context_images(
+                                                active_context, notice=_VISION_400_FALLBACK_NOTICE
+                                            )
+                                            guarded_llm = GuardedTurnLLM(
+                                                self.cache_monitor.wrap(active_llm, session_key=chat_id),
+                                                max_steps=self.max_turn_steps,
+                                                max_tokens=self.max_turn_tokens,
+                                                max_seconds=self.max_turn_seconds,
+                                                max_repeated_tool_calls=self.max_repeated_tool_calls,
+                                                clock=self._clock,
+                                            )
+                                            break
+                                        self._emit_event(chat_id, event)
+                                        if on_event is not None:
+                                            on_event(event)
+                                        raise RuntimeError(event.error_message)
+                                    self._emit_event(chat_id, event)
+                                    if on_event is not None:
+                                        on_event(event)
+                                    if isinstance(event, TurnEnd):
+                                        turn_ended = True
+                                        reply = event.reply
+                                        continue
+                                    frame = self._stream_event_to_frame(
+                                        event, thinking_parts=thinking_parts, traces=traces
+                                    )
+                                    if frame is not None:
+                                        yielded_any_frame = True
+                                        yield frame
+                            if not retry_text_only:
+                                break
 
                         if aborted_reason is not None or turn_controller.signal.aborted:
                             aborted_payload = {
