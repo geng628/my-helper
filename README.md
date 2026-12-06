@@ -36,8 +36,8 @@ docker compose exec my-helper python scripts/web_chat.py --login-url
 #### 第 3 步：浏览器打开链接，粘贴 API Key 开聊
 
 1. 在浏览器打开上一步输出的 `http://127.0.0.1:8765/#t=...` 链接，页面自动完成登录并清除地址栏票据；
-2. 在首次弹出的「欢迎使用：只需填一个模型 API Key 即可开聊」窗口中选择厂商、粘贴 API Key 并点击「保存并立即生效」，即可开始对话；
-3. 后续可随时点击右上角「主动值班与设置」，按需配置 Telegram 双向通道、编辑 `WATCH.md` 嘱托或管理定时任务。
+2. 在首次弹出的「欢迎使用：只需填一个模型 API Key 即可开聊」窗口中选择厂商、粘贴 API Key（自动防误填拦截网址/代理地址与 Telegram Token），可先点「测试连通」确认密钥与厂商匹配，再点击「保存并立即生效」即可开始对话；
+3. 后续可随时点击右上角「主动值班与设置」，按需配置 Telegram 双向通道（给自己的机器人点 `Start` 发一句 `hi` 后点击「自动获取 Chat ID」一键填入，无需第三方查询机器人）、编辑 `WATCH.md` 嘱托或管理定时任务。
 
 #### 常用 Docker 操作与说明
 
@@ -58,7 +58,7 @@ docker compose exec my-helper python scripts/web_chat.py --login-url
 # 1. 安装开发环境（仅安装开发测试依赖 pytest）
 uv sync
 
-# 2. 运行确定性单测与架构/安全守卫（376 passed，零外部 API 调用）
+# 2. 运行确定性单测与架构/安全守卫（380 passed，零外部 API 调用）
 uv run pytest -v
 
 # 3. 启动本地网页端（或 CLI 终端向导）
@@ -80,7 +80,7 @@ uv run python -m personal_assistant setup && uv run python -m personal_assistant
 - **默认开启的纵深安全护栏与只读 Docker 沙箱**
   应用层写文件与精确编辑严格限定在 `data/workspace/` 且改前自动备份；宿主机默认处于 `host-readonly` 只读命令白名单模式，容器内默认通过 `MY_HELPER_SANDBOX_SHELL=1` 启用完整 `bash`/管道/后台任务统一执行协议（自动剥离敏感环境变量、按 POSIX 进程组清理父子孙进程并在后台任务结束时支持 Telegram 主动推送完成简报）；联网工具直连公网 IP 防 SSRF 并在同轮联网后锁死全局规则写入、密钥 `0600` 落盘于 `data/config/` 并受 `.gitignore`/`.dockerignore` 与沙箱屏蔽；网页端支持 10 分钟（可经 `--ticket-ttl` 自定义）一次性 `#t=` 登录票据（磁盘仅存 SHA-256、首次兑换原子销毁防重放）与 `HttpOnly; SameSite=Lax` Cookie 会话；部署层通过 [.github/workflows/docker-publish.yml](.github/workflows/docker-publish.yml) 自动发布 `linux/amd64` + `linux/arm64` 双架构 GHCR 预构建镜像（`ghcr.io/geng628/my-helper:latest`，内置 `git` 与 `curl`），提供零克隆单文件 [compose.yaml](compose.yaml)（配合本地源码叠加配置 [compose.dev.yaml](compose.dev.yaml) 与 [Dockerfile](Dockerfile)）落实只读内核硬隔离（非 root、`read_only: true`、`cap_drop: [ALL]`、`no-new-privileges`、`noexec /tmp`、默认命名卷 `data:/app/data`、镜像内置只读 `/app/config`、仅映射 `127.0.0.1:${MY_HELPER_PORT:-8765}:8765`）。
 - **本地 CLI、原生网页控制台与零依赖 Telegram 双向守护（支持文件/图片收发闭环）**
-  终端、网页与 Telegram 共享同一套会话、记忆与工具编排；网页端为单文件零外部 CDN 原生 HTML/JS（[scripts/web_ui.html](scripts/web_ui.html)），内置 `#t=` 自动登录、首次零配置填 Key 引导、文件/图片按钮上传与剪贴板粘贴图片（原子落盘至 `data/workspace/uploads/YYYY-MM-DD/`）、消息内安全下载 `send_file` 回传文件卡片（强制 `Content-Disposition: attachment` + `nosniff` + CSP 隔离防存储型 XSS），以及「主动值班与设置」三标签面板（模型配置、Telegram 连通测试与热启停、`WATCH.md` 嘱托编辑 / 待看 / 定时任务管理）；统一入口（[scripts/web_chat.py](scripts/web_chat.py) `--require-auth --enable-proactive`）与独立 Telegram 守护脚本（[scripts/telegram_bot.py](scripts/telegram_bot.py)）均支持纯标准库长轮询、文档与图片（含无说明消息）接收落盘及 `send_file` 自动经 `sendPhoto`/`sendDocument` 回传、定时调度守护（`SchedulerDaemon`）与值班巡检守护（`WatchDaemon`），提供 `/jobs`、`/inbox`、`/watches`、`/log [YYYY-MM-DD]`、`/status`、`/model`、`/memory`、`/stop` 命令，推荐通过 [compose.yaml](compose.yaml) 只读 Docker 容器或 Linux `systemd`（模板见 [deploy/my-helper-telegram.service](deploy/my-helper-telegram.service)，需开启 `loginctl enable-linger`）常驻运行。
+  终端、网页与 Telegram 共享同一套会话、记忆与工具编排；网页端为单文件零外部 CDN 原生 HTML/JS（[scripts/web_ui.html](scripts/web_ui.html)），内置 `#t=` 自动登录、首次零配置填 Key 引导（含 API Key 防误填校验与非侵入「测试连通」）、文件/图片按钮上传与剪贴板粘贴图片（原子落盘至 `data/workspace/uploads/YYYY-MM-DD/`）、消息内安全下载 `send_file` 回传文件卡片（强制 `Content-Disposition: attachment` + `nosniff` + CSP 隔离防存储型 XSS），以及「主动值班与设置」三标签面板（模型配置与连通测试、Telegram 官方 `getUpdates` 一键「自动获取 Chat ID」/ 连通测试与热启停、`WATCH.md` 嘱托编辑 / 待看 / 定时任务管理）；统一入口（[scripts/web_chat.py](scripts/web_chat.py) `--require-auth --enable-proactive`）与独立 Telegram 守护脚本（[scripts/telegram_bot.py](scripts/telegram_bot.py)）均支持纯标准库长轮询、文档与图片（含无说明消息）接收落盘及 `send_file` 自动经 `sendPhoto`/`sendDocument` 回传、定时调度守护（`SchedulerDaemon`）与值班巡检守护（`WatchDaemon`），提供 `/jobs`、`/inbox`、`/watches`、`/log [YYYY-MM-DD]`、`/status`、`/model`、`/memory`、`/stop` 命令，推荐通过 [compose.yaml](compose.yaml) 只读 Docker 容器或 Linux `systemd`（模板见 [deploy/my-helper-telegram.service](deploy/my-helper-telegram.service)，需开启 `loginctl enable-linger`）常驻运行。
 
 ---
 
@@ -132,7 +132,7 @@ uv run python -m evals --mode memory --model deepseek --workers 3 --output /tmp/
 
 ## 测试基线与评测结果
 
-- **当前质量基线**：确定性单测 **`376 passed`**，多线程语句覆盖率 **`92.96%`**（CI 门禁 `>= 90%`），离线检索 `fts5_bm25` 回归 **`38/40 (95.0%)`**，GitHub Actions Linux CI 同步校验空目录单文件 `compose.yaml` 与 `compose.dev.yaml` 叠加解析、`linux/amd64` + `linux/arm64` 双架构构建，并在只读 Docker 沙箱实容器内验真 `git`/`curl` 就绪、`MY_HELPER_SANDBOX_SHELL=1` 完整 Shell + `edit_file` + `send_file` + `/api/uploads` + `/api/workspace/file` + 脱敏 `get_runtime_status`、零配置启动、一次性登录、网页填 Key、`WATCH.md` 落盘与 `SIGTERM` 优雅退场。
+- **当前质量基线**：确定性单测 **`380 passed`**，多线程语句覆盖率 **`93.01%`**（CI 门禁 `>= 90%`），离线检索 `fts5_bm25` 回归 **`38/40 (95.0%)`**，GitHub Actions Linux CI 同步校验空目录单文件 `compose.yaml` 与 `compose.dev.yaml` 叠加解析、`linux/amd64` + `linux/arm64` 双架构构建，并在只读 Docker 沙箱实容器内验真 `git`/`curl` 就绪、`MY_HELPER_SANDBOX_SHELL=1` 完整 Shell + `edit_file` + `send_file` + `/api/uploads` + `/api/workspace/file` + 脱敏 `get_runtime_status`、零配置启动、一次性登录、网页填 Key、`WATCH.md` 落盘与 `SIGTERM` 优雅退场。
 - **评测方法与局限说明**（逐轮明细见 [docs/dev-log.md](docs/dev-log.md)）：
   1. [evals/sample_cases.jsonl](evals/sample_cases.jsonl)（40 题）与 [evals/memory_scenarios.jsonl](evals/memory_scenarios.jsonl)（16 场景）为**仓库内开发回归集**，外部泛化请重点参考公开集。
   2. `LongMemEval_oracle` 为仅含证据会话的官方 Oracle 子集分层抽样（`70/500`，每类 10 题），衡量多轮提炼、更新与时序问答准确率，**非全库噪声检索召回率**。
@@ -164,7 +164,7 @@ my_helper_v2/
 ├── Dockerfile / compose.yaml / compose.dev.yaml  # 零依赖只读内核沙箱镜像、零克隆单文件部署与本地源码构建叠加配置
 ├── deploy/                    # Linux systemd 托管服务模板（my-helper-telegram.service）
 ├── evals/                     # 顶层离线与实模评测套件（search / agent / memory / download）
-├── tests/                     # 确定性单测、宿主隔离、跨协议契约、模糊/差分与架构守卫（376 passed）
+├── tests/                     # 确定性单测、宿主隔离、跨协议契约、模糊/差分与架构守卫（380 passed）
 ├── docs/
 │   ├── architecture.md        # 完整架构剖析、插件主板、KV Cache、动态压缩与纵深安全详解
 │   ├── mvp-design.md          # 系统设计图、模块职责与工程权衡
