@@ -1,4 +1,4 @@
-"""纯标准库确定性一键体检脚本：收敛单测、覆盖率、离线检索、5 树中文注释、4 树类型忽略、配置/Workflow 卫生、Markdown 断链、核心文档体积上限与 git diff 守卫。"""
+"""纯标准库确定性一键体检脚本：收敛单测、覆盖率、离线检索、5 树中文注释、4 树类型忽略、配置/Workflow 卫生、开源隐私防泄漏、隐形怪字符、Markdown 断链、核心文档体积上限与 git diff 守卫。"""
 from __future__ import annotations
 
 import argparse
@@ -40,6 +40,106 @@ _GHA_EXPR_RE = re.compile(r"\$\{\{.*?\}\}")
 _BASH_ERR_LINE_RE = re.compile(r"line\s+(\d+):")
 _SKIPPED_URL_PREFIXES: tuple[str, ...] = ("http://", "https://", "mailto:", "tel:", "data:", "#")
 _POSIX_SHELLS: frozenset[str] = frozenset({"", "bash", "sh"})
+_WALK_IGNORED_DIRS: frozenset[str] = frozenset({".git", "__pycache__", ".pytest_cache", ".venv", ".mypy_cache", ".ruff_cache"})
+_BINARY_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".gif",
+        ".webp",
+        ".ico",
+        ".pdf",
+        ".zip",
+        ".gz",
+        ".tar",
+        ".bz2",
+        ".xz",
+        ".sqlite",
+        ".db",
+        ".pyc",
+        ".pyo",
+        ".whl",
+        ".so",
+        ".dylib",
+        ".dll",
+        ".woff",
+        ".woff2",
+        ".ttf",
+        ".otf",
+        ".mp3",
+        ".mp4",
+        ".wav",
+    }
+)
+_SAFE_ENV_FILENAMES: frozenset[str] = frozenset({".env.example", ".env.sample", ".env.template"})
+_FORBIDDEN_TRACKED_FILES: frozenset[str] = frozenset({"config/models.dsl", "config/models.json"})
+SAFE_HOME_USERNAMES: frozenset[str] = frozenset(
+    {
+        "user",
+        "username",
+        "your-user",
+        "your_user",
+        "example",
+        "alice",
+        "bob",
+        "test",
+        "runner",
+        "runneradmin",
+        "ci",
+        "ubuntu",
+        "app",
+        "myhelper",
+        "akashic",
+    }
+)
+INVISIBLE_CHAR_ALLOWLIST: frozenset[str] = frozenset()
+_URL_STRIP_RE = re.compile(r"""https?://[^\s)\]>'"`]+""")
+_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("私钥 PEM 头", re.compile("-----BEGIN " + r"[A-Z0-9 ]*PRIVATE KEY-----")),
+    ("Anthropic API Key", re.compile(r"(?<![A-Za-z0-9_-])" + "sk-ant-" + r"(?:api\d*-|admin-)[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])")),
+    ("OpenAI Project/Service Key", re.compile(r"(?<![A-Za-z0-9_-])" + "sk-" + r"(?:proj-|svcacct-)[A-Za-z0-9_-]{32,}(?![A-Za-z0-9_-])")),
+    ("GitHub Classic Token", re.compile(r"(?<![A-Za-z0-9_])" + "gh" + r"[pousr]_[A-Za-z0-9]{20,}(?![A-Za-z0-9])")),
+    ("GitHub Fine-Grained PAT", re.compile(r"(?<![A-Za-z0-9_])" + "github_" + r"pat_[A-Za-z0-9_]{22,}(?![A-Za-z0-9_])")),
+    ("AWS Access Key ID", re.compile(r"(?<![A-Za-z0-9])" + "AK" + r"IA[0-9A-Z]{16}(?![A-Za-z0-9])")),
+    ("Google API Key", re.compile(r"(?<![A-Za-z0-9_-])" + "AI" + r"za[0-9A-Za-z_-]{35}(?![A-Za-z0-9_-])")),
+    ("Telegram Bot Token", re.compile(r"(?<![0-9])\d{8,10}:" + "AA" + r"[A-Za-z0-9_-]{33}(?![A-Za-z0-9_-])")),
+    ("Slack Token", re.compile(r"(?<![A-Za-z0-9-])" + "xox" + r"[baprs]-[A-Za-z0-9-]{10,}(?![A-Za-z0-9-])")),
+)
+_HOST_HOME_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("macOS 个人目录", re.compile(r"(?<![A-Za-z0-9_.-])/" + "Users" + r"/([A-Za-z0-9._-]+)(?![A-Za-z0-9._-])")),
+    ("Linux 个人目录", re.compile(r"(?<![A-Za-z0-9_.-])/" + "home" + r"/([A-Za-z0-9._-]+)(?![A-Za-z0-9._-])")),
+    (
+        "Windows 个人目录",
+        re.compile(
+            r"(?<![A-Za-z0-9_.-])[A-Za-z]:(?:\\{1,2}|/)(?i:" + "Users" + r")(?:\\{1,2}|/)([A-Za-z0-9._-]+)(?![A-Za-z0-9._-])"
+        ),
+    ),
+)
+_INVISIBLE_CHAR_RE = re.compile(
+    r"[\x00-\x08\x0b-\x1f\x7f\u061c\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]"
+)
+_INVISIBLE_CHAR_LABELS: dict[int, str] = {
+    0x0000: "NUL 空字节",
+    0x000D: "CR 孤立回车符",
+    0x061C: "ALM 双向标记",
+    0x200B: "ZWSP 零宽空格",
+    0x200C: "ZWNJ 零宽不连字",
+    0x200D: "ZWJ 零宽连字",
+    0x200E: "LRM 左向标记",
+    0x200F: "RLM 右向标记",
+    0x202A: "LRE 双向嵌入",
+    0x202B: "RLE 双向嵌入",
+    0x202C: "PDF 双向弹出",
+    0x202D: "LRO 双向覆写",
+    0x202E: "RLO 双向覆写",
+    0x2060: "WJ 零宽词连接符",
+    0x2066: "LRI 双向隔离",
+    0x2067: "RLI 双向隔离",
+    0x2068: "FSI 双向隔离",
+    0x2069: "PDI 双向隔离弹出",
+    0xFEFF: "BOM/ZWNBSP",
+}
 
 
 # 单条体检失败项：记录精确位置、失败原因与可执行的中文修复建议
@@ -824,7 +924,232 @@ def check_doc_size_budgets(
     )
 
 
-# 守卫 6：执行 git diff --check 与 git diff --cached --check，拦截尾随空白与冲突标记
+# 枚举待审计文件：Git 仓库优先用 git ls-files -z 仅扫已跟踪文件，非 Git 目录回退递归扫描（便于隔离单测）
+def _iter_tracked_files(repo_root: Path) -> list[Path]:
+    git_bin = shutil.which("git")
+    if git_bin and (repo_root / ".git").exists():
+        proc = subprocess.run(
+            [git_bin, "ls-files", "-z"],
+            cwd=repo_root,
+            capture_output=True,
+            check=False,
+            timeout=15,
+        )
+        if proc.returncode == 0:
+            files: list[Path] = []
+            for raw_rel in proc.stdout.split(b"\x00"):
+                if not raw_rel:
+                    continue
+                rel = raw_rel.decode("utf-8", errors="surrogateescape")
+                candidate = repo_root / rel
+                if candidate.is_file() and not candidate.is_symlink():
+                    files.append(candidate)
+            return sorted(files)
+
+    files = []
+    for candidate in sorted(repo_root.rglob("*")):
+        if not candidate.is_file() or candidate.is_symlink():
+            continue
+        rel_parts = candidate.relative_to(repo_root).parts
+        if any(part in _WALK_IGNORED_DIRS for part in rel_parts):
+            continue
+        files.append(candidate)
+    return files
+
+
+# 对命中的疑似密钥做脱敏展示，避免体检日志回显完整凭据
+def _redact_secret_sample(secret: str) -> str:
+    if len(secret) <= 12:
+        return secret[:4] + "***"
+    return f"{secret[:8]}...{secret[-4:]}"
+
+
+# 守卫 6：开源隐私与密钥防泄漏扫描（拦截已跟踪 .env/data/私密配置、私钥、疑似真实令牌与宿主机个人路径）
+def check_oss_privacy(
+    repo_root: Path,
+    *,
+    safe_home_usernames: frozenset[str] = SAFE_HOME_USERNAMES,
+) -> CheckResult:
+    started = time.monotonic()
+    tracked_files = _iter_tracked_files(repo_root)
+    issues: list[CheckIssue] = []
+
+    for file_path in tracked_files:
+        rel = file_path.relative_to(repo_root).as_posix()
+        rel_parts = file_path.relative_to(repo_root).parts
+        name_lower = file_path.name.lower()
+
+        # 1) 禁止跟踪的本地敏感路径与文件
+        if (name_lower == ".env" or name_lower.startswith(".env.")) and name_lower not in _SAFE_ENV_FILENAMES:
+            issues.append(
+                CheckIssue(
+                    location=rel,
+                    detail="检测到已跟踪的 .env 环境变量文件，存在密钥泄漏风险",
+                    fix_hint=f"请执行 `git rm --cached {rel}` 将其移出版本控制，仅保留 .env.example 模板。",
+                )
+            )
+            continue
+        if rel_parts and rel_parts[0] == "data":
+            issues.append(
+                CheckIssue(
+                    location=rel,
+                    detail="检测到已跟踪的 data/ 运行期数据文件，可能包含个人记忆或凭据",
+                    fix_hint=f"请执行 `git rm --cached {rel}` 移出版本控制并确认 data/ 已在 .gitignore 中生效。",
+                )
+            )
+            continue
+        if len(rel_parts) >= 2 and rel_parts[0] == "evals" and rel_parts[1] == "public":
+            issues.append(
+                CheckIssue(
+                    location=rel,
+                    detail="检测到已跟踪的 evals/public/ 外部公开评测集文件",
+                    fix_hint=f"请执行 `git rm --cached {rel}` 移出版本控制，公开集由 `python -m evals --mode download` 按需下载。",
+                )
+            )
+            continue
+        if rel in _FORBIDDEN_TRACKED_FILES:
+            issues.append(
+                CheckIssue(
+                    location=rel,
+                    detail="检测到已跟踪的本地模型密钥配置文件",
+                    fix_hint=f"请执行 `git rm --cached {rel}` 移出版本控制，仅保留 config/models.example.dsl 示例。",
+                )
+            )
+            continue
+
+        # 2) 二进制或非 UTF-8 文件跳过文本正则扫描
+        if file_path.suffix.lower() in _BINARY_EXTENSIONS:
+            continue
+        try:
+            raw = file_path.read_bytes()
+        except OSError:
+            continue
+        if b"\x00" in raw:
+            continue
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            for secret_kind, pattern in _SECRET_PATTERNS:
+                match = pattern.search(line)
+                if match:
+                    issues.append(
+                        CheckIssue(
+                            location=f"{rel}:{lineno}",
+                            detail=f"检测到疑似真实凭据（{secret_kind}）：{_redact_secret_sample(match.group(0))}",
+                            fix_hint=f"请立即移除 {rel} 第 {lineno} 行的凭据并吊销轮换；测试样本请改用短占位符或运行时拼接。",
+                        )
+                    )
+
+            # 剥离 http(s) URL 后检查宿主机个人目录路径，避免把远程网址路径误报为本机路径
+            line_no_urls = _URL_STRIP_RE.sub("", line)
+            for host_kind, pattern in _HOST_HOME_PATTERNS:
+                for match in pattern.finditer(line_no_urls):
+                    username = match.group(1)
+                    if username.lower() in safe_home_usernames:
+                        continue
+                    issues.append(
+                        CheckIssue(
+                            location=f"{rel}:{lineno}",
+                            detail=f"检测到疑似宿主机个人路径（{host_kind}）：{match.group(0)}",
+                            fix_hint=f"请将 {rel} 第 {lineno} 行的个人路径替换为相对路径或通用占位名（如 user / alice / bob）。",
+                        )
+                    )
+
+    duration = time.monotonic() - started
+    if issues:
+        return CheckResult(
+            name="开源隐私与密钥防泄漏守卫",
+            ok=False,
+            summary=f"扫描 {len(tracked_files)} 个已跟踪文件，发现 {len(issues)} 处隐私或密钥风险",
+            issues=tuple(issues),
+            duration_sec=duration,
+        )
+    return CheckResult(
+        name="开源隐私与密钥防泄漏守卫",
+        ok=True,
+        summary=f"扫描 {len(tracked_files)} 个已跟踪文件，0 处敏感文件/凭据/个人路径泄漏",
+        duration_sec=duration,
+    )
+
+
+# 守卫 7：隐形怪字符与危险控制字符扫描（拦截 BiDi 双向覆写、零宽字符、BOM 与 NUL/C0 控制字节）
+def check_invisible_chars(
+    repo_root: Path,
+    *,
+    allowed_files: frozenset[str] = INVISIBLE_CHAR_ALLOWLIST,
+) -> CheckResult:
+    started = time.monotonic()
+    tracked_files = _iter_tracked_files(repo_root)
+    issues: list[CheckIssue] = []
+    scanned_text = 0
+
+    for file_path in tracked_files:
+        rel = file_path.relative_to(repo_root).as_posix()
+        if rel in allowed_files or file_path.suffix.lower() in _BINARY_EXTENSIONS:
+            continue
+        try:
+            raw = file_path.read_bytes()
+        except OSError:
+            continue
+
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            if b"\x00" in raw:
+                nul_idx = raw.index(b"\x00")
+                lineno = raw[:nul_idx].count(b"\n") + 1
+                issues.append(
+                    CheckIssue(
+                        location=f"{rel}:{lineno}",
+                        detail="检测到 NUL 空字节（U+0000）且文件非合法 UTF-8 文本",
+                        fix_hint=f"请清理 {rel} 第 {lineno} 行附近的空字节或确认是否误提交二进制文件。",
+                    )
+                )
+            continue
+
+        scanned_text += 1
+        # 用 split("\n") 而非 splitlines()，防止 \x0b/\x0c/\x1c-\x1e 被吞掉；仅剥离成对 CRLF 行尾 \r，保留行内/孤立 \r 供拦截
+        raw_lines = text.split("\n")
+        for lineno, raw_line in enumerate(raw_lines, start=1):
+            is_crlf_line = lineno < len(raw_lines) and raw_line.endswith("\r")
+            line = raw_line[:-1] if is_crlf_line else raw_line
+            for match in _INVISIBLE_CHAR_RE.finditer(line):
+                ch = match.group(0)
+                code = ord(ch)
+                label = _INVISIBLE_CHAR_LABELS.get(code, "ASCII 控制字符")
+                col = match.start() + 1
+                issues.append(
+                    CheckIssue(
+                        location=f"{rel}:{lineno}:{col}",
+                        detail=f"检测到危险隐形或控制字符 U+{code:04X}（{label}）",
+                        fix_hint=(
+                            f"请删除 {rel} 第 {lineno} 行第 {col} 列的隐藏字符 U+{code:04X}；"
+                            "若为安全净化测试用例，请改用 Python 转义字面量（如 \\u200b / \\u202e / \\x00）。"
+                        ),
+                    )
+                )
+
+    duration = time.monotonic() - started
+    if issues:
+        return CheckResult(
+            name="隐形怪字符与控制符守卫",
+            ok=False,
+            summary=f"扫描 {scanned_text} 个文本文件，发现 {len(issues)} 处隐形或危险控制字符",
+            issues=tuple(issues),
+            duration_sec=duration,
+        )
+    return CheckResult(
+        name="隐形怪字符与控制符守卫",
+        ok=True,
+        summary=f"扫描 {scanned_text} 个文本文件，0 处 BiDi/零宽/NUL/控制字符",
+        duration_sec=duration,
+    )
+
+
+# 守卫 8：执行 git diff --check 与 git diff --cached --check，拦截尾随空白与冲突标记
 def check_git_diff(repo_root: Path) -> CheckResult:
     started = time.monotonic()
     git_bin = shutil.which("git")
@@ -1010,6 +1335,8 @@ def run_checks(
     results.append(check_chinese_comments(repo_root))
     results.append(check_type_ignore(repo_root))
     results.append(check_config_and_workflows(repo_root))
+    results.append(check_oss_privacy(repo_root))
+    results.append(check_invisible_chars(repo_root))
     results.append(check_markdown_links(repo_root))
     results.append(check_doc_size_budgets(repo_root))
     results.append(check_git_diff(repo_root))
@@ -1045,7 +1372,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="My Helper v2 确定性一键体检脚本（零第三方依赖）。")
     mode_group = parser.add_mutually_exclusive_group()
     mode_group.add_argument("--quick", action="store_true", help="快速模式：跳过覆盖率与离线检索，只跑 pytest 与全部静态检查。")
-    mode_group.add_argument("--static-only", action="store_true", help="纯静态模式：仅执行注释/类型忽略/配置/Workflow/断链/文档体积/git 守卫（供 CI 复用）。")
+    mode_group.add_argument("--static-only", action="store_true", help="纯静态模式：仅执行注释/类型忽略/配置/Workflow/隐私/隐形字符/断链/文档体积/git 守卫（供 CI 复用）。")
     parser.add_argument("--repo-root", type=Path, default=REPO_ROOT, help="待检查的仓库根目录（默认为当前仓库）。")
     args = parser.parse_args(argv)
 

@@ -1104,7 +1104,7 @@ def test_detect_telegram_chat_id_and_proactive_runtime_reuse(tmp_path: Path) -> 
         # 5) ProactiveRuntime：运行中同令牌提示已绑定 chat_id 且不触发冲突；停用后留空参数复用已存令牌
         server.updates_error_status = None
         server.updates_response = [
-            {"update_id": 7, "message": {"chat": {"id": 555666, "type": "private", "first_name": "Crane", "username": "crane"}}},
+            {"update_id": 7, "message": {"chat": {"id": 555666, "type": "private", "first_name": "Alice", "username": "alice"}}},
         ]
         runtime.configure_and_apply(
             TelegramStoredConfig(
@@ -1134,7 +1134,7 @@ def test_detect_telegram_chat_id_and_proactive_runtime_reuse(tmp_path: Path) -> 
         )
         reused_res = runtime.detect_chat_id()
         assert reused_res["ok"] is True and reused_res["chat_id"] == "555666"
-        assert reused_res["username"] == "crane"
+        assert reused_res["username"] == "alice"
         assert tok not in json.dumps(reused_res, ensure_ascii=False)
 
         # 保存含账密代理后：省略 proxy_url 复用已存代理并脱敏原始/解码双形态密码，显式 proxy_url="" 覆盖直连成功

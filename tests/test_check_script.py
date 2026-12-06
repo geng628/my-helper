@@ -406,6 +406,150 @@ def test_check_doc_size_budgets_boundaries_utf8_bytes_and_missing_files(tmp_path
     assert [issue.location for issue in dir_res.issues] == ["AGENTS.md"]
 
 
+# 验证开源隐私与密钥防泄漏守卫拦截敏感文件、私钥/令牌、个人路径（含脱敏与 Git 跟踪边界），同时放行通用占位与外链
+def test_check_oss_privacy_blocks_secrets_personal_paths_and_tracked_env(tmp_path: Path) -> None:
+    import subprocess
+
+    from scripts.check import check_oss_privacy, main
+
+    # 1) 干净基线：允许 .env.example、models.example.dsl、通用占位名路径、URL 路径与二进制图片
+    (tmp_path / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
+    (tmp_path / "docs").mkdir(parents=True)
+    (tmp_path / "docs" / "dev-log.md").write_text("# DevLog\n", encoding="utf-8")
+    (tmp_path / ".env.example").write_text("OPENAI_API_KEY=replace-me\n", encoding="utf-8")
+    (tmp_path / "config").mkdir(parents=True)
+    (tmp_path / "config" / "models.example.dsl").write_text("use deepseek sk-demo\n", encoding="utf-8")
+    (tmp_path / "docs" / "safe.md").write_text(
+        "示例路径：/Users/user/proj、/home/alice/work、C:\\Users\\bob\\demo\n"
+        "参考外链：https://example.com/Users/alice_real/repo\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "docs" / "logo.png").write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00/Users/alice_real/secret")
+
+    clean_res = check_oss_privacy(tmp_path)
+    assert clean_res.ok is True
+    assert main(["--static-only", "--repo-root", str(tmp_path)]) == 0
+
+    # 2) 注入敏感文件、疑似真实密钥与宿主机个人路径（运行时拼接，避免测试源码本身含真实模式）
+    (tmp_path / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    (tmp_path / "data" / "memory").mkdir(parents=True)
+    (tmp_path / "data" / "memory" / "facts.md").write_text("- secret\n", encoding="utf-8")
+    (tmp_path / "config" / "models.dsl").write_text("use deepseek sk-demo\n", encoding="utf-8")
+
+    fake_pem = "-----BEGIN RSA " + "PRIVATE KEY-----"
+    fake_ant = "sk-ant-" + "api03-" + "A" * 24
+    fake_ghp = "gh" + "p_" + "B" * 36
+    fake_pat = "github_" + "pat_" + "C" * 24
+    fake_tg = "123456789:" + "AA" + "D" * 32 + "-"
+    fake_google = "AI" + "za" + "E" * 34 + "-"
+    mac_leak = "/Users/" + "alice_real/secret"
+    linux_leak = "/home/" + "eden/foo"
+    win_leak = "C:\\Users\\" + "bob_real\\bar"
+    cjk_mac_leak = "在/Users/" + "alice_real目录下运行"
+    cjk_linux_leak = "在/home/" + "eden下运行"
+    md_url_leak = "[x](https://example.com)/Users/" + "alice_real/secret"
+    (tmp_path / "docs" / "leaks.md").write_text(
+        "\n".join(
+            [
+                fake_pem,
+                fake_ant,
+                fake_ghp,
+                fake_pat,
+                fake_tg,
+                fake_google,
+                mac_leak,
+                linux_leak,
+                win_leak,
+                cjk_mac_leak,
+                cjk_linux_leak,
+                md_url_leak,
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    bad_res = check_oss_privacy(tmp_path)
+    assert bad_res.ok is False
+    locs = {issue.location for issue in bad_res.issues}
+    assert ".env" in locs
+    assert "data/memory/facts.md" in locs
+    assert "config/models.dsl" in locs
+    for ln in range(1, 13):
+        assert f"docs/leaks.md:{ln}" in locs
+    # 密钥详情必须脱敏，不得回显完整密钥
+    all_details = "\n".join(issue.detail for issue in bad_res.issues)
+    assert (
+        fake_ant not in all_details
+        and fake_ghp not in all_details
+        and fake_tg not in all_details
+        and fake_google not in all_details
+    )
+    assert all(issue.fix_hint for issue in bad_res.issues)
+    assert main(["--static-only", "--repo-root", str(tmp_path)]) == 1
+
+    # 3) Git 仓库场景：仅拦截 git 已跟踪文件，未跟踪的本地 .env 不误报
+    git_bin = shutil.which("git")
+    if git_bin:
+        git_repo = tmp_path / "git_case"
+        git_repo.mkdir()
+        subprocess.run([git_bin, "init", "-q"], cwd=git_repo, check=True)
+        (git_repo / "README.md").write_text("# Clean\n", encoding="utf-8")
+        (git_repo / ".env").write_text("LOCAL_ONLY=1\n", encoding="utf-8")
+        subprocess.run([git_bin, "add", "README.md"], cwd=git_repo, check=True)
+        assert check_oss_privacy(git_repo).ok is True
+
+        subprocess.run([git_bin, "add", "-f", ".env"], cwd=git_repo, check=True)
+        tracked_res = check_oss_privacy(git_repo)
+        assert tracked_res.ok is False
+        assert any(issue.location == ".env" for issue in tracked_res.issues)
+
+
+# 验证隐形怪字符与危险控制字符守卫拦截 BiDi/零宽/BOM/NUL/C0 字符，放行转义字面量、CRLF、二进制与显式白名单
+def test_check_invisible_chars_blocks_bidi_zw_nul_and_respects_allowlist(tmp_path: Path) -> None:
+    from scripts.check import check_invisible_chars, main
+
+    (tmp_path / "AGENTS.md").write_text("# Agents\r\n", encoding="utf-8")
+    (tmp_path / "docs").mkdir(parents=True)
+    (tmp_path / "docs" / "dev-log.md").write_text("# DevLog\n", encoding="utf-8")
+    # Python 转义字面量与二进制图片中的空字节不得误报
+    (tmp_path / "docs" / "escaped.py").write_text('PAYLOAD = "\\u200b\\u202e\\x00"\n', encoding="utf-8")
+    (tmp_path / "docs" / "icon.png").write_bytes(b"\x89PNG\x00\x00\xe2\x80\xae")
+
+    assert check_invisible_chars(tmp_path).ok is True
+    assert main(["--static-only", "--repo-root", str(tmp_path)]) == 0
+
+    # 注入原始 BiDi 覆写、零宽空格、BOM、NUL、纵向制表符与行内孤立 CR（CRLF 正常文件仍放行）
+    bad_file = tmp_path / "docs" / "poison.md"
+    bad_file.write_bytes(
+        (
+            "line1 ok\n"
+            "bidi " + "\u202e" + " here\n"
+            "zwsp " + "\u200b" + " here\n"
+            "\ufeffbom line\n"
+            "nul " + "\x00" + " byte\n"
+            "vt " + "\x0b" + " ctrl\n"
+            "x = 1  # ok\rhidden_payload = True\n"
+        ).encode("utf-8")
+    )
+
+    bad_res = check_invisible_chars(tmp_path)
+    assert bad_res.ok is False
+    by_loc = {issue.location: issue for issue in bad_res.issues}
+    assert "docs/poison.md:2:6" in by_loc and "U+202E" in by_loc["docs/poison.md:2:6"].detail
+    assert "docs/poison.md:3:6" in by_loc and "U+200B" in by_loc["docs/poison.md:3:6"].detail
+    assert "docs/poison.md:4:1" in by_loc and "U+FEFF" in by_loc["docs/poison.md:4:1"].detail
+    assert "docs/poison.md:5:5" in by_loc and "U+0000" in by_loc["docs/poison.md:5:5"].detail
+    assert "docs/poison.md:6:4" in by_loc and "U+000B" in by_loc["docs/poison.md:6:4"].detail
+    assert "docs/poison.md:7:12" in by_loc and "U+000D" in by_loc["docs/poison.md:7:12"].detail
+    assert all("转义字面量" in issue.fix_hint for issue in bad_res.issues)
+    assert main(["--static-only", "--repo-root", str(tmp_path)]) == 1
+
+    # 显式白名单放行安全测试夹具文件
+    allow_res = check_invisible_chars(tmp_path, allowed_files=frozenset({"docs/poison.md"}))
+    assert allow_res.ok is True
+
+
 # 验证一键体检脚本 --static-only 在当前仓库实际运行全项通过
 def test_check_script_static_only_passes_on_repo() -> None:
     from scripts.check import main
