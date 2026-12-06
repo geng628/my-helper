@@ -12,7 +12,15 @@ import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import Any, Protocol, TypeVar
 from urllib.error import HTTPError, URLError
-from urllib.request import HTTPHandler, HTTPSHandler, ProxyHandler, Request, build_opener
+from urllib.parse import urlsplit
+from urllib.request import (
+    HTTPHandler,
+    HTTPRedirectHandler,
+    HTTPSHandler,
+    ProxyHandler,
+    Request,
+    build_opener,
+)
 
 from personal_assistant.ai.protocol import (
     AbortSignal,
@@ -41,6 +49,15 @@ _GOOG_AIZA_RE = re.compile(r"(?<![A-Za-z0-9])AIza[A-Za-z0-9_-]{8,}")
 _QUERY_KEY_RE = re.compile(r"(?i)([?&]key=)[A-Za-z0-9._~%-]+")
 _URL_USERINFO_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)([^\s/?#]+)@")
 _MAX_HTTP_ERROR_BODY_BYTES = 1024
+_SENSITIVE_REDIRECT_HEADERS = frozenset(
+    {
+        "authorization",
+        "x-api-key",
+        "x-goog-api-key",
+        "cookie",
+        "proxy-authorization",
+    }
+)
 
 
 # JSON POST 传输契约（统一单轨接受可选只读取消信号 abort_signal）
@@ -292,15 +309,124 @@ class _ManagedHTTPResponse:
         return getattr(self._inner, name)
 
 
-# 单轨可中断 HTTP 请求发起器：保留 urllib 代理/重定向能力，并在建连后即刻挂接 socket 取消回调
+# 提取 URL 的规范化源三元组 (scheme, host, port)，用于判定跨源重定向
+def _origin_tuple(url: str) -> tuple[str, str, int]:
+    parsed = urlsplit(url)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"非法重定向端口：{redact_error_tokens(url)}") from exc
+    if port is None:
+        port = 443 if scheme == "https" else (80 if scheme == "http" else 0)
+    return scheme, host, port
+
+
+# 判断请求是否携带敏感鉴权头、URL 内嵌账密或查询串密钥，用于拦截 HTTPS->HTTP 降级重定向
+def _request_is_authenticated(req: Request) -> bool:
+    for hdr_map in (req.headers, req.unredirected_hdrs):
+        for key in hdr_map:
+            if key.lower() in _SENSITIVE_REDIRECT_HEADERS:
+                return True
+    parsed = urlsplit(req.full_url)
+    if parsed.username is not None or parsed.password is not None:
+        return True
+    return _QUERY_KEY_RE.search(req.full_url) is not None
+
+
+# 安全重定向处理器：仅放行 http/https、拒绝已鉴权 HTTPS->HTTP 降级、跨源剥离全部敏感鉴权头（可选直接阻断跨源）
+class _SafeHTTPRedirectHandler(HTTPRedirectHandler):
+    # 配置是否允许跨源重定向（默认允许但剥离敏感头；Telegram 等敏感端点可设为 False 直接拒跳）
+    def __init__(self, *, allow_cross_origin: bool = True) -> None:
+        super().__init__()
+        self._allow_cross_origin = bool(allow_cross_origin)
+
+    # 在默认 30x 处理前拦截非 http/https 协议，阻断 ftp/file 等协议并防止报错回显未脱敏 URL
+    def http_error_302(self, req: Request, fp: Any, code: int, msg: str, headers: Any) -> Any:
+        location = headers.get("location") or headers.get("uri")
+        if isinstance(location, str) and location.strip():
+            scheme = urlsplit(location.strip()).scheme.lower()
+            if scheme not in {"", "http", "https"}:
+                raise HTTPError(
+                    redact_error_tokens(req.full_url),
+                    code,
+                    f"{msg} - 禁止重定向至非 http/https 协议（{scheme}）",
+                    headers,
+                    fp,
+                )
+        return super().http_error_302(req, fp, code, msg, headers)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+    # 校验重定向目标并构造新 Request：拒绝非 http/https、已鉴权 HTTPS->HTTP 降级，跨源时剥离全部敏感头
+    def redirect_request(
+        self,
+        req: Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> Request | None:
+        new_parsed = urlsplit(newurl)
+        new_scheme = new_parsed.scheme.lower()
+        if new_scheme not in {"http", "https"} or not new_parsed.hostname:
+            raise HTTPError(
+                redact_error_tokens(req.full_url),
+                code,
+                f"{msg} - 禁止重定向至非法目标协议或空主机",
+                headers,
+                fp,
+            )
+        try:
+            old_origin = _origin_tuple(req.full_url)
+            new_origin = _origin_tuple(newurl)
+        except ValueError as exc:
+            raise HTTPError(redact_error_tokens(req.full_url), code, str(exc), headers, fp) from None
+
+        origin_changed = new_origin != old_origin
+        if old_origin[0] == "https" and new_origin[0] == "http" and _request_is_authenticated(req):
+            raise HTTPError(
+                redact_error_tokens(req.full_url),
+                code,
+                f"{msg} - 拒绝已鉴权请求从 HTTPS 降级重定向至 HTTP",
+                headers,
+                fp,
+            )
+        if origin_changed and not self._allow_cross_origin:
+            raise HTTPError(
+                redact_error_tokens(req.full_url),
+                code,
+                f"{msg} - 拒绝跨源重定向",
+                headers,
+                fp,
+            )
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is None:
+            return None
+        if origin_changed:
+            new_req.headers = {
+                k: v
+                for k, v in new_req.headers.items()
+                if k.lower() not in _SENSITIVE_REDIRECT_HEADERS
+            }
+        return new_req
+
+
+# 单轨可中断 HTTP 请求发起器：保留 urllib 代理与安全重定向能力，并在建连后即刻挂接 socket 取消回调
 def open_http_request(
     request: Request,
     *,
     timeout: float = 60,
     abort_signal: AbortSignal | None = None,
     proxies: Mapping[str, str] | None = None,
+    allow_cross_origin_redirects: bool = True,
 ) -> Any:
     raise_if_aborted(abort_signal)
+    req_scheme = urlsplit(request.full_url).scheme.lower()
+    if req_scheme not in {"http", "https"}:
+        raise URLError(f"仅支持 http/https 请求协议：{req_scheme!r}")
     unsub_lock = threading.Lock()
     unsubs: list[Callable[[], None]] = []
     released = False
@@ -362,7 +488,11 @@ def open_http_request(
         def https_open(self, req: Request) -> Any:
             return self.do_open(_AbortableHTTPSConnection, req, context=self._context)
 
-    handlers: list[Any] = [_AbortableHTTPHandler(), _AbortableHTTPSHandler()]
+    handlers: list[Any] = [
+        _AbortableHTTPHandler(),
+        _AbortableHTTPSHandler(),
+        _SafeHTTPRedirectHandler(allow_cross_origin=allow_cross_origin_redirects),
+    ]
     if proxies is not None:
         handlers.insert(0, ProxyHandler(dict(proxies)))
     opener = build_opener(*handlers)

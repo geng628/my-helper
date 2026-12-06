@@ -375,6 +375,7 @@ class TelegramClient:
                 timeout=timeout,
                 abort_signal=abort_signal,
                 proxies=self._proxies,
+                allow_cross_origin_redirects=False,
             ) as response:
                 raw = response.read()
                 raise_if_aborted(abort_signal)
@@ -546,6 +547,7 @@ class TelegramClient:
                 timeout=req_timeout,
                 abort_signal=abort_signal,
                 proxies=self._proxies,
+                allow_cross_origin_redirects=False,
             ) as response:
                 raw_cl = response.headers.get("Content-Length") if hasattr(response, "headers") else None
                 if raw_cl is not None:

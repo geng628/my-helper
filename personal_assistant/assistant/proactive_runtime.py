@@ -59,6 +59,7 @@ __all__ = [
     "install_graceful_shutdown",
     "is_local_owner_chat_id",
     "load_telegram_config",
+    "resolve_telegram_connection_params",
     "save_telegram_config",
 ]
 
@@ -174,6 +175,38 @@ def _require_float_field(raw: dict[str, object], key: str, *, default: float) ->
     if key not in raw:
         return default
     return require_non_negative_float(raw[key], key)
+
+
+# 单源校验并合并 Telegram 连接参数：留空 bot_token 时禁止变更 api_base/proxy_url，变更 api_base 时亦禁止隐式复用已存代理凭据
+def resolve_telegram_connection_params(
+    saved: TelegramStoredConfig | None,
+    *,
+    bot_token: str = "",
+    proxy_url: str | None = None,
+    api_base: str = "",
+) -> tuple[str, str, str]:
+    raw_token = str(bot_token or "").strip()
+    raw_api = str(api_base or "").strip().rstrip("/")
+    saved_api = saved.api_base.rstrip("/") if saved is not None else ""
+    saved_proxy = saved.proxy_url.strip() if saved is not None else ""
+    explicit_proxy = proxy_url.strip() if proxy_url is not None else None
+
+    api_changed = bool(saved is not None and raw_api and raw_api != saved_api)
+    proxy_changed = bool(saved is not None and explicit_proxy is not None and explicit_proxy != saved_proxy)
+
+    if not raw_token and saved is not None:
+        if api_changed:
+            raise ValueError("修改 api_base 时必须重新填写 bot_token，禁止将已保存的令牌转发至新地址。")
+        if proxy_changed:
+            raise ValueError("修改 proxy_url 时必须重新填写 bot_token，禁止将已保存的令牌经变更后的代理路径发送。")
+
+    if api_changed and explicit_proxy is None and saved_proxy:
+        raise ValueError("修改 api_base 时必须显式指定 proxy_url（或置空直连），禁止自动复用已保存的代理凭据。")
+
+    effective_token = raw_token or (saved.bot_token if saved is not None else "")
+    effective_proxy = explicit_proxy if explicit_proxy is not None else saved_proxy
+    effective_api = raw_api or (saved_api or DEFAULT_TELEGRAM_API_BASE)
+    return effective_token, effective_proxy, effective_api
 
 
 # 持久化 Telegram 通道与主动守护配置（严格复用 TelegramBotConfig / TelegramClient / WatchmanPolicy 单源校验）
@@ -1326,13 +1359,12 @@ class ProactiveRuntime:
                 saved = load_telegram_config(self.config_path)
             except ValueError:
                 saved = None
-        effective_token = raw_token or (saved.bot_token if saved is not None else "")
-        effective_proxy = (
-            proxy_url
-            if proxy_url is not None
-            else (saved.proxy_url if saved is not None else "")
+        effective_token, effective_proxy, effective_api = resolve_telegram_connection_params(
+            saved,
+            bot_token=raw_token,
+            proxy_url=proxy_url,
+            api_base=raw_api,
         )
-        effective_api = raw_api or (saved.api_base if saved is not None else DEFAULT_TELEGRAM_API_BASE)
         if (
             live_state == "running"
             and live_cfg is not None

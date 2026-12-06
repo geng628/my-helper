@@ -37,6 +37,7 @@ from personal_assistant.assistant.proactive_runtime import (
     TelegramStoredConfig,
     install_graceful_shutdown,
     load_telegram_config,
+    resolve_telegram_connection_params,
 )
 from personal_assistant.assistant.telegram_client import (
     DEFAULT_TELEGRAM_API_BASE,
@@ -247,28 +248,26 @@ def _opt_float(body: dict[str, object], key: str) -> float | None:
     return float(val)
 
 
-# 将 /api/telegram/setup 请求体与既有持久化配置合并为单源校验的 TelegramStoredConfig（留空 bot_token 时保留原令牌）
+# 将 /api/telegram/setup 请求体与既有持久化配置合并为单源校验的 TelegramStoredConfig（留空 bot_token 时严格防跨地址/跨代理转发）
 def _build_telegram_config_from_body(
     body: dict[str, object],
     saved: TelegramStoredConfig | None,
 ) -> TelegramStoredConfig:
     raw_token = _opt_str(body, "bot_token")
-    token = (raw_token or "").strip() or (saved.bot_token if saved is not None else "")
-
     raw_chat = _opt_str(body, "allowed_chat_id")
     chat_id = (raw_chat or "").strip() or (saved.allowed_chat_id if saved is not None else "")
 
-    if "proxy_url" in body and body["proxy_url"] is not None:
-        proxy_val = _opt_str(body, "proxy_url")
-        proxy_url = proxy_val if proxy_val is not None else ""
-    else:
-        proxy_url = saved.proxy_url if saved is not None else ""
-
+    proxy_opt = (
+        _opt_str(body, "proxy_url")
+        if "proxy_url" in body and body["proxy_url"] is not None
+        else None
+    )
     raw_api_base = _opt_str(body, "api_base")
-    api_base = (
-        raw_api_base.strip()
-        if raw_api_base is not None and raw_api_base.strip()
-        else (saved.api_base if saved is not None else DEFAULT_TELEGRAM_API_BASE)
+    token, proxy_url, api_base = resolve_telegram_connection_params(
+        saved,
+        bot_token=raw_token or "",
+        proxy_url=proxy_opt,
+        api_base=raw_api_base or "",
     )
 
     enabled_opt = _opt_bool(body, "enabled")
@@ -362,8 +361,15 @@ def _extract_secret_for_redact(body: dict[str, object], key: str) -> str:
 
 
 # 过滤并脱敏错误文本中的多个候选 Telegram 令牌与代理凭据
-def _redact_error_with_tokens(message: str, *tokens: str, proxy_url: str = "") -> str:
+def _redact_error_with_tokens(
+    message: str,
+    *tokens: str,
+    proxy_url: str = "",
+    saved_proxy_url: str = "",
+) -> str:
     safe = redact_telegram_secrets(message, proxy_url=proxy_url)
+    if saved_proxy_url:
+        safe = redact_telegram_secrets(safe, proxy_url=saved_proxy_url)
     for tok in tokens:
         clean = tok.strip()
         if clean:
@@ -799,18 +805,21 @@ def create_web_server(
                     )
                     result = app.chat(message, chat_id=chat_id)
                 except ValueError as error:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": redact_telegram_token(str(error))})
                     return
                 except LLMNotConfigured as error:
-                    self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(error)})
+                    self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": redact_telegram_token(str(error))})
                     return
                 except StreamAbortedError as error:
-                    self._send_json(HTTPStatus.CONFLICT, {"error": str(error), "aborted": True})
+                    self._send_json(
+                        HTTPStatus.CONFLICT,
+                        {"error": redact_telegram_token(str(error)), "aborted": True},
+                    )
                     return
                 except Exception as error:  # noqa: BLE001
                     self._send_json(
                         HTTPStatus.INTERNAL_SERVER_ERROR,
-                        {"error": f"对话执行失败：{type(error).__name__}: {error}"},
+                        {"error": redact_telegram_token(f"对话执行失败：{type(error).__name__}: {error}")},
                     )
                     return
                 self._send_json(HTTPStatus.OK, result)
@@ -824,10 +833,10 @@ def create_web_server(
                     )
                     frames = app.stream_chat(message, chat_id=chat_id)
                 except ValueError as error:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": redact_telegram_token(str(error))})
                     return
                 except LLMNotConfigured as error:
-                    self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(error)})
+                    self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": redact_telegram_token(str(error))})
                     return
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -844,7 +853,10 @@ def create_web_server(
                 except Exception as error:  # noqa: BLE001
                     try:
                         self._send_sse_frame(
-                            {"type": "error", "error": f"对话执行失败：{type(error).__name__}: {error}"}
+                            {
+                                "type": "error",
+                                "error": redact_telegram_token(f"对话执行失败：{type(error).__name__}: {error}"),
+                            }
                         )
                     except OSError:
                         return
@@ -915,6 +927,7 @@ def create_web_server(
                 raw_token_for_redact = _extract_secret_for_redact(body, "bot_token")
                 raw_proxy_for_redact = body.get("proxy_url") if isinstance(body.get("proxy_url"), str) else ""
                 saved_token_for_redact = ""
+                saved_proxy_for_redact = ""
                 try:
                     raw_token = (_opt_str(body, "bot_token") or "").strip()
                     saved: TelegramStoredConfig | None = None
@@ -923,16 +936,22 @@ def create_web_server(
                             saved = load_telegram_config(proactive_runtime.config_path)
                     if saved is not None:
                         saved_token_for_redact = saved.bot_token
-                    effective_bot_token = raw_token or (saved.bot_token if saved is not None else "")
+                        saved_proxy_for_redact = saved.proxy_url
+                    proxy_opt = (
+                        _opt_str(body, "proxy_url")
+                        if "proxy_url" in body and body["proxy_url"] is not None
+                        else None
+                    )
+                    raw_api = (_opt_str(body, "api_base") or "").strip()
+                    effective_bot_token, proxy_url, api_base = resolve_telegram_connection_params(
+                        saved,
+                        bot_token=raw_token,
+                        proxy_url=proxy_opt,
+                        api_base=raw_api,
+                    )
                     chat_id = (_opt_str(body, "allowed_chat_id") or "").strip() or (
                         saved.allowed_chat_id if saved is not None else ""
                     )
-                    if "proxy_url" in body and body["proxy_url"] is not None:
-                        proxy_url = _opt_str(body, "proxy_url") or ""
-                    else:
-                        proxy_url = saved.proxy_url if saved is not None else ""
-                    raw_api = (_opt_str(body, "api_base") or "").strip()
-                    api_base = raw_api or (saved.api_base if saved is not None else DEFAULT_TELEGRAM_API_BASE)
                     send_msg = _opt_bool(body, "send_test_message")
                     result = proactive_runtime.test_connection(
                         bot_token=effective_bot_token,
@@ -950,6 +969,7 @@ def create_web_server(
                                 raw_token_for_redact,
                                 saved_token_for_redact,
                                 proxy_url=raw_proxy_for_redact,
+                                saved_proxy_url=saved_proxy_for_redact,
                             )
                         },
                     )
@@ -1005,6 +1025,7 @@ def create_web_server(
                 raw_proxy_for_redact = body.get("proxy_url") if isinstance(body.get("proxy_url"), str) else ""
                 has_explicit_token = isinstance(body.get("bot_token"), str) and bool(body["bot_token"].strip())
                 saved_token_for_redact = ""
+                saved_proxy_for_redact = ""
                 try:
                     saved = None
                     try:
@@ -1014,6 +1035,7 @@ def create_web_server(
                             raise
                     if saved is not None:
                         saved_token_for_redact = saved.bot_token
+                        saved_proxy_for_redact = saved.proxy_url
                     cfg = _build_telegram_config_from_body(body, saved)
                     tg_status = proactive_runtime.configure_and_apply(cfg)
                 except ValueError as error:
@@ -1025,6 +1047,7 @@ def create_web_server(
                                 raw_token_for_redact,
                                 saved_token_for_redact,
                                 proxy_url=raw_proxy_for_redact,
+                                saved_proxy_url=saved_proxy_for_redact,
                             )
                         },
                     )
@@ -1038,6 +1061,7 @@ def create_web_server(
                                 raw_token_for_redact,
                                 saved_token_for_redact,
                                 proxy_url=raw_proxy_for_redact,
+                                saved_proxy_url=saved_proxy_for_redact,
                             )
                         },
                     )
