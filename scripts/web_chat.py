@@ -32,6 +32,12 @@ from personal_assistant.assistant.attachments import (
     resolve_workspace_outbound_file,
     save_uploaded_stream,
 )
+from personal_assistant.assistant.event_bus import (
+    EventBusLimitError,
+    EventSubscription,
+    RuntimeEventBus,
+    sanitize_event_for_broadcast,
+)
 from personal_assistant.assistant.proactive_runtime import (
     ProactiveRuntime,
     TelegramStoredConfig,
@@ -61,11 +67,76 @@ from personal_assistant.shared.primitives import load_dotenv, require_positive_i
 UI_HTML_PATH = Path(__file__).resolve().parent / "web_ui.html"
 MAX_REQUEST_BYTES = 256 * 1024
 _DOWNLOAD_CHUNK_BYTES = 64 * 1024
+_SSE_DEFAULT_HEARTBEAT_SECONDS = 15.0
+_SSE_WRITE_TIMEOUT_SECONDS = 5.0
 _ACTIVE_WEB_MIME_TYPES = frozenset(
     {"text/html", "application/xhtml+xml", "image/svg+xml", "text/xml", "application/xml"}
 )
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "[::1]")
 ALLOWED_SEC_FETCH_SITES = frozenset({"same-origin", "none"})
+
+
+# 追踪活跃 SSE 长连接并在 shutdown / server_close 前强制唤醒与半关闭套接字的多线程 HTTP 服务子类，彻底消除 ThreadingHTTPServer.server_close 死锁
+class _WebChatHTTPServer(ThreadingHTTPServer):
+    # 初始化底层服务与线程安全的活跃 SSE 连接登记表
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        request_handler_class: type[BaseHTTPRequestHandler],
+        *,
+        event_bus: RuntimeEventBus,
+    ) -> None:
+        self._event_bus = event_bus
+        self._sse_lock = threading.Lock()
+        self._sse_stop = threading.Event()
+        self._sse_next_id = 0
+        self._sse_conns: dict[int, tuple[EventSubscription, socket.socket]] = {}
+        super().__init__(server_address, request_handler_class)
+
+    # 登记一条活跃 SSE 订阅及其套接字；若服务正在停机则返回 None 供调用方立即退场
+    def register_sse(
+        self,
+        subscription: EventSubscription,
+        conn: socket.socket,
+    ) -> int | None:
+        with self._sse_lock:
+            if self._sse_stop.is_set():
+                return None
+            self._sse_next_id += 1
+            conn_id = self._sse_next_id
+            self._sse_conns[conn_id] = (subscription, conn)
+            return conn_id
+
+    # 从活跃表注销已结束的 SSE 连接
+    def unregister_sse(self, conn_id: int) -> None:
+        with self._sse_lock:
+            self._sse_conns.pop(conn_id, None)
+
+    # 幂等关闭所有活跃 SSE 订阅并对其套接字执行 SHUT_RDWR，确保队列阻塞与慢写阻塞在毫秒内解除
+    def _close_sse_connections(self) -> None:
+        with self._sse_lock:
+            self._sse_stop.set()
+            active = list(self._sse_conns.values())
+            self._sse_conns.clear()
+        for sub, conn in active:
+            sub.close()
+            with contextlib.suppress(OSError):
+                conn.shutdown(socket.SHUT_RDWR)
+
+    # 先解除全部 SSE 阻塞连接再停止主循环
+    def shutdown(self) -> None:
+        self._close_sse_connections()
+        super().shutdown()
+
+    # 在 super().server_close() 阻塞等待工作线程前强制回收所有 SSE 订阅与套接字，杜绝 block_on_close 死锁
+    def server_close(self) -> None:
+        self._close_sse_connections()
+        super().server_close()
+
+
+# 绑定 IPv6 地址且支持零死锁 SSE 回收的多线程 HTTP 服务子类
+class _IPv6WebChatHTTPServer(_WebChatHTTPServer):
+    address_family = socket.AF_INET6
 
 
 # 标记 POST 请求 Content-Type 非 application/json 时的 415 协议错误
@@ -381,6 +452,7 @@ def create_web_server(
     auth_store: WebAuthStore | None = None,
     proactive_runtime: ProactiveRuntime | None = None,
     public_port: int | None = None,
+    sse_heartbeat_seconds: float = _SSE_DEFAULT_HEARTBEAT_SECONDS,
 ) -> ThreadingHTTPServer:
     ui_html = UI_HTML_PATH.read_text(encoding="utf-8")
     clean_bind_host, is_ipv6 = _parse_bind_host(host)
@@ -392,6 +464,7 @@ def create_web_server(
     extra_ports: tuple[int, ...] = (
         (_validate_port(public_port, "public_port"),) if public_port is not None else ()
     )
+    heartbeat_seconds = max(0.05, float(sse_heartbeat_seconds))
 
     # 本地网页与 JSON API 请求处理器
     class WebChatHandler(BaseHTTPRequestHandler):
@@ -427,11 +500,115 @@ def create_web_server(
             self.end_headers()
             self.wfile.write(raw)
 
-        # 发送单帧 UTF-8 SSE 数据事件并立即刷新底层缓冲
-        def _send_sse_frame(self, payload: dict[str, object]) -> None:
-            raw = f"data: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8")
+        # 发送单帧 UTF-8 SSE 数据事件（可选命名 event 头）并立即刷新底层缓冲
+        def _send_sse_frame(
+            self,
+            payload: dict[str, object],
+            *,
+            event_name: str | None = None,
+        ) -> None:
+            prefix = f"event: {event_name}\n" if event_name else ""
+            raw = f"{prefix}data: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8")
             self.wfile.write(raw)
             self.wfile.flush()
+
+        # 处理 GET /api/events 实时广播 SSE 订阅：强制鉴权边界、503 上限背压、15s 心跳复验与零死锁停机回收
+        def _handle_events_sse(self) -> None:
+            web_srv = self.server
+            if not isinstance(web_srv, _WebChatHTTPServer):
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "服务实例不支持实时事件流。"})
+                return
+            if web_srv._sse_stop.is_set() or app.event_bus.closed:
+                self._send_json(
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    {"error": "实时事件通道正在关闭，请稍后重连。"},
+                    extra_headers={"Retry-After": "5"},
+                )
+                return
+            try:
+                sub = app.event_bus.subscribe()
+            except EventBusLimitError as error:
+                self._send_json(
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    {"error": str(error)},
+                    extra_headers={"Retry-After": "5"},
+                )
+                return
+            if sub.closed:
+                sub.close()
+                self._send_json(
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    {"error": "实时事件通道已关闭，请稍后重连。"},
+                    extra_headers={"Retry-After": "5"},
+                )
+                return
+
+            conn_id = web_srv.register_sse(sub, self.connection)
+            if conn_id is None:
+                sub.close()
+                self._send_json(
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    {"error": "实时事件通道正在关闭，请稍后重连。"},
+                    extra_headers={"Retry-After": "5"},
+                )
+                return
+
+            self.close_connection = True
+            try:
+                self.connection.settimeout(_SSE_WRITE_TIMEOUT_SECONDS)
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache, no-store")
+                self.send_header("Connection", "close")
+                self.send_header("X-Accel-Buffering", "no")
+                self._send_security_headers()
+                self.end_headers()
+
+                hello = json.dumps({"seq": app.event_bus.latest_seq}, ensure_ascii=False)
+                self.wfile.write(f"retry: 3000\nevent: connected\ndata: {hello}\n\n".encode("utf-8"))
+                self.wfile.flush()
+
+                while not web_srv._sse_stop.is_set() and not sub.closed:
+                    ev = sub.get(timeout=heartbeat_seconds)
+                    if web_srv._sse_stop.is_set() or sub.closed:
+                        break
+                    if ev is None:
+                        if auth_required:
+                            try:
+                                still_authed = self._is_authenticated()
+                            except ValueError:
+                                still_authed = False
+                            if not still_authed:
+                                break
+                        self.wfile.write(b": keepalive\n\n")
+                        self.wfile.flush()
+                        continue
+
+                    safe_chat, safe_payload = sanitize_event_for_broadcast(
+                        ev.kind, ev.payload, chat_id=ev.chat_id
+                    )
+                    frame_data = json.dumps(
+                        {
+                            "seq": ev.seq,
+                            "kind": ev.kind,
+                            "ts": ev.ts,
+                            "chat_id": safe_chat,
+                            "payload": safe_payload,
+                        },
+                        ensure_ascii=False,
+                    )
+                    raw_frame = (
+                        f"id: {ev.seq}\n"
+                        f"event: {ev.kind}\n"
+                        f"data: {frame_data}\n\n"
+                    ).encode("utf-8")
+                    self.wfile.write(raw_frame)
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+                return
+            finally:
+                web_srv.unregister_sse(conn_id)
+                sub.close()
 
         # 安全读取同名多值请求头列表（兼容 HTTP/0.9 等 dict headers 无 get_all 的情况）
         def _get_header_values(self, name: str) -> list[str]:
@@ -578,6 +755,9 @@ def create_web_server(
                     HTTPStatus.OK,
                     {"auth_required": auth_required, "authenticated": authenticated},
                 )
+                return
+            if parsed.path == "/api/events":
+                self._handle_events_sse()
                 return
             if parsed.path == "/api/status":
                 self._send_json(HTTPStatus.OK, app.status())
@@ -829,6 +1009,7 @@ def create_web_server(
                 except LLMNotConfigured as error:
                     self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(error)})
                     return
+                self.close_connection = True
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "text/event-stream; charset=utf-8")
                 self.send_header("Cache-Control", "no-cache")
@@ -838,7 +1019,12 @@ def create_web_server(
                 try:
                     with contextlib.closing(frames):
                         for frame in frames:
-                            self._send_sse_frame(frame)
+                            ev_name = (
+                                "tool_execution_update"
+                                if frame.get("type") == "tool_execution_update"
+                                else None
+                            )
+                            self._send_sse_frame(frame, event_name=ev_name)
                 except (BrokenPipeError, ConnectionResetError):
                     return
                 except Exception as error:  # noqa: BLE001
@@ -1094,13 +1280,17 @@ def create_web_server(
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"未知接口：{parsed.path}"})
 
     if is_ipv6:
-        # 绑定 IPv6 地址的多线程 HTTP 服务子类
-        class _IPv6ThreadingHTTPServer(ThreadingHTTPServer):
-            address_family = socket.AF_INET6
+        return _IPv6WebChatHTTPServer(
+            (clean_bind_host, port),
+            WebChatHandler,
+            event_bus=app.event_bus,
+        )
 
-        return _IPv6ThreadingHTTPServer((clean_bind_host, port), WebChatHandler)
-
-    return ThreadingHTTPServer((clean_bind_host or host.strip(), port), WebChatHandler)
+    return _WebChatHTTPServer(
+        (clean_bind_host or host.strip(), port),
+        WebChatHandler,
+        event_bus=app.event_bus,
+    )
 
 
 # 命令行启动入口：支持 --login-url 即时出链、一次性登录鉴权、主动值班运行时与异步信号安全优雅停机
@@ -1174,12 +1364,13 @@ def main(argv: list[str] | None = None) -> int:
     active_server: ThreadingHTTPServer | None = None
     server: ThreadingHTTPServer | None = None
 
-    # 收到 SIGINT/SIGTERM 时先取消在途对话、关闭主动守护并唤醒 HTTP 主循环，彻底避免 server_close 死锁
+    # 收到 SIGINT/SIGTERM 时先关闭事件总线唤醒 SSE、取消在途对话、关闭主动守护并唤醒 HTTP 主循环，彻底避免 server_close 死锁
     def _on_shutdown() -> None:
         nonlocal shutdown_requested
         with shutdown_lock:
             shutdown_requested = True
             srv = active_server
+        app.event_bus.close()
         app.session_runtime.abort_all(reason="服务正在关闭")
         if proactive_runtime is not None:
             proactive_runtime.close(timeout=5.0)
@@ -1242,6 +1433,7 @@ def main(argv: list[str] | None = None) -> int:
             except KeyboardInterrupt:
                 print("\n正在收尾并关闭服务…", flush=True)
     finally:
+        app.event_bus.close()
         app.session_runtime.abort_all(reason="服务正在关闭")
         if proactive_runtime is not None:
             proactive_runtime.close(timeout=5.0)

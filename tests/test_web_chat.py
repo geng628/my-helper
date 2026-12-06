@@ -3057,3 +3057,394 @@ console.log("WEB_UI_PAPER_WORKBENCH_OK");
     proc = subprocess.run(["node", "-e", node_script], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"Node 纸面工作台单测失败：{proc.stderr or proc.stdout}"
     assert "WEB_UI_PAPER_WORKBENCH_OK" in proc.stdout
+
+
+# 在测试中打开原始 HTTP SSE 连接并返回 (socket, 状态码, 响应头映射, 剩余预读缓冲)
+def _open_sse_socket(
+    port: int,
+    path: str,
+    *,
+    headers: dict[str, str] | None = None,
+    timeout: float = 3.0,
+) -> tuple[socket.socket, int, dict[str, str], bytes]:
+    sock = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+    sock.settimeout(timeout)
+    hdrs: dict[str, str] = {"Host": f"127.0.0.1:{port}", "Accept": "text/event-stream"}
+    if headers:
+        hdrs.update(headers)
+    req_lines = [f"GET {path} HTTP/1.1"] + [f"{k}: {v}" for k, v in hdrs.items()] + ["", ""]
+    sock.sendall("\r\n".join(req_lines).encode("utf-8"))
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        chunk = sock.recv(4096)
+        if not chunk:
+            break
+        buf += chunk
+    head_raw, _, rest = buf.partition(b"\r\n\r\n")
+    head_lines = head_raw.decode("iso-8859-1", errors="replace").split("\r\n")
+    status = int(head_lines[0].split()[1]) if head_lines and len(head_lines[0].split()) >= 2 else 0
+    hdr_map: dict[str, str] = {}
+    for ln in head_lines[1:]:
+        if ":" in ln:
+            k, v = ln.split(":", 1)
+            hdr_map[k.strip().lower()] = v.strip()
+    return sock, status, hdr_map, rest
+
+
+# 从原始 SSE 套接字持续读取直到出现下一个完整空行分隔块，返回 (块文本或 None 表示 EOF, 新缓冲)
+def _read_sse_block(sock: socket.socket, buf: bytes, *, timeout: float = 3.0) -> tuple[str | None, bytes]:
+    sock.settimeout(timeout)
+    while b"\n\n" not in buf:
+        chunk = sock.recv(4096)
+        if not chunk:
+            tail = buf.decode("utf-8", errors="replace").strip()
+            return (tail or None), b""
+        buf += chunk
+    raw_block, _, rest = buf.partition(b"\n\n")
+    return raw_block.decode("utf-8", errors="replace"), rest
+
+
+# 解析单个 SSE 块中的 event 名与 data JSON 负载
+def _parse_sse_block(block: str) -> tuple[str, dict[str, object] | None]:
+    ev_name = ""
+    data_lines: list[str] = []
+    for raw_ln in block.splitlines():
+        ln = raw_ln.strip()
+        if ln.startswith("event:"):
+            ev_name = ln[6:].strip()
+        elif ln.startswith("data:"):
+            data_lines.append(ln[5:].strip())
+    parsed = json.loads("\n".join(data_lines)) if data_lines else None
+    return ev_name, parsed
+
+
+# 测试 GET /api/events 鉴权与 CSRF fail-closed 边界、实时事件推送、脱敏与 telegram:* 隐私隔离、503 订阅上限背压与心跳 Cookie 过期断开
+def test_web_chat_events_sse_auth_privacy_cap_and_heartbeat_expiry(tmp_path: Path) -> None:
+    import time
+    from personal_assistant.assistant.event_bus import RuntimeEventBus
+    from personal_assistant.assistant.web_auth import WebAuthStore
+
+    clock_box = {"now": 1_700_000_000.0}
+    auth_store = WebAuthStore(
+        tmp_path / "data",
+        session_ttl_seconds=10,
+        now_fn=lambda: clock_box["now"],
+    )
+    app = AssistantApp(
+        data_root=tmp_path / "data",
+        llm=WebTestLLM([]),
+        auto_consolidate=False,
+        auto_compact=False,
+    )
+    # 使用小容量事件总线实测 503 上限背压，同时绑定所有存储回调至新总线
+    app.event_bus.close()
+    app.event_bus = RuntimeEventBus(max_subscribers=2, queue_size=16)
+
+    server = create_web_server(
+        app,
+        host="127.0.0.1",
+        port=0,
+        auth_token="events-bearer-secret",
+        auth_store=auth_store,
+        sse_heartbeat_seconds=0.12,
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    port = server.server_port
+    base_url = f"http://127.0.0.1:{port}"
+    bearer_hdr = {"Authorization": "Bearer events-bearer-secret"}
+
+    try:
+        # 1. Fail-closed 边界：无鉴权 401、跨源 Origin 403、跨站 Sec-Fetch-Site 403、非法 Host 403
+        st_unauth, _ = _raw_http_request(base_url, "/api/events")
+        assert st_unauth == 401
+        st_origin, _ = _raw_http_request(
+            base_url, "/api/events", headers={**bearer_hdr, "Origin": "https://evil.example"}
+        )
+        assert st_origin == 403
+        st_sfs, _ = _raw_http_request(
+            base_url, "/api/events", headers={**bearer_hdr, "Sec-Fetch-Site": "cross-site"}
+        )
+        assert st_sfs == 403
+        st_host, _ = _raw_http_request(
+            base_url, "/api/events", headers={**bearer_hdr, "Host": "evil.example"}
+        )
+        assert st_host == 403
+
+        # 2. 兑换 Cookie 并建立实时 SSE 连接：立即收到 connected 帧与安全头
+        ticket = auth_store.issue_ticket()
+        st_tkt, hdrs, _ = _raw_http_request_with_headers(
+            base_url,
+            "/api/auth/ticket",
+            method="POST",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"ticket": ticket}).encode("utf-8"),
+        )
+        assert st_tkt == 200
+        cookie_pair = [v for k, v in hdrs if k.lower() == "set-cookie"][0].split(";", 1)[0]
+
+        sock1, st1, h1, buf1 = _open_sse_socket(port, "/api/events", headers={"Cookie": cookie_pair})
+        try:
+            assert st1 == 200
+            assert "text/event-stream" in h1["content-type"]
+            assert "no-store" in h1["cache-control"]
+            assert h1.get("x-accel-buffering") == "no"
+            assert h1.get("x-content-type-options") == "nosniff"
+            hello_blk, buf1 = _read_sse_block(sock1, buf1)
+            assert hello_blk is not None
+            ev_name, ev_data = _parse_sse_block(hello_blk)
+            assert ev_name == "connected" and ev_data is not None and "seq" in ev_data
+
+            # 3. 实时广播与隐私红线：Web 对话不泄漏正文、Telegram 收敛为 {channel:"telegram", source}、后台任务与定时任务即时送达
+            app.state.append_turn("web-live-1", "绝密问题文本", "绝密回答文本")
+            blk_web, buf1 = _read_sse_block(sock1, buf1)
+            assert blk_web is not None
+            name_w, data_w = _parse_sse_block(blk_web)
+            assert name_w == "chat_updated" and data_w is not None
+            assert data_w["chat_id"] == "web-live-1"
+            assert "绝密" not in blk_web
+
+            app.state.append_turn("telegram:998811", "TG私密消息", "TG私密回复")
+            blk_tg, buf1 = _read_sse_block(sock1, buf1)
+            assert blk_tg is not None
+            name_tg, data_tg = _parse_sse_block(blk_tg)
+            assert name_tg == "chat_updated" and data_tg is not None
+            assert data_tg["chat_id"] == ""
+            assert data_tg["payload"] == {"channel": "telegram", "source": "chat"}
+            assert "998811" not in blk_tg and "TG私密" not in blk_tg
+
+            app.schedule_store.add_job(
+                chat_id="web-live-1",
+                kind="notify",
+                schedule_type="daily",
+                spec="09:00",
+                payload="绝密定时内容",
+            )
+            blk_job, buf1 = _read_sse_block(sock1, buf1)
+            assert blk_job is not None
+            name_j, data_j = _parse_sse_block(blk_job)
+            assert name_j == "jobs_updated" and data_j is not None
+            assert "绝密定时内容" not in blk_job
+
+            app._notify_background_task_complete(
+                {
+                    "execution_id": 12,
+                    "status": "completed",
+                    "exit_code": 0,
+                    "duration_ms": 420.0,
+                    "command": "echo sk-supersecret999",
+                    "output_tail": "绝密命令行输出",
+                    "chat_id": "web-live-1",
+                }
+            )
+            blk_bg, buf1 = _read_sse_block(sock1, buf1)
+            assert blk_bg is not None
+            name_bg, data_bg = _parse_sse_block(blk_bg)
+            assert name_bg == "background_task_done" and data_bg is not None
+            assert "sk-supersecret999" not in blk_bg and "绝密命令行输出" not in blk_bg
+
+            # 4. 订阅者上限背压：打开第 2 路 Bearer SSE 后，第 3 路返回 503 + Retry-After: 5
+            sock2, st2, _h2, buf2 = _open_sse_socket(port, "/api/events", headers=bearer_hdr)
+            try:
+                assert st2 == 200
+                hello2, buf2 = _read_sse_block(sock2, buf2)
+                assert hello2 is not None and "connected" in hello2
+
+                st_cap, cap_hdrs, _ = _raw_http_request_with_headers(
+                    base_url, "/api/events", headers=bearer_hdr
+                )
+                assert st_cap == 503
+                cap_hdr_map = {k.lower(): v for k, v in cap_hdrs}
+                assert cap_hdr_map.get("retry-after") == "5"
+            finally:
+                sock2.close()
+
+            # 5. 心跳与会话 Cookie 过期断开：先收到 : keepalive，再快进时钟触发 Cookie 过期后自动关闭连接
+            ka_blk, buf1 = _read_sse_block(sock1, buf1, timeout=2.0)
+            assert ka_blk is not None and ": keepalive" in ka_blk
+
+            clock_box["now"] += 30.0  # 超过 10s 会话有效期
+            deadline = time.monotonic() + 2.0
+            eof_seen = False
+            while time.monotonic() < deadline:
+                nxt, buf1 = _read_sse_block(sock1, buf1, timeout=1.0)
+                if nxt is None:
+                    eof_seen = True
+                    break
+            assert eof_seen, "会话 Cookie 过期后 /api/events 心跳必须主动断开 SSE 连接"
+        finally:
+            sock1.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=3.0)
+        app.close()
+
+
+# 回归测试：活跃 /api/events 长连接开启期间，直接 server.shutdown()/server_close() 与真 SIGTERM 均在 <2s 零死锁退出
+def test_web_chat_events_sse_zero_deadlock_shutdown_and_sigterm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import signal
+    import time
+    from scripts.web_chat import main as web_main
+
+    # 1. 直接 server.shutdown() + server.server_close()（模拟单测与停机顺序，不预先关闭 app.event_bus）
+    app1 = AssistantApp(
+        data_root=tmp_path / "direct_data",
+        llm=WebTestLLM([]),
+        auto_consolidate=False,
+        auto_compact=False,
+    )
+    server = create_web_server(app1, host="127.0.0.1", port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    sock, st, _hdrs, buf = _open_sse_socket(server.server_port, "/api/events")
+    try:
+        assert st == 200
+        hello, buf = _read_sse_block(sock, buf)
+        assert hello is not None and "connected" in hello
+
+        # 刻意保持客户端 socket 敞开不关，验证 server.shutdown() + server.server_close() 零死锁且 <2s 完成
+        t0 = time.monotonic()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+        elapsed = time.monotonic() - t0
+        assert not thread.is_alive(), "服务主线程未退出"
+        assert elapsed < 2.0, f"带活跃 SSE 客户端关闭耗时过长（疑似死锁）：{elapsed:.2f}s"
+
+        eof_blk, _ = _read_sse_block(sock, buf, timeout=1.5)
+        assert eof_blk is None
+    finally:
+        sock.close()
+        app1.close()
+
+    # 2. 真 SIGTERM 信号打断携带活跃 /api/events 连接的 web_main() 进程，验证 <2s 优雅返回 0
+    app2 = AssistantApp(
+        data_root=tmp_path / "sig_sse_data",
+        llm=WebTestLLM([]),
+        auto_consolidate=False,
+        auto_compact=False,
+    )
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    probe.bind(("127.0.0.1", 0))
+    sig_port = probe.getsockname()[1]
+    probe.close()
+
+    monkeypatch.setattr("scripts.web_chat.build_app", lambda **_kw: app2)
+    monkeypatch.setattr("scripts.web_chat.create_web_server", create_web_server)
+
+    driver_errors: list[BaseException] = []
+
+    # 后台打开 /api/events 确认连通后向当前进程发送 SIGTERM
+    def _sse_client_and_sigterm() -> None:
+        sse_sock: socket.socket | None = None
+        try:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                try:
+                    sse_sock, st_c, _h_c, b_c = _open_sse_socket(sig_port, "/api/events", timeout=2.0)
+                    if st_c == 200:
+                        blk, _ = _read_sse_block(sse_sock, b_c, timeout=2.0)
+                        assert blk is not None and "connected" in blk
+                        break
+                except OSError:
+                    time.sleep(0.02)
+            assert sse_sock is not None, "未能连上 /api/events"
+            os.kill(os.getpid(), signal.SIGTERM)
+            # 刻意不先关闭 sse_sock，迫使服务端主动回收
+            time.sleep(0.05)
+        except BaseException as exc:  # noqa: BLE001
+            driver_errors.append(exc)
+        finally:
+            if sse_sock is not None:
+                sse_sock.close()
+
+    driver = threading.Thread(target=_sse_client_and_sigterm, daemon=True)
+    driver.start()
+    t_sig = time.monotonic()
+    rc = web_main(["--host", "127.0.0.1", "--port", str(sig_port)])
+    elapsed_sig = time.monotonic() - t_sig
+    driver.join(timeout=3.0)
+    assert not driver_errors, f"SIGTERM SSE 驱动异常：{driver_errors}"
+    assert rc == 0
+    assert elapsed_sig < 2.0, f"SIGTERM 带活跃 SSE 停机耗时过长：{elapsed_sig:.2f}s"
+
+
+# 测试 POST /api/chat/stream 将长耗时工具的 ToolUpdate 透传为具名 SSE 事件 event: tool_execution_update
+def test_web_chat_stream_forwards_tool_execution_update_sse(tmp_path: Path) -> None:
+    from personal_assistant.agent import tool
+
+    # 依次发起流式工具调用与最终回复的测试模型
+    class _StreamingToolLLM:
+        last_usage: TokenUsage | None = None
+
+        # 初始化两步剧本
+        def __init__(self) -> None:
+            self._step = 0
+
+        # 第一步调用 live_cmd，第二步输出完成文本
+        def stream(self, context: Context, options: StreamOptions | None = None) -> Iterator[AssistantMessageEvent]:
+            del context, options
+            if self._step == 0:
+                self._step += 1
+                msg = AssistantMessage(
+                    blocks=(ToolCall(id="call-stream-1", name="live_cmd", arguments='{"cmd": "demo"}'),),
+                    stop_reason="toolUse",
+                )
+                yield StreamDone(reason="toolUse", message=msg)
+                return
+            reply = "长命令执行完毕"
+            msg = AssistantMessage.from_text(reply, stop_reason="stop")
+            yield TextDelta(content_index=0, text=reply, partial=msg)
+            yield StreamDone(reason="stop", message=msg)
+
+    app = AssistantApp(
+        data_root=tmp_path / "stream_update_data",
+        llm=_StreamingToolLLM(),
+        auto_consolidate=False,
+        auto_compact=False,
+    )
+
+    # 注册支持 on_tool_update 的流式工具
+    @tool(description="流式演示命令", parameters={"cmd": "命令"}, label="流式演示")
+    def live_cmd(cmd: str, *, on_tool_update: object = None) -> str:
+        assert callable(on_tool_update)
+        on_tool_update(f"line1:{cmd}\n", stream="stdout")
+        on_tool_update(f"line2:{cmd}\n", stream="stdout")
+        return f"exit:0 {cmd}"
+
+    app.tools.register(live_cmd)
+    server = create_web_server(app, host="127.0.0.1", port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base_url = f"http://127.0.0.1:{server.server_port}"
+    try:
+        st, body = _raw_http_request(
+            base_url,
+            "/api/chat/stream",
+            method="POST",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"message": "跑一下流式命令", "chat_id": "web-stream-u"}).encode("utf-8"),
+        )
+        assert st == 200
+        blocks = [blk for blk in body.replace("\r\n", "\n").split("\n\n") if blk.strip()]
+        parsed = [_parse_sse_block(blk) for blk in blocks]
+        update_entries = [(name, data) for name, data in parsed if name == "tool_execution_update"]
+        assert len(update_entries) == 2
+        assert update_entries[0][1] is not None and update_entries[0][1]["type"] == "tool_execution_update"
+        assert update_entries[0][1]["call_id"] == "call-stream-1"
+        assert "line1:demo" in str(update_entries[0][1]["chunk"])
+        assert "line2:demo" in str(update_entries[1][1]["chunk"])
+
+        # 验证顺序：tool_start -> tool_execution_update+ -> tool_step -> done
+        frame_types = [str(data.get("type")) for _, data in parsed if data is not None]
+        assert frame_types.index("tool_start") < frame_types.index("tool_execution_update")
+        assert frame_types.index("tool_execution_update") < frame_types.index("tool_step")
+        assert frame_types.index("tool_step") < frame_types.index("done")
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=3.0)
+        app.close()
