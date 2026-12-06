@@ -58,7 +58,9 @@ docker compose exec my-helper python scripts/web_chat.py --login-url
 # 1. 安装开发环境（仅安装开发测试依赖 pytest）
 uv sync
 
-# 2. 运行确定性单测与架构/安全守卫（380 passed，零外部 API 调用）
+# 2. 运行确定性一键体检（pytest + 架构守卫 + 覆盖率 >=90% + 检索 >=90% + 注释/类型/配置/断链守卫；快速迭代可加 --quick）
+uv run python scripts/check.py --quick
+# 或直接运行单测：
 uv run pytest -v
 
 # 3. 启动本地网页端（或 CLI 终端向导）
@@ -113,6 +115,9 @@ model claude_deep {
 ### 离线演示与评测命令
 
 ```bash
+# 一键全量确定性体检（pytest + 覆盖率 >=90% + 离线检索 >=90% + 5 树中文注释 + 4 树零 type: ignore + YAML/bash/Compose + Markdown 断链）
+uv run python scripts/check.py
+
 # 零配置离线 ReAct 演示（无需 API Key）
 uv run python scripts/demo.py --show-messages
 
@@ -132,7 +137,7 @@ uv run python -m evals --mode memory --model deepseek --workers 3 --output /tmp/
 
 ## 测试基线与评测结果
 
-- **当前质量基线**：确定性单测 **`380 passed`**，多线程语句覆盖率 **`93.01%`**（CI 门禁 `>= 90%`），离线检索 `fts5_bm25` 回归 **`38/40 (95.0%)`**，GitHub Actions Linux CI 同步校验空目录单文件 `compose.yaml` 与 `compose.dev.yaml` 叠加解析、`linux/amd64` + `linux/arm64` 双架构构建，并在只读 Docker 沙箱实容器内验真 `git`/`curl` 就绪、`MY_HELPER_SANDBOX_SHELL=1` 完整 Shell + `edit_file` + `send_file` + `/api/uploads` + `/api/workspace/file` + 脱敏 `get_runtime_status`、零配置启动、一次性登录、网页填 Key、`WATCH.md` 落盘与 `SIGTERM` 优雅退场。
+- **当前质量基线**：确定性单测 **`390 passed`**（含全链路离线新手用户旅程端到端测试），多线程语句覆盖率 **`92.95%`**（CI 门禁 `>= 90%`），离线检索 `fts5_bm25` 回归 **`38/40 (95.0%)`**，统一由 [scripts/check.py](scripts/check.py) 与 GitHub Actions Linux CI（受 `main` 分支保护 `verify` + `docker-sandbox` 强制门禁）同步守卫 5 树 AST 中文注释、4 树零 `# type: ignore`、TOML/JSON/YAML/CI `bash -n`/Compose 配置、Markdown 0 断链与只读 Docker 沙箱实容器验真。
 - **评测方法与局限说明**（逐轮明细见 [docs/dev-log.md](docs/dev-log.md)）：
   1. [evals/sample_cases.jsonl](evals/sample_cases.jsonl)（40 题）与 [evals/memory_scenarios.jsonl](evals/memory_scenarios.jsonl)（16 场景）为**仓库内开发回归集**，外部泛化请重点参考公开集。
   2. `LongMemEval_oracle` 为仅含证据会话的官方 Oracle 子集分层抽样（`70/500`，每类 10 题），衡量多轮提炼、更新与时序问答准确率，**非全库噪声检索召回率**。
@@ -160,15 +165,16 @@ my_helper_v2/
 │   ├── agent/                 # Layer 2：单层 ReAct 循环、工具流水线与插件主板
 │   └── assistant/             # Layer 3：Markdown 记忆、双游标 SQLite、上下文装配、回合护栏、双后台与 CLI
 ├── plugins/                   # 可插拔工具（plugins/tools/*.py）、FTS5 检索、DSL 编译与遥测插件
-├── scripts/                   # 离线演示（demo.py）、本地网页端（web_chat.py）、Telegram 守护（telegram_bot.py）与覆盖率脚本
+├── scripts/                   # 确定性一键体检（check.py）、离线演示（demo.py）、本地网页端（web_chat.py）、Telegram 守护（telegram_bot.py）与覆盖率脚本
 ├── Dockerfile / compose.yaml / compose.dev.yaml  # 零依赖只读内核沙箱镜像、零克隆单文件部署与本地源码构建叠加配置
 ├── deploy/                    # Linux systemd 托管服务模板（my-helper-telegram.service）
 ├── evals/                     # 顶层离线与实模评测套件（search / agent / memory / download）
-├── tests/                     # 确定性单测、宿主隔离、跨协议契约、模糊/差分与架构守卫（380 passed）
+├── tests/                     # 确定性单测、离线端到端用户旅程、宿主隔离、跨协议契约、模糊/差分与架构守卫
 ├── docs/
+│   ├── decisions/             # 轻量架构决策记录（ADR：Docker 沙箱完整 Shell、附件收发与运行态自省）
 │   ├── architecture.md        # 完整架构剖析、插件主板、KV Cache、动态压缩与纵深安全详解
 │   ├── mvp-design.md          # 系统设计图、模块职责与工程权衡
-│   └── dev-log.md             # 当前基线、ADR 决策、排坑档案、评测总账与演进记录
+│   └── dev-log.md             # 当前基线、排坑档案、评测总账与演进记录
 ├── AGENTS.md                  # 协作规范、TDD 与原子提交/Rebase 研发流程
 └── pyproject.toml
 ```
@@ -179,6 +185,7 @@ my_helper_v2/
 
 | 文档 | 内容说明 |
 | --- | --- |
+| [docs/decisions/](docs/decisions/README.md) | 轻量架构决策目录（ADR）：Docker 只读沙箱完整 Shell、通道附件收发闭环与运行态自省 |
 | [docs/architecture.md](docs/architecture.md) | 完整架构剖析：共享底座与三层漏斗、Pi ch04 翻译器、五大插件插槽、KV Cache、动态压缩红线与纵深安全 |
 | [docs/mvp-design.md](docs/mvp-design.md) | 系统设计图、核心模块职责拆解与工程权衡 |
 | [docs/dev-log.md](docs/dev-log.md) | 当前主干架构快照、关键决策（ADR）、典型排坑档案、同口径评测总账与迭代交接日志 |
