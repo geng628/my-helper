@@ -1047,3 +1047,288 @@ def test_user_config_dir_separation_readonly_tools_json_perms_and_symlink_reject
                 )
     finally:
         os.chmod(cfg_dir, stat.S_IRWXU)
+
+
+# 测试 API Key 防误填校验（网址/代理/Telegram Token/空白控制符、ollama 免密钥）与非侵入模型连通测试（成功/401/403/500/超时/网络/复用防外泄）
+def test_api_key_guard_and_model_connectivity_probe(tmp_path: Path) -> None:
+    import http.server
+    import threading
+
+    from personal_assistant.ai import NoopModelClient
+    from personal_assistant.assistant.commands import validate_model_api_key
+
+    # 1) 单源 validate_model_api_key 拦截各类误填输入
+    for bad_url in (
+        "http://127.0.0.1:7890",
+        "HTTPS://api.deepseek.com/v1",
+        "socks://127.0.0.1:1080",
+        "socks4://127.0.0.1:1080",
+        "socks4a://127.0.0.1:1080",
+        "socks5://127.0.0.1:1080",
+        "SOCKS5H://alice:secret@127.0.0.1:1080",
+        "ws://localhost:8080/ws",
+        "WSS://proxy.example.com",
+    ):
+        with pytest.raises(ValueError, match="填的像是网址或代理地址，不是模型 API Key；代理地址请填在「Telegram 主动值班」里。"):
+            validate_model_api_key(bad_url)
+
+    for bad_tg in (
+        "123456:ABCDEF_ghijk-1234567890",
+        "9876543210:AAH_real_looking_bot_token_12345",
+    ):
+        with pytest.raises(ValueError, match="填的像是 Telegram 机器人 Token，不是模型 API Key。"):
+            validate_model_api_key(bad_tg)
+
+    for bad_ws in (
+        "sk-abc def",
+        "sk-abc\ndef",
+        "sk-abc\r",
+        "sk-abc\tdef",
+        "sk-abc\x00def",
+        "sk-abc\x1bdef",
+    ):
+        with pytest.raises(ValueError):
+            validate_model_api_key(bad_ws)
+
+    assert validate_model_api_key(" sk-valid-key_123 ") == "sk-valid-key_123"
+    assert validate_model_api_key("") == ""
+    for valid_key in (
+        "sk-proj-abcDEF_123-456",
+        "sk-ant-api03-xyz_123-456",
+        "AIzaSyD-1234567890_abcdefg",
+        "sk-1234567890abcdef1234567890abcdef",
+        "1234567890abcdef1234567890abcdef.AbCdEfGh12345678",
+        "my_custom-key.v2_99",
+    ):
+        assert validate_model_api_key(valid_key) == valid_key
+
+    # 2) 本地回环模拟 OpenAI SSE 模型端点，可控返回 200/401/403/404/429/500 与超时阻塞
+    probe_state: dict[str, object] = {
+        "mode": "ok",
+        "requests": [],
+        "hold_event": threading.Event(),
+    }
+
+    # 处理回环模型探测请求
+    class _MockModelHandler(http.server.BaseHTTPRequestHandler):
+        # 静音测试日志
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+        # 响应 /v1/chat/completions
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            payload = json.loads(raw.decode("utf-8"))
+            auth_hdr = str(self.headers.get("Authorization") or "")
+            reqs = probe_state["requests"]
+            assert isinstance(reqs, list)
+            reqs.append({"path": self.path, "auth": auth_hdr, "payload": payload})
+            mode = str(probe_state["mode"])
+            if mode == "hang":
+                ev = probe_state["hold_event"]
+                assert isinstance(ev, threading.Event)
+                ev.wait(timeout=10.0)
+                return
+            if mode in {"401", "403", "404", "429", "500"}:
+                code = int(mode)
+                err_body = json.dumps({"error": f"rejected auth={auth_hdr} raw=custom-raw-secret-777"}).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(err_body)))
+                self.end_headers()
+                self.wfile.write(err_body)
+                return
+            sse = (
+                'data: {"choices":[{"delta":{"role":"assistant","content":"pong"}}]}\n\n'
+                'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+                "data: [DONE]\n\n"
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Content-Length", str(len(sse)))
+            self.end_headers()
+            self.wfile.write(sse)
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockModelHandler)
+    srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    srv_thread.start()
+    mock_base = f"http://127.0.0.1:{srv.server_port}/v1"
+
+    cfg_dir = tmp_path / "config"
+    cfg_dir.mkdir()
+    (cfg_dir / "tools.json").write_text(
+        json.dumps(
+            {
+                "enabled_tools": ["list_files"],
+                "plugins": ["plugins"],
+                "files": {"read_roots": ["data/memory"], "write_root": "data/workspace"},
+                "commands": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    user_cfg_dir = tmp_path / "data" / "config"
+    app = AssistantApp(
+        data_root=tmp_path / "data",
+        config_path=cfg_dir / "tools.json",
+        user_config_dir=user_cfg_dir,
+        project_root=REPO_ROOT,
+        auto_consolidate=False,
+        auto_compact=False,
+    )
+    try:
+        assert isinstance(app.llm, NoopModelClient)
+
+        # configure_model 与 test_model_connection 均复用同一防误填校验，失败零写盘、零改 self.llm
+        with pytest.raises(ValueError, match="代理地址请填在「Telegram 主动值班」里"):
+            app.configure_model(preset="deepseek", api_key="http://127.0.0.1:7890")
+        with pytest.raises(ValueError, match="Telegram 机器人 Token"):
+            app.configure_model(preset="deepseek", api_key="123456:ABCDEF_ghijk-1234567890")
+        with pytest.raises(ValueError, match="代理地址请填在「Telegram 主动值班」里"):
+            app.test_model_connection(preset="deepseek", api_key="socks5://127.0.0.1:1080")
+        assert not (user_cfg_dir / "models.dsl").exists()
+        assert isinstance(app.llm, NoopModelClient)
+
+        # 3) 成功连通测试：不写盘、不改动 self.llm、发送极简 hi + max_tokens=16 探测
+        ok_res = app.test_model_connection(
+            preset="deepseek",
+            api_key="custom-raw-secret-777",
+            base_url=mock_base,
+            timeout=5.0,
+        )
+        assert ok_res["ok"] is True
+        assert ok_res["provider"] == "deepseek"
+        assert ok_res["model"] == "deepseek-chat"
+        assert isinstance(ok_res["latency_ms"], float) and ok_res["latency_ms"] >= 0.0
+        assert ok_res["error"] == ""
+        assert isinstance(app.llm, NoopModelClient)
+        assert not (user_cfg_dir / "models.dsl").exists()
+        last_req = probe_state["requests"][-1]  # type: ignore[index]
+        assert last_req["payload"]["max_tokens"] == 16
+        assert last_req["payload"]["messages"] == [{"role": "user", "content": "hi"}]
+
+        # ollama 免填 API Key 亦可直接连通测试与配置
+        ollama_res = app.test_model_connection(preset="ollama", api_key="", base_url=mock_base, timeout=5.0)
+        assert ollama_res["ok"] is True and ollama_res["provider"] == "ollama"
+
+        # 4) HTTP 401/403 友好提示 + 404/429/500 严格脱敏非 sk- 密钥
+        for code in ("401", "403"):
+            probe_state["mode"] = code
+            res_auth = app.test_model_connection(
+                preset="deepseek",
+                api_key="custom-raw-secret-777",
+                base_url=mock_base,
+                timeout=5.0,
+            )
+            assert res_auth["ok"] is False
+            assert "API Key 无效或与所选厂商不匹配，请核对后重试" in str(res_auth["error"])
+            assert "custom-raw-secret-777" not in json.dumps(res_auth, ensure_ascii=False)
+
+        probe_state["mode"] = "404"
+        res_404 = app.test_model_connection(preset="deepseek", api_key="custom-raw-secret-777", base_url=mock_base)
+        assert res_404["ok"] is False and "404" in str(res_404["error"])
+
+        probe_state["mode"] = "429"
+        res_429 = app.test_model_connection(
+            preset="deepseek", api_key="custom-raw-secret-777", base_url=mock_base, timeout=5.0
+        )
+        assert res_429["ok"] is False and "429" in str(res_429["error"])
+
+        probe_state["mode"] = "500"
+        res_500 = app.test_model_connection(
+            preset="deepseek", api_key="custom-raw-secret-777", base_url=mock_base, timeout=5.0
+        )
+        assert res_500["ok"] is False
+        assert "custom-raw-secret-777" not in json.dumps(res_500, ensure_ascii=False)
+
+        # 网络不可达错误、非法 timeout 与 custom 缺密钥校验
+        import socket
+        from personal_assistant.ai.providers.http import build_stream_error
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as closed_sock:
+            closed_sock.bind(("127.0.0.1", 0))
+            closed_port = closed_sock.getsockname()[1]
+        res_net = app.test_model_connection(
+            preset="deepseek",
+            api_key="custom-raw-secret-777",
+            base_url=f"http://127.0.0.1:{closed_port}/v1",
+            timeout=5.0,
+        )
+        assert res_net["ok"] is False and "无法连接到模型服务" in str(res_net["error"])
+        assert "custom-raw-secret-777" not in json.dumps(res_net, ensure_ascii=False)
+        assert build_stream_error(TimeoutError("boom"), blocks=(), usage=None, started_at=0.0).error_kind == "timeout"
+        assert build_stream_error(RuntimeError("x"), blocks=(), usage=None, started_at=0.0).error_kind == "other"
+        with pytest.raises(ValueError, match="timeout"):
+            app.test_model_connection(preset="ollama", base_url=mock_base, timeout=0.0)
+        with pytest.raises(ValueError, match="API Key"):
+            app.test_model_connection(preset="custom", api_key="", model="demo", base_url=mock_base)
+
+        # 5) 阻塞超时：经 AbortController + Timer 按 timeout 快速收口，绝不卡死
+        probe_state["mode"] = "hang"
+        res_to = app.test_model_connection(
+            preset="deepseek",
+            api_key="custom-raw-secret-777",
+            base_url=mock_base,
+            timeout=0.25,
+        )
+        assert res_to["ok"] is False
+        assert "超时" in str(res_to["error"])
+        assert "custom-raw-secret-777" not in json.dumps(res_to, ensure_ascii=False)
+
+        # 6) 已保存配置留空测试：同 preset 同 base_url 安全复用已存 Key；切换 base_url 拒绝复用防外泄
+        probe_state["mode"] = "ok"
+        app.configure_model(preset="deepseek", api_key="sk-saved-key-999", base_url=mock_base)
+        reused = app.test_model_connection(preset="deepseek", api_key="", base_url=mock_base, timeout=5.0)
+        assert reused["ok"] is True
+        assert "sk-saved-key-999" not in json.dumps(reused, ensure_ascii=False)
+        with pytest.raises(ValueError, match="API Key"):
+            app.test_model_connection(
+                preset="deepseek",
+                api_key="",
+                base_url="http://127.0.0.1:1/v1",
+                timeout=2.0,
+            )
+
+        # 7) 回归：非 HTTP 异常（Slot-4 Provider 抛 ValueError / RuntimeError）及已存非 sk- Key 复用绝不泄漏明文
+        exc_box: dict[str, Exception] = {"exc": ValueError("placeholder")}
+
+        # 模拟抛出含 model.api_key 的非 HTTP 异常的自定义协议翻译器
+        class _RaisingProvider:
+            api = "openai-completions"
+
+            # 直接抛出预设异常并故意携带明文 model.api_key
+            def stream(self, model_prof: object, context: object, options: object = None) -> object:
+                del context, options
+                key_val = getattr(model_prof, "api_key", "")
+                exc_cls = type(exc_box["exc"])
+                raise exc_cls(f"upstream rejected key={key_val}")
+
+        saved_non_sk = "custom-saved-secret-999"
+        app.configure_model(preset="deepseek", api_key=saved_non_sk, base_url=mock_base)
+        app.tools_config.plugin_manager.providers["test_raising_override"] = _RaisingProvider()  # type: ignore[assignment]
+        try:
+            for err_inst in (ValueError("v"), RuntimeError("r")):
+                exc_box["exc"] = err_inst
+                # 显式传入非 sk- Key 与留空复用已存 Key 均必须收口为 ok=False 且严格脱敏
+                for cand_key in ("explicit-raw-secret-888", ""):
+                    res_exc = app.test_model_connection(
+                        preset="deepseek",
+                        api_key=cand_key,
+                        base_url=mock_base,
+                        timeout=5.0,
+                    )
+                    assert res_exc["ok"] is False
+                    dumped = json.dumps(res_exc, ensure_ascii=False)
+                    assert "explicit-raw-secret-888" not in dumped
+                    assert saved_non_sk not in dumped
+        finally:
+            app.tools_config.plugin_manager.providers.pop("test_raising_override", None)
+    finally:
+        ev = probe_state["hold_event"]
+        assert isinstance(ev, threading.Event)
+        ev.set()
+        app.close()
+        srv.shutdown()
+        srv.server_close()
+        srv_thread.join(timeout=3.0)

@@ -349,6 +349,17 @@ def _resolve_public_port(explicit_port: int | None, *, fallback_port: int | None
     return _validate_port(fallback_port, "--port")
 
 
+# 从请求体中安全提取待脱敏字符串（忽略非字符串、过短串与 ollama 占位符，防误替常规提示文案）
+def _extract_secret_for_redact(body: dict[str, object], key: str) -> str:
+    raw_val = body.get(key)
+    if not isinstance(raw_val, str):
+        return ""
+    clean = raw_val.strip()
+    if len(clean) < 4 or clean.lower() == "ollama":
+        return ""
+    return clean
+
+
 # 过滤并脱敏错误文本中的多个候选 Telegram 令牌与代理凭据
 def _redact_error_with_tokens(message: str, *tokens: str) -> str:
     safe = redact_telegram_token(message)
@@ -834,21 +845,46 @@ def create_web_server(
                 return
 
             if parsed.path == "/api/models/setup":
+                raw_key_for_redact = _extract_secret_for_redact(body, "api_key")
                 try:
                     configured = app.configure_model(
-                        preset=str(body.get("preset") or ""),
-                        api_key=str(body.get("api_key") or ""),
-                        model=str(body.get("model") or ""),
-                        base_url=str(body.get("base_url") or ""),
-                        name=str(body.get("name") or ""),
+                        preset=_opt_str(body, "preset") or "",
+                        api_key=_opt_str(body, "api_key") or "",
+                        model=_opt_str(body, "model") or "",
+                        base_url=_opt_str(body, "base_url") or "",
+                        name=_opt_str(body, "name") or "",
                     )
                 except ValueError as error:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"error": _redact_error_with_tokens(str(error), raw_key_for_redact)},
+                    )
                     return
                 self._send_json(
                     HTTPStatus.OK,
                     {"ok": True, "configured": configured, "status": app.status()},
                 )
+                return
+
+            if parsed.path == "/api/models/test":
+                raw_key_for_redact = _extract_secret_for_redact(body, "api_key")
+                try:
+                    timeout_opt = _opt_float(body, "timeout")
+                    result = app.test_model_connection(
+                        preset=_opt_str(body, "preset") or "",
+                        api_key=_opt_str(body, "api_key") or "",
+                        model=_opt_str(body, "model") or "",
+                        base_url=_opt_str(body, "base_url") or "",
+                        name=_opt_str(body, "name") or "",
+                        timeout=timeout_opt if timeout_opt is not None else 15.0,
+                    )
+                except ValueError as error:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"error": _redact_error_with_tokens(str(error), raw_key_for_redact)},
+                    )
+                    return
+                self._send_json(HTTPStatus.OK, result)
                 return
 
             if parsed.path == "/api/telegram/test":

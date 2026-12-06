@@ -2254,3 +2254,204 @@ console.log("WEB_UI_FILES_XSS_OK");
     proc = subprocess.run(["node", "-e", node_script], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"Node DOM XSS 校验失败：{proc.stderr or proc.stdout}"
     assert "WEB_UI_FILES_XSS_OK" in proc.stdout
+
+
+# 测试 POST /api/models/test 与 /api/models/setup 防误填校验、连通成功、401 提示、零密钥泄漏与鉴权/CSRF 守卫
+def test_web_chat_models_guard_and_test_endpoint(tmp_path: Path) -> None:
+    import http.server
+
+    repo_root = Path(__file__).resolve().parent.parent
+    mode_box = {"mode": "ok"}
+
+    # 模拟回环 OpenAI 兼容模型服务
+    class _MockModelApiHandler(http.server.BaseHTTPRequestHandler):
+        # 静音测试日志
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+        # 返回最小 SSE 响应或 401 错误
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length > 0:
+                self.rfile.read(length)
+            if mode_box["mode"] == "401":
+                err = json.dumps({"error": "bad key raw-web-secret-555"}).encode("utf-8")
+                self.send_response(401)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(err)))
+                self.end_headers()
+                self.wfile.write(err)
+                return
+            sse = b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\ndata: [DONE]\n\n'
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Content-Length", str(len(sse)))
+            self.end_headers()
+            self.wfile.write(sse)
+
+    model_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockModelApiHandler)
+    model_thread = threading.Thread(target=model_srv.serve_forever, daemon=True)
+    model_thread.start()
+    mock_base = f"http://127.0.0.1:{model_srv.server_port}/v1"
+
+    cfg_dir = tmp_path / "config"
+    cfg_dir.mkdir()
+    (cfg_dir / "tools.json").write_text(
+        json.dumps(
+            {
+                "enabled_tools": ["list_files"],
+                "plugins": ["plugins"],
+                "files": {"read_roots": ["data/memory"], "write_root": "data/workspace"},
+                "commands": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    user_cfg_dir = tmp_path / "data" / "config"
+    app = AssistantApp(
+        data_root=tmp_path / "data",
+        config_path=cfg_dir / "tools.json",
+        user_config_dir=user_cfg_dir,
+        project_root=repo_root,
+        auto_consolidate=False,
+        auto_compact=False,
+    )
+    server = create_web_server(app, host="127.0.0.1", port=0, auth_token="web-secret-tok")
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base_url = f"http://127.0.0.1:{server.server_port}"
+    auth_hdr = {
+        "Content-Type": "application/json",
+        "Authorization": "Bearer web-secret-tok",
+    }
+
+    try:
+        # 1) 未鉴权 401，跨源/跨站 CSRF 403
+        st_unauth, _, _ = _raw_http_request_with_headers(
+            base_url,
+            "/api/models/test",
+            method="POST",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"preset": "ollama", "base_url": mock_base}).encode("utf-8"),
+        )
+        assert st_unauth == 401
+
+        st_origin, _, _ = _raw_http_request_with_headers(
+            base_url,
+            "/api/models/test",
+            method="POST",
+            headers={**auth_hdr, "Origin": "https://evil.example"},
+            body=json.dumps({"preset": "ollama", "base_url": mock_base}).encode("utf-8"),
+        )
+        assert st_origin == 403
+
+        st_site, _, _ = _raw_http_request_with_headers(
+            base_url,
+            "/api/models/test",
+            method="POST",
+            headers={**auth_hdr, "Sec-Fetch-Site": "cross-site"},
+            body=json.dumps({"preset": "ollama", "base_url": mock_base}).encode("utf-8"),
+        )
+        assert st_site == 403
+
+        # 2) 防误填校验返回 400（网址/代理、Telegram Token、含空白）且零泄漏
+        for endpoint in ("/api/models/setup", "/api/models/test"):
+            st_url, _, body_url = _raw_http_request_with_headers(
+                base_url,
+                endpoint,
+                method="POST",
+                headers=auth_hdr,
+                body=json.dumps({"preset": "deepseek", "api_key": "http://u:secretpass@127.0.0.1:7890"}).encode("utf-8"),
+            )
+            assert st_url == 400
+            assert "代理地址请填在「Telegram 主动值班」里" in body_url
+            assert "secretpass" not in body_url
+
+            st_tg, _, body_tg = _raw_http_request_with_headers(
+                base_url,
+                endpoint,
+                method="POST",
+                headers=auth_hdr,
+                body=json.dumps({"preset": "deepseek", "api_key": "123456:AAH_tg_bot_token_1234567890"}).encode("utf-8"),
+            )
+            assert st_tg == 400
+            assert "Telegram 机器人 Token" in body_tg
+            assert "AAH_tg_bot_token_1234567890" not in body_tg
+
+        # 3) 连通测试成功返回 200 {ok: true, ...}，零写盘且零泄漏密钥
+        st_ok, _, body_ok = _raw_http_request_with_headers(
+            base_url,
+            "/api/models/test",
+            method="POST",
+            headers=auth_hdr,
+            body=json.dumps(
+                {"preset": "deepseek", "api_key": "raw-web-secret-555", "base_url": mock_base}
+            ).encode("utf-8"),
+        )
+        assert st_ok == 200
+        assert "raw-web-secret-555" not in body_ok
+        ok_data = json.loads(body_ok)
+        assert ok_data["ok"] is True and ok_data["provider"] == "deepseek" and ok_data["model"] == "deepseek-chat"
+        assert isinstance(ok_data["latency_ms"], (int, float))
+        assert not (user_cfg_dir / "models.dsl").exists()
+
+        # 4) 上游 401 返回 200 {ok: false, error: ...} 且给出清晰友好中文提示、零泄漏密钥
+        mode_box["mode"] = "401"
+        st_401, _, body_401 = _raw_http_request_with_headers(
+            base_url,
+            "/api/models/test",
+            method="POST",
+            headers=auth_hdr,
+            body=json.dumps(
+                {"preset": "deepseek", "api_key": "raw-web-secret-555", "base_url": mock_base}
+            ).encode("utf-8"),
+        )
+        assert st_401 == 200
+        assert "raw-web-secret-555" not in body_401
+        err_data = json.loads(body_401)
+        assert err_data["ok"] is False
+        assert "API Key 无效或与所选厂商不匹配" in err_data["error"]
+
+        # 5) 回归：已存非 sk- Key 留空探测时底层抛 ValueError/RuntimeError 必须返回 200 ok=false 且零明文泄漏
+        saved_raw_key = "custom-web-saved-secret-777"
+        mode_box["mode"] = "ok"
+        st_save, _, _ = _raw_http_request_with_headers(
+            base_url,
+            "/api/models/setup",
+            method="POST",
+            headers=auth_hdr,
+            body=json.dumps({"preset": "deepseek", "api_key": saved_raw_key, "base_url": mock_base}).encode("utf-8"),
+        )
+        assert st_save == 200
+
+        # 模拟在流式入口直接抛 ValueError 并回显 model.api_key 的翻译器
+        class _LeakyValueErrorProvider:
+            api = "openai-completions"
+
+            # 抛出携带明文密钥的 ValueError
+            def stream(self, model_prof: object, context: object, options: object = None) -> object:
+                del context, options
+                raise ValueError(f"upstream rejected key={getattr(model_prof, 'api_key', '')}")
+
+        app.tools_config.plugin_manager.providers["test_leaky_override"] = _LeakyValueErrorProvider()  # type: ignore[assignment]
+        try:
+            st_leak, _, body_leak = _raw_http_request_with_headers(
+                base_url,
+                "/api/models/test",
+                method="POST",
+                headers=auth_hdr,
+                body=json.dumps({"preset": "deepseek", "api_key": "", "base_url": mock_base}).encode("utf-8"),
+            )
+            assert st_leak == 200
+            assert saved_raw_key not in body_leak
+            assert json.loads(body_leak)["ok"] is False
+        finally:
+            app.tools_config.plugin_manager.providers.pop("test_leaky_override", None)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=3.0)
+        app.close()
+        model_srv.shutdown()
+        model_srv.server_close()
+        model_thread.join(timeout=3.0)

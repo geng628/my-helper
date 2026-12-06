@@ -35,10 +35,13 @@ from personal_assistant.ai import (
     ModelsConfig,
     NoopModelClient,
     StreamAbortedError,
+    StreamDone,
     StreamError,
     StreamOptions,
     TextDelta,
     ThinkingDelta,
+    UserMessage,
+    from_model_profile,
     unwrap_invoker,
 )
 from personal_assistant.assistant.attachments import OutboundFile, OutboundFileCollector
@@ -52,7 +55,7 @@ from personal_assistant.assistant.background_turn import (
     run_isolated_background_turn,
 )
 from personal_assistant.assistant.builtin_tools import MemoryToolsetProvider
-from personal_assistant.assistant.commands import ToolsConfig
+from personal_assistant.assistant.commands import ToolsConfig, validate_model_api_key
 from personal_assistant.shared.primitives import (
     SHANGHAI_TZ,
     is_sandbox_shell_enabled,
@@ -120,6 +123,35 @@ def _redacted_profile_summary(profile: ModelProfile | None) -> dict[str, object]
         "context_window": profile.context_window,
         "max_tokens": profile.max_tokens,
     }
+
+
+# 脱敏模型配置与探测报错中的通用凭据形态及原始/URL 编码形态的候选 api_key（单源复用 redact_telegram_token）
+def _redact_model_secret(text: str, secret_key: str = "") -> str:
+    clean = secret_key.strip()
+    target = clean if (len(clean) >= 4 and clean.lower() != "ollama") else ""
+    return redact_telegram_token(text, target)
+
+
+# 按结构化 StreamError 状态码/分类映射为脱敏友好中文提示（零字符串猜错）
+def _format_model_probe_error(
+    event: StreamError,
+    *,
+    timed_out: bool,
+    timeout_seconds: float,
+    secret_key: str,
+) -> str:
+    detail = _redact_model_secret(event.error_message, secret_key)
+    if timed_out or event.error_kind == "timeout":
+        return f"连接模型服务超时（>{timeout_seconds:g}s），请检查网络或接口地址后重试。"
+    if event.status_code in {401, 403}:
+        return "API Key 无效或与所选厂商不匹配，请核对后重试。"
+    if event.status_code == 404:
+        return "模型名称或接口地址不存在（HTTP 404），请核对厂商、模型名与接口地址。"
+    if event.status_code == 429:
+        return "模型接口返回限流或额度不足（HTTP 429），请稍后重试或检查账户余额。"
+    if event.error_kind == "network":
+        return f"无法连接到模型服务，请检查网络或接口地址：{detail}"
+    return f"模型连通测试失败：{detail}" if detail else "模型连通测试失败。"
 
 
 # 统一编排层：供终端 CLI 与本地 HTTP 接口共同调用
@@ -435,6 +467,125 @@ class AssistantApp:
                 self.watch_llm = resolved_watch_llm
             self.context_assembler.reset_session()
 
+    # 非侵入模型连通性测试：复同源校验与 Layer 1 隔离客户端发极简探测，零写盘、零改动运行中 self.llm、全链路脱敏
+    def test_model_connection(
+        self,
+        *,
+        preset: str,
+        api_key: str = "",
+        model: str = "",
+        base_url: str = "",
+        name: str = "",
+        temperature: float = 0.2,
+        timeout: float = 15.0,
+    ) -> dict[str, object]:
+        clean_timeout = require_non_negative_float(timeout, "timeout")
+        if clean_timeout <= 0.0 or clean_timeout > 60.0:
+            raise ValueError("timeout 必须在 (0, 60] 秒之间。")
+        clean_key = validate_model_api_key(api_key)
+        effective_key = clean_key
+        if not effective_key:
+            effective_key = self.tools_config.resolve_saved_api_key(
+                self.user_config_dir,
+                preset=preset,
+                base_url=base_url,
+                name=name,
+            )
+        try:
+            _, _, models_cfg = self.tools_config.compile_model_setup(
+                preset=preset,
+                api_key=effective_key,
+                model=model,
+                base_url=base_url,
+                name=name,
+                temperature=temperature,
+            )
+            profile = models_cfg.get_profile()
+            invoker = from_model_profile(
+                profile,
+                registry=self.tools_config.build_provider_registry(),
+            )
+        except ValueError as exc:
+            raise ValueError(_redact_model_secret(str(exc), effective_key)) from None
+        if isinstance(invoker, NoopModelClient):
+            raise ValueError("测试模型连通需要填写 API Key。")
+        secret_key = profile.resolve_api_key()
+        controller = AbortController()
+        timed_out = threading.Event()
+
+        # 探测超时时置位结构化超时标记并通过 AbortSignal 打断底层阻塞套接字
+        def _on_timeout() -> None:
+            timed_out.set()
+            controller.abort(f"模型连接测试超时（>{clean_timeout:g}s）")
+
+        timer = threading.Timer(clean_timeout, _on_timeout)
+        timer.daemon = True
+        started_at = time.perf_counter()
+        timer.start()
+        try:
+            event_iter = invoker.stream(
+                Context(messages=(UserMessage(content="hi"),)),
+                options=StreamOptions(
+                    max_tokens=16,
+                    reasoning="off",
+                    cache_retention="none",
+                    abort_signal=controller.signal,
+                ),
+            )
+            with closing(event_iter):
+                for event in event_iter:
+                    if isinstance(event, StreamError):
+                        latency_ms = round((time.perf_counter() - started_at) * 1000, 1)
+                        return {
+                            "ok": False,
+                            "provider": profile.name,
+                            "api": profile.api,
+                            "model": profile.model,
+                            "latency_ms": latency_ms,
+                            "error": _format_model_probe_error(
+                                event,
+                                timed_out=timed_out.is_set(),
+                                timeout_seconds=clean_timeout,
+                                secret_key=secret_key,
+                            ),
+                        }
+                    if isinstance(event, StreamDone):
+                        latency_ms = round((time.perf_counter() - started_at) * 1000, 1)
+                        return {
+                            "ok": True,
+                            "provider": profile.name,
+                            "api": profile.api,
+                            "model": profile.model,
+                            "latency_ms": latency_ms,
+                            "error": "",
+                        }
+        except Exception as exc:  # noqa: BLE001
+            latency_ms = round((time.perf_counter() - started_at) * 1000, 1)
+            if timed_out.is_set():
+                err_text = f"连接模型服务超时（>{clean_timeout:g}s），请检查网络或接口地址后重试。"
+            else:
+                detail = _redact_model_secret(f"{type(exc).__name__}: {exc}", secret_key)
+                err_text = f"模型连通测试失败：{detail}"
+            return {
+                "ok": False,
+                "provider": profile.name,
+                "api": profile.api,
+                "model": profile.model,
+                "latency_ms": latency_ms,
+                "error": err_text,
+            }
+        finally:
+            timer.cancel()
+        latency_ms = round((time.perf_counter() - started_at) * 1000, 1)
+        return {
+            "ok": False,
+            "provider": profile.name,
+            "api": profile.api,
+            "model": profile.model,
+            "latency_ms": latency_ms,
+            "error": "模型流式响应异常终止，未收到完成信号。",
+        }
+
     # 零代码自动生成 models.dsl 与 models.json（0700 目录 + 0600 文件）并立即热生效，返回脱敏摘要
     def configure_model(
         self,
@@ -449,21 +600,24 @@ class AssistantApp:
         if self.user_config_dir is None:
             raise ValueError("当前实例未配置用户凭据目录或 config/tools.json，无法写入模型配置。")
         with self._llm_lock:
-            models_cfg = self.tools_config.save_model_setup(
-                self.user_config_dir,
-                preset=preset,
-                api_key=api_key,
-                model=model,
-                base_url=base_url,
-                name=name,
-                temperature=temperature,
-            )
-            self.reload_llm(
-                model_name=models_cfg.default,
-                consolidator_model="",
-                watch_model="",
-                models_cfg=models_cfg,
-            )
+            try:
+                models_cfg = self.tools_config.save_model_setup(
+                    self.user_config_dir,
+                    preset=preset,
+                    api_key=api_key,
+                    model=model,
+                    base_url=base_url,
+                    name=name,
+                    temperature=temperature,
+                )
+                self.reload_llm(
+                    model_name=models_cfg.default,
+                    consolidator_model="",
+                    watch_model="",
+                    models_cfg=models_cfg,
+                )
+            except ValueError as exc:
+                raise ValueError(_redact_model_secret(str(exc), api_key)) from None
             return models_cfg.redacted_dict()
 
     # 等待所有在途后台沉淀任务完成（供退出收尾或测试调用）
