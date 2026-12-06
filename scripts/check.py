@@ -1,4 +1,4 @@
-"""纯标准库确定性一键体检脚本：收敛单测、覆盖率、离线检索、5 树中文注释、4 树类型忽略、配置/Workflow 卫生、Markdown 断链与 git diff 守卫。"""
+"""纯标准库确定性一键体检脚本：收敛单测、覆盖率、离线检索、5 树中文注释、4 树类型忽略、配置/Workflow 卫生、Markdown 断链、核心文档体积上限与 git diff 守卫。"""
 from __future__ import annotations
 
 import argparse
@@ -20,6 +20,10 @@ from urllib.parse import unquote
 REPO_ROOT = Path(__file__).resolve().parent.parent
 COMMENT_TREES: tuple[str, ...] = ("personal_assistant", "plugins", "scripts", "tests", "evals")
 TYPE_IGNORE_TREES: tuple[str, ...] = ("personal_assistant", "plugins", "scripts", "evals")
+DOC_SIZE_BUDGETS: tuple[tuple[str, int], ...] = (
+    ("AGENTS.md", 5120),
+    ("docs/dev-log.md", 6144),
+)
 _CHINESE_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
 _TYPE_IGNORE_LABEL = "type" + ": " + "ignore"
 _TYPE_IGNORE_RE = re.compile(r"#\s*type:\s*" + r"ignore\b")
@@ -760,7 +764,67 @@ def check_markdown_links(repo_root: Path) -> CheckResult:
     )
 
 
-# 守卫 5：执行 git diff --check 与 git diff --cached --check，拦截尾随空白与冲突标记
+# 守卫 5：按 UTF-8 字节校验核心协作文档体积上限，防止跨会话必读入口无限膨胀
+def check_doc_size_budgets(
+    repo_root: Path,
+    budgets: tuple[tuple[str, int], ...] = DOC_SIZE_BUDGETS,
+) -> CheckResult:
+    started = time.monotonic()
+    issues: list[CheckIssue] = []
+    measured: list[str] = []
+
+    for rel_path, max_bytes in budgets:
+        target = repo_root / rel_path
+        if not target.is_file():
+            issues.append(
+                CheckIssue(
+                    location=rel_path,
+                    detail=f"核心协作文档缺失或非普通文件（体积上限 <= {max_bytes} 字节）",
+                    fix_hint=f"请补齐或恢复 {rel_path}，并保持体积不超过 {max_bytes} 字节。",
+                )
+            )
+            continue
+        try:
+            # 按磁盘原始字节计数而非 Unicode 字符数，避免多字节中文绕过体积门禁
+            size_bytes = len(target.read_bytes())
+        except OSError as exc:
+            issues.append(
+                CheckIssue(
+                    location=rel_path,
+                    detail=f"无法读取核心文档体积：{exc}",
+                    fix_hint=f"请确认 {rel_path} 可读后重新执行体检。",
+                )
+            )
+            continue
+        measured.append(f"{rel_path} {size_bytes}/{max_bytes}B")
+        if size_bytes > max_bytes:
+            issues.append(
+                CheckIssue(
+                    location=rel_path,
+                    detail=f"文档体积超限：{size_bytes} 字节 > 上限 {max_bytes} 字节（超出 {size_bytes - max_bytes} 字节）",
+                    fix_hint=f"请精简 {rel_path} 内容或将历史流水归档至 docs/archive/，保持原地覆盖更新并控制在 {max_bytes} 字节以内。",
+                )
+            )
+
+    duration = time.monotonic() - started
+    detail_label = "，".join(measured) if measured else "无可读文档"
+    if issues:
+        return CheckResult(
+            name="核心文档体积上限守卫",
+            ok=False,
+            summary=f"发现 {len(issues)} 项文档缺失或超限（{detail_label}）",
+            issues=tuple(issues),
+            duration_sec=duration,
+        )
+    return CheckResult(
+        name="核心文档体积上限守卫",
+        ok=True,
+        summary=f"已检查 {len(budgets)} 篇核心文档（{detail_label}），均在上限内",
+        duration_sec=duration,
+    )
+
+
+# 守卫 6：执行 git diff --check 与 git diff --cached --check，拦截尾随空白与冲突标记
 def check_git_diff(repo_root: Path) -> CheckResult:
     started = time.monotonic()
     git_bin = shutil.which("git")
@@ -947,6 +1011,7 @@ def run_checks(
     results.append(check_type_ignore(repo_root))
     results.append(check_config_and_workflows(repo_root))
     results.append(check_markdown_links(repo_root))
+    results.append(check_doc_size_budgets(repo_root))
     results.append(check_git_diff(repo_root))
     return results
 
@@ -980,7 +1045,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="My Helper v2 确定性一键体检脚本（零第三方依赖）。")
     mode_group = parser.add_mutually_exclusive_group()
     mode_group.add_argument("--quick", action="store_true", help="快速模式：跳过覆盖率与离线检索，只跑 pytest 与全部静态检查。")
-    mode_group.add_argument("--static-only", action="store_true", help="纯静态模式：仅执行注释/类型忽略/配置/Workflow/断链/git 守卫（供 CI 复用）。")
+    mode_group.add_argument("--static-only", action="store_true", help="纯静态模式：仅执行注释/类型忽略/配置/Workflow/断链/文档体积/git 守卫（供 CI 复用）。")
     parser.add_argument("--repo-root", type=Path, default=REPO_ROOT, help="待检查的仓库根目录（默认为当前仓库）。")
     args = parser.parse_args(argv)
 
