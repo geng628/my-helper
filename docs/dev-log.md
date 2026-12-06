@@ -384,6 +384,21 @@
   - 实模评测口径：本次未改动生产运行时逻辑、检索算法或提示词，沿用既有实模基线。
 - **已知边界与下一步**：`docker-publish`（`build-and-publish`）因按路径过滤保持可选检查，避免纯文档 PR 卡在未触发的构建检查上；`main` 分支保护已强制锁定 `verify` 与 `docker-sandbox` 双必过门禁。
 
+### [2026-12-06] 参照 Akashic 纸面书房与右侧分栏工作台重写原生零依赖网页端 Web UI（Issue `#157`，分支 `feat/issue-157-paper-workbench-web-ui`）
+- **背景与目标**：旧版原生网页端仅有单一暗色对话页，缺乏侧栏历史会话切换、可边聊边看的值班/记忆分栏工作台与舒适的书页式阅读排版。本次在不引入任何外部 CDN 或第三方运行依赖的前提下，补齐只读会话列表接口并全面重写单文件 `scripts/web_ui.html`，完整保留全部鉴权、防误填、附件收发与防 XSS 安全不变量。
+- **核心改动**：
+  - **Commit 1（`415fec7`）— 只读会话列表存储查询与 `GET /api/sessions` 接口（[../personal_assistant/assistant/db.py](../personal_assistant/assistant/db.py)、[../scripts/web_chat.py](../scripts/web_chat.py)、[../tests/test_web_chat.py](../tests/test_web_chat.py)）**：在保持 `db.py` 零仓库内部依赖的前提下新增 `_format_session_title`（自动剥离 `[当前日期：...]` 信封与入站附件提示头、安全截断并支持仅主动消息/附件回退）与 `StateStore.list_sessions`（按 `julianday(created_at)` + `id` 倒序返回 `{chat_id, title, updated_at, message_count}`，通过参数化 `SUBSTR` 排除指定通道前缀）；`scripts/web_chat.py` 接入受 Host/同源 Origin/Cookie 与 Bearer 鉴权守卫的 `GET /api/sessions`（排除 `telegram:` 前缀、校验正整数 `limit` 并封顶 `100`）；补齐鉴权、CSRF、排序、截断与边界单测。
+  - **Commit 2（`5a2d431`）— 纸面书房与右侧分栏工作台原生零依赖重写（[../scripts/web_ui.html](../scripts/web_ui.html)、[../tests/test_web_chat.py](../tests/test_web_chat.py)）**：纯原生自包含 HTML/CSS/JS 重写 `scripts/web_ui.html`（0 外部 CDN、0 远程字体、0 未使用样式/脚本）：（1）6 套 Akashic 纸感/墨纸色系（`paper`/`ochre`/`moss` 各亮暗两套，默认跟随 `prefers-color-scheme` 并持久化）与 `serif`/`sans` 正文阅读字体切换（代码块统一关闭连字）；（2）三栏响应式布局——左栏可折叠会话边栏（按今天/昨天/7 天内/更早分组，点击真实切换 `/api/history`，支持 `Cmd/Ctrl+Shift+O` 新建对话，底部单行收口 Telegram 实时状态、主题浮层、设置与登出）、中栏无框书页式阅读流（欢迎页 4 枚快捷起手芯片、安全 Markdown 渲染与代码块/回复一键复制、安静可折叠思考与工具轨迹、底部浮动纸片输入框支持按钮/剪贴板粘贴/拖放上传附件及内嵌当前模型胶囊）、右栏可拖拽调宽分栏工作台（桌面拖拽宽度持久化、窄屏抽屉覆盖，含「值班与提醒」`WATCH.md`/定时任务取消/`inbox.md`/值班日志与「长期记忆」卡片/`POST /api/refresh` 刷新索引）；（3）极净设置浮窗（`模型与密钥` + `手机 Telegram`）与纸面登录遮罩完整保留 `#t=` 自动换票与 URL 清理、首启零配置引导、`checkApiKeyInputWarning`、`buildModelSetupPayload`、`proxyDirty` 保护、官方 `getUpdates` 一键获取 Chat ID 及全链路纯 `textContent` 防 DOM XSS；补充 Node.js 语法、主题/分组纯函数、会话切换与零 `innerHTML` XSS 单测。
+  - **Commit 3（本次提交）— 文档与开发日志同步（[../README.md](../README.md)、[dev-log.md](dev-log.md)）**。
+- **验证与同口径对比（`2bdf035` → 本次提交）**：
+  - 确定性一键体检（`uv run python scripts/check.py`）：**8/8 全绿**；
+  - 单元测试：`390 passed → 392 passed`（含 `tests/test_web_chat.py` 20/20 全绿及 `node --check` 零语法错误）；
+  - 多线程语句覆盖率：`92.95% → 92.99%`（`covered=12845/13814, miss=969`，门禁 `>= 90%`）；
+  - 离线检索（`fts5_bm25`）：保持 `38/40 (95.0%), recall=0.9483, MRR=0.9483`；
+  - 静态守卫：5 树 AST 中文 `#` 注释缺失 **`0`**（125 个文件），4 树 `# type: ignore` 为 **`0`**（73 个文件），TOML/JSON/4 YAML/9 bash/docker-compose 全部合法，9 篇受管 Markdown 相对链接断链 **`0`**，`git diff --check` 零告警；
+  - 实模评测口径：本次仅新增只读会话查询接口与重写前端网页界面，未改动检索算法、记忆沉淀或系统提示词前缀，沿用既有实模基线。
+- **已知边界与下一步**：侧栏当前默认展示网页端及非 `telegram:` 会话；Telegram 手机端双向消息仍在 Telegram 客户端与值班日志中查阅，后续可按需增加多通道筛选开关。
+
 ---
 
 ## 六、后续迭代追加记录模板
