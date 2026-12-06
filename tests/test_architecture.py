@@ -729,6 +729,7 @@ def test_plugins_ast_dependency_boundaries(tmp_path: Path) -> None:
         "plugins/telemetry.py",
         "plugins/tools/plugin.py",
         "plugins/tools/custom_tools.py",
+        "plugins/tools/document_tools.py",
         "plugins/tools/history_tools.py",
         "plugins/tools/shell_tools.py",
         "plugins/tools/study_tools.py",

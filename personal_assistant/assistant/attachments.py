@@ -6,7 +6,6 @@ import io
 import mimetypes
 import os
 import re
-import stat
 import tempfile
 import threading
 import unicodedata
@@ -19,13 +18,8 @@ from typing import BinaryIO, Literal
 from urllib.parse import quote
 
 from personal_assistant.shared.files_policy import (
-    DEFAULT_REJECT_PATHS,
-    DEFAULT_REJECT_SEGMENTS,
-    collect_protected_inodes,
-    hits_protected_inode,
-    is_sensitive_path,
-    normalize_segment,
-    protected_data_subdirs,
+    open_safe_regular_file,
+    open_safe_workspace_file,
 )
 from personal_assistant.shared.primitives import (
     normalize_unfollowed_path,
@@ -319,89 +313,7 @@ def save_uploaded_bytes(
     )
 
 
-# 单源安全打开普通文件原语：先 lstat 校验再 O_NOFOLLOW|O_NONBLOCK 打开并 fstat 复核（零 TOCTOU、统一收口 OSError）
-def open_safe_regular_file(
-    path: Path | str,
-    *,
-    max_bytes: int = MAX_ATTACHMENT_BYTES,
-    allow_empty: bool = True,
-    label: str = "",
-) -> tuple[BinaryIO, int]:
-    limit = require_positive_int(max_bytes, "max_bytes")
-    target = Path(os.path.abspath(Path(path)))
-    display = label or target.name
-    try:
-        st = os.lstat(target)
-    except FileNotFoundError as exc:
-        raise ValueError(f"文件不存在：{display}") from exc
-    except OSError as exc:
-        raise ValueError(f"无法访问文件：{display}") from exc
-    if stat.S_ISLNK(st.st_mode):
-        raise ValueError(f"禁止访问符号链接：{display}")
-    if stat.S_ISDIR(st.st_mode):
-        raise ValueError(f"目标路径是目录而非普通文件：{display}")
-    if not stat.S_ISREG(st.st_mode):
-        raise ValueError(f"目标路径不是普通文件（拒绝管道、设备或特殊文件）：{display}")
-    if not allow_empty and st.st_size <= 0:
-        raise ValueError(f"文件内容为空，拒绝操作：{display}")
-    if st.st_size > limit:
-        raise ValueError(f"文件大小（{st.st_size} 字节）超过上限（最大 {limit} 字节）。")
-
-    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    try:
-        fd = os.open(target, open_flags)
-    except FileNotFoundError as exc:
-        raise ValueError(f"文件不存在：{display}") from exc
-    except OSError as exc:
-        raise ValueError(f"无法打开文件：{display}") from exc
-
-    try:
-        fst = os.fstat(fd)
-        if not stat.S_ISREG(fst.st_mode):
-            raise ValueError(f"目标路径不是普通文件：{display}")
-        if not allow_empty and fst.st_size <= 0:
-            raise ValueError(f"文件内容为空，拒绝操作：{display}")
-        if fst.st_size > limit:
-            raise ValueError(f"文件大小（{fst.st_size} 字节）超过上限（最大 {limit} 字节）。")
-        size_bytes = fst.st_size
-    except BaseException:
-        os.close(fd)
-        raise
-
-    return os.fdopen(fd, "rb"), size_bytes
-
-
-# 校验并归一化工作区内相对路径（允许 data/workspace/<subpath> 或 <subpath>，拦截绝对路径、.. 与敏感段）
-def _normalize_workspace_subpath(raw_path: str, *, require_uploads_prefix: bool) -> Path:
-    if not isinstance(raw_path, str) or not raw_path.strip() or "\x00" in raw_path:
-        raise ValueError("文件路径必须是非空字符串。")
-    rel = Path(raw_path.strip().replace("\\", "/"))
-    if rel.is_absolute() or ".." in rel.parts:
-        raise ValueError("文件路径必须是 data/workspace 内的相对路径，且不能包含 ..。")
-    parts = tuple(p for p in rel.parts if p not in {"", "."})
-    if not parts:
-        raise ValueError("请指定 data/workspace 内的具体文件路径。")
-
-    if normalize_segment(parts[0]) == "data":
-        if len(parts) < 2 or normalize_segment(parts[1]) != "workspace":
-            raise ValueError("只能访问 data/workspace 目录内的文件，禁止访问 data/config、data/memory 或其他数据目录。")
-        sub_parts = parts[2:]
-    else:
-        sub_parts = parts
-
-    if not sub_parts:
-        raise ValueError("请指定 data/workspace 内的具体文件路径。")
-    bad_seg = is_sensitive_path(sub_parts, DEFAULT_REJECT_SEGMENTS, DEFAULT_REJECT_PATHS)
-    if bad_seg is None:
-        bad_seg = is_sensitive_path(("data", "workspace", *sub_parts), DEFAULT_REJECT_SEGMENTS, DEFAULT_REJECT_PATHS)
-    if bad_seg is not None:
-        raise ValueError(f"禁止访问受保护路径：{bad_seg}")
-    if require_uploads_prefix and (len(sub_parts) < 2 or sub_parts[0] != UPLOADS_SUBDIR):
-        raise ValueError("附件路径必须位于 data/workspace/uploads/ 目录内。")
-    return Path(*sub_parts)
-
-
-# 严格校验并打开工作区普通文件流，返回 (TOCTOU 安全文件流, OutboundFile)；全链路拦截软链、硬链敏感文件、FIFO 与越界
+# 严格校验并打开工作区普通文件流，返回 (TOCTOU 安全文件流, OutboundFile)；委托 shared.files_policy 单源拦截软链、硬链、FIFO 与越界
 def open_workspace_file(
     workspace_root: Path | str,
     path: str,
@@ -411,66 +323,14 @@ def open_workspace_file(
     data_root: Path | None = None,
     require_uploads_prefix: bool = False,
 ) -> tuple[BinaryIO, OutboundFile]:
-    limit = require_positive_int(max_bytes, "max_bytes")
-    sub = _normalize_workspace_subpath(path, require_uploads_prefix=require_uploads_prefix)
-    rel_posix = sub.as_posix()
-    ws = normalize_unfollowed_path(workspace_root)
-    reject_symlink(ws, "工作区目录")
-    if not ws.is_dir():
-        raise ValueError("工作区目录不存在。")
-    try:
-        ws_resolved = ws.resolve(strict=True)
-    except OSError as exc:
-        raise ValueError("工作区目录不可访问。") from exc
-
-    cur = ws
-    for idx, part in enumerate(sub.parts):
-        cur = cur / part
-        try:
-            st = os.lstat(cur)
-        except FileNotFoundError as exc:
-            raise ValueError(f"文件不存在：{rel_posix}") from exc
-        except OSError as exc:
-            raise ValueError(f"无法访问工作区路径：{rel_posix}") from exc
-        if stat.S_ISLNK(st.st_mode):
-            raise ValueError(f"禁止访问符号链接：{rel_posix}")
-        is_last = idx == len(sub.parts) - 1
-        if not is_last and not stat.S_ISDIR(st.st_mode):
-            raise ValueError(f"路径中间段不是目录：{rel_posix}")
-
-    try:
-        resolved = cur.resolve(strict=True)
-    except OSError as exc:
-        raise ValueError(f"无法解析工作区路径：{rel_posix}") from exc
-    if not resolved.is_relative_to(ws_resolved):
-        raise ValueError("文件路径超出工作区范围。")
-
-    inferred_data = normalize_unfollowed_path(data_root) if data_root is not None else ws.parent
-    protected_dirs = [
-        *protected_data_subdirs((inferred_data,), DEFAULT_REJECT_PATHS),
-        inferred_data / "memory",
-    ]
-    scan_roots = [inferred_data, ws]
-    stop_roots = [ws, inferred_data]
-    if inferred_data.parent != inferred_data:
-        proj_root = inferred_data.parent
-        scan_roots.extend((proj_root, proj_root / "config"))
-        protected_dirs.append(proj_root / "config")
-        stop_roots.append(proj_root)
-    protected_inodes = collect_protected_inodes(
-        scan_roots,
-        DEFAULT_REJECT_SEGMENTS,
-        reject_paths=DEFAULT_REJECT_PATHS,
-        protected_dirs=protected_dirs,
-    )
-    if hits_protected_inode(cur, stop_roots, protected_inodes):
-        raise ValueError("禁止访问指向受保护目录或凭据文件的硬链接。")
-
-    stream, size_bytes = open_safe_regular_file(
-        cur,
-        max_bytes=limit,
+    stream, rel_posix, raw_name, size_bytes = open_safe_workspace_file(
+        workspace_root,
+        path,
+        max_bytes=max_bytes,
+        data_root=data_root,
+        require_uploads_prefix=require_uploads_prefix,
+        uploads_subdir=UPLOADS_SUBDIR,
         allow_empty=True,
-        label=rel_posix,
     )
     try:
         head = stream.read(16)
@@ -479,7 +339,7 @@ def open_workspace_file(
         stream.close()
         raise ValueError(f"读取工作区文件失败：{rel_posix}") from exc
 
-    safe_name = sanitize_attachment_filename(cur.name)
+    safe_name = sanitize_attachment_filename(raw_name)
     detected_mime = detect_media_type(safe_name, head)
     kind: Literal["image", "file"] = "image" if detected_mime.startswith("image/") else "file"
     clean_caption = str(caption or "").strip()[:_MAX_CAPTION_CHARS]
@@ -528,8 +388,8 @@ def format_inbound_attachments_note(items: Sequence[AttachmentMeta | OutboundFil
             f"（文件名：{item.filename}，类型：{item.media_type}，大小：{_format_size_bytes(item.size_bytes)}）"
         )
     lines.append(
-        "提示：文本/代码文件可用 `read_markdown` 查看，二进制/表格/图片可用脚本或 `run_command` 处理；"
-        "如需把生成的结果文件直接发回给用户，请调用 `send_file`。"
+        "提示：文本/代码文件可用 `read_markdown` 查看，PDF/Word(.docx)/Excel(.xlsx) 文档可用 `read_document` 分页读取，"
+        "其他二进制/图片可用脚本或 `run_command` 处理；如需把生成的结果文件直接发回给用户，请调用 `send_file`。"
     )
     return "\n".join(lines)
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from personal_assistant.shared.files_policy import (
+    DEFAULT_MAX_SAFE_FILE_BYTES,
     DEFAULT_REJECT_PATHS,
     DEFAULT_REJECT_SEGMENTS,
     FilesPolicy,
@@ -10,6 +11,9 @@ from personal_assistant.shared.files_policy import (
     is_sensitive_path,
     is_sensitive_segment,
     normalize_segment,
+    normalize_workspace_subpath,
+    open_safe_regular_file,
+    open_safe_workspace_file,
     protected_data_subdirs,
 )
 from personal_assistant.shared.output_truncation import (
@@ -52,6 +56,7 @@ from personal_assistant.shared.text_search import (
 __all__ = [
     "DEFAULT_MAX_OFFLOAD_BYTES",
     "DEFAULT_MAX_PREVIEW_LINES",
+    "DEFAULT_MAX_SAFE_FILE_BYTES",
     "DEFAULT_OFFLOAD_MAX_FILES",
     "DEFAULT_OFFLOAD_TTL_SECONDS",
     "DEFAULT_REJECT_PATHS",
@@ -75,7 +80,10 @@ __all__ = [
     "load_dotenv",
     "normalize_segment",
     "normalize_unfollowed_path",
+    "normalize_workspace_subpath",
     "now_shanghai",
+    "open_safe_regular_file",
+    "open_safe_workspace_file",
     "parse_iso_date",
     "parse_retrieval_thresholds",
     "protected_data_subdirs",

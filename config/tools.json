@@ -3,6 +3,7 @@
     "list_files",
     "search_markdown",
     "read_markdown",
+    "read_document",
     "search_chat_history",
     "write_file",
     "edit_file",
