@@ -2865,3 +2865,195 @@ def test_web_chat_sessions_endpoint_and_state_store_listing(tmp_path: Path) -> N
         server.server_close()
         thread.join(timeout=3.0)
         app.close()
+
+
+# 测试重写后的纸面书房与分栏工作台 web_ui.html：零 CDN、6 套色系与持久化钩子、Node 纯函数/会话切换与零 DOM XSS
+def test_web_ui_paper_workbench_themes_sessions_and_zero_xss() -> None:
+    import re
+    import shutil
+    import subprocess
+
+    html = (Path(__file__).resolve().parent.parent / "scripts" / "web_ui.html").read_text(encoding="utf-8")
+
+    # 1. 零外部 CDN / 远程字体 / Tailwind CDN 引用，100% 离线自包含
+    assert re.search(r"<(?:script|link|img|iframe)\b[^>]*(?:src|href)\s*=\s*[\"']https?://", html, flags=re.IGNORECASE) is None
+    assert re.search(r"url\(\s*[\"']?https?://", html, flags=re.IGNORECASE) is None
+    for forbidden in ("tailwindcss", "gstatic.com", "fonts.googleapis.com", "cdn.jsdelivr.net", "unpkg.com", "@import"):
+        assert forbidden not in html, f"web_ui.html 禁止包含外部资源引用：{forbidden!r}"
+
+    # 2. 6 套 Akashic 纸感/墨纸色系、排版字体、分栏拖拽与核心交互锚点齐全
+    for marker in (
+        'data-theme="paper-light"',
+        'data-theme="paper-dark"',
+        'data-theme="ochre-light"',
+        'data-theme="ochre-dark"',
+        'data-theme="moss-light"',
+        'data-theme="moss-dark"',
+        "font-variant-ligatures: none",
+        "my_helper_theme",
+        "my_helper_reading_font",
+        "my_helper_wb_width",
+        "my_helper_wb_open",
+        "my_helper_left_collapsed",
+        "/api/sessions",
+        "wbSplitter",
+        "workbench",
+        "sessionList",
+        "btnModelQuick",
+        "code-copy-btn",
+        "copy-reply-btn",
+        "dragenter",
+        "paste",
+    ):
+        assert marker in html, f"web_ui.html 缺少预期纸面工作台锚点：{marker!r}"
+
+    if shutil.which("node") is None:
+        pytest.skip("本机未安装 node，跳过前端纯函数与会话切换单测")
+
+    # 3. 完整内联脚本语法校验
+    match = re.search(r"<script>([\s\S]*)</script>", html)
+    assert match is not None
+    full_js = match.group(1)
+    chk = subprocess.run(["node", "--check"], input=full_js, capture_output=True, text=True, check=False)
+    assert chk.returncode == 0, f"web_ui.html JS 语法错误：{chk.stderr}"
+
+    # 4. 在 Node 模拟 DOM 下验证主题/字体/工作台宽度/会话分组/记忆分段/代码复制 XSS/用户消息零 XSS/侧栏会话切换
+    pure_start = full_js.index("function escapeHtml(")
+    pure_end = full_js.index("async function refreshStatus(")
+    pure_js = full_js[pure_start:pure_end]
+
+    sess_start = full_js.index("function updateConvHeading(")
+    sess_end = full_js.index("async function refreshSessions(")
+    sess_js = full_js[sess_start:sess_end]
+
+    sw_start = full_js.index("function switchToSession(")
+    sw_end = full_js.index("function startNewSession(")
+    sw_js = full_js[sw_start:sw_end]
+
+    node_script = f"""
+const assert = require("node:assert/strict");
+function makeElement(tag) {{
+  return {{
+    tagName: tag.toUpperCase(),
+    className: "",
+    textContent: "",
+    innerHTML: "",
+    title: "",
+    attrs: {{}},
+    children: [],
+    listeners: {{}},
+    style: {{}},
+    setAttribute(k, v) {{ this.attrs[k] = String(v); }},
+    getAttribute(k) {{ return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }},
+    appendChild(c) {{ this.children.push(c); return c; }},
+    insertBefore(n, r) {{ const i = this.children.indexOf(r); if (i === -1) this.children.push(n); else this.children.splice(i, 0, n); return n; }},
+    querySelector(sel) {{
+      if (sel.startsWith(".")) {{
+        const cls = sel.slice(1);
+        return this.children.find((c) => c.className.split(/\\s+/).includes(cls)) || null;
+      }}
+      return null;
+    }},
+    addEventListener(ev, fn) {{ this.listeners[ev] = fn; }},
+  }};
+}}
+const document = {{ createElement: makeElement }};
+const chatEl = makeElement("div");
+chatEl.scrollTop = 0;
+chatEl.scrollHeight = 0;
+const emptyEl = makeElement("div");
+const sessionStorage = {{ getItem() {{ return ""; }} }};
+const storage = {{}};
+const localStorage = {{
+  getItem(k) {{ return Object.prototype.hasOwnProperty.call(storage, k) ? storage[k] : null; }},
+  setItem(k, v) {{ storage[k] = String(v); }},
+}};
+const window = {{ innerWidth: 1280 }};
+const sessionListEl = makeElement("nav");
+const convHeadingEl = makeElement("span");
+const inputEl = {{ focused: false, focus() {{ this.focused = true; }} }};
+let chatId = "web";
+let knownSessions = [];
+let pendingAttachments = [{{ filename: "stale.png" }}];
+let mobileLeftOpen = false;
+let historyLoadedFor = [];
+let uploadCleared = false;
+function renderPendingAttachments() {{}}
+function setUploadStatus(msg) {{ if (msg === "") uploadCleared = true; }}
+function syncLeftRail() {{}}
+function loadHistory() {{ historyLoadedFor.push(chatId); }}
+
+{pure_js}
+{sess_js}
+{sw_js}
+
+// 主题与字体解析 + 宽度限幅
+assert.equal(resolveInitialTheme("ochre-dark", false), "ochre-dark");
+assert.equal(resolveInitialTheme("moss-light", true), "moss-light");
+assert.equal(resolveInitialTheme("invalid-theme", true), "paper-dark");
+assert.equal(resolveInitialTheme(null, false), "paper-light");
+assert.equal(resolveInitialReadingFont("sans"), "sans");
+assert.equal(resolveInitialReadingFont("serif"), "serif");
+assert.equal(resolveInitialReadingFont(""), "serif");
+assert.equal(clampWorkbenchWidth(120), 260);
+assert.equal(clampWorkbenchWidth(900), 540);
+assert.equal(clampWorkbenchWidth("bad"), 340);
+assert.equal(clampWorkbenchWidth(380), 380);
+
+// 会话日期分组（今天 / 昨天 / 7 天内 / 更早）
+const refNow = new Date(2026, 11, 6, 15, 0, 0);
+const grouped = groupSessionsByDate([
+  {{ chat_id: "s1", title: "今天对话", updated_at: new Date(2026, 11, 6, 10, 0, 0).toISOString() }},
+  {{ chat_id: "s2", title: "昨天对话", updated_at: new Date(2026, 11, 5, 18, 0, 0).toISOString() }},
+  {{ chat_id: "s3", title: "三天前", updated_at: new Date(2026, 11, 3, 9, 0, 0).toISOString() }},
+  {{ chat_id: "s4", title: "更早对话", updated_at: new Date(2026, 10, 1, 9, 0, 0).toISOString() }},
+  {{ chat_id: "s5", title: "无时间戳", updated_at: "" }},
+], refNow);
+assert.deepEqual(grouped.map((g) => g.label), ["今天", "昨天", "7 天内", "更早"]);
+assert.deepEqual(grouped[3].items.map((x) => x.chat_id), ["s4", "s5"]);
+
+// 记忆分段解析
+const memSecs = parseMemorySections("【记忆索引 (MEMORY.md)】\\n- topic1\\n\\n【行为规则 (rules/)】\\n- 简洁回答");
+assert.equal(memSecs.length, 2);
+assert.equal(memSecs[0].title, "记忆索引 (MEMORY.md)");
+assert.equal(memSecs[1].body, "- 简洁回答");
+
+// 代码块语言标签与正文防 XSS + 复制按钮结构
+const badFence = renderMarkdownLite("```<img src=x onerror=alert(1)>\\n<script>alert(1)</script>\\n```");
+assert(badFence.includes("code-copy-btn") && badFence.includes("<pre><code>"));
+assert(!badFence.includes("<img") && !badFence.includes("<script"));
+
+// 用户消息与附件芯片纯 textContent 零 XSS
+const evilMsg = appendMessage(
+  "user",
+  "【用户本轮附带以下工作区文件】\\n- 文件：`data/workspace/uploads/a.txt`（文件名：<img src=x onerror=1>.csv，类型：text/csv，大小：1.0 KiB）\\n\\n<script>alert(9)</script>"
+);
+function assertZeroInnerHtml(node) {{
+  assert.equal(node.innerHTML, "", "untrusted node must never use innerHTML");
+  for (const ch of node.children) assertZeroInnerHtml(ch);
+}}
+assertZeroInnerHtml(evilMsg);
+
+// 侧栏渲染（恶意标题零 innerHTML）与会话切换
+knownSessions = [
+  {{ chat_id: "web", title: "默认会话", updated_at: new Date().toISOString(), message_count: 2 }},
+  {{ chat_id: "web-xss", title: "<img src=x onerror=alert(1)>", updated_at: new Date().toISOString(), message_count: 4 }},
+];
+renderSessionList();
+assertZeroInnerHtml(sessionListEl);
+assert.equal(convHeadingEl.textContent, "默认会话");
+
+switchToSession("web-xss");
+assert.equal(chatId, "web-xss");
+assert.equal(storage.my_helper_chat_id, "web-xss");
+assert.equal(convHeadingEl.textContent, "<img src=x onerror=alert(1)>");
+assert.deepEqual(historyLoadedFor, ["web-xss"]);
+assert.equal(pendingAttachments.length, 0);
+assert.equal(uploadCleared, true);
+assert.equal(inputEl.focused, true);
+
+console.log("WEB_UI_PAPER_WORKBENCH_OK");
+"""
+    proc = subprocess.run(["node", "-e", node_script], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"Node 纸面工作台单测失败：{proc.stderr or proc.stdout}"
+    assert "WEB_UI_PAPER_WORKBENCH_OK" in proc.stdout
