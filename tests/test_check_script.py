@@ -1,0 +1,344 @@
+"""一键体检脚本 scripts/check.py 的单元测试（TDD）：覆盖 AST 中文注释、类型忽略、Markdown 断链、配置/Workflow 卫生与中文修复提示。"""
+from __future__ import annotations
+
+import shutil
+import types
+from pathlib import Path
+
+import pytest
+
+
+# 验证 5 棵受管目录树的 AST 中文注释守卫能捕获缺失注释、纯英文注释、装饰器下方错位注释与嵌套异步函数
+def test_check_chinese_comments_detects_missing_english_and_decorator_gaps(tmp_path: Path) -> None:
+    from scripts.check import check_chinese_comments
+
+    good = tmp_path / "personal_assistant" / "ok.py"
+    good.parent.mkdir(parents=True)
+    good.write_text(
+        "# 正常工具类\n"
+        "class Ok:\n"
+        "    # 多行中文注释说明\n"
+        "    # detail in English\n"
+        "    @staticmethod\n"
+        "    def run() -> int:\n"
+        "        # 内部异步辅助函数\n"
+        "        async def inner() -> int:\n"
+        "            return 1\n"
+        "        return 1\n",
+        encoding="utf-8",
+    )
+
+    bad = tmp_path / "tests" / "bad_comments.py"
+    bad.parent.mkdir(parents=True)
+    bad.write_text(
+        "def missing_top() -> None:\n"
+        "    pass\n"
+        "\n"
+        "# English only comment\n"
+        "class EnglishOnly:\n"
+        "    @property\n"
+        "    # 注释误写在装饰器下方\n"
+        "    def misplaced(self) -> int:\n"
+        "        async def nested_missing() -> None:\n"
+        "            pass\n"
+        "        return 0\n",
+        encoding="utf-8",
+    )
+
+    # evals/public 应被跳过，不触发报错
+    ignored_public = tmp_path / "evals" / "public" / "external.py"
+    ignored_public.parent.mkdir(parents=True)
+    ignored_public.write_text("def third_party():\n    pass\n", encoding="utf-8")
+
+    result = check_chinese_comments(tmp_path)
+    assert result.ok is False
+    locations = {issue.location for issue in result.issues}
+    assert "tests/bad_comments.py:1" in locations
+    assert "tests/bad_comments.py:5" in locations
+    assert "tests/bad_comments.py:6" in locations
+    assert "tests/bad_comments.py:9" in locations
+    assert all("evals/public" not in issue.location for issue in result.issues)
+    assert all("personal_assistant/ok.py" not in issue.location for issue in result.issues)
+    assert all("修复" in issue.fix_hint or "添加" in issue.fix_hint or "中文" in issue.fix_hint for issue in result.issues)
+
+
+# 验证 4 棵非测试受管目录树拦截类型忽略标记，且不误伤 tests/ 目录
+def test_check_type_ignore_scans_four_trees_and_ignores_tests(tmp_path: Path) -> None:
+    from scripts.check import check_type_ignore
+
+    for tree, code in (
+        ("personal_assistant", "x = 1  # type: ignore\n"),
+        ("plugins", "y = 2  # type: ignore[assignment]\n"),
+        ("scripts", "z = 3  #type:ignore\n"),
+        ("evals", "w = 4  # type: ignore[misc]\n"),
+        ("tests", "ok_in_tests = 5  # type: ignore\n"),
+    ):
+        file_path = tmp_path / tree / "sample.py"
+        file_path.parent.mkdir(parents=True)
+        file_path.write_text(code, encoding="utf-8")
+
+    result = check_type_ignore(tmp_path)
+    assert result.ok is False
+    locations = {issue.location for issue in result.issues}
+    assert locations == {
+        "personal_assistant/sample.py:1",
+        "plugins/sample.py:1",
+        "scripts/sample.py:1",
+        "evals/sample.py:1",
+    }
+    assert all("修复" in issue.fix_hint or "补全" in issue.fix_hint or "类型" in issue.fix_hint for issue in result.issues)
+
+
+# 验证 Markdown 相对链接审计能捕获断链、跳过外链/页内锚点/代码块与行内代码
+def test_check_markdown_links_detects_broken_and_ignores_external_and_code(tmp_path: Path) -> None:
+    from scripts.check import check_markdown_links
+
+    (tmp_path / "docs").mkdir(parents=True)
+    (tmp_path / "docs" / "real.md").write_text("# 真实文档\n", encoding="utf-8")
+    (tmp_path / "docs" / "space name.md").write_text("# 含空格文档\n", encoding="utf-8")
+    (tmp_path / "README.md").write_text(
+        "# 首页\n"
+        "[有效链接](docs/real.md#section)\n"
+        "[外链](https://example.com/no-check)\n"
+        "[页内锚点](#首页)\n"
+        "`[行内代码忽略](docs/not_a_link.md)`\n"
+        "``[双反引号忽略](docs/ignored_double.md)``\n"
+        "```markdown\n"
+        "[代码块忽略](docs/also_ignored.md)\n"
+        "```\n"
+        "[断链文件](docs/missing.md)\n"
+        "[`代码标签断链`](docs/missing_code_label.md)\n"
+        "[越界链接](../../../../etc/hosts)\n"
+        "[参考有效][ok-ref]\n"
+        "[参考断链][bad-ref]\n"
+        "[空格有效][space-ok]\n"
+        "[空格断链][space-bad]\n"
+        "\n"
+        "[ok-ref]: docs/real.md\n"
+        "[bad-ref]: docs/missing-ref.md\n"
+        "[space-ok]: <docs/space name.md>\n"
+        "[space-bad]: <docs/missing space.md>\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "docs" / "guide.md").write_text(
+        "# 指南\n"
+        "![断图](../images/none.png)\n"
+        "[返回首页](../README.md)\n",
+        encoding="utf-8",
+    )
+
+    result = check_markdown_links(tmp_path)
+    assert result.ok is False
+    locations = {issue.location for issue in result.issues}
+    assert locations == {
+        "README.md:10",
+        "README.md:11",
+        "README.md:12",
+        "README.md:19",
+        "README.md:21",
+        "docs/guide.md:2",
+    }
+    assert all("链接" in issue.fix_hint or "路径" in issue.fix_hint for issue in result.issues)
+
+
+# 验证配置文件（TOML/JSON/YAML）与 CI 内嵌 bash -n 语法检查能精准定位错误且兼容 GitHub 表达式
+def test_check_config_and_workflows_catches_yaml_json_toml_and_bash_errors(tmp_path: Path) -> None:
+    from scripts.check import check_config_and_workflows, extract_workflow_bash_blocks, validate_yaml_text
+
+    # 1) 合法配置与包含 GitHub 表达式的合法 Workflow 应全绿
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
+    (tmp_path / "config").mkdir(parents=True)
+    (tmp_path / "config" / "tools.json").write_text('{"shell": {}}\n', encoding="utf-8")
+    (tmp_path / ".github" / "workflows").mkdir(parents=True)
+    good_wf = (
+        "name: CI\n"
+        "on:\n"
+        "  push:\n"
+        "    branches: [main]\n"
+        "jobs:\n"
+        "  verify:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - name: Echo ref\n"
+        "        run: echo \"${{ github.ref }}\"\n"
+        "      - name: Script block\n"
+        "        run: |\n"
+        "          if true; then\n"
+        "            echo ok\n"
+        "          fi\n"
+    )
+    (tmp_path / ".github" / "workflows" / "ci.yml").write_text(good_wf, encoding="utf-8")
+    (tmp_path / "compose.yaml").write_text("services:\n  app:\n    image: alpine\n", encoding="utf-8")
+
+    blocks = extract_workflow_bash_blocks(good_wf)
+    assert len(blocks) == 2
+    assert check_config_and_workflows(tmp_path, check_docker_compose=False).ok is True
+
+    # 2) YAML 制表符缩进错误应被拦截
+    tab_issues = validate_yaml_text("services:\n\tbad: 1\n", "compose.yaml")
+    assert tab_issues and tab_issues[0].location == "compose.yaml:2"
+
+    # 3) 破坏 JSON、TOML 与 Workflow 内嵌 bash 语法应全部报错并给出中文修复提示
+    (tmp_path / "pyproject.toml").write_text("[project\nname = 'broken'\n", encoding="utf-8")
+    (tmp_path / "config" / "tools.json").write_text('{"bad": }\n', encoding="utf-8")
+    bad_wf = (
+        "name: Broken\n"
+        "jobs:\n"
+        "  verify:\n"
+        "    steps:\n"
+        "      - name: Broken bash\n"
+        "        run: |\n"
+        "          if true; then\n"
+        "            echo missing fi\n"
+    )
+    (tmp_path / ".github" / "workflows" / "ci.yml").write_text(bad_wf, encoding="utf-8")
+
+    bad_res = check_config_and_workflows(tmp_path, check_docker_compose=False)
+    assert bad_res.ok is False
+    locs = "\n".join(issue.location for issue in bad_res.issues)
+    assert "pyproject.toml" in locs
+    assert "config/tools.json" in locs
+    if shutil.which("bash"):
+        assert ".github/workflows/ci.yml" in locs
+    assert all(issue.fix_hint for issue in bad_res.issues)
+
+
+# 验证体检报告格式化包含清晰的中文修复建议与精确位置
+def test_format_report_includes_actionable_chinese_fix_hints() -> None:
+    from scripts.check import CheckIssue, CheckResult, format_report
+
+    report = format_report(
+        [
+            CheckResult(name="AST 中文注释守卫", ok=True, summary="已检查 10 个文件，0 处缺失", duration_sec=0.12),
+            CheckResult(name="覆盖率门禁", ok=True, summary="快速模式已跳过", skipped=True),
+            CheckResult(
+                name="Markdown 断链检查",
+                ok=False,
+                summary="发现 1 处失效相对链接",
+                issues=(
+                    CheckIssue(
+                        location="README.md:42",
+                        detail="目标不存在：docs/missing.md",
+                        fix_hint="请修正 README.md 第 42 行的相对路径或补齐目标文档。",
+                    ),
+                ),
+                duration_sec=0.05,
+            ),
+        ]
+    )
+    assert "[PASS] AST 中文注释守卫" in report
+    assert "[SKIP] 覆盖率门禁" in report
+    assert "[FAIL] Markdown 断链检查" in report
+    assert "README.md:42" in report
+    assert "修复建议：请修正 README.md 第 42 行的相对路径或补齐目标文档。" in report
+    assert "体检未通过" in report
+
+
+# 验证 YAML 标准库解析器正确处理列表项块标量缩进、普通标量撇号、注释尾部伪块标量与 PyYAML 冲突拦截
+def test_validate_yaml_handles_list_block_scalar_apostrophes_comments_and_pyyaml(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import importlib
+
+    from scripts.check import validate_yaml_text
+
+    # 1) 列表项 `- run: |` 同级键 `env:` 不得被吞入块标量，其下未闭合引号必须被拦截
+    list_block_bad = (
+        "steps:\n"
+        "  - run: |\n"
+        "      echo hi\n"
+        "    env:\n"
+        '      FOO: "unclosed\n'
+    )
+    issues_list = validate_yaml_text(list_block_bad, "wf.yml")
+    assert len(issues_list) == 1 and issues_list[0].location == "wf.yml:5"
+
+    # 2) 普通标量中的英文撇号与方括号属于合法 YAML，不得误报未闭合引号或括号
+    apostrophe_ok = (
+        "name: Verify user's config\n"
+        "jobs:\n"
+        "  verify:\n"
+        "    steps:\n"
+        "      - name: Check user's [v2] setup\n"
+        "        run: echo don't panic\n"
+    )
+    assert validate_yaml_text(apostrophe_ok, "wf.yml") == []
+
+    # 3) 注释尾部含 `: |` 不得误判进入块标量，后续缩进错误必须暴露
+    comment_header_bad = (
+        "jobs:\n"
+        "  verify: # note: |\n"
+        '    bad: "unclosed\n'
+    )
+    issues_comment = validate_yaml_text(comment_header_bad, "wf.yml")
+    assert len(issues_comment) == 1 and issues_comment[0].location == "wf.yml:3"
+
+    # 4) 未闭合或多闭合流式括号必须报错，合法多行流式列表必须通过
+    assert validate_yaml_text("branches: [main\n", "wf.yml")[0].location == "wf.yml:1"
+    assert validate_yaml_text("branches: [main]]\n", "wf.yml")[0].location == "wf.yml:1"
+    assert validate_yaml_text("branches: [\n  main,\n  dev]\n", "wf.yml") == []
+
+    # 5) 安装 PyYAML 时先拦截 Git 冲突标记，成功解析后直接返回而不穿透进标准库兜底逻辑
+    calls: list[str] = []
+    fake_yaml = types.SimpleNamespace(safe_load=lambda raw: calls.append(raw))
+    real_import = importlib.import_module
+
+    # 拦截 yaml 模块导入返回假 PyYAML 实现
+    def _fake_import(name: str, package: str | None = None) -> object:
+        if name == "yaml":
+            return fake_yaml
+        return real_import(name, package)
+
+    monkeypatch.setattr(importlib, "import_module", _fake_import)
+    conflict_issues = validate_yaml_text("<<<<<<< HEAD\nfoo: 1\n>>>>>>> branch\n", "wf.yml")
+    assert conflict_issues and conflict_issues[0].location == "wf.yml:1"
+    assert calls == []
+
+    # 若穿透进标准库分支会因未闭合引号报错，返回空列表证明 PyYAML 成功后直接短路返回
+    assert validate_yaml_text('key: "only-checked-by-pyyaml\n', "compose.yaml") == []
+    assert len(calls) == 1
+
+
+# 验证 Workflow bash 块提取器正确识别 `- run: |` 同级键（if/shell）、跳过非 POSIX shell 与非 run 块标量
+def test_extract_workflow_bash_blocks_handles_list_item_run_siblings_and_non_posix_shell() -> None:
+    from scripts.check import extract_workflow_bash_blocks
+
+    wf = (
+        "jobs:\n"
+        "  verify:\n"
+        "    steps:\n"
+        "      - run: |\n"
+        "          echo hi\n"
+        "        if: success()\n"
+        "      - run: |\n"
+        "          print('hi')\n"
+        "        shell: python\n"
+        "      - name: Metadata with block scalar\n"
+        "        with:\n"
+        "          tags: |\n"
+        "            run: echo should_not_extract\n"
+    )
+    blocks = extract_workflow_bash_blocks(wf)
+    assert blocks == [(5, "echo hi")]
+
+
+# 验证离线检索 evals 输出摘要提取器准确解析 JSON 通过率而非抓取末尾失败样本行
+def test_summarize_evals_output_extracts_pass_rate_and_metrics() -> None:
+    from scripts.check import _summarize_evals_output
+
+    sample = (
+        "Eval mode=search  retriever=fts5_bm25  git=deadbeef\n"
+        '{"total_cases": 40, "passed_cases": 38, "pass_rate": 0.95, '
+        '"mean_source_recall": 0.9483, "mean_mrr": 0.9483}\n'
+        "\n"
+        "Failed cases:\n"
+        "  - [multi_source] demo: recall=0.5\n"
+    )
+    assert _summarize_evals_output(sample) == "38/40 (95.0%), recall=0.9483, MRR=0.9483"
+
+
+# 验证一键体检脚本 --static-only 在当前仓库实际运行全项通过
+def test_check_script_static_only_passes_on_repo() -> None:
+    from scripts.check import main
+
+    assert main(["--static-only"]) == 0
