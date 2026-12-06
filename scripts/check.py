@@ -23,6 +23,7 @@ TYPE_IGNORE_TREES: tuple[str, ...] = ("personal_assistant", "plugins", "scripts"
 DOC_SIZE_BUDGETS: tuple[tuple[str, int], ...] = (
     ("AGENTS.md", 5120),
     ("docs/dev-log.md", 6144),
+    ("docs/architecture.md", 12288),
 )
 _CHINESE_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
 _TYPE_IGNORE_LABEL = "type" + ": " + "ignore"

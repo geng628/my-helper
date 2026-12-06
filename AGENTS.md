@@ -1,6 +1,6 @@
 # My Helper v2 协作约定（硬上限 <= 5 KB）
 
-先读本文件、[ADR](docs/decisions/README.md)、[architecture.md](docs/architecture.md) 与当前状态卡 [dev-log.md](docs/dev-log.md)。
+先读本文件、[非目标清单](docs/non-goals.md)、[ADR](docs/decisions/README.md)、[architecture.md](docs/architecture.md) 与当前状态卡 [dev-log.md](docs/dev-log.md)。
 
 ## 一、架构与安全红线
 
@@ -27,7 +27,7 @@
    - 单轨重构改齐调用方与测试；禁兼容壳/双轨 API/死代码/跨文件重复/魔法字符串猜错或状态（命中即 `Blocker`）。
    - 5 树（`personal_assistant`/`plugins`/`scripts`/`tests`/`evals`）`class`/`def`/`async def`（含嵌套、装饰器上）紧贴中文 `#` 注释；4 非测试树 `0` `# type: ignore`。
    - 注释、PR 与文档只写反推不出的 Why（选型、否决方案、历史坑），不复述代码。
-4. **自检门禁**：快速 `uv run python scripts/check.py --quick`；PR 前全绿 `uv run python scripts/check.py`（pytest、覆盖率`>=90%`、`fts5_bm25>=90%`、注释/类型、配置/CI `bash -n`/Compose、0 断链、文档体积、`git diff --check`）。
+4. **自检门禁**：快速 `uv run python scripts/check.py --quick`；PR 前全绿 `uv run python scripts/check.py`（pytest、覆盖率`>=90%`、`fts5_bm25>=90%`、注释/类型、配置/CI、隐私/怪字符/测试卫生棘轮、0 断链、文档体积、`git diff --check`）。
 
 ## 三、评测、Review 与 GitHub 交付
 
@@ -41,5 +41,5 @@
    - **L2** 独立只读 Reviewer 审 `git diff main...HEAD`，减法拦截且禁泛泛好评（挑 2–3 处最可疑逻辑构造输入实跑取证）；
    - **L3** Owner 终审合并。
 4. **单源状态卡与三句收口**：
-   - 本文件硬上限 `<= 5 KB`（5120 B），[dev-log.md](docs/dev-log.md) 为单源状态卡硬上限 `<= 6 KB`（6144 B），交付前**原地覆盖更新**（SHA、指标、近期里程碑与遗留边界），旧历史归档 `docs/archive/` 禁无限追加，均由 `scripts/check.py` 机械守卫。
+   - 本文件硬上限 `<= 5 KB`（5120 B）、[dev-log.md](docs/dev-log.md) 原地状态卡 `<= 6 KB`（6144 B）、[architecture.md](docs/architecture.md) 总览 `<= 12 KB`（12288 B），交付前原地覆盖更新状态卡，旧历史归档 `docs/archive/`，均由 `scripts/check.py` 机械守卫。
    - 独立任务/PR 完成后，主动用 ≤3 句大白话讲清：① 什么边界会出事 ② 靠哪条核心规则兜底 ③ 为何不能更简单一刀切。
