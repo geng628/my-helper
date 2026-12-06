@@ -109,9 +109,12 @@ jobs:
               conn = http.client.HTTPConnection("127.0.0.1", 8765, timeout=5)
               try:
                   hdrs = dict(headers or {})
-                  raw = json.dumps(body).encode("utf-8") if body is not None else None
-                  if raw is not None:
-                      hdrs.setdefault("Content-Type", "application/json")
+                  if isinstance(body, (bytes, bytearray)):
+                      raw = bytes(body)
+                  else:
+                      raw = json.dumps(body).encode("utf-8") if body is not None else None
+                      if raw is not None:
+                          hdrs.setdefault("Content-Type", "application/json")
                   conn.request(method, path, body=raw, headers=hdrs)
                   resp = conn.getresponse()
                   return resp.status, list(resp.getheaders()), resp.read().decode("utf-8")
@@ -224,7 +227,7 @@ jobs:
               st_after, _h, after_body = _req("GET", "/api/status", headers=cookie_hdr)
               assert st_after == 200 and json.loads(after_body)["llm_configured"] is True
 
-              # 7) /api/watch/instructions 原子更新 /app/data/workspace/watch/WATCH.md
+              # 7) /api/watch/instructions 原子更新 /app/data/workspace/watch/WATCH.md，并验真附件上传/安全下载与阻断 data/config
               st_watch, _h, watch_body = _req(
                   "POST",
                   "/api/watch/instructions",
@@ -233,6 +236,27 @@ jobs:
               )
               assert st_watch == 200 and "容器沙箱全链路验真" in json.loads(watch_body)["watch_md"]
               assert "容器沙箱全链路验真" in Path("/app/data/workspace/watch/WATCH.md").read_text(encoding="utf-8")
+
+              st_up, _h, up_body = _req(
+                  "POST",
+                  "/api/uploads",
+                  headers={**cookie_hdr, "X-Filename": "ci_probe.txt", "Content-Type": "text/plain"},
+                  body=b"ci-upload-ok\n",
+              )
+              assert st_up == 200, f"Upload failed: {st_up} {up_body}"
+              up_rel = json.loads(up_body)["rel_path"]
+              assert up_rel.startswith("uploads/") and (Path("/app/data/workspace") / up_rel).is_file()
+
+              st_dl, dl_hdrs, dl_body = _req("GET", f"/api/workspace/file?path={up_rel}", headers=cookie_hdr)
+              dl_hdr_map = {k.lower(): v for k, v in dl_hdrs}
+              assert st_dl == 200 and dl_body == "ci-upload-ok\n"
+              assert dl_hdr_map["x-content-type-options"] == "nosniff"
+              assert dl_hdr_map["content-disposition"].startswith("attachment; filename=")
+
+              st_dl_bad, _h, dl_bad_body = _req(
+                  "GET", "/api/workspace/file?path=../config/models.dsl", headers=cookie_hdr
+              )
+              assert st_dl_bad == 400 and "sk-ci-docker-key" not in dl_bad_body
 
               # 8) SIGTERM 优雅退场（4 秒内退出码 0）
               t0 = time.monotonic()
@@ -288,6 +312,18 @@ jobs:
                   json.dumps({"command": "python3 -c 'from pathlib import Path; Path(\"/app/ro_probe\").write_text(\"x\")'"}),
               )
               assert r_ro.is_error, f"Expected EROFS failure in sandbox run_command: {r_ro}"
+
+              r_send = sandbox_app.tools.execute(
+                  "send_file",
+                  json.dumps({"path": "sandbox_probe.py", "caption": "ci probe"}),
+              )
+              assert not r_send.is_error and "sandbox_probe.py" in r_send.content, f"send_file failed: {r_send}"
+
+              r_send_bad = sandbox_app.tools.execute(
+                  "send_file",
+                  json.dumps({"path": "data/config/models.dsl"}),
+              )
+              assert r_send_bad.is_error and "sk-ci-docker-key" not in r_send_bad.content
 
               r_stat = sandbox_app.tools.execute("get_runtime_status", "{}")
               assert not r_stat.is_error and "sk-ci-docker-key" not in r_stat.content
