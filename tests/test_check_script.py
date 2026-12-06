@@ -337,47 +337,63 @@ def test_summarize_evals_output_extracts_pass_rate_and_metrics() -> None:
     assert _summarize_evals_output(sample) == "38/40 (95.0%), recall=0.9483, MRR=0.9483"
 
 
-# 验证核心文档体积上限守卫按 UTF-8 字节精准拦截 5120/6144 边界、缺失文件并输出中文修复建议
+# 验证核心文档体积上限守卫按 UTF-8 字节精准拦截 5120/6144/12288 边界、缺失文件并输出中文修复建议
 def test_check_doc_size_budgets_boundaries_utf8_bytes_and_missing_files(tmp_path: Path) -> None:
     from scripts.check import DOC_SIZE_BUDGETS, check_doc_size_budgets, run_checks
 
-    assert dict(DOC_SIZE_BUDGETS) == {"AGENTS.md": 5120, "docs/dev-log.md": 6144}
+    assert dict(DOC_SIZE_BUDGETS) == {
+        "AGENTS.md": 5120,
+        "docs/dev-log.md": 6144,
+        "docs/architecture.md": 12288,
+    }
 
     # 1) 缺失核心文档必须失败并给出明确路径与中文修复提示
     missing_res = check_doc_size_budgets(tmp_path)
     assert missing_res.ok is False
-    assert {issue.location for issue in missing_res.issues} == {"AGENTS.md", "docs/dev-log.md"}
+    assert {issue.location for issue in missing_res.issues} == {
+        "AGENTS.md",
+        "docs/dev-log.md",
+        "docs/architecture.md",
+    }
     assert all("补齐" in issue.fix_hint or "恢复" in issue.fix_hint for issue in missing_res.issues)
 
-    # 2) 恰好压线 5120 / 6144 字节（含多字节 UTF-8 中文字符，字符数远小于字节上限）应通过
+    # 2) 恰好压线 5120 / 6144 / 12288 字节（含多字节 UTF-8 中文字符，字符数远小于字节上限）应通过
     (tmp_path / "docs").mkdir(parents=True)
-    # "汉" 占 3 字节：1706 * 3 + 2 = 5120 字节；2048 * 3 = 6144 字节
+    # "汉"/"字"/"构" 均占 3 字节：1706*3+2=5120；2048*3=6144；4096*3=12288
     exact_agents = "汉" * 1706 + "ab"
     exact_devlog = "字" * 2048
+    exact_arch = "构" * 4096
     assert len(exact_agents.encode("utf-8")) == 5120 and len(exact_agents) < 5120
     assert len(exact_devlog.encode("utf-8")) == 6144 and len(exact_devlog) < 6144
+    assert len(exact_arch.encode("utf-8")) == 12288 and len(exact_arch) < 12288
     (tmp_path / "AGENTS.md").write_text(exact_agents, encoding="utf-8")
     (tmp_path / "docs" / "dev-log.md").write_text(exact_devlog, encoding="utf-8")
+    (tmp_path / "docs" / "architecture.md").write_text(exact_arch, encoding="utf-8")
 
     ok_res = check_doc_size_budgets(tmp_path)
     assert ok_res.ok is True
     assert "5120/5120B" in ok_res.summary
     assert "6144/6144B" in ok_res.summary
+    assert "12288/12288B" in ok_res.summary
 
-    # 3) 超出 1 字节（5121 / 6145 字节，Unicode 字符数仍远小于上限）必须精准失败并输出归档/原地覆盖提示
+    # 3) 超出 1 字节（5121 / 6145 / 12289 字节，Unicode 字符数仍远小于上限）必须精准失败并输出归档/原地覆盖提示
     over_agents = "汉" * 1707  # 5121 bytes, 1707 chars
     over_devlog = "字" * 2048 + "x"  # 6145 bytes, 2049 chars
+    over_arch = "构" * 4096 + "x"  # 12289 bytes, 4097 chars
     assert len(over_agents.encode("utf-8")) == 5121 and len(over_agents) < 5120
     assert len(over_devlog.encode("utf-8")) == 6145 and len(over_devlog) < 6144
+    assert len(over_arch.encode("utf-8")) == 12289 and len(over_arch) < 12288
     (tmp_path / "AGENTS.md").write_text(over_agents, encoding="utf-8")
     (tmp_path / "docs" / "dev-log.md").write_text(over_devlog, encoding="utf-8")
+    (tmp_path / "docs" / "architecture.md").write_text(over_arch, encoding="utf-8")
 
     over_res = check_doc_size_budgets(tmp_path)
     assert over_res.ok is False
     by_loc = {issue.location: issue for issue in over_res.issues}
-    assert set(by_loc) == {"AGENTS.md", "docs/dev-log.md"}
+    assert set(by_loc) == {"AGENTS.md", "docs/dev-log.md", "docs/architecture.md"}
     assert "5121" in by_loc["AGENTS.md"].detail and "5120" in by_loc["AGENTS.md"].detail
     assert "6145" in by_loc["docs/dev-log.md"].detail and "6144" in by_loc["docs/dev-log.md"].detail
+    assert "12289" in by_loc["docs/architecture.md"].detail and "12288" in by_loc["docs/architecture.md"].detail
     for issue in over_res.issues:
         assert "docs/archive/" in issue.fix_hint
         assert "原地覆盖" in issue.fix_hint
@@ -393,6 +409,7 @@ def test_check_doc_size_budgets_boundaries_utf8_bytes_and_missing_files(tmp_path
     # 恢复压线体积后 --static-only 对应项与 CLI 退出码均应转绿
     (tmp_path / "AGENTS.md").write_text(exact_agents, encoding="utf-8")
     (tmp_path / "docs" / "dev-log.md").write_text(exact_devlog, encoding="utf-8")
+    (tmp_path / "docs" / "architecture.md").write_text(exact_arch, encoding="utf-8")
     static_pass = run_checks(tmp_path, static_only=True)
     size_results_ok = [item for item in static_pass if "体积" in item.name]
     assert len(size_results_ok) == 1 and size_results_ok[0].ok is True
@@ -416,6 +433,7 @@ def test_check_oss_privacy_blocks_secrets_personal_paths_and_tracked_env(tmp_pat
     (tmp_path / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
     (tmp_path / "docs").mkdir(parents=True)
     (tmp_path / "docs" / "dev-log.md").write_text("# DevLog\n", encoding="utf-8")
+    (tmp_path / "docs" / "architecture.md").write_text("# Arch\n", encoding="utf-8")
     (tmp_path / ".env.example").write_text("OPENAI_API_KEY=replace-me\n", encoding="utf-8")
     (tmp_path / "config").mkdir(parents=True)
     (tmp_path / "config" / "models.example.dsl").write_text("use deepseek sk-demo\n", encoding="utf-8")
@@ -512,6 +530,7 @@ def test_check_invisible_chars_blocks_bidi_zw_nul_and_respects_allowlist(tmp_pat
     (tmp_path / "AGENTS.md").write_text("# Agents\r\n", encoding="utf-8")
     (tmp_path / "docs").mkdir(parents=True)
     (tmp_path / "docs" / "dev-log.md").write_text("# DevLog\n", encoding="utf-8")
+    (tmp_path / "docs" / "architecture.md").write_text("# Arch\n", encoding="utf-8")
     # Python 转义字面量与二进制图片中的空字节不得误报
     (tmp_path / "docs" / "escaped.py").write_text('PAYLOAD = "\\u200b\\u202e\\x00"\n', encoding="utf-8")
     (tmp_path / "docs" / "icon.png").write_bytes(b"\x89PNG\x00\x00\xe2\x80\xae")
@@ -557,6 +576,7 @@ def test_check_test_hygiene_blocks_orphans_source_scraping_and_stale_ratchet(tmp
     (tmp_path / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
     (tmp_path / "docs").mkdir(parents=True)
     (tmp_path / "docs" / "dev-log.md").write_text("# DevLog\n", encoding="utf-8")
+    (tmp_path / "docs" / "architecture.md").write_text("# Arch\n", encoding="utf-8")
     tests_dir = tmp_path / "tests"
     tests_dir.mkdir(parents=True)
 

@@ -171,10 +171,10 @@ my_helper_v2/
 ├── evals/                     # 顶层离线与实模评测套件（search / agent / memory / download）
 ├── tests/                     # 确定性单测、离线端到端用户旅程、宿主隔离、跨协议契约、模糊/差分与架构守卫
 ├── docs/
+│   ├── non-goals.md           # 产品定位与“明确不做”清单（防止演进失控膨胀）
 │   ├── decisions/             # 轻量架构决策记录（ADR：Docker 沙箱完整 Shell、附件收发与运行态自省）
-│   ├── architecture.md        # 完整架构剖析、插件主板、KV Cache、动态压缩与纵深安全详解
-│   ├── mvp-design.md          # 系统设计图、模块职责与工程权衡
-│   ├── archive/               # 历史演进日志、排坑档案与评测全量归档
+│   ├── architecture.md        # 精简架构总览（<= 12 KB：三层依赖图、核心数据流、安全不变量与 Why 指针）
+│   ├── archive/               # 历史归档（dev-log 详录与早期设计稿 mvp-design-v1.md）
 │   └── dev-log.md             # 原地覆盖当前状态卡（<= 6 KB：基线、指标、近期里程碑与下一步）
 ├── AGENTS.md                  # 协作规范、TDD 与原子提交/Rebase 研发流程
 └── pyproject.toml
@@ -186,11 +186,11 @@ my_helper_v2/
 
 | 文档 | 内容说明 |
 | --- | --- |
+| [docs/non-goals.md](docs/non-goals.md) | 产品定位与“明确不做（Non-Goals）”清单，守住零依赖、单人自托管与极简单层内核边界 |
 | [docs/decisions/](docs/decisions/README.md) | 轻量架构决策目录（ADR）：Docker 只读沙箱完整 Shell、通道附件收发闭环与运行态自省 |
-| [docs/architecture.md](docs/architecture.md) | 完整架构剖析：共享底座与三层漏斗、Pi ch04 翻译器、五大插件插槽、KV Cache、动态压缩红线与纵深安全 |
-| [docs/mvp-design.md](docs/mvp-design.md) | 系统设计图、核心模块职责拆解与工程权衡 |
+| [docs/architecture.md](docs/architecture.md) | 精简架构总览（`<= 12 KB`）：共享底座与三层漏斗依赖图、五大插件插槽、KV Cache/读写解耦与纵深安全不变量 |
 | [docs/dev-log.md](docs/dev-log.md) | 原地覆盖更新的当前状态卡（`<= 6 KB`：主干基线、最新验证与评测指标、近期里程碑与下一步） |
-| [docs/archive/dev-log-history.md](docs/archive/dev-log-history.md) | 历史全量演进归档（截至 `#157` 的架构快照、ADR 详述、排坑档案与评测总账） |
+| [docs/archive/dev-log-history.md](docs/archive/dev-log-history.md) | 历史全量演进归档（截至 `#157` 的架构快照、排坑档案与评测总账；早期初稿归档见 [mvp-design-v1.md](docs/archive/mvp-design-v1.md)） |
 | [AGENTS.md](AGENTS.md) | 跨会话协作红线、代码与测试规范、AST 架构守卫及原子提交/Rebase 流程 |
 
 ## License
