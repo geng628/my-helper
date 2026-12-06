@@ -42,7 +42,7 @@ DEFAULT_BACKGROUND_MAX_SECONDS = 120.0
 DEFAULT_BACKGROUND_MAX_PUSHES = 3
 DEFAULT_PROACTIVE_LOOKBACK_DAYS = 7
 BLOCKED_BACKGROUND_TOOLS = frozenset(
-    {"remember_fact", "save_rule", "save_study_card", "schedule_job", "cancel_job"}
+    {"remember_fact", "save_rule", "save_study_card", "schedule_job", "cancel_job", "send_file"}
 )
 
 __all__ = [

@@ -12,7 +12,6 @@ DEFAULT_REJECT_SEGMENTS = (
     ".git",
     "state",
     ".ssh",
-    "uploads",
     "models.dsl",
     "models.json",
     "telegram.json",

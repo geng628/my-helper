@@ -41,6 +41,7 @@ from personal_assistant.ai import (
     ThinkingDelta,
     unwrap_invoker,
 )
+from personal_assistant.assistant.attachments import OutboundFile, OutboundFileCollector
 from personal_assistant.assistant.telegram_client import redact_telegram_token
 from personal_assistant.assistant.background_turn import (
     DEFAULT_BACKGROUND_MAX_PUSHES,
@@ -633,13 +634,13 @@ class AssistantApp:
             abort_signal=abort_signal,
         )
 
-    # 采样本轮逻辑时钟与上下文快照，组装模型输入 Context 与工具执行期上下文
+    # 采样本轮逻辑时钟与上下文快照，组装模型输入 Context、独立出站文件收集器与工具执行期上下文
     def _prepare_turn_context(
         self,
         chat_id: str,
         clean_text: str,
         turn_tag: str,
-    ) -> tuple[Context, dict[str, object], str, int]:
+    ) -> tuple[Context, dict[str, object], OutboundFileCollector, str, int]:
         turn_day, turn_created_at = self._turn_clock_stamp()
         self.context_assembler.maybe_archive_expired(turn_day)
         compaction, active_all = self.state.get_context_snapshot(chat_id)
@@ -648,6 +649,7 @@ class AssistantApp:
         before_msg_id = self.state.max_message_id() + 1
 
         registry = self._tool_registry
+        outbound_collector = OutboundFileCollector()
         turn_ctx: dict[str, object] = {
             "chat_id": chat_id,
             "user_text": clean_text,
@@ -655,6 +657,7 @@ class AssistantApp:
             "turn_tag": turn_tag,
             "today": turn_day,
             "history_db_path": self.state.db_path,
+            "outbound_collector": outbound_collector,
         }
         system_prompt = self.get_session_system_prompt(chat_id, registry)
         summary_text = str(compaction.get("summary") or "").strip()
@@ -667,7 +670,7 @@ class AssistantApp:
             today=turn_day,
             elision_notice=elision_notice,
         )
-        return context, turn_ctx, turn_created_at, snapshot_compacted_until
+        return context, turn_ctx, outbound_collector, turn_created_at, snapshot_compacted_until
 
     # 构造单轮前置工具调用安全钩子：追踪网络工具污染并阻断同轮后续全局行为规则保存
     @staticmethod
@@ -740,6 +743,7 @@ class AssistantApp:
         guarded_llm: GuardedTurnLLM,
         thinking_parts: list[str],
         traces: list[dict[str, object]],
+        outbound_files: tuple[OutboundFile, ...],
         start_idx: int,
     ) -> dict[str, object]:
         if fact_used:
@@ -771,6 +775,7 @@ class AssistantApp:
             "chat_id": chat_id,
             "message_id": assistant_msg_id,
             "tool_calls": traces,
+            "files": [item.to_dict() for item in outbound_files],
             "cache": self.cache_monitor.summary(since=start_idx, session_key=chat_id),
             "consolidation_scheduled": scheduled,
             "compaction_scheduled": compact_scheduled,
@@ -824,7 +829,7 @@ class AssistantApp:
                             "chat_id": chat_id,
                         }
                     else:
-                        context, turn_ctx, turn_created_at, snapshot_compacted_until = (
+                        context, turn_ctx, outbound_collector, turn_created_at, snapshot_compacted_until = (
                             self._prepare_turn_context(chat_id, clean_text, turn_tag)
                         )
                         traces: list[dict[str, object]] = []
@@ -910,6 +915,7 @@ class AssistantApp:
                                 guarded_llm=guarded_llm,
                                 thinking_parts=thinking_parts,
                                 traces=traces,
+                                outbound_files=outbound_collector.snapshot(),
                                 start_idx=start_idx,
                             )
                 finally:
