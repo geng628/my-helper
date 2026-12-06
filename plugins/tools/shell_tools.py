@@ -34,6 +34,8 @@ from personal_assistant.shared.primitives import (
     REPO_ROOT,
     is_sandbox_shell_enabled,
     require_non_negative_float,
+    supports_nonreaping_wait,
+    wait_process_exit_without_reaping,
 )
 
 DEFAULT_ALLOWED_EXECUTABLES = ("ls", "find", "grep", "rg", "wc", "head", "tail", "cat", "pwd", "date", "df", "git", "pytest")
@@ -765,15 +767,22 @@ def _build_isolated_env(safe_path: str, isolated_home: str) -> dict[str, str]:
     }
 
 
-# 在守护线程中流式读取管道字节，超过硬上限即停止缓冲并唤醒主线程强杀进程组
+# 在守护线程中用底层 os.read 流式读取管道字节，超过硬上限即停止缓冲并唤醒主线程强杀进程组
 def _read_pipe_limited(
     pipe: IO[bytes] | None, limit: int, chunks: list[bytes], overflow: threading.Event, wake: threading.Event
 ) -> None:
     if pipe is None:
         return
+    fd = pipe.fileno()
     total = 0
     try:
-        while block := pipe.read(16384):
+        while True:
+            try:
+                block = os.read(fd, 16384)
+            except InterruptedError:
+                continue
+            if not block:
+                break
             remaining = limit - total
             if remaining > 0:
                 chunks.append(block[:remaining])
@@ -791,7 +800,7 @@ def _read_pipe_limited(
             pass
 
 
-# 强制向未回收子进程所属进程组发送 SIGTERM/SIGKILL 并回收，避免已回收 PID 复用误杀且兼顾僵尸组长+存活孙进程
+# 强制向未回收子进程所属进程组发送 SIGTERM/SIGKILL 并回收：优雅等待期绝不提前 reap，确保 SIGKILL 发出时 PID 仍钉住防复用误杀
 def _kill_process_group(proc: subprocess.Popen[bytes], *, graceful_timeout: float = 0.0) -> None:
     if proc.returncode is not None:
         return
@@ -799,20 +808,22 @@ def _kill_process_group(proc: subprocess.Popen[bytes], *, graceful_timeout: floa
         try:
             os.killpg(proc.pid, signal.SIGTERM)
         except OSError:
-            try:
-                proc.terminate()
-            except OSError:
-                pass
-        deadline = time.monotonic() + graceful_timeout
-        while proc.poll() is None and time.monotonic() < deadline:
-            time.sleep(0.01)
+            if proc.returncode is None:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+        wait_process_exit_without_reaping(proc.pid, timeout=graceful_timeout)
+    if proc.returncode is not None:
+        return
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except OSError:
-        try:
-            proc.kill()
-        except OSError:
-            pass
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
     try:
         proc.wait(timeout=2.0)
     except subprocess.TimeoutExpired:
@@ -840,19 +851,13 @@ def _run_subprocess_limited(
     overflow, wake = threading.Event(), threading.Event()
     unsub: object = None
     threads: tuple[threading.Thread, ...] = ()
+    started_flags = [False, False, False]
 
-    # 等待子进程退出并唤醒主线程（用 WNOWAIT 暂不回收 PID，确保孙进程持有管道时仍可安全按 PGID 清理）
+    # 等待子进程退出并唤醒主线程（优先非回收等待以保 PID 钉住，确保孙进程持有管道时仍可安全按 PGID 清理）
     def _wait_proc() -> None:
         try:
-            if hasattr(os, "waitid") and hasattr(os, "WNOWAIT"):
-                while True:
-                    try:
-                        os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT)
-                        break
-                    except InterruptedError:
-                        continue
-                    except ChildProcessError:
-                        break
+            if supports_nonreaping_wait():
+                wait_process_exit_without_reaping(proc.pid, timeout=None)
             else:
                 proc.wait()
         finally:
@@ -865,8 +870,9 @@ def _run_subprocess_limited(
             threading.Thread(target=_read_pipe_limited, args=(proc.stderr, max_capture_bytes, err_chunks, overflow, wake), daemon=True),
             threading.Thread(target=_wait_proc, daemon=True),
         )
-        for th in threads:
+        for idx, th in enumerate(threads):
             th.start()
+            started_flags[idx] = True
 
         waited = wake.wait(timeout=timeout)
         if abort_signal is not None and abort_signal.aborted:
@@ -880,9 +886,13 @@ def _run_subprocess_limited(
                 th.join(timeout=1.0)
             return -1, "", "", f"错误：命令执行超时（>{timeout:g}s）。"
 
+        # 共享短截止窗口等待管道读尽，超时仍存活说明有孙进程占住管道，趁 PID 仍钉住立即按 PGID 强杀
+        join_deadline = time.monotonic() + 0.25
         for th in threads:
-            th.join(timeout=0.5)
-        if any(th.is_alive() for th in threads[:2]) or proc.poll() is None:
+            rem = max(0.0, join_deadline - time.monotonic())
+            if th.is_alive():
+                th.join(timeout=rem)
+        if any(th.is_alive() for th in threads[:2]) or proc.returncode is None:
             _kill_process_group(proc)
             for th in threads:
                 th.join(timeout=1.0)
@@ -898,15 +908,25 @@ def _run_subprocess_limited(
         )
     except BaseException:
         _kill_process_group(proc)
-        for th in threads:
-            if th.is_alive():
+        for idx, th in enumerate(threads):
+            if started_flags[idx] and th.is_alive():
                 th.join(timeout=1.0)
         raise
     finally:
         if callable(unsub):
             unsub()
-        if proc.poll() is None:
+        if proc.returncode is None:
             _kill_process_group(proc)
+        if not started_flags[0] and proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+        if not started_flags[1] and proc.stderr is not None:
+            try:
+                proc.stderr.close()
+            except OSError:
+                pass
 
 
 # 在安全策略护栏内执行单条受控命令，返回结构化 ToolExecutionResult（非法策略、超时、溢出与非零退出均标为 is_error）
@@ -985,7 +1005,7 @@ DEFAULT_SANDBOX_BG_YIELD_MS = 250
 MAX_SANDBOX_YIELD_MS = 30_000
 DEFAULT_SANDBOX_READ_WAIT_S = 5.0
 MAX_SANDBOX_READ_WAIT_S = 60.0
-DEFAULT_SANDBOX_MAX_EXECUTIONS = 32
+DEFAULT_SANDBOX_MAX_EXECUTIONS = 12
 DEFAULT_SANDBOX_BUFFER_BYTES = 512 * 1024
 _SECRET_ENV_KEY_RE = re.compile(
     r"(?:^|_)(?:API_?KEYS?|SECRETS?|TOKENS?|PASSWORDS?|PASSWD|PRIVATE_KEYS?|CREDENTIALS?|AUTH)(?:$|_)",
@@ -1303,43 +1323,61 @@ class SandboxProcessManager:
         evicted_running: list[_ExecutionRecord] = []
         rec: _ExecutionRecord | None = None
         reader: threading.Thread | None = None
-        with self._lock:
-            if not self._closed:
-                while len(self._records) >= self._max_executions:
-                    finished = [r for r in self._records.values() if r.done_event.is_set()]
-                    if finished:
-                        oldest = min(finished, key=lambda r: r.last_accessed)
-                        self._records.pop(oldest.execution_id, None)
-                    else:
-                        oldest_running = min(self._records.values(), key=lambda r: r.last_accessed)
-                        victim = self._records.pop(oldest_running.execution_id, None)
-                        if victim is not None:
-                            evicted_running.append(victim)
-                exec_id = self._next_id
-                self._next_id += 1
-                rec = _ExecutionRecord(
-                    execution_id=exec_id,
-                    command=command,
-                    cwd=str(cwd),
-                    proc=proc,
-                    run_in_background=run_in_background,
-                    max_buffer_bytes=self._max_buffer_bytes,
-                    on_complete=on_complete,
-                )
-                if hard_timeout_s > 0.0:
-                    timer = threading.Timer(hard_timeout_s, self._on_hard_timeout, args=(rec,))
-                    timer.daemon = True
-                    rec.timer = timer
-                    timer.start()
-                reader = threading.Thread(
-                    target=self._pump_and_reap,
-                    args=(rec,),
-                    name=f"sandbox-shell-{exec_id}",
-                    daemon=True,
-                )
-                rec.reader_thread = reader
-                reader.start()
-                self._records[exec_id] = rec
+        timer: threading.Timer | None = None
+        reader_started = False
+        try:
+            with self._lock:
+                if not self._closed:
+                    exec_id = self._next_id
+                    self._next_id += 1
+                    rec = _ExecutionRecord(
+                        execution_id=exec_id,
+                        command=command,
+                        cwd=str(cwd),
+                        proc=proc,
+                        run_in_background=run_in_background,
+                        max_buffer_bytes=self._max_buffer_bytes,
+                        on_complete=on_complete,
+                    )
+                    if hard_timeout_s > 0.0:
+                        timer = threading.Timer(hard_timeout_s, self._on_hard_timeout, args=(rec,))
+                        timer.daemon = True
+                        rec.timer = timer
+                        timer.start()
+                    reader = threading.Thread(
+                        target=self._pump_and_reap,
+                        args=(rec,),
+                        name=f"sandbox-shell-{exec_id}",
+                        daemon=True,
+                    )
+                    rec.reader_thread = reader
+                    reader.start()
+                    reader_started = True
+                    while len(self._records) >= self._max_executions:
+                        finished = [r for r in self._records.values() if r.done_event.is_set()]
+                        if finished:
+                            oldest = min(finished, key=lambda r: r.last_accessed)
+                            self._records.pop(oldest.execution_id, None)
+                        else:
+                            oldest_running = min(self._records.values(), key=lambda r: r.last_accessed)
+                            victim = self._records.pop(oldest_running.execution_id, None)
+                            if victim is not None:
+                                evicted_running.append(victim)
+                    self._records[exec_id] = rec
+        except BaseException:
+            if rec is not None:
+                rec.mark_finish_reason("stopped")
+            if timer is not None:
+                timer.cancel()
+            if not reader_started and proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+            _kill_process_group(proc)
+            if reader_started and reader is not None and reader.is_alive():
+                reader.join(timeout=1.5)
+            raise
 
         if rec is None or reader is None:
             if proc.stdout is not None:
@@ -1364,6 +1402,9 @@ class SandboxProcessManager:
         if not run_in_background and abort_signal is not None and abort_signal.aborted and not rec.done_event.is_set():
             if rec.mark_finish_reason("stopped"):
                 _kill_process_group(rec.proc, graceful_timeout=0.15)
+            timer_ab = rec.timer
+            if timer_ab is not None:
+                timer_ab.cancel()
             reader.join(timeout=1.5)
         return self._collect_result(rec)
 
@@ -1414,6 +1455,9 @@ class SandboxProcessManager:
             raise KeyError(f"未找到 execution_id={execution_id} 对应的运行任务。")
         if rec.mark_finish_reason("stopped"):
             _kill_process_group(rec.proc, graceful_timeout=0.2)
+        timer = rec.timer
+        if timer is not None:
+            timer.cancel()
         if rec.reader_thread is not None and rec.reader_thread.is_alive():
             rec.reader_thread.join(timeout=2.0)
         output, status, exit_code, reason, duration_ms, _ = rec.consume_new_output()

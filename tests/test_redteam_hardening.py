@@ -594,3 +594,302 @@ def test_commit1_open_http_request_redirect_and_auth_header_hardening() -> None:
         target_srv.server_close()
         t_origin.join(timeout=3.0)
         t_target.join(timeout=3.0)
+
+
+# =============================================================================
+# Commit 2: Watch 管道防挂死、探针孙进程与 PID 复用竞态修复、沙箱资源泄漏清理
+# =============================================================================
+
+
+# 验证 sources/*.jsonl 为 FIFO 命名管道时 collect_jsonl_sources 必须非阻塞立即拒绝，绝不挂死守护与停机
+def test_commit2_collect_jsonl_sources_rejects_fifo_without_blocking(tmp_path: Path) -> None:
+    import os
+    import time
+
+    from personal_assistant.assistant.watch_collectors import collect_jsonl_sources
+
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("当前平台不支持 os.mkfifo")
+
+    store = WatchStore(tmp_path / "data")
+    store.sources_dir.mkdir(parents=True, exist_ok=True)
+    fifo_path = store.sources_dir / "trap.jsonl"
+    os.mkfifo(fifo_path)
+
+    done = threading.Event()
+    result_box: list[object] = []
+
+    # 在后台线程运行采集以便在未修复代码阻塞时能安全解除并报告超时失败
+    def _runner() -> None:
+        try:
+            result_box.append(collect_jsonl_sources(store))
+        finally:
+            done.set()
+
+    t0 = time.monotonic()
+    worker = threading.Thread(target=_runner, daemon=True)
+    worker.start()
+    finished = done.wait(timeout=1.5)
+    elapsed = time.monotonic() - t0
+    if not finished:
+        # 仅当旧代码卡死在阻塞 open 时向 FIFO 写端解锁，防止测试进程挂死
+        try:
+            wfd = os.open(fifo_path, os.O_WRONLY | os.O_NONBLOCK)
+            os.close(wfd)
+        except OSError:
+            pass
+        worker.join(timeout=2.0)
+    assert finished, f"collect_jsonl_sources 在 FIFO 上阻塞超过 1.5s（实测 {elapsed:.2f}s）"
+    assert elapsed < 1.0
+    reports = result_box[0]
+    assert isinstance(reports, list) and len(reports) == 1
+    assert reports[0].status == "failed"
+    assert "非普通文件" in reports[0].detail
+
+
+# 验证 _run_probe_process 在孙进程占用管道时毫秒级清理且不挂死、不崩 BufferedReader、且绝不 post-reap 误杀 PID
+def test_commit2_probe_process_kills_grandchild_fast_and_guards_post_reap_killpg(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+    import time
+
+    from personal_assistant.ai import AbortController
+    from personal_assistant.assistant import watch_collectors as wc_mod
+
+    pid_file = tmp_path / "grandchild.pid"
+    script = f"sleep 6 >/dev/stdout 2>&1 & echo $! > {pid_file}; echo probe_ok; exit 0"
+    t0 = time.monotonic()
+    rc, out, _err, reason = wc_mod._run_probe_process(
+        ["sh", "-c", script],
+        cwd=tmp_path,
+        timeout_seconds=4.0,
+        abort_signal=None,
+    )
+    elapsed = time.monotonic() - t0
+    assert elapsed < 1.5, f"孙进程持有 stdout 时 _run_probe_process 挂起过久：{elapsed:.2f}s"
+    assert rc == 0
+    assert reason == ""
+    assert b"probe_ok" in out
+    gc_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    # 等待内核完成孙进程 SIGKILL 回收后确认孙进程彻底消失
+    deadline = time.monotonic() + 1.5
+    still_alive = True
+    while time.monotonic() < deadline:
+        try:
+            os.kill(gc_pid, 0)
+        except ProcessLookupError:
+            still_alive = False
+            break
+        except PermissionError:
+            still_alive = False
+            break
+        time.sleep(0.02)
+    assert not still_alive, f"探针孙进程 PID={gc_pid} 泄漏存活"
+
+    # 验证已回收探针进程后，即使 abort_signal 并发触发也绝不向已回收 PID 调用 os.killpg
+    post_reap_killpg: list[tuple[int, int]] = []
+    real_killpg = os.killpg
+    observed_procs: list[object] = []
+    real_popen = wc_mod.subprocess.Popen
+
+    # 捕获 Popen 实例以记录 killpg 调用瞬间的 returncode 状态
+    def _spy_popen(*args: object, **kwargs: object) -> object:
+        proc = real_popen(*args, **kwargs)
+        observed_procs.append(proc)
+        return proc
+
+    # 拦截 os.killpg，若目标 proc 已被回收（returncode is not None）则记录违规
+    def _spy_killpg(pgid: int, sig: int) -> None:
+        for p in observed_procs:
+            if getattr(p, "pid", None) == pgid and getattr(p, "returncode", None) is not None:
+                post_reap_killpg.append((pgid, sig))
+        real_killpg(pgid, sig)
+
+    monkeypatch.setattr(wc_mod.subprocess, "Popen", _spy_popen)
+    monkeypatch.setattr(wc_mod.os, "killpg", _spy_killpg)
+    ctrl = AbortController()
+    rc2, out2, _err2, _reason2 = wc_mod._run_probe_process(
+        ["sh", "-c", "echo fast_done"],
+        cwd=tmp_path,
+        timeout_seconds=3.0,
+        abort_signal=ctrl.signal,
+    )
+    ctrl.abort("late-abort")
+    assert rc2 == 0 and b"fast_done" in out2
+    assert post_reap_killpg == [], f"检测到已回收 PID 后违规调用 killpg：{post_reap_killpg}"
+
+
+# 验证 _kill_process_group 在 graceful_timeout > 0 时必须先钉住 PID 发送 SIGKILL 再回收，严禁先 reap 后 killpg
+def test_commit2_kill_process_group_pins_pid_before_sigkill(monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+    import signal
+    import subprocess
+
+    from plugins.tools import shell_tools as st_mod
+
+    proc = subprocess.Popen(
+        ["sh", "-c", 'trap "exit 0" TERM; sleep 10'],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    killpg_records: list[tuple[int, int, int | None]] = []
+    real_killpg = os.killpg
+
+    # 记录每次 killpg 调用时的信号与 proc.returncode（若不为 None 说明已提前 reap 存在 PID 复用竞态）
+    def _spy_killpg(pgid: int, sig: int) -> None:
+        killpg_records.append((pgid, sig, proc.returncode))
+        real_killpg(pgid, sig)
+
+    monkeypatch.setattr(st_mod.os, "killpg", _spy_killpg)
+    try:
+        st_mod._kill_process_group(proc, graceful_timeout=0.4)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=2.0)
+
+    assert proc.returncode is not None
+    sigkill_records = [rec for rec in killpg_records if rec[1] == signal.SIGKILL]
+    assert len(sigkill_records) == 1
+    assert sigkill_records[0][2] is None, f"SIGKILL 发送前 proc.pid 已被提前回收：{killpg_records}"
+
+
+# 验证 SandboxProcessManager 线程启动失败零泄漏、stop_execution 取消定时器、以及 _run_subprocess_limited 关未启管道
+def test_commit2_sandbox_manager_cleanup_on_thread_start_failure_and_stop_timer_cancel(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+    import sys
+
+    from plugins.tools import shell_tools as st_mod
+
+    # 1) start_command 在 reader.start() 抛 RuntimeError（模拟 pids_limit 耗尽）时必须取消 timer、关 stdout、杀并回收 proc
+    mgr = st_mod.SandboxProcessManager(max_executions=4)
+    spawned_procs: list[subprocess.Popen[bytes]] = []
+    created_timers: list[threading.Timer] = []
+    real_popen = st_mod.subprocess.Popen
+    real_timer_cls = st_mod.threading.Timer
+    real_thread_start = threading.Thread.start
+
+    # 记录 start_command 创建的子进程对象
+    def _spy_popen(*args: object, **kwargs: object) -> subprocess.Popen[bytes]:
+        p = real_popen(*args, **kwargs)
+        spawned_procs.append(p)
+        return p
+
+    # 记录 start_command 创建的超时定时器对象
+    def _spy_timer(*args: object, **kwargs: object) -> threading.Timer:
+        t = real_timer_cls(*args, **kwargs)
+        created_timers.append(t)
+        return t
+
+    # 让 Timer.start 正常启动，仅在 reader 线程（sandbox-shell-*）启动时抛出 RuntimeError
+    def _fail_reader_start(self: threading.Thread) -> None:
+        if self.name.startswith("sandbox-shell-"):
+            raise RuntimeError("can't start new thread")
+        real_thread_start(self)
+
+    monkeypatch.setattr(st_mod.subprocess, "Popen", _spy_popen)
+    monkeypatch.setattr(st_mod.threading, "Timer", _spy_timer)
+    monkeypatch.setattr(threading.Thread, "start", _fail_reader_start)
+    try:
+        with pytest.raises(RuntimeError, match="can't start new thread"):
+            mgr.start_command(
+                f'"{sys.executable}" -c "import time; time.sleep(10)"',
+                cwd=tmp_path,
+                yield_time_ms=0,
+                hard_timeout_s=30.0,
+            )
+    finally:
+        monkeypatch.undo()
+
+    try:
+        assert len(spawned_procs) == 1
+        leaked_proc = spawned_procs[0]
+        assert leaked_proc.poll() is not None, "reader.start() 失败后子进程未终止回收"
+        assert leaked_proc.stdout is not None and leaked_proc.stdout.closed, "reader.start() 失败后 stdout FD 泄漏"
+        assert len(created_timers) == 1 and created_timers[0].finished.is_set(), "reader.start() 失败后 timer 未取消"
+        assert mgr._records == {}
+    finally:
+        if spawned_procs and spawned_procs[0].poll() is None:
+            spawned_procs[0].kill()
+            spawned_procs[0].wait(timeout=2.0)
+        for t in created_timers:
+            t.cancel()
+        mgr.close()
+
+    # 2) stop_execution 必须显式取消 rec.timer（即使 reader_thread 尚未执行 mark_finished）
+    mgr2 = st_mod.SandboxProcessManager(max_executions=4)
+    try:
+        started = mgr2.start_command(
+            f'"{sys.executable}" -c "import time; time.sleep(10)"',
+            cwd=tmp_path,
+            yield_time_ms=0,
+            hard_timeout_s=60.0,
+            run_in_background=True,
+        )
+        assert started.execution_id is not None
+        rec = mgr2._records[started.execution_id]
+        timer_ref = rec.timer
+        assert timer_ref is not None
+
+        # 模拟 reader_thread 暂未退出（mark_finished 尚未跑完）时调用 stop_execution，验证其主动取消 timer
+        orig_reader = rec.reader_thread
+        rec.reader_thread = None
+        mgr2.stop_execution(started.execution_id)
+        assert timer_ref.finished.is_set(), "stop_execution 未主动取消 rec.timer"
+        if orig_reader is not None and orig_reader.is_alive():
+            orig_reader.join(timeout=2.0)
+    finally:
+        mgr2.close()
+
+    # 3) _run_subprocess_limited 在第二个线程启动失败时必须关闭未启动管道并清理子进程
+    limited_procs: list[subprocess.Popen[bytes]] = []
+    start_count = 0
+
+    # 捕获 _run_subprocess_limited 创建的子进程
+    def _spy_limited_popen(*args: object, **kwargs: object) -> subprocess.Popen[bytes]:
+        p = real_popen(*args, **kwargs)
+        limited_procs.append(p)
+        return p
+
+    # 仅放行第 1 个管道线程，第 2 个线程启动时抛 RuntimeError
+    def _fail_second_thread(self: threading.Thread) -> None:
+        nonlocal start_count
+        start_count += 1
+        if start_count == 2:
+            raise RuntimeError("can't start second thread")
+        real_thread_start(self)
+
+    monkeypatch.setattr(st_mod.subprocess, "Popen", _spy_limited_popen)
+    monkeypatch.setattr(threading.Thread, "start", _fail_second_thread)
+    try:
+        with pytest.raises(RuntimeError, match="can't start second thread"):
+            st_mod._run_subprocess_limited(
+                (sys.executable, "-c", "import time; time.sleep(10)"),
+                cwd=tmp_path,
+                timeout=3.0,
+                env={},
+                max_capture_bytes=4096,
+            )
+    finally:
+        monkeypatch.undo()
+    assert len(limited_procs) == 1
+    lp = limited_procs[0]
+    try:
+        assert lp.poll() is not None
+        assert lp.stdout is not None and lp.stdout.closed
+        assert lp.stderr is not None and lp.stderr.closed, "_run_subprocess_limited 未关闭未启动读线程对应的 stderr 管道"
+    finally:
+        if lp.poll() is None:
+            lp.kill()
+            lp.wait(timeout=2.0)
+        if lp.stdout is not None and not lp.stdout.closed:
+            lp.stdout.close()
+        if lp.stderr is not None and not lp.stderr.closed:
+            lp.stderr.close()
