@@ -25,10 +25,25 @@ from personal_assistant.ai.protocol import (
 )
 
 
-# 将单条中立消息转为稳定可序列化的规范字典，供前缀复用率与失配归因计算使用
+# 将单条中立消息转为稳定可序列化的规范字典，供前缀复用率与失配归因计算使用（图片仅记录摘要指纹，绝不驻留原始 Base64）
 def _canonical_message_dict(message: UserMessage | AssistantMessage | ToolResultMessage) -> dict[str, object]:
     if isinstance(message, UserMessage):
-        return {"role": "user", "content": message.content}
+        if not message.images:
+            return {"role": "user", "content": message.content}
+        return {
+            "role": "user",
+            "content": message.content,
+            "images": [
+                {
+                    "type": "image",
+                    "media_type": img.media_type,
+                    "filename": img.filename,
+                    "size_bytes": img.decoded_size_bytes,
+                    "sha256": img.sha256,
+                }
+                for img in message.images
+            ],
+        }
     if isinstance(message, ToolResultMessage):
         return {
             "role": "tool_result",

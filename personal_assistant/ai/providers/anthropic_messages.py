@@ -95,18 +95,30 @@ def _serialize_messages(
     wire: list[dict[str, object]] = []
     for msg in context.messages:
         if isinstance(msg, UserMessage):
-            if not msg.content:
+            user_blocks: list[dict[str, object]] = []
+            if msg.content:
+                user_blocks.append({"type": "text", "text": msg.content})
+            for img in msg.images:
+                user_blocks.append(
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": img.media_type,
+                            "data": img.data_b64,
+                        },
+                    }
+                )
+            if not user_blocks:
                 if wire and wire[-1]["role"] == "user":
                     continue
-                block: dict[str, object] = {"type": "text", "text": " "}
-            else:
-                block = {"type": "text", "text": msg.content}
+                user_blocks.append({"type": "text", "text": " "})
             if wire and wire[-1]["role"] == "user":
                 content_list = wire[-1]["content"]
                 assert isinstance(content_list, list)
-                content_list.append(block)
+                content_list.extend(user_blocks)
             else:
-                wire.append({"role": "user", "content": [block]})
+                wire.append({"role": "user", "content": user_blocks})
         elif isinstance(msg, AssistantMessage):
             content_blocks: list[dict[str, object]] = []
             for item in msg.blocks:

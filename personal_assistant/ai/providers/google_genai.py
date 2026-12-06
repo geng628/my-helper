@@ -83,13 +83,24 @@ def _serialize_contents(context: Context) -> list[dict[str, object]]:
     contents: list[dict[str, object]] = []
     for msg in context.messages:
         if isinstance(msg, UserMessage):
-            part: dict[str, object] = {"text": msg.content}
+            user_parts: list[dict[str, object]] = []
+            if msg.content or not msg.images:
+                user_parts.append({"text": msg.content})
+            for img in msg.images:
+                user_parts.append(
+                    {
+                        "inlineData": {
+                            "mimeType": img.media_type,
+                            "data": img.data_b64,
+                        }
+                    }
+                )
             if contents and contents[-1]["role"] == "user":
                 parts_list = contents[-1]["parts"]
                 assert isinstance(parts_list, list)
-                parts_list.append(part)
+                parts_list.extend(user_parts)
             else:
-                contents.append({"role": "user", "parts": [part]})
+                contents.append({"role": "user", "parts": user_parts})
         elif isinstance(msg, AssistantMessage):
             model_parts: list[dict[str, object]] = []
             for block in msg.blocks:

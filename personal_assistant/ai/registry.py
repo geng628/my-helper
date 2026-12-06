@@ -349,6 +349,9 @@ def from_env(
     raw_cache = str(source.get("LLM_CACHE_RETENTION", "") or "").strip()
     if raw_cache:
         raw["cache_retention"] = raw_cache
+    raw_vision = str(source.get("LLM_VISION", "") or "").strip()
+    if raw_vision:
+        raw["vision"] = raw_vision
 
     profile = ModelProfile.from_dict("env", raw)
     return from_model_profile(profile, env=source, registry=registry)

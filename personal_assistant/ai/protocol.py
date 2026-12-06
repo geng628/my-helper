@@ -1,12 +1,19 @@
 """Layer 1 事件与契约协议层（Pi ch04 第二层）：纯数据契约、12 种统一流式事件、模型档案与翻译器协议，零内部导入。"""
 from __future__ import annotations
 
+import base64
+import binascii
+import hashlib
 import math
 import os
 import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Literal, Protocol, runtime_checkable
+
+ALLOWED_IMAGE_MEDIA_TYPES: frozenset[str] = frozenset(
+    {"image/png", "image/jpeg", "image/webp", "image/gif"}
+)
 
 ThinkingLevel = Literal["off", "minimal", "low", "medium", "high", "xhigh"]
 THINKING_LEVELS: tuple[ThinkingLevel, ...] = ("off", "minimal", "low", "medium", "high", "xhigh")
@@ -85,6 +92,73 @@ class TextBlock:
     text: str
 
 
+# 中立多模态图片内容块（仅允许 PNG/JPEG/WEBP/GIF 与合法 Base64，repr 绝不泄漏原始大串）
+@dataclass(frozen=True)
+class ImageBlock:
+    media_type: str
+    data_b64: str = field(repr=False)
+    filename: str = ""
+
+    # 校验图片 MIME 白名单、合法非空 Base64 与文件名类型（Layer 1 零 __setattr__ 约束）
+    def __post_init__(self) -> None:
+        if not isinstance(self.media_type, str) or self.media_type not in ALLOWED_IMAGE_MEDIA_TYPES:
+            allowed = "、".join(sorted(ALLOWED_IMAGE_MEDIA_TYPES))
+            raise ValueError(f"不支持的图片类型 {self.media_type!r}（仅允许：{allowed}）。")
+        if (
+            not isinstance(self.data_b64, str)
+            or not self.data_b64
+            or not self.data_b64.isascii()
+            or any(ch.isspace() for ch in self.data_b64)
+        ):
+            raise ValueError("图片 Base64 数据必须为非空且无空白字符的 ASCII 字符串。")
+        try:
+            decoded = base64.b64decode(self.data_b64, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise ValueError("图片 Base64 数据格式非法。") from exc
+        if not decoded:
+            raise ValueError("图片 Base64 解码结果不能为空。")
+        if not isinstance(self.filename, str):
+            raise TypeError("ImageBlock.filename 必须是字符串。")
+
+    # 从原始图片字节流便捷构造不可变 ImageBlock（自动规范化 MIME 大小写并做 Base64 编码）
+    @classmethod
+    def from_bytes(
+        cls,
+        data: bytes | bytearray,
+        media_type: str,
+        *,
+        filename: str = "",
+    ) -> "ImageBlock":
+        if not isinstance(data, (bytes, bytearray)) or not data:
+            raise ValueError("图片字节内容不能为空。")
+        norm_mime = str(media_type or "").strip().lower()
+        encoded = base64.b64encode(bytes(data)).decode("ascii")
+        return cls(media_type=norm_mime, data_b64=encoded, filename=str(filename or ""))
+
+    # 拼装标准 data URI 供 OpenAI 兼容协议线格式复用
+    @property
+    def data_uri(self) -> str:
+        return f"data:{self.media_type};base64,{self.data_b64}"
+
+    # 以 O(1) 精确计算解码后的图片原始字节大小
+    @property
+    def decoded_size_bytes(self) -> int:
+        pad = 2 if self.data_b64.endswith("==") else (1 if self.data_b64.endswith("=") else 0)
+        return (len(self.data_b64) * 3) // 4 - pad
+
+    # 计算解码后图片字节的 SHA-256 十六进制指纹，供缓存前缀比对与日志脱敏展示
+    @property
+    def sha256(self) -> str:
+        return hashlib.sha256(base64.b64decode(self.data_b64)).hexdigest()
+
+    # 返回安全脱敏的调试表示，绝不将兆字节级原始 Base64 转储到日志或报错栈
+    def __repr__(self) -> str:
+        return (
+            f"ImageBlock(media_type={self.media_type!r}, filename={self.filename!r}, "
+            f"size_bytes={self.decoded_size_bytes}, sha256={self.sha256[:12]!r})"
+        )
+
+
 # 中立思维链内容块（可选携带 Anthropic / Gemini 思考签名）
 @dataclass(frozen=True)
 class ThinkingBlock:
@@ -100,13 +174,52 @@ class ToolCall:
     arguments: str
 
 
+UserBlock = TextBlock | ImageBlock
 AssistantBlock = TextBlock | ThinkingBlock | ToolCall
 
 
-# 中立用户消息
+# 中立用户消息（单轨保存纯文本 content 与可选不可变多模态图片元组 images）
 @dataclass(frozen=True)
 class UserMessage:
-    content: str
+    content: str = ""
+    images: tuple[ImageBlock, ...] = ()
+
+    # 校验文本与图片元组类型，防止上层误传列表或非 ImageBlock 污染协议层
+    def __post_init__(self) -> None:
+        if not isinstance(self.content, str):
+            raise TypeError("UserMessage.content 必须是字符串。")
+        if not isinstance(self.images, tuple) or not all(
+            isinstance(item, ImageBlock) for item in self.images
+        ):
+            raise TypeError("UserMessage.images 必须是 ImageBlock 元组。")
+
+    # 返回纯文本内容（绝不包含原始图片 Base64，与 AssistantMessage.text 契约对称）
+    @property
+    def text(self) -> str:
+        return self.content
+
+    # 返回由可选 TextBlock 与全部 ImageBlock 组成的只读内容块视图
+    @property
+    def blocks(self) -> tuple[UserBlock, ...]:
+        items: list[UserBlock] = []
+        if self.content:
+            items.append(TextBlock(text=self.content))
+        items.extend(self.images)
+        return tuple(items)
+
+    # 从 TextBlock / ImageBlock 序列便捷构造中立 UserMessage
+    @classmethod
+    def from_blocks(cls, blocks: Sequence[UserBlock]) -> "UserMessage":
+        texts: list[str] = []
+        imgs: list[ImageBlock] = []
+        for block in blocks:
+            if isinstance(block, TextBlock):
+                texts.append(block.text)
+            elif isinstance(block, ImageBlock):
+                imgs.append(block)
+            else:
+                raise TypeError(f"UserMessage 仅支持 TextBlock 或 ImageBlock：{block!r}")
+        return cls(content="".join(texts), images=tuple(imgs))
 
 
 # 中立助手消息（统一以内容块元组表达正文、思维链与工具调用）
@@ -473,6 +586,23 @@ def _parse_cache_retention(raw_value: object, name: str) -> CacheRetention:
     raise ValueError(f"模型 {name!r} 的 cache_retention 取值非法：{raw_value!r}（允许：{allowed}）。")
 
 
+# 解析并校验可选布尔能力字段（如 vision：兼容布尔值与 true/false/yes/no/on/off/1/0，拒绝非布尔整数与非法串）
+def _parse_optional_bool(raw_value: object, name: str, field_name: str) -> bool | None:
+    if raw_value is None or raw_value == "":
+        return None
+    if isinstance(raw_value, bool):
+        return raw_value
+    if isinstance(raw_value, str):
+        normalized = raw_value.strip().lower()
+        if not normalized:
+            return None
+        if normalized in {"true", "yes", "on", "1"}:
+            return True
+        if normalized in {"false", "no", "off", "0"}:
+            return False
+    raise ValueError(f"模型 {name!r} 的 {field_name} 必须是布尔值（true 或 false）。")
+
+
 # 单个大模型的标准配置档案（单一路由键 api，零旧 provider 兼容壳）
 @dataclass(frozen=True)
 class ModelProfile:
@@ -487,6 +617,7 @@ class ModelProfile:
     reasoning: ThinkingLevel = "off"
     cache_retention: CacheRetention = "short"
     context_window: int | None = None
+    vision: bool | None = None
 
     # 从标准 JSON 字典构造并严格校验 ModelProfile（拒绝旧 provider 字段、非法数值与越界参数）
     @classmethod
@@ -527,6 +658,7 @@ class ModelProfile:
         )
         reasoning = _parse_thinking_level(raw.get("reasoning"), name)
         cache_retention = _parse_cache_retention(raw.get("cache_retention"), name)
+        vision = _parse_optional_bool(raw.get("vision"), name, "vision")
         return cls(
             name=name,
             api=api,
@@ -539,6 +671,7 @@ class ModelProfile:
             reasoning=reasoning,
             cache_retention=cache_retention,
             context_window=context_window,
+            vision=vision,
         )
 
     # 解析实际可用的 API Key（优先使用直写的非空 api_key，其次读取 key_env 对应的环境变量）
@@ -569,6 +702,7 @@ class ModelProfile:
             "context_window": self.context_window,
             "reasoning": self.reasoning,
             "cache_retention": self.cache_retention,
+            "vision": self.vision,
             "api_key_configured": bool(resolved),
             "key_source": key_source,
         }

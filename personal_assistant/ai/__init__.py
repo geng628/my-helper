@@ -12,6 +12,7 @@ from personal_assistant.ai.cache import (
     unwrap_invoker,
 )
 from personal_assistant.ai.protocol import (
+    ALLOWED_IMAGE_MEDIA_TYPES,
     CACHE_RETENTIONS,
     THINKING_BUDGETS,
     THINKING_LEVELS,
@@ -25,6 +26,7 @@ from personal_assistant.ai.protocol import (
     Context,
     DoneReason,
     ErrorReason,
+    ImageBlock,
     LLMNotConfigured,
     Message,
     ModelInvoker,
@@ -52,6 +54,7 @@ from personal_assistant.ai.protocol import (
     ToolCallStart,
     ToolResultMessage,
     ToolSchema,
+    UserBlock,
     UserMessage,
     clamp_thinking_level,
 )
@@ -86,6 +89,7 @@ from personal_assistant.ai.registry import (
 register_builtin_providers(default_registry())
 
 __all__ = [
+    "ALLOWED_IMAGE_MEDIA_TYPES",
     "AbortController",
     "AbortSignal",
     "AnthropicMessagesProvider",
@@ -102,6 +106,7 @@ __all__ = [
     "DoneReason",
     "ErrorReason",
     "GoogleGenAIProvider",
+    "ImageBlock",
     "LLMNotConfigured",
     "Message",
     "ModelClient",
@@ -138,6 +143,7 @@ __all__ = [
     "ToolResultMessage",
     "ToolSchema",
     "TrackingModelClient",
+    "UserBlock",
     "UserMessage",
     "available_api_providers",
     "clamp_thinking_level",

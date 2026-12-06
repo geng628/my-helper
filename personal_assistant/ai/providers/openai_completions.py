@@ -197,7 +197,20 @@ class OpenAICompletionsProvider:
                 last_user_idx = idx
         for idx, msg in enumerate(context.messages):
             if isinstance(msg, UserMessage):
-                wire.append({"role": "user", "content": msg.content})
+                if not msg.images:
+                    wire.append({"role": "user", "content": msg.content})
+                else:
+                    parts: list[dict[str, object]] = []
+                    if msg.content:
+                        parts.append({"type": "text", "text": msg.content})
+                    for img in msg.images:
+                        parts.append(
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": img.data_uri},
+                            }
+                        )
+                    wire.append({"role": "user", "content": parts})
             elif isinstance(msg, AssistantMessage):
                 wire.append(self._serialize_assistant_message(msg, is_current_turn=(idx > last_user_idx)))
             elif isinstance(msg, ToolResultMessage):
