@@ -4,7 +4,8 @@ from __future__ import annotations
 import re
 import sqlite3
 import threading
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -63,66 +64,70 @@ def _validate_message_source(source: str) -> str:
 
 # 幂等初始化 messages、session_compactions 与 session_consolidations 表结构及兼容迁移
 def init_schema(conn: sqlite3.Connection) -> None:
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS messages (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            chat_id TEXT NOT NULL,
-            role TEXT NOT NULL,
-            content TEXT NOT NULL,
-            created_at TEXT NOT NULL,
-            source TEXT NOT NULL DEFAULT 'chat'
-        )
-        """
-    )
-    msg_cols = {
-        str(row["name"] if isinstance(row, sqlite3.Row) else row[1])
-        for row in conn.execute("PRAGMA table_info(messages)").fetchall()
-    }
-    if "source" not in msg_cols:
+    try:
         conn.execute(
-            "ALTER TABLE messages ADD COLUMN source TEXT NOT NULL DEFAULT 'chat'"
+            """
+            CREATE TABLE IF NOT EXISTS messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                source TEXT NOT NULL DEFAULT 'chat'
+            )
+            """
         )
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_messages_chat_id ON messages (chat_id, id)"
-    )
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_messages_source ON messages (source, chat_id, id)"
-    )
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS session_compactions (
-            chat_id TEXT PRIMARY KEY,
-            summary TEXT NOT NULL,
-            compacted_until_id INTEGER NOT NULL DEFAULT 0,
-            updated_at TEXT NOT NULL,
-            retry_failures INTEGER NOT NULL DEFAULT 0,
-            degraded INTEGER NOT NULL DEFAULT 0
-        )
-        """
-    )
-    existing_cols = {
-        str(row["name"] if isinstance(row, sqlite3.Row) else row[1])
-        for row in conn.execute("PRAGMA table_info(session_compactions)").fetchall()
-    }
-    if "retry_failures" not in existing_cols:
+        msg_cols = {
+            str(row["name"] if isinstance(row, sqlite3.Row) else row[1])
+            for row in conn.execute("PRAGMA table_info(messages)").fetchall()
+        }
+        if "source" not in msg_cols:
+            conn.execute(
+                "ALTER TABLE messages ADD COLUMN source TEXT NOT NULL DEFAULT 'chat'"
+            )
         conn.execute(
-            "ALTER TABLE session_compactions ADD COLUMN retry_failures INTEGER NOT NULL DEFAULT 0"
+            "CREATE INDEX IF NOT EXISTS idx_messages_chat_id ON messages (chat_id, id)"
         )
-    if "degraded" not in existing_cols:
         conn.execute(
-            "ALTER TABLE session_compactions ADD COLUMN degraded INTEGER NOT NULL DEFAULT 0"
+            "CREATE INDEX IF NOT EXISTS idx_messages_source ON messages (source, chat_id, id)"
         )
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS session_consolidations (
-            chat_id TEXT PRIMARY KEY,
-            consolidated_until_id INTEGER NOT NULL DEFAULT 0,
-            updated_at TEXT NOT NULL
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS session_compactions (
+                chat_id TEXT PRIMARY KEY,
+                summary TEXT NOT NULL,
+                compacted_until_id INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL,
+                retry_failures INTEGER NOT NULL DEFAULT 0,
+                degraded INTEGER NOT NULL DEFAULT 0
+            )
+            """
         )
-        """
-    )
-    conn.commit()
+        existing_cols = {
+            str(row["name"] if isinstance(row, sqlite3.Row) else row[1])
+            for row in conn.execute("PRAGMA table_info(session_compactions)").fetchall()
+        }
+        if "retry_failures" not in existing_cols:
+            conn.execute(
+                "ALTER TABLE session_compactions ADD COLUMN retry_failures INTEGER NOT NULL DEFAULT 0"
+            )
+        if "degraded" not in existing_cols:
+            conn.execute(
+                "ALTER TABLE session_compactions ADD COLUMN degraded INTEGER NOT NULL DEFAULT 0"
+            )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS session_consolidations (
+                chat_id TEXT PRIMARY KEY,
+                consolidated_until_id INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
 
 
 # 线程安全的对话历史与压缩游标存储类
@@ -138,6 +143,17 @@ class StateStore:
     def close(self) -> None:
         with self._lock:
             self.conn.close()
+
+    # 单源受保护写事务上下文：在互斥锁内提交，任何异常立即 rollback 杜绝 in_transaction 泄漏与 SQLITE_BUSY_SNAPSHOT
+    @contextmanager
+    def _write_transaction(self) -> Iterator[None]:
+        with self._lock:
+            try:
+                yield
+                self.conn.commit()
+            except BaseException:
+                self.conn.rollback()
+                raise
 
     # 将数据库查询行转换为标准消息字典
     @staticmethod
@@ -181,10 +197,8 @@ class StateStore:
     ) -> int:
         valid_source = _validate_message_source(source)
         stamp = created_at or datetime.now(UTC).isoformat()
-        with self._lock:
-            msg_id = self._insert_message(chat_id, role, content, stamp, source=valid_source)
-            self.conn.commit()
-            return msg_id
+        with self._write_transaction():
+            return self._insert_message(chat_id, role, content, stamp, source=valid_source)
 
     # 在真实通道送达后向目标会话投影一条主动助手消息（source='proactive'），返回自增编号
     def append_proactive_message(
@@ -215,14 +229,9 @@ class StateStore:
         created_at: str | None = None,
     ) -> tuple[int, int]:
         stamp = created_at or datetime.now(UTC).isoformat()
-        with self._lock:
-            try:
-                user_id = self._insert_message(chat_id, "user", user_content, stamp)
-                assistant_id = self._insert_message(chat_id, "assistant", assistant_content, stamp)
-                self.conn.commit()
-            except BaseException:
-                self.conn.rollback()
-                raise
+        with self._write_transaction():
+            user_id = self._insert_message(chat_id, "user", user_content, stamp)
+            assistant_id = self._insert_message(chat_id, "assistant", assistant_content, stamp)
             return user_id, assistant_id
 
     # 返回当前 messages 表的最大自增编号（空表返回 0），供流前锁定历史检索快照边界
@@ -263,7 +272,7 @@ class StateStore:
     # 原子保存会话前情摘要并单调推进已压缩游标，同时清除失败计数与降级标志
     def save_compaction(self, chat_id: str, summary: str, compacted_until_id: int) -> None:
         updated_at = datetime.now(UTC).isoformat()
-        with self._lock:
+        with self._write_transaction():
             current = self.get_compaction(chat_id)
             if compacted_until_id < int(current["compacted_until_id"]):
                 return
@@ -282,36 +291,35 @@ class StateStore:
                 """,
                 (chat_id, summary.strip(), int(compacted_until_id), updated_at),
             )
-            self.conn.commit()
 
     # 记录一次压缩失败并累加 retry_failures，达到 retry_budget 时置为 degraded（绝不推进游标或覆盖旧摘要）
     def record_compaction_failure(self, chat_id: str, *, retry_budget: int = 2) -> dict[str, object]:
         updated_at = datetime.now(UTC).isoformat()
         budget = max(1, int(retry_budget))
         with self._lock:
-            current = self.get_compaction(chat_id)
-            new_failures = int(current["retry_failures"]) + 1
-            degraded = 1 if (bool(current["degraded"]) or new_failures >= budget) else 0
-            self.conn.execute(
-                """
-                INSERT INTO session_compactions (
-                    chat_id, summary, compacted_until_id, updated_at, retry_failures, degraded
+            with self._write_transaction():
+                current = self.get_compaction(chat_id)
+                new_failures = int(current["retry_failures"]) + 1
+                degraded = 1 if (bool(current["degraded"]) or new_failures >= budget) else 0
+                self.conn.execute(
+                    """
+                    INSERT INTO session_compactions (
+                        chat_id, summary, compacted_until_id, updated_at, retry_failures, degraded
+                    )
+                    VALUES (?, '', 0, ?, ?, ?)
+                    ON CONFLICT(chat_id) DO UPDATE SET
+                        updated_at = excluded.updated_at,
+                        retry_failures = excluded.retry_failures,
+                        degraded = excluded.degraded
+                    """,
+                    (chat_id, updated_at, new_failures, degraded),
                 )
-                VALUES (?, '', 0, ?, ?, ?)
-                ON CONFLICT(chat_id) DO UPDATE SET
-                    updated_at = excluded.updated_at,
-                    retry_failures = excluded.retry_failures,
-                    degraded = excluded.degraded
-                """,
-                (chat_id, updated_at, new_failures, degraded),
-            )
-            self.conn.commit()
             return self.get_compaction(chat_id)
 
     # 重置指定会话的压缩降级状态与失败计数（仅在行存在时更新）
     def reset_compaction_degraded(self, chat_id: str) -> None:
         updated_at = datetime.now(UTC).isoformat()
-        with self._lock:
+        with self._write_transaction():
             self.conn.execute(
                 """
                 UPDATE session_compactions
@@ -320,7 +328,6 @@ class StateStore:
                 """,
                 (updated_at, chat_id),
             )
-            self.conn.commit()
 
     # 读取指定会话的后台记忆沉淀写路径游标（与压缩游标完全独立）
     def get_consolidation_cursor(self, chat_id: str) -> dict[str, object]:
@@ -344,7 +351,7 @@ class StateStore:
     def advance_consolidation_cursor(self, chat_id: str, consolidated_until_id: int) -> None:
         target_id = int(consolidated_until_id)
         updated_at = datetime.now(UTC).isoformat()
-        with self._lock:
+        with self._write_transaction():
             current = self.get_consolidation_cursor(chat_id)
             if target_id <= int(current["consolidated_until_id"]):
                 return
@@ -358,7 +365,6 @@ class StateStore:
                 """,
                 (chat_id, target_id, updated_at),
             )
-            self.conn.commit()
 
     # 在已持有锁的临界区内按游标下界正序查询会话消息，可选截取尾部 limit 条
     def _messages_after(
