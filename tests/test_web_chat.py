@@ -2738,3 +2738,130 @@ console.log("WEB_UI_KEY_WARN_OK");
         proc = subprocess.run(["node", "-e", node_test], capture_output=True, text=True, check=False)
         assert proc.returncode == 0, f"Node 前端预检校验失败：{proc.stderr or proc.stdout}"
         assert "WEB_UI_KEY_WARN_OK" in proc.stdout
+
+
+# 测试 StateStore.list_sessions 与 GET /api/sessions：鉴权/CSRF 守卫、倒序排列、日期信封/附件头剥离、截断、排除 telegram: 与 limit 边界
+def test_web_chat_sessions_endpoint_and_state_store_listing(tmp_path: Path) -> None:
+    app = AssistantApp(data_root=tmp_path / "data", llm=WebTestLLM([]))
+    server = create_web_server(app, host="127.0.0.1", port=0, auth_token="sessions-secret-tok")
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base_url = f"http://127.0.0.1:{server.server_port}"
+    auth_hdr = {"Authorization": "Bearer sessions-secret-tok"}
+
+    try:
+        # 1) 未鉴权 401 与跨源/跨站 CSRF 403
+        st_unauth, _ = _raw_http_request(base_url, "/api/sessions")
+        assert st_unauth == 401
+
+        st_origin, _ = _raw_http_request(
+            base_url,
+            "/api/sessions",
+            headers={**auth_hdr, "Origin": "https://evil.example"},
+        )
+        assert st_origin == 403
+
+        st_sfs, _ = _raw_http_request(
+            base_url,
+            "/api/sessions",
+            headers={**auth_hdr, "Sec-Fetch-Site": "cross-site"},
+        )
+        assert st_sfs == 403
+
+        # 2) 空库返回空数组
+        st_empty, body_empty = _raw_http_request(base_url, "/api/sessions", headers=auth_hdr)
+        assert st_empty == 200
+        assert json.loads(body_empty) == {"sessions": []}
+
+        # 3) 写入多会话数据：默认 web、带日期信封与超长标题的 web-old、带附件提示头的 web-att、以及应被排除的 telegram:
+        app.state.append_turn(
+            "web",
+            "帮我整理一份操作系统期中复习提纲",
+            "好的，我们先按进程、内存与文件系统三块来整理。",
+            created_at="2026-12-05T08:00:00+00:00",
+        )
+        long_q = "这是一个非常非常非常非常非常非常非常非常非常非常非常非常长的用户提问内容用于验证标题截断"
+        app.state.append_turn(
+            "web-old",
+            f"[当前日期：2026-12-04（周五）]\n{long_q}",
+            "已收到长提问。",
+            created_at="2026-12-04T09:30:00+00:00",
+        )
+        app.state.append_turn(
+            "web-att",
+            (
+                "【用户本轮附带以下工作区文件】\n"
+                "- 文件：`data/workspace/uploads/2026-12-06/abc12345_expenses.csv`（文件名：expenses.csv，类型：text/csv，大小：1.2 KiB）\n"
+                "提示：文本/代码文件可用 `read_markdown` 查看。\n\n"
+                "帮我统计 12 月花销表格"
+            ),
+            "统计好了，总计 4280 元。",
+            created_at="2026-12-06T10:15:00+00:00",
+        )
+        app.state.append_turn(
+            "web-att",
+            "再补充一下餐饮占比",
+            "餐饮占比 43%。",
+            created_at="2026-12-06T10:20:00+00:00",
+        )
+        app.state.append_turn(
+            "telegram:9001001",
+            "手机端测试消息",
+            "Telegram 回复",
+            created_at="2026-12-06T11:00:00+00:00",
+        )
+
+        # 4) 验证返回按最新 updated_at 倒序、排除 telegram:、剥离日期信封与附件提示头、准确统计 message_count
+        st_ok, body_ok = _raw_http_request(base_url, "/api/sessions", headers=auth_hdr)
+        assert st_ok == 200
+        sessions = json.loads(body_ok)["sessions"]
+        assert [s["chat_id"] for s in sessions] == ["web-att", "web", "web-old"]
+
+        assert sessions[0]["title"] == "帮我统计 12 月花销表格"
+        assert sessions[0]["message_count"] == 4
+        assert sessions[0]["updated_at"] == "2026-12-06T10:20:00+00:00"
+
+        assert sessions[1]["title"] == "帮我整理一份操作系统期中复习提纲"
+        assert sessions[1]["message_count"] == 2
+        assert sessions[1]["updated_at"] == "2026-12-05T08:00:00+00:00"
+
+        assert "[当前日期：" not in sessions[2]["title"]
+        assert sessions[2]["title"].endswith("…")
+        assert len(sessions[2]["title"]) <= 40
+        assert sessions[2]["message_count"] == 2
+
+        # 5) 验证仅含主动助手消息的会话回退标题、附件无文字回退、limit 参数与非法 limit 400
+        app.state.append_proactive_message(
+            "web-pro",
+            "【值班提醒】今天下午有复习卡片到期。",
+            created_at="2026-12-06T10:30:00+00:00",
+        )
+        app.state.append_turn(
+            "web-only-att",
+            (
+                "【用户本轮附带以下工作区文件】\n"
+                "- 图片：`data/workspace/uploads/2026-12-06/11223344_chart.png`（文件名：chart.png，类型：image/png，大小：12.0 KiB）"
+            ),
+            "我看到图片了。",
+            created_at="2026-12-06T10:25:00+00:00",
+        )
+        st_lim, body_lim = _raw_http_request(base_url, "/api/sessions?limit=2", headers=auth_hdr)
+        assert st_lim == 200
+        lim_sessions = json.loads(body_lim)["sessions"]
+        assert [s["chat_id"] for s in lim_sessions] == ["web-pro", "web-only-att"]
+        assert "值班提醒" in lim_sessions[0]["title"]
+        assert "chart.png" in lim_sessions[1]["title"]
+
+        for bad_q in ("limit=0", "limit=-5", "limit=abc"):
+            st_bad, _ = _raw_http_request(base_url, f"/api/sessions?{bad_q}", headers=auth_hdr)
+            assert st_bad == 400
+
+        # 6) 直接验证 StateStore.list_sessions 不传 exclude_prefixes 时包含 telegram:，且 limit<=0 返回空列表
+        all_sessions = app.state.list_sessions(limit=10)
+        assert all_sessions[0]["chat_id"] == "telegram:9001001"
+        assert app.state.list_sessions(limit=0) == []
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=3.0)
+        app.close()

@@ -1,8 +1,10 @@
 """极简 SQLite 状态存储：维护对话历史 messages、读路径压缩状态 session_compactions 与写路径沉淀游标 session_consolidations。"""
 from __future__ import annotations
 
+import re
 import sqlite3
 import threading
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -19,6 +21,37 @@ def connect_sqlite(path: Path | str, timeout: float = 5.0) -> sqlite3.Connection
 
 
 VALID_MESSAGE_SOURCES = frozenset({"chat", "proactive"})
+_DATE_ENVELOPE_PREFIX_RE = re.compile(r"^\[当前日期：[^\]]+\]\s*")
+_ATTACHMENT_FILENAME_RE = re.compile(r"（文件名：([^，）]+)")
+_ATTACHMENT_HEADER = "【用户本轮附带以下工作区文件】"
+
+
+# 从首条用户消息（回退首条任意消息）提炼简洁会话标题：剥离日期信封与附件提示头并按上限截断
+def _format_session_title(
+    first_user_content: str | None,
+    first_any_content: str | None,
+    chat_id: str,
+    *,
+    max_chars: int = 40,
+) -> str:
+    for candidate in (first_user_content, first_any_content):
+        if not candidate:
+            continue
+        text = _DATE_ENVELOPE_PREFIX_RE.sub("", candidate.strip())
+        if text.startswith(_ATTACHMENT_HEADER):
+            parts = text.split("\n\n", 1)
+            body = parts[1].strip() if len(parts) == 2 else ""
+            if body:
+                text = body
+            else:
+                fname_match = _ATTACHMENT_FILENAME_RE.search(text)
+                text = f"附件：{fname_match.group(1).strip()}" if fname_match else "附件对话"
+        compact = " ".join(text.split())
+        if compact:
+            if len(compact) <= max_chars:
+                return compact
+            return compact[: max(1, max_chars - 1)].rstrip() + "…"
+    return "默认对话" if chat_id == "web" else chat_id
 
 
 # 校验消息来源标识合法性（仅允许 chat 或 proactive）
@@ -529,6 +562,73 @@ class StateStore:
             "overlap_ratio": overlap_ratio,
             "degraded": bool(comp["degraded"]),
         }
+
+    # 按最新活跃时间倒序返回只读会话摘要列表（支持按前缀排除通道会话并限制返回条数）
+    def list_sessions(
+        self,
+        *,
+        limit: int = 50,
+        exclude_prefixes: Sequence[str] = (),
+    ) -> list[dict[str, object]]:
+        if limit <= 0:
+            return []
+        clauses: list[str] = []
+        params: list[object] = []
+        for prefix in exclude_prefixes:
+            if prefix:
+                clauses.append("SUBSTR(m.chat_id, 1, ?) != ?")
+                params.extend((len(prefix), prefix))
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(int(limit))
+        with self._lock:
+            rows = self.conn.execute(
+                f"""
+                SELECT
+                    m.chat_id,
+                    COUNT(*) AS message_count,
+                    (
+                        SELECT lm.created_at
+                        FROM messages lm
+                        WHERE lm.chat_id = m.chat_id
+                        ORDER BY COALESCE(julianday(lm.created_at), 0) DESC, lm.id DESC
+                        LIMIT 1
+                    ) AS updated_at,
+                    (
+                        SELECT u.content
+                        FROM messages u
+                        WHERE u.chat_id = m.chat_id AND u.role = 'user'
+                        ORDER BY u.id ASC
+                        LIMIT 1
+                    ) AS first_user_content,
+                    (
+                        SELECT f.content
+                        FROM messages f
+                        WHERE f.chat_id = m.chat_id
+                        ORDER BY f.id ASC
+                        LIMIT 1
+                    ) AS first_any_content
+                FROM messages m
+                {where_sql}
+                GROUP BY m.chat_id
+                ORDER BY COALESCE(MAX(julianday(m.created_at)), 0) DESC, MAX(m.id) DESC
+                LIMIT ?
+                """,
+                params,
+            ).fetchall()
+        sessions: list[dict[str, object]] = []
+        for row in rows:
+            cid = str(row["chat_id"])
+            first_user = str(row["first_user_content"]) if row["first_user_content"] is not None else None
+            first_any = str(row["first_any_content"]) if row["first_any_content"] is not None else None
+            sessions.append(
+                {
+                    "chat_id": cid,
+                    "title": _format_session_title(first_user, first_any, cid),
+                    "updated_at": str(row["updated_at"] or ""),
+                    "message_count": int(row["message_count"]),
+                }
+            )
+        return sessions
 
     # 统计全部或单个会话已保存的消息总数
     def count_messages(self, chat_id: str | None = None) -> int:
