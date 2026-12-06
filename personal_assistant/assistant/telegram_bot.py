@@ -10,13 +10,21 @@ from collections import deque
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
-from typing import TextIO
+from typing import Literal, TextIO
 
 from personal_assistant.ai import AbortController, AbortSignal, LLMNotConfigured, StreamAbortedError
 from personal_assistant.assistant.app import AssistantApp
+from personal_assistant.assistant.attachments import (
+    MAX_ATTACHMENT_BYTES,
+    AttachmentMeta,
+    build_inbound_attachments_prompt,
+    open_workspace_file,
+    save_uploaded_bytes,
+)
 from personal_assistant.assistant.scheduler import format_jobs_list
 from personal_assistant.assistant.telegram_client import (
     DEFAULT_TELEGRAM_API_BASE,
+    TELEGRAM_MAX_PHOTO_BYTES,
     TelegramAPIError,
     TelegramClient,
     redact_telegram_token,
@@ -29,13 +37,17 @@ from personal_assistant.shared.primitives import (
 __all__ = [
     "TelegramBotConfig",
     "TelegramBotRunner",
+    "TelegramIncomingAttachment",
+    "TelegramIncomingMessage",
     "load_update_offset",
+    "parse_telegram_incoming_message",
     "save_update_offset",
 ]
 
 _CHAT_ID_RE = re.compile(r"-?\d+", re.ASCII)
 _ISO_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}", re.ASCII)
 _MAX_WATCH_VIEW_CHARS = 8000
+_TELEGRAM_PHOTO_MIMES = frozenset({"image/png", "image/jpeg", "image/webp"})
 _HELP_TEXT = (
     "可用命令：\n"
     "/help - 查看命令说明\n"
@@ -85,6 +97,85 @@ def _extract_chat_id(chat: dict[str, object]) -> str | None:
         clean = raw.strip()
         return clean if _CHAT_ID_RE.fullmatch(clean) else None
     return None
+
+
+# 单条 Telegram 入站附件描述符（文档或最大尺寸图片）
+@dataclass(frozen=True)
+class TelegramIncomingAttachment:
+    kind: Literal["document", "photo"]
+    file_id: str
+    filename: str
+    media_type: str = ""
+    file_size: int | None = None
+
+
+# 已解析并归类的授权用户入站消息（支持纯文本、图文混排或无说明纯附件）
+@dataclass(frozen=True)
+class TelegramIncomingMessage:
+    text: str = ""
+    attachments: tuple[TelegramIncomingAttachment, ...] = ()
+
+
+# 从 Telegram 字典中安全提取非负整数字节数（忽略 bool 与非法类型）
+def _parse_optional_file_size(raw: object) -> int | None:
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+        return None
+    return raw
+
+
+# 解析 Telegram message 字典中的文本/说明文字、document 与最大尺寸 photo（支持无说明纯附件）
+def parse_telegram_incoming_message(message: dict[str, object]) -> TelegramIncomingMessage | None:
+    raw_text = message.get("text")
+    raw_caption = message.get("caption")
+    text = raw_text.strip() if isinstance(raw_text, str) else ""
+    if not text and isinstance(raw_caption, str):
+        text = raw_caption.strip()
+
+    attachments: list[TelegramIncomingAttachment] = []
+    doc = message.get("document")
+    if isinstance(doc, dict):
+        file_id = str(doc.get("file_id") or "").strip()
+        if file_id:
+            attachments.append(
+                TelegramIncomingAttachment(
+                    kind="document",
+                    file_id=file_id,
+                    filename=str(doc.get("file_name") or "").strip() or "document.bin",
+                    media_type=str(doc.get("mime_type") or "").strip(),
+                    file_size=_parse_optional_file_size(doc.get("file_size")),
+                )
+            )
+
+    raw_photos = message.get("photo")
+    if isinstance(raw_photos, list):
+        candidates = [
+            item
+            for item in raw_photos
+            if isinstance(item, dict) and str(item.get("file_id") or "").strip()
+        ]
+        if candidates:
+            # 选取最高分辨率（优先最大像素面积，其次最大 file_size）的图片条目
+            best = max(
+                candidates,
+                key=lambda item: (
+                    (_parse_optional_file_size(item.get("width")) or 0)
+                    * (_parse_optional_file_size(item.get("height")) or 0),
+                    _parse_optional_file_size(item.get("file_size")) or 0,
+                ),
+            )
+            attachments.append(
+                TelegramIncomingAttachment(
+                    kind="photo",
+                    file_id=str(best.get("file_id") or "").strip(),
+                    filename="photo.jpg",
+                    media_type="image/jpeg",
+                    file_size=_parse_optional_file_size(best.get("file_size")),
+                )
+            )
+
+    if not text and not attachments:
+        return None
+    return TelegramIncomingMessage(text=text, attachments=tuple(attachments))
 
 
 # Telegram 双向守护配置对象：严格绑定唯一授权数字 chat_id 与可选代理/反代参数
@@ -189,7 +280,7 @@ class TelegramBotRunner:
         self._poll_abort = AbortController()
         self._state_lock = threading.Lock()
         self._cond = threading.Condition(self._state_lock)
-        self._pending: deque[str] = deque()
+        self._pending: deque[TelegramIncomingMessage] = deque()
         self._worker_thread: threading.Thread | None = None
         self._stopped = False
 
@@ -203,12 +294,12 @@ class TelegramBotRunner:
         safe = redact_telegram_token(message, self.config.bot_token)
         print(f"[telegram] {safe}", file=self._log_stream, flush=True)
 
-    # 原子入队用户消息并懒启动唯一工作线程；若守护进程已进入停机态则直接拒绝入队与建线程
-    def _enqueue_user_message(self, text: str) -> bool:
+    # 原子入队用户消息（含可选附件）并懒启动唯一工作线程；若守护进程已进入停机态则直接拒绝入队与建线程
+    def _enqueue_user_message(self, incoming: TelegramIncomingMessage) -> bool:
         with self._cond:
             if self._stopped or self._stop_event.is_set():
                 return False
-            self._pending.append(text)
+            self._pending.append(incoming)
             if self._worker_thread is None or not self._worker_thread.is_alive():
                 worker = threading.Thread(
                     target=self._turn_worker_loop,
@@ -229,11 +320,108 @@ class TelegramBotRunner:
                 if self._stopped:
                     self._pending.clear()
                     return
-                text = self._pending.popleft()
-            self._run_user_chat_turn(text)
+                incoming = self._pending.popleft()
+            self._run_user_chat_turn(incoming)
 
-    # 执行单轮普通用户对话并安全回传回复（异常统一脱敏后通知用户，绝不拖垮守护进程）
-    def _run_user_chat_turn(self, text: str) -> None:
+    # 预检大小上限后下载 Telegram 入站附件并原子落盘至工作区 uploads/
+    def _download_inbound_attachments(
+        self, attachments: tuple[TelegramIncomingAttachment, ...]
+    ) -> list[AttachmentMeta]:
+        saved: list[AttachmentMeta] = []
+        for att in attachments:
+            if att.file_size is not None and att.file_size > MAX_ATTACHMENT_BYTES:
+                raise ValueError(
+                    f"附件 {att.filename} 大小（{att.file_size} 字节）超过 20 MiB 上限，已拒绝下载。"
+                )
+            file_info = self.client.get_file(att.file_id, abort_signal=self._poll_abort.signal)
+            info_size = _parse_optional_file_size(file_info.get("file_size"))
+            if info_size is not None and info_size > MAX_ATTACHMENT_BYTES:
+                raise ValueError(
+                    f"附件 {att.filename} 大小（{info_size} 字节）超过 20 MiB 上限，已拒绝下载。"
+                )
+            remote_path = str(file_info.get("file_path") or "").strip()
+            raw = self.client.download_file(
+                remote_path,
+                max_bytes=MAX_ATTACHMENT_BYTES,
+                abort_signal=self._poll_abort.signal,
+            )
+            effective_name = att.filename
+            if att.kind == "photo":
+                remote_name = Path(remote_path).name
+                if remote_name:
+                    effective_name = remote_name
+            meta = save_uploaded_bytes(
+                self.app.memory.workspace_dir,
+                raw,
+                filename=effective_name,
+                media_type=att.media_type,
+                max_bytes=MAX_ATTACHMENT_BYTES,
+            )
+            saved.append(meta)
+        return saved
+
+    # 将本轮 send_file 收集到的出站文件逐个回传到授权 Telegram 会话（图片维度异常时优雅降级 sendDocument）
+    def _deliver_outbound_files(self, raw_files: object) -> None:
+        if not isinstance(raw_files, list) or not raw_files:
+            return
+        for item in raw_files:
+            if self._stop_event.is_set() or not isinstance(item, dict):
+                continue
+            rel_path = str(item.get("rel_path") or "").strip()
+            caption = str(item.get("caption") or "").strip()
+            if not rel_path:
+                continue
+            try:
+                stream, outbound = open_workspace_file(
+                    self.app.memory.workspace_dir,
+                    rel_path,
+                    caption=caption,
+                    max_bytes=MAX_ATTACHMENT_BYTES,
+                    data_root=self.app.data_root,
+                )
+                with stream:
+                    is_photo = (
+                        outbound.media_type in _TELEGRAM_PHOTO_MIMES
+                        and 0 < outbound.size_bytes <= TELEGRAM_MAX_PHOTO_BYTES
+                    )
+                    if is_photo:
+                        try:
+                            self.client.send_photo(
+                                self.config.allowed_chat_id,
+                                stream,
+                                caption=outbound.caption,
+                                filename=outbound.filename,
+                                abort_signal=self._poll_abort.signal,
+                            )
+                        except TelegramAPIError as photo_exc:
+                            if photo_exc.status_code != 400:
+                                raise
+                            self._log(f"sendPhoto 返回 400（将回退 sendDocument）：{photo_exc}")
+                            stream.seek(0)
+                            self.client.send_document(
+                                self.config.allowed_chat_id,
+                                stream,
+                                caption=outbound.caption,
+                                filename=outbound.filename,
+                                abort_signal=self._poll_abort.signal,
+                            )
+                    else:
+                        self.client.send_document(
+                            self.config.allowed_chat_id,
+                            stream,
+                            caption=outbound.caption,
+                            filename=outbound.filename,
+                            abort_signal=self._poll_abort.signal,
+                        )
+            except StreamAbortedError:
+                return
+            except (ValueError, TelegramAPIError) as exc:
+                safe_err = redact_telegram_token(str(exc), self.config.bot_token)
+                self._log(f"回传文件失败（{rel_path}）：{safe_err}")
+                self._safe_deliver(f"发送文件 {Path(rel_path).name} 失败：{safe_err}")
+
+    # 执行单轮普通用户对话（含入站附件落盘与 send_file 自动回传；异常统一脱敏，绝不拖垮守护进程）
+    def _run_user_chat_turn(self, incoming: TelegramIncomingMessage) -> None:
         if self._stop_event.is_set():
             return
         try:
@@ -246,14 +434,30 @@ class TelegramBotRunner:
             pass
         if self._stop_event.is_set():
             return
+
+        turn_text = incoming.text
+        if incoming.attachments:
+            try:
+                saved = self._download_inbound_attachments(incoming.attachments)
+            except StreamAbortedError:
+                self._safe_deliver("已停止本次生成。")
+                return
+            except (ValueError, TelegramAPIError) as exc:
+                safe_err = redact_telegram_token(str(exc), self.config.bot_token)
+                self._log(f"接收附件失败：{safe_err}")
+                self._safe_deliver(f"接收附件失败：{safe_err}")
+                return
+            turn_text = build_inbound_attachments_prompt(saved, incoming.text)
+
         try:
             result = self.app.chat(
-                text,
+                turn_text,
                 chat_id=self.config.chat_id,
                 abort_signal=self._poll_abort.signal,
             )
             reply = str(result.get("reply") or "").strip() or "（本轮回复为空）"
             self.deliver(reply)
+            self._deliver_outbound_files(result.get("files"))
         except StreamAbortedError:
             self._safe_deliver("已停止本次生成。")
         except LLMNotConfigured:
@@ -449,15 +653,14 @@ class TelegramBotRunner:
             self._log(f"已静默拦截未授权会话消息：chat_id={incoming_chat_id or '?'}")
             return
 
-        text = message.get("text")
-        if not isinstance(text, str) or not text.strip():
+        incoming = parse_telegram_incoming_message(message)
+        if incoming is None:
             return
-        clean = text.strip()
-        if clean.startswith("/"):
-            reply = self._handle_slash_command(clean)
+        if not incoming.attachments and incoming.text.startswith("/"):
+            reply = self._handle_slash_command(incoming.text)
             self._safe_deliver(reply)
             return
-        self._enqueue_user_message(clean)
+        self._enqueue_user_message(incoming)
 
     # 执行单轮可中断 getUpdates 拉取与分发（便于确定性单元测试），返回本次处理的更新条数
     def poll_once(self, *, timeout: int | None = None) -> int:
