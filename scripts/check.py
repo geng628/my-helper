@@ -25,6 +25,10 @@ DOC_SIZE_BUDGETS: tuple[tuple[str, int], ...] = (
     ("docs/dev-log.md", 6144),
     ("docs/architecture.md", 12288),
 )
+# ADR 0003 路线 B 允许的运行期第三方依赖白名单（PEP 503 规范名）
+ALLOWED_RUNTIME_DEPENDENCIES: frozenset[str] = frozenset({"pypdf", "python-docx", "openpyxl"})
+_PEP508_NAME_RE = re.compile(r"^\s*([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)")
+_DIRECT_URL_DEP_RE = re.compile(r"(?:@|\b(?:git\+|https?://|file:))", flags=re.IGNORECASE)
 _CHINESE_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
 _TYPE_IGNORE_LABEL = "type" + ": " + "ignore"
 _TYPE_IGNORE_RE = re.compile(r"#\s*type:\s*" + r"ignore\b")
@@ -790,6 +794,145 @@ def check_config_and_workflows(repo_root: Path, *, check_docker_compose: bool = 
         name="配置与 Workflow 卫生守卫",
         ok=True,
         summary=f"已检查 {label}，全部合法",
+        duration_sec=duration,
+    )
+
+
+# 归一化 PEP 503 包名（连续横线/下划线/点折叠为单个短横并转小写）
+def _normalize_pkg_name(raw_name: str) -> str:
+    return re.sub(r"[-_.]+", "-", raw_name).lower()
+
+
+# 守卫 3b：校验 pyproject.toml 运行期依赖严格遵守 ADR 0003 白名单，拦截未审批三方库与直连 URL/VCS 依赖
+def check_runtime_dependencies(
+    repo_root: Path,
+    allowed: frozenset[str] = ALLOWED_RUNTIME_DEPENDENCIES,
+) -> CheckResult:
+    started = time.monotonic()
+    pyproject = repo_root / "pyproject.toml"
+    if not pyproject.is_file():
+        return CheckResult(
+            name="ADR 0003 运行依赖白名单守卫",
+            ok=True,
+            summary="未找到 pyproject.toml，已跳过",
+            skipped=True,
+            duration_sec=time.monotonic() - started,
+        )
+
+    issues: list[CheckIssue] = []
+    try:
+        parsed = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        return CheckResult(
+            name="ADR 0003 运行依赖白名单守卫",
+            ok=False,
+            summary="pyproject.toml 解析失败，无法校验运行依赖白名单",
+            issues=(
+                CheckIssue(
+                    location="pyproject.toml",
+                    detail=f"TOML 解析失败：{exc}",
+                    fix_hint="请先修复 pyproject.toml 语法错误后再重新运行体检。",
+                ),
+            ),
+            duration_sec=time.monotonic() - started,
+        )
+
+    project = parsed.get("project")
+    if not isinstance(project, dict):
+        return CheckResult(
+            name="ADR 0003 运行依赖白名单守卫",
+            ok=True,
+            summary="pyproject.toml 未声明 [project] 表，0 项运行依赖",
+            duration_sec=time.monotonic() - started,
+        )
+
+    allowed_norm = {_normalize_pkg_name(name) for name in allowed}
+    allowed_label = ", ".join(sorted(allowed_norm))
+    checked_pkgs: list[str] = []
+
+    # 校验一组 PEP 508 依赖声明列表中的全部条目
+    def _validate_dep_list(raw_list: object, section_label: str) -> None:
+        if not isinstance(raw_list, list):
+            issues.append(
+                CheckIssue(
+                    location="pyproject.toml",
+                    detail=f"{section_label} 必须是字符串数组，实际类型：{type(raw_list).__name__}",
+                    fix_hint=f"请将 pyproject.toml 中的 {section_label} 修正为 PEP 508 字符串列表。",
+                )
+            )
+            return
+        for item in raw_list:
+            if not isinstance(item, str) or not item.strip():
+                issues.append(
+                    CheckIssue(
+                        location="pyproject.toml",
+                        detail=f"{section_label} 存在非字符串或空白依赖条目：{item!r}",
+                        fix_hint=f"请移除或修复 pyproject.toml 中 {section_label} 的非法条目。",
+                    )
+                )
+                continue
+            spec = item.strip()
+            if _DIRECT_URL_DEP_RE.search(spec):
+                issues.append(
+                    CheckIssue(
+                        location="pyproject.toml",
+                        detail=f"{section_label} 禁止声明直连 URL/VCS/本地路径依赖：{spec!r}",
+                        fix_hint="请仅通过 PyPI 版本约束声明 ADR 0003 白名单依赖，并由 uv.lock 锁定哈希。",
+                    )
+                )
+                continue
+            match = _PEP508_NAME_RE.match(spec)
+            if not match:
+                issues.append(
+                    CheckIssue(
+                        location="pyproject.toml",
+                        detail=f"{section_label} 无法解析 PEP 508 包名：{spec!r}",
+                        fix_hint="请使用标准 PEP 508 依赖格式（例如 'pypdf>=7.0'）。",
+                    )
+                )
+                continue
+            pkg_name = _normalize_pkg_name(match.group(1))
+            checked_pkgs.append(pkg_name)
+            if pkg_name not in allowed_norm:
+                issues.append(
+                    CheckIssue(
+                        location="pyproject.toml",
+                        detail=f"{section_label} 包含未获 ADR 0003 批准的运行依赖：{pkg_name!r}（当前白名单：{allowed_label}）",
+                        fix_hint="请移除该依赖，或先按 docs/decisions/0003-curated-runtime-dependencies.md 准入门槛更新 ADR 与白名单。",
+                    )
+                )
+
+    if "dependencies" in project:
+        _validate_dep_list(project["dependencies"], "[project].dependencies")
+
+    opt_deps = project.get("optional-dependencies")
+    if opt_deps is not None:
+        if not isinstance(opt_deps, dict):
+            issues.append(
+                CheckIssue(
+                    location="pyproject.toml",
+                    detail="[project].optional-dependencies 必须是映射表",
+                    fix_hint="请修正 pyproject.toml 中的 [project.optional-dependencies] 结构。",
+                )
+            )
+        else:
+            for extra_name, extra_list in sorted(opt_deps.items()):
+                _validate_dep_list(extra_list, f"[project.optional-dependencies].{extra_name}")
+
+    duration = time.monotonic() - started
+    if issues:
+        return CheckResult(
+            name="ADR 0003 运行依赖白名单守卫",
+            ok=False,
+            summary=f"发现 {len(issues)} 处运行依赖白名单违规",
+            issues=tuple(issues),
+            duration_sec=duration,
+        )
+    pkg_label = ", ".join(sorted(set(checked_pkgs))) if checked_pkgs else "无"
+    return CheckResult(
+        name="ADR 0003 运行依赖白名单守卫",
+        ok=True,
+        summary=f"已校验 {len(checked_pkgs)} 项运行依赖（{pkg_label}），均在 ADR 0003 白名单内",
         duration_sec=duration,
     )
 
@@ -1849,6 +1992,7 @@ def run_checks(
     results.append(check_chinese_comments(repo_root))
     results.append(check_type_ignore(repo_root))
     results.append(check_config_and_workflows(repo_root))
+    results.append(check_runtime_dependencies(repo_root))
     results.append(check_oss_privacy(repo_root))
     results.append(check_invisible_chars(repo_root))
     results.append(check_test_hygiene(repo_root))

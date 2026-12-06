@@ -4,7 +4,7 @@
 
 ## 一、架构与安全红线
 
-1. **零第三方依赖**：生产仅 Python 3.12+ 标准库，`pytest` 仅测试用。
+1. **克制运行依赖白名单**（[ADR 0003](docs/decisions/0003-curated-runtime-dependencies.md)）：`personal_assistant/` 与 `scripts/check.py` 保持纯标准库；生产仅放行白名单轻量库（`pypdf`/`python-docx`/`openpyxl`，由 [check.py](scripts/check.py) 守卫），禁重框架与外置集群，`pytest` 仅测试用。
 2. **底座+三层漏斗+插件隔离**（[架构守卫](tests/test_architecture.py)）：
    - `personal_assistant/`：`shared/`（零向上依赖，供 `assistant/`/`plugins/`，`ai/`/`agent/` 禁导）；单向漏斗 `ai/`（`protocol`←`registry`←`providers`+`cache`）←`agent/`（ReAct/`Tool`/零业务 `Plugin`）←`assistant/`。
    - L2/L3 禁渗 OpenAI 方言（消费 `Context`/`Message`/`ToolSchema`/`ModelInvoker`）；`evals/` 零反向依赖且不导 `assistant.cli`。

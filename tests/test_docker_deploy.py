@@ -38,7 +38,7 @@ def test_dockerignore_blocks_secrets_and_personal_data() -> None:
     assert required_blocks.issubset(entries)
 
 
-# 验证 Dockerfile 遵循零第三方包、非 root、只读代码、分离用户凭据目录、健康探测 /api/auth/status 与统一 Web+主动入口
+# 验证 Dockerfile 遵循 ADR 0003 锁定安装、禁裸 pip、非 root、只读代码与虚拟环境、分离用户凭据目录及统一 Web+主动入口
 def test_dockerfile_enforces_non_root_readonly_zero_pip_and_unified_web_entry() -> None:
     dockerfile = REPO_ROOT / "Dockerfile"
     assert dockerfile.is_file()
@@ -48,16 +48,22 @@ def test_dockerfile_enforces_non_root_readonly_zero_pip_and_unified_web_entry() 
     )
 
     assert "FROM python:3.12-slim-bookworm" in non_comment
+    assert "COPY --from=ghcr.io/astral-sh/uv:" in non_comment
     assert "ca-certificates" in non_comment and "tzdata" in non_comment
     assert "git" in non_comment and "curl" in non_comment
-    # 严禁在运行时镜像中安装任何第三方 Python 包
-    assert "pip install" not in non_comment and "uv sync" not in non_comment
+    # 按 ADR 0003 仅允许基于 uv.lock 执行 --frozen --no-dev 锁定安装，严禁裸 pip install
+    assert "pip install" not in non_comment
+    assert "COPY pyproject.toml uv.lock /app/" in non_comment
+    assert "uv sync --frozen --no-dev" in non_comment
+    assert "rm -f /usr/local/bin/uv" in non_comment
     # 严禁盲拷贝整个仓库或 config 目录（必须逐文件显式拷贝非敏感 config）
     assert "COPY . " not in non_comment
     assert "COPY config/ " not in non_comment
     assert "COPY config/tools.json config/models.example.dsl /app/config/" in non_comment
-    # 强制非 root、只读代码权限、无 pyc 写入、HOME 指向 tmpfs、分离可写凭据目录与 Web 健康检查
-    assert "chmod -R a=rX" in non_comment
+    # 强制非 root、只读代码与只读虚拟环境权限、无 pyc 写入、HOME 指向 tmpfs、分离可写凭据目录与 Web 健康检查
+    assert "chmod -R a=rX /app/.venv" in non_comment
+    assert 'PATH="/app/.venv/bin:${PATH}"' in non_comment
+    assert 'VIRTUAL_ENV="/app/.venv"' in non_comment
     assert "PYTHONDONTWRITEBYTECODE=1" in non_comment
     assert "HOME=/tmp" in non_comment
     assert "MY_HELPER_USER_CONFIG=/app/data/config" in non_comment
@@ -227,6 +233,8 @@ def test_docker_publish_workflow_multiarch_and_least_privilege_contracts() -> No
         "workflow_dispatch:",
         "'Dockerfile'",
         "'.dockerignore'",
+        "'pyproject.toml'",
+        "'uv.lock'",
         "'compose*.yaml'",
         "'personal_assistant/**'",
         "'plugins/**'",

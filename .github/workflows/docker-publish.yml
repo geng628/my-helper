@@ -9,6 +9,8 @@ on:
     paths:
       - 'Dockerfile'
       - '.dockerignore'
+      - 'pyproject.toml'
+      - 'uv.lock'
       - 'compose*.yaml'
       - 'personal_assistant/**'
       - 'plugins/**'

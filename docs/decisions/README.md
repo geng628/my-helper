@@ -6,6 +6,7 @@
 | --- | --- | --- | --- |
 | [0001](0001-docker-sandbox-full-shell.md) | 宿主机保持只读白名单，Docker 只读沙箱启用完整 Shell 与精准编辑 | 已采纳 | 在容器沙箱内替代“全环境只读 Shell 白名单”前提 |
 | [0002](0002-channel-attachments-and-runtime-introspection.md) | 通道附件收发闭环、单源脱敏运行态自省与防误填配置引导 | 已采纳 | — |
+| [0003](0003-curated-runtime-dependencies.md) | 路线 B：确立克制运行依赖白名单，保持核心微内核纯标准库与只读沙箱 | 已采纳 | 替代“全仓绝对零第三方运行依赖”前提 |
 
 ## 编写约定
 

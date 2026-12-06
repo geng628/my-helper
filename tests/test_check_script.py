@@ -731,6 +731,50 @@ def test_check_test_hygiene_blocks_orphans_source_scraping_and_stale_ratchet(tmp
     assert any(issue.location == "tests/test_deleted.py" for issue in missing_res.issues)
 
 
+# 验证 ADR 0003 运行依赖白名单守卫允许白名单依赖及 PEP 503 变体，并拦截未批准包、直连 URL 与 optional-dependencies 绕过
+def test_check_runtime_dependencies_enforces_adr_0003_allowlist(tmp_path: Path) -> None:
+    from scripts.check import ALLOWED_RUNTIME_DEPENDENCIES, check_runtime_dependencies
+
+    assert ALLOWED_RUNTIME_DEPENDENCIES == frozenset({"pypdf", "python-docx", "openpyxl"})
+
+    # 1) 缺失 pyproject.toml 时安全跳过
+    skipped = check_runtime_dependencies(tmp_path)
+    assert skipped.ok is True and skipped.skipped is True
+
+    # 2) 白名单依赖（含 PEP 503 大小写/下划线变体与版本约束）全部放行
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\n'
+        'name = "demo"\n'
+        'dependencies = ["PyPDF>=7.0", "python_docx>=1.2.0", "openpyxl>=3.1.5"]\n',
+        encoding="utf-8",
+    )
+    ok_res = check_runtime_dependencies(tmp_path)
+    assert ok_res.ok is True and ok_res.skipped is False
+
+    # 3) 未批准依赖（重框架、重 MCP SDK）、直连 URL 依赖与 optional-dependencies 旁路均被拦截
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\n'
+        'name = "demo"\n'
+        'dependencies = [\n'
+        '    "pypdf>=7.0",\n'
+        '    "langchain>=0.3",\n'
+        '    "mcp>=1.0",\n'
+        '    "openpyxl @ https://evil.example/openpyxl.whl",\n'
+        ']\n'
+        '[project.optional-dependencies]\n'
+        'sneaky = ["pydantic>=2.0"]\n',
+        encoding="utf-8",
+    )
+    bad_res = check_runtime_dependencies(tmp_path)
+    assert bad_res.ok is False
+    details = "\n".join(issue.detail for issue in bad_res.issues)
+    assert "langchain" in details
+    assert "mcp" in details
+    assert "evil.example" in details
+    assert "pydantic" in details
+    assert all("0003" in issue.fix_hint or "uv.lock" in issue.fix_hint for issue in bad_res.issues)
+
+
 # 验证一键体检脚本 --static-only 在当前仓库实际运行全项通过
 def test_check_script_static_only_passes_on_repo() -> None:
     from scripts.check import main

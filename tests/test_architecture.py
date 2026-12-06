@@ -25,14 +25,20 @@ def _is_repo_internal(name: str) -> bool:
     )
 
 
-# 提取指定 Python 文件内部对 personal_assistant.* 与 evals.* 的全部模块依赖
-def _internal_imports(py_file: Path) -> set[str]:
+# 提取指定 Python 文件内部对 personal_assistant.* 与 evals.* 的全部模块依赖（可选顺带强制纯标准库约束）
+def _internal_imports(py_file: Path, *, forbid_third_party: bool = False) -> set[str]:
     tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+    stdlib_roots = set(sys.stdlib_module_names) | {"__future__", "personal_assistant"}
     deps: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
             if node.level == 0:
                 base = node.module or ""
+                if forbid_third_party and base:
+                    top = base.split(".", 1)[0]
+                    assert top in stdlib_roots, (
+                        f"核心微内核 {py_file.relative_to(REPO_ROOT)}:{node.lineno} 严禁直接导入第三方包：{base}"
+                    )
             else:
                 pkg_dir = py_file.parent
                 for _ in range(node.level - 1):
@@ -50,6 +56,11 @@ def _internal_imports(py_file: Path) -> set[str]:
                         deps.add(candidate)
         elif isinstance(node, ast.Import):
             for alias in node.names:
+                if forbid_third_party:
+                    top = alias.name.split(".", 1)[0]
+                    assert top in stdlib_roots, (
+                        f"核心微内核 {py_file.relative_to(REPO_ROOT)}:{node.lineno} 严禁直接导入第三方包：{alias.name}"
+                    )
                 if _is_repo_internal(alias.name):
                     deps.add(alias.name)
     return deps
@@ -136,7 +147,7 @@ def test_dependency_funnel_has_no_upward_or_cyclic_imports() -> None:
         if "__pycache__" in py_file.parts:
             continue
         mod = _module_name(py_file)
-        deps = _internal_imports(py_file)
+        deps = _internal_imports(py_file, forbid_third_party=True)
         graph[mod] = deps
 
         # 产品包任何层级都绝对不能反向依赖顶层 evals/ 或残留 personal_assistant.eval
@@ -897,3 +908,31 @@ def test_tools_json_single_source_policy_defaults() -> None:
     assert required_sensitive <= set(shell_policy.reject_segments)
     assert required_sensitive <= set(files_policy.reject_segments)
     assert ("data", "config") in DEFAULT_REJECT_PATHS
+
+
+# 方法 9：ADR 0003 依赖边界守卫——干净子进程导入核心四层零加载三方包，且 pyproject.toml 严格遵守白名单
+def test_core_package_stays_pure_stdlib_and_deps_match_adr_0003() -> None:
+    from scripts.check import ALLOWED_RUNTIME_DEPENDENCIES, check_runtime_dependencies
+
+    probe = (
+        "import json, sys\n"
+        "import personal_assistant.shared\n"
+        "import personal_assistant.ai\n"
+        "import personal_assistant.agent\n"
+        "import personal_assistant.assistant.app\n"
+        "third_party = ('pypdf', 'docx', 'openpyxl', 'lxml', 'et_xmlfile', 'plugins')\n"
+        "leaked = [m for m in sys.modules if m in third_party or m.startswith(tuple(p + '.' for p in third_party))]\n"
+        "print(json.dumps({'leaked': leaked}))\n"
+    )
+    res = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=15,
+    )
+    assert json.loads(res.stdout.strip())["leaked"] == []
+
+    dep_result = check_runtime_dependencies(REPO_ROOT, allowed=ALLOWED_RUNTIME_DEPENDENCIES)
+    assert dep_result.ok is True, f"pyproject.toml 违反 ADR 0003 白名单：{dep_result.issues}"
