@@ -43,16 +43,22 @@ DEFAULT_GIT_SUBCOMMANDS = ("status", "log", "diff", "show", "branch", "rev-parse
 _MAX_CAPTURE_BYTES = 1024 * 1024
 
 FIND_BOOL_PRIMARIES = frozenset(
-    "-P -print -print0 -ls -depth -empty -false -true -not ! -a -and -o -or -xdev -mount ( ) ,".split()
+    "-P -print -print0 -ls -empty -false -true -not ! -a -and -o -or -xdev -mount ( )".split()
 )
 FIND_VALUE_PRIMARIES = frozenset(
-    "-name -iname -path -ipath -wholename -iwholename -regex -iregex -type -maxdepth -mindepth "
+    "-name -iname -path -ipath -wholename -iwholename -type -maxdepth -mindepth "
     "-size -mtime -mmin -ctime -cmin -atime -amin -perm -links -inum -newer".split()
 )
+FIND_GLOBAL_BOOL_PRIMARIES = frozenset({"-xdev", "-mount"})
+FIND_GLOBAL_VALUE_PRIMARIES = frozenset({"-maxdepth", "-mindepth"})
+FIND_OUTPUT_ACTIONS = frozenset({"-print", "-print0", "-ls"})
 FIND_PATTERN_PRIMARIES = frozenset("-name -iname -path -ipath -wholename -iwholename".split())
 WC_SHORT_BOOL = frozenset("lwcmL")
 WC_LONG_BOOL = frozenset("--lines --words --bytes --chars --max-line-length --version --help".split())
-LS_FORBIDDEN_LONG = frozenset("--dereference --dereference-command-line --dereference-command-line-symlink-to-dir".split())
+LS_SHORT_BOOL = frozenset("1aACdFghilmnopqrSstUuvwx")
+LS_LONG_BOOL = frozenset(
+    "--all --almost-all --directory --classify --human-readable --inode --reverse --size --version --help".split()
+)
 GIT_DIFF_SUMMARY_FLAGS = frozenset({"--stat", "--name-only", "--name-status"})
 GIT_SHOW_SUMMARY_FLAGS = GIT_DIFF_SUMMARY_FLAGS | frozenset({"-s", "--no-patch"})
 GIT_SIMPLE_FLAGS: dict[str, frozenset[str]] = {
@@ -556,22 +562,67 @@ def _parse_search_args(exe: str, args: list[str], policy: ShellPolicy) -> tuple[
     return (len(args) if dd_idx is None else dd_idx), is_recursive, only_example
 
 
-# 严格校验只读 find 参数：绝不因 -- 跳过表达式原语检查，拦截 -exec/-delete/-L/-H 与敏感路径匹配
-def _validate_find_args(args: list[str], policy: ShellPolicy, *, protected_ctx: ProtectedCtx) -> None:
+# 严格校验并拆解只读 find 参数：阻断 -exec/-delete/-L/-H/-regex/-depth/逗号与括号逃逸，拆分前缀选项、路径、全局选项与用户表达式
+def _parse_find_args(
+    args: list[str],
+    policy: ShellPolicy,
+    *,
+    protected_ctx: ProtectedCtx,
+) -> tuple[list[str], list[str], list[str], list[str]]:
+    leading_opts: list[str] = []
+    paths: list[str] = []
+    global_opts: list[str] = []
+    user_expr: list[str] = []
     idx = 0
     seen_expr = False
     seen_dd = False
+    paren_depth = 0
+    prev_was_open_paren = False
+    prev_was_logic_op = False
+    logic_ops = frozenset({"-not", "!", "-a", "-and", "-o", "-or"})
+
     while idx < len(args):
         tok = args[idx]
         if tok == "--":
-            if seen_expr or seen_dd:
-                raise ValueError("find 不支持重复或在表达式中使用 --。")
+            if seen_expr or seen_dd or paths:
+                raise ValueError("find 不支持重复或在路径/表达式之后使用 --。")
             seen_dd = True
+            leading_opts.append(tok)
             idx += 1
             continue
         if tok in FIND_BOOL_PRIMARIES:
-            if tok != "-P":
-                seen_expr = True
+            if tok == "-P":
+                if seen_expr or paths:
+                    raise ValueError("find 选项 -P 必须位于路径之前。")
+                leading_opts.append(tok)
+                idx += 1
+                continue
+            seen_expr = True
+            if tok == "(":
+                paren_depth += 1
+                prev_was_open_paren = True
+                prev_was_logic_op = False
+                user_expr.append(tok)
+                idx += 1
+                continue
+            if tok == ")":
+                if paren_depth <= 0 or prev_was_open_paren:
+                    raise ValueError("find 表达式括号不匹配或包含空括号。")
+                paren_depth -= 1
+                prev_was_open_paren = False
+                prev_was_logic_op = False
+                user_expr.append(tok)
+                idx += 1
+                continue
+            if tok in FIND_GLOBAL_BOOL_PRIMARIES:
+                if paren_depth > 0 or prev_was_logic_op:
+                    raise ValueError(f"find 全局选项 {tok} 不能嵌套在括号或逻辑运算符之后。")
+                global_opts.append(tok)
+                idx += 1
+                continue
+            prev_was_open_paren = False
+            prev_was_logic_op = tok in logic_ops
+            user_expr.append(tok)
             idx += 1
             continue
         if tok in FIND_VALUE_PRIMARIES:
@@ -591,6 +642,14 @@ def _validate_find_args(args: list[str], policy: ShellPolicy, *, protected_ctx: 
                     raise ValueError(f"find 禁止匹配受保护路径：{bad_pat}")
             elif tok == "-newer":
                 _validate_path_candidate(val, policy, protected_ctx=protected_ctx)
+            if tok in FIND_GLOBAL_VALUE_PRIMARIES:
+                if paren_depth > 0 or prev_was_logic_op:
+                    raise ValueError(f"find 全局选项 {tok} 不能嵌套在括号或逻辑运算符之后。")
+                global_opts.extend((tok, val))
+            else:
+                prev_was_open_paren = False
+                prev_was_logic_op = False
+                user_expr.extend((tok, val))
             idx += 2
             continue
         if tok.startswith("-") and tok != "-":
@@ -598,27 +657,82 @@ def _validate_find_args(args: list[str], policy: ShellPolicy, *, protected_ctx: 
         if seen_expr:
             raise ValueError(f"find 表达式中存在未识别参数：{tok}")
         _validate_path_candidate(tok, policy, protected_ctx=protected_ctx)
+        paths.append(os.path.normpath(tok.replace("\\", "/")))
         idx += 1
 
+    if paren_depth != 0:
+        raise ValueError("find 表达式存在未闭合的括号。")
+    return leading_opts, paths, global_opts, user_expr
 
-# 校验通用白名单命令（ls/find/cat/wc/date 等）的选项与路径参数
+
+# 构造 find 剪枝表达式，覆盖受保护段、.env.*（放行 .env.example）、多段受保护路径与 Unicode 变体及其子树（兼容 -mindepth）
+def _build_find_prune_terms(policy: ShellPolicy) -> list[str]:
+    groups: list[list[str]] = []
+    seen_iname: set[str] = set()
+    seen_ipath: set[str] = set()
+
+    # 去重追加按名称与后代子树剪枝项（确保 -mindepth 场景下仍拦截受保护目录内部文件）
+    def _add_segment_prune(seg: str) -> None:
+        key = seg.casefold()
+        if key in seen_iname:
+            return
+        seen_iname.add(key)
+        groups.append(["-iname", seg])
+        for pat in (f"{seg}/*", f"*/{seg}/*"):
+            if pat.casefold() not in seen_ipath:
+                seen_ipath.add(pat.casefold())
+                groups.append(["-ipath", pat])
+
+    # 去重追加按相对路径与后代子树剪枝项（用于 data/config 等多段受保护目录，避免误伤顶层 config/）
+    def _add_relpath_prune(rel_p: str) -> None:
+        clean = rel_p.strip("/")
+        if not clean:
+            return
+        for pat in (clean, f"./{clean}", f"*/{clean}", f"{clean}/*", f"./{clean}/*", f"*/{clean}/*"):
+            key = pat.casefold()
+            if key not in seen_ipath:
+                seen_ipath.add(key)
+                groups.append(["-ipath", pat])
+
+    for seg in (*policy.reject_segments, ".tmp-*", ".git"):
+        _add_segment_prune(seg)
+    groups.append(["(", "-iname", ".env.*", "!", "-name", ".env.example", ")"])
+
+    cwd_res = policy.cwd.resolve(strict=False)
+    for seq in policy.reject_paths:
+        if seq:
+            _add_relpath_prune("/".join(seq))
+    for pdir in _protected_dir_variants(policy):
+        if pdir.is_relative_to(cwd_res):
+            rel_p = pdir.relative_to(cwd_res).as_posix()
+            if rel_p and rel_p != ".":
+                _add_relpath_prune(rel_p)
+        if not pdir.name.isascii():
+            _add_segment_prune(pdir.name)
+
+    terms: list[str] = []
+    for idx, grp in enumerate(groups):
+        if idx > 0:
+            terms.append("-o")
+        terms.extend(grp)
+    return terms
+
+
+# 校验通用白名单命令（ls/cat/wc/date 等）的选项与路径参数
 def _validate_generic_args(exe: str, args: list[str], policy: ShellPolicy) -> None:
     protected_ctx = _protected_inode_context(policy)
-    if exe == "find":
-        _validate_find_args(args, policy, protected_ctx=protected_ctx)
-        return
     after_dd = False
     for arg in args:
         if arg == "--" and not after_dd:
             after_dd = True
         elif not after_dd and arg.startswith("-") and arg != "-":
             if exe == "ls":
-                if (
-                    arg in LS_FORBIDDEN_LONG
-                    or arg.startswith("--dereference")
-                    or (not arg.startswith("--") and any(ch in "LH" for ch in arg[1:]))
-                ):
-                    raise ValueError(f"ls 禁止跟随符号链接选项：{arg}")
+                if arg.startswith("--"):
+                    if arg not in LS_LONG_BOOL:
+                        raise ValueError(f"ls 仅允许安全只读长选项，禁止使用（含递归/解引用/缩写）：{arg}")
+                elif not arg[1:] or any(ch not in LS_SHORT_BOOL for ch in arg[1:]):
+                    raise ValueError(f"ls 仅允许安全只读短选项，禁止使用（含 -R/-L/-H）：{arg}")
+                continue
             if exe == "wc":
                 if arg.startswith("--"):
                     if arg not in WC_LONG_BOOL:
@@ -741,6 +855,18 @@ def _augment_safe_argv(argv: list[str], policy: ShellPolicy) -> list[str]:
                 neg = [f":(exclude,glob,icase){p}" for s in (*pats, *sub_pats) for p in (s, f"**/{s}", f"**/{s}/**")]
                 return [*argv, *neg]
         return argv
+
+    if exe == "find":
+        protected_ctx = _protected_inode_context(policy)
+        leading_opts, paths, global_opts, user_expr = _parse_find_args(args, policy, protected_ctx=protected_ctx)
+        target_paths = paths if paths else ["."]
+        prune_terms = _build_find_prune_terms(policy)
+        prefix = [exe, *leading_opts, *target_paths, *global_opts, "(", *prune_terms, ")", "-prune", "-o"]
+        if not user_expr:
+            return [*prefix, "-print"]
+        if any(tok in FIND_OUTPUT_ACTIONS for tok in user_expr):
+            return [*prefix, "(", *user_expr, ")"]
+        return [*prefix, "(", *user_expr, ")", "-print"]
 
     _validate_generic_args(exe, args, policy)
     return argv

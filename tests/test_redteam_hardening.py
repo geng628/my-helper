@@ -823,7 +823,7 @@ def test_commit2_sandbox_manager_cleanup_on_thread_start_failure_and_stop_timer_
             t.cancel()
         mgr.close()
 
-    # 2) stop_execution 必须显式取消 rec.timer（即使 reader_thread 尚未执行 mark_finished）
+    # 2) stop_execution 必须显式取消 rec.timer（即使 reader_thread 阻塞未退出且 mark_finished 未执行）
     mgr2 = st_mod.SandboxProcessManager(max_executions=4)
     try:
         started = mgr2.start_command(
@@ -838,13 +838,18 @@ def test_commit2_sandbox_manager_cleanup_on_thread_start_failure_and_stop_timer_
         timer_ref = rec.timer
         assert timer_ref is not None
 
-        # 模拟 reader_thread 暂未退出（mark_finished 尚未跑完）时调用 stop_execution，验证其主动取消 timer
+        # 模拟 reader_thread 超时卡住（屏蔽 _kill_process_group 使管道暂不关闭、mark_finished 暂不运行），验证 stop_execution 自身取消 timer
         orig_reader = rec.reader_thread
         rec.reader_thread = None
-        mgr2.stop_execution(started.execution_id)
-        assert timer_ref.finished.is_set(), "stop_execution 未主动取消 rec.timer"
-        if orig_reader is not None and orig_reader.is_alive():
-            orig_reader.join(timeout=2.0)
+        monkeypatch.setattr(st_mod, "_kill_process_group", lambda *_a, **_kw: None)
+        try:
+            mgr2.stop_execution(started.execution_id)
+            assert timer_ref.finished.is_set(), "stop_execution 未主动取消 rec.timer"
+        finally:
+            monkeypatch.undo()
+            st_mod._kill_process_group(rec.proc)
+            if orig_reader is not None and orig_reader.is_alive():
+                orig_reader.join(timeout=2.0)
     finally:
         mgr2.close()
 
@@ -893,3 +898,326 @@ def test_commit2_sandbox_manager_cleanup_on_thread_start_failure_and_stop_timer_
             lp.stdout.close()
         if lp.stderr is not None and not lp.stderr.closed:
             lp.stderr.close()
+
+
+# =============================================================================
+# Commit 3: Telegram deliver 可中断、HTTP/SSE/单行有界读、find/ls 加固与短 IPv4/TLS 取消
+# =============================================================================
+
+
+# 验证 TelegramBotRunner.deliver() 必须透传 _poll_abort.signal，停机时毫秒级打断阻塞 sendMessage
+def test_commit3_telegram_deliver_passes_abort_signal_and_interrupts_stalled_send(tmp_path: Path) -> None:
+    import socket
+    import time
+
+    from personal_assistant.ai import StreamAbortedError
+    from personal_assistant.assistant.telegram_bot import TelegramBotConfig, TelegramBotRunner
+
+    accepted = threading.Event()
+    release = threading.Event()
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(2)
+    port = listener.getsockname()[1]
+
+    # 模拟卡死的 Telegram 服务端：接收 TCP 连接后不发响应，检验 deliver 是否可被取消打断
+    def _stall_server() -> None:
+        try:
+            conn, _ = listener.accept()
+            accepted.set()
+            try:
+                release.wait(timeout=5.0)
+            finally:
+                conn.close()
+        except OSError:
+            pass
+
+    srv_thread = threading.Thread(target=_stall_server, daemon=True)
+    srv_thread.start()
+    app = AssistantApp(
+        data_root=tmp_path / "data",
+        project_root=tmp_path,
+        llm=_ScriptedLLM([]),
+        auto_consolidate=False,
+        auto_compact=False,
+    )
+    cfg = TelegramBotConfig(
+        bot_token="123456:DELIVER-ABORT-TEST-TOKEN",
+        allowed_chat_id="42",
+        api_base=f"http://127.0.0.1:{port}",
+    )
+    client = TelegramClient(cfg.bot_token, api_base=cfg.api_base, timeout=2.0)
+    runner = TelegramBotRunner(app=app, client=client, config=cfg)
+
+    # 连接建立后立即触发停机取消信号
+    def _trigger_stop() -> None:
+        if accepted.wait(timeout=2.0):
+            time.sleep(0.05)
+            runner.request_stop()
+
+    stopper = threading.Thread(target=_trigger_stop, daemon=True)
+    stopper.start()
+    t0 = time.monotonic()
+    try:
+        with pytest.raises(StreamAbortedError):
+            runner.deliver("阻塞发送中断验证")
+        elapsed = time.monotonic() - t0
+        assert elapsed < 1.5, f"deliver() 未被停机取消信号及时打断，耗时 {elapsed:.2f}s"
+    finally:
+        release.set()
+        listener.close()
+        stopper.join(timeout=2.0)
+        srv_thread.join(timeout=2.0)
+        app.close()
+
+
+# 验证 Telegram JSON、LLM HTTP 响应体、SSE 单行及 read_text_file_page 单行读取均实施有界内存上限防 OOM
+def test_commit3_bounded_http_and_sse_and_file_page_reads(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tracemalloc
+
+    from personal_assistant.assistant import telegram_client as tg_mod
+    from personal_assistant.shared.output_truncation import read_text_file_page
+
+    # 1) 校验默认常量处于合理有界安全区间
+    assert tg_mod.MAX_TELEGRAM_JSON_RESPONSE_BYTES == 16 * 1024 * 1024
+    assert http_mod.MAX_HTTP_RESPONSE_BODY_BYTES == 16 * 1024 * 1024
+    assert http_mod.MAX_SSE_LINE_BYTES == 2 * 1024 * 1024
+
+    # 2) 本地回环服务器按路径返回超限 JSON 响应与超长单行 SSE
+    class _OversizedHandler(http.server.BaseHTTPRequestHandler):
+        # 静音测试日志
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+        # 返回超过测试上限的 JSON 体或单行 SSE
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length > 0:
+                self.rfile.read(length)
+            if self.path == "/sse":
+                payload = b"data: " + (b"x" * 3000) + b"\n\n"
+                ctype = "text/event-stream"
+            else:
+                payload = b'{"ok": true, "result": "' + (b"a" * 5000) + b'"}'
+                ctype = "application/json"
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _OversizedHandler)
+    t_srv = threading.Thread(target=srv.serve_forever, daemon=True)
+    t_srv.start()
+    base = f"http://127.0.0.1:{srv.server_port}"
+
+    try:
+        monkeypatch.setattr(tg_mod, "MAX_TELEGRAM_JSON_RESPONSE_BYTES", 2048)
+        monkeypatch.setattr(http_mod, "MAX_HTTP_RESPONSE_BODY_BYTES", 2048)
+        monkeypatch.setattr(http_mod, "MAX_SSE_LINE_BYTES", 1024)
+
+        client = TelegramClient("123456:BOUNDED-JSON-TOKEN", api_base=base, timeout=5.0)
+        with pytest.raises(TelegramAPIError, match="超过"):
+            client.call("getMe")
+
+        with pytest.raises(ValueError, match="超过"):
+            http_mod.default_post_json(f"{base}/v1/chat", {}, {}, max_retries=0)
+
+        with pytest.raises(ValueError, match="超过"):
+            list(http_mod.default_post_stream(f"{base}/sse", {}, {}, max_retries=0))
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t_srv.join(timeout=3.0)
+
+    # 3) read_text_file_page 读取 2 MiB 超长单行文件时峰值内存必须严格有界（< 512 KiB）且准确计数与续读第 2 行
+    huge_file = tmp_path / "giant_single_line.txt"
+    huge_file.write_text(("A" * (2 * 1024 * 1024)) + "\nsecond-line-ok\n", encoding="utf-8")
+
+    tracemalloc.start()
+    try:
+        tracemalloc.reset_peak()
+        page1 = read_text_file_page(
+            huge_file,
+            display_path="data/workspace/giant_single_line.txt",
+            offset=0,
+            limit=2,
+            max_bytes=4096,
+        )
+        _, peak1 = tracemalloc.get_traced_memory()
+        tracemalloc.reset_peak()
+        page2 = read_text_file_page(
+            huge_file,
+            display_path="data/workspace/giant_single_line.txt",
+            offset=1,
+            limit=1,
+            max_bytes=4096,
+        )
+        _, peak2 = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert peak1 < 512 * 1024, f"read_text_file_page 第 1 页峰值内存过高：{peak1} bytes"
+    assert peak2 < 512 * 1024, f"read_text_file_page 第 2 页峰值内存过高：{peak2} bytes"
+    assert "共 2 行" in page1 and "仅显示前缀" in page1
+    assert "second-line-ok" in page2
+
+
+# 验证宿主机只读模式 find 注入 -prune 剪枝（含 -mindepth/data/.）、禁 -regex/-depth/括号逃逸，且 ls 严格白名单禁 -R/--deref
+def test_commit3_host_readonly_find_and_ls_hardening(tmp_path: Path) -> None:
+    from plugins.tools.shell_tools import ShellPolicy, execute_safe_command
+
+    (tmp_path / "data" / "config").mkdir(parents=True)
+    (tmp_path / "data" / "state").mkdir(parents=True)
+    (tmp_path / "data" / "workspace").mkdir(parents=True)
+    (tmp_path / ".git").mkdir(parents=True)
+    (tmp_path / "data" / "config" / "custom_cred.txt").write_text("SECRET_CRED\n", encoding="utf-8")
+    (tmp_path / "data" / "state" / "web_auth.token").write_text("SECRET_TOKEN\n", encoding="utf-8")
+    (tmp_path / "data" / "workspace" / "ok.md").write_text("# OK\n", encoding="utf-8")
+    (tmp_path / ".env").write_text("OPENAI_API_KEY=sk-secret\n", encoding="utf-8")
+    (tmp_path / ".env.example").write_text("OPENAI_API_KEY=\n", encoding="utf-8")
+    (tmp_path / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+
+    policy = ShellPolicy(
+        project_root=tmp_path,
+        cwd=tmp_path,
+        allowed_executables=("find", "ls"),
+        timeout=5.0,
+    )
+
+    # 1) find data / find . / find data -mindepth 2 / find data/. 必须剪枝受保护路径且正常返回合法工作区文件
+    for cmd in (
+        "find data -type f",
+        "find . -type f",
+        "find data -mindepth 2 -type f",
+        "find data/. -type f",
+    ):
+        res = execute_safe_command(cmd, policy)
+        assert res.is_error is False, f"{cmd} 应正常执行：{res.content}"
+        assert "ok.md" in res.content, f"{cmd} 应返回合法文件 ok.md：{res.content}"
+        for leaked in ("custom_cred.txt", "web_auth.token", ".git/HEAD"):
+            assert leaked not in res.content, f"{cmd} 泄漏受保护路径 {leaked}：{res.content}"
+    res_dot = execute_safe_command("find . -maxdepth 1 -type f", policy)
+    assert res_dot.is_error is False
+    assert ".env.example" in res_dot.content
+    assert "\n./.env\n" not in (res_dot.content + "\n")
+
+    # 2) find 阻断 -regex/-iregex/-depth/逗号与不平衡括号逃逸，ls 阻断 -R/--recursive/--deref 等非白名单选项
+    for blocked_cmd in (
+        "find . -regex '.*token.*'",
+        "find . -iregex '.*cred.*'",
+        "find data -depth -type f",
+        r"find data \) -o \( -type f",
+        "find . -true , -print",
+        "ls -R data",
+        "ls -lR data",
+        "ls --recursive data",
+        "ls --rec data",
+        "ls --deref .",
+        "ls --dereference-command-line .",
+    ):
+        res_bad = execute_safe_command(blocked_cmd, policy)
+        assert res_bad.is_error is True and res_bad.content.startswith("错误："), (
+            f"应拦截危险命令 {blocked_cmd!r}，实际：{res_bad.content!r}"
+        )
+
+    # 3) 合法安全 ls 选项继续正常工作
+    ok_ls = execute_safe_command("ls -la data/workspace", policy)
+    assert ok_ls.is_error is False and "ok.md" in ok_ls.content
+
+
+# 验证 net_http 将短/八进制/十六进制/整数等非规范 IPv4 视为字面量 IP 阻断 allow_fake_ip 绕过，且 connect_pinned 可中断慢 TLS 握手
+def test_commit3_net_http_noncanonical_ipv4_fake_ip_guard_and_tls_handshake_abort() -> None:
+    import socket
+    import time
+
+    from personal_assistant.ai import AbortController
+    from personal_assistant.shared.net_http import (
+        FetchAbortedError,
+        connect_pinned,
+        resolve_and_validate_public_url,
+    )
+
+    # 模拟解析器把测试域名解析为 Fake-IP 198.18.0.1
+    def _fake_dns(host: str, port: int) -> list[tuple[object, ...]]:
+        del host
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.18.0.1", port))]
+
+    # 1) 各类非规范 IPv4 字面量（含短格式/整数/十六进制/八进制/尾点/前导零）在 allow_fake_ip=True 下均必须被拦死
+    for bad_url in (
+        "http://198.18.1/",
+        "http://198.1179649/",
+        "http://3323068417/",
+        "http://0xc6120001/",
+        "http://0xc6.0x12.0x00.0x01/",
+        "http://0306.022.0.1/",
+        "http://198.18.0.1./",
+        "http://198.018.0.1/",
+        "http://[::ffff:198.18.0.1]/",
+    ):
+        with pytest.raises(ValueError, match="SSRF|非公网"):
+            resolve_and_validate_public_url(bad_url, resolve_dns=_fake_dns, allow_fake_ip=True)
+
+    # 2) 真实域名在 allow_fake_ip=True 下仍可正常放行 198.18.0.1，关闭时拦截
+    _, resolved_host, _, pinned = resolve_and_validate_public_url(
+        "http://public.example/", resolve_dns=_fake_dns, allow_fake_ip=True
+    )
+    assert resolved_host == "public.example" and pinned == "198.18.0.1"
+    with pytest.raises(ValueError, match="SSRF"):
+        resolve_and_validate_public_url("http://public.example/", resolve_dns=_fake_dns, allow_fake_ip=False)
+
+    # 3) connect_pinned 必须在 TLS wrap_socket 之前订阅 abort_signal，毫秒级打断挂死的 TLS 握手
+    accepted = threading.Event()
+    release = threading.Event()
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(2)
+    port = listener.getsockname()[1]
+
+    # 模拟接受 TCP 连接但永不回复 TLS ServerHello 的慢速服务端
+    def _tls_tarpit() -> None:
+        try:
+            conn, _ = listener.accept()
+            accepted.set()
+            try:
+                release.wait(timeout=5.0)
+            finally:
+                conn.close()
+        except OSError:
+            pass
+
+    t_srv = threading.Thread(target=_tls_tarpit, daemon=True)
+    t_srv.start()
+    ctrl = AbortController()
+
+    # TCP 建连完成后延迟 60ms 触发取消信号
+    def _abort_soon() -> None:
+        if accepted.wait(timeout=2.0):
+            time.sleep(0.06)
+            ctrl.abort("中断慢速 TLS 握手")
+
+    t_ab = threading.Thread(target=_abort_soon, daemon=True)
+    t_ab.start()
+    t0 = time.monotonic()
+    try:
+        with pytest.raises(FetchAbortedError, match="中断慢速 TLS 握手"):
+            connect_pinned(
+                "https",
+                "example.com",
+                port,
+                "127.0.0.1",
+                timeout=5.0,
+                abort_signal=ctrl.signal,
+            )
+        elapsed = time.monotonic() - t0
+        assert elapsed < 1.5, f"connect_pinned TLS 握手未被取消及时打断，耗时 {elapsed:.2f}s"
+    finally:
+        release.set()
+        listener.close()
+        t_ab.join(timeout=2.0)
+        t_srv.join(timeout=2.0)

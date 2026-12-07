@@ -215,7 +215,15 @@ def _default_http_post_json(
     _raise_if_web_aborted(abort_signal)
     parts = urlsplit(clean_url)
     target_path = _encode_request_target(parts.path, parts.query)
-    conn = _connect_pinned(parts.scheme.lower(), host, port, pinned_ip, max(0.001, deadline - time.monotonic()))
+    conn = _connect_pinned(
+        parts.scheme.lower(),
+        host,
+        port,
+        pinned_ip,
+        max(0.001, deadline - time.monotonic()),
+        abort_signal=abort_signal,
+        abort_exc_factory=StreamAbortedError,
+    )
     raw_sock = conn.sock
     unsub = (
         abort_signal.subscribe(lambda s=raw_sock, c=conn: _abort_http_connection(s, c))
