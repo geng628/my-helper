@@ -184,14 +184,14 @@ async def test_sandbox_long_command_incremental_read_task_output_no_duplicates(
             live_chunks.append((stream, chunk))
 
         cmd = (
-            f'"{sys.executable}" -c "import time; '
-            "print('CHUNK_ONE', flush=True); time.sleep(0.25); "
+            f'"{sys.executable}" -S -c "import time; '
+            "print('CHUNK_ONE', flush=True); time.sleep(0.65); "
             "print('CHUNK_TWO', flush=True); time.sleep(0.25); "
             "print('CHUNK_THREE', flush=True)\""
         )
         first = await registry.execute(
             "run_command",
-            json.dumps({"command": cmd, "yield_time_ms": 120, "timeout": 10}),
+            json.dumps({"command": cmd, "yield_time_ms": 300, "timeout": 10}),
             context={"on_update": _on_live_update},
         )
         assert first.is_error is False

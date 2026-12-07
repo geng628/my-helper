@@ -255,66 +255,70 @@ jobs:
                   srv.wait(timeout=2.0)
 
           # 9) 在只读无特权实容器内验真 MY_HELPER_SANDBOX_SHELL=1 完整 Shell、edit_file 与脱敏 get_runtime_status
+          import asyncio
           sys.path.insert(0, "/app")
           from personal_assistant.assistant.app import build_app
 
-          sandbox_app = build_app(auto_consolidate=False, auto_compact=False)
-          try:
-              assert sandbox_app.execution_mode() == "docker-sandbox"
-              r_run = sandbox_app.tools.execute(
-                  "run_command",
-                  json.dumps({
-                      "command": (
-                          'python3 -c \'from pathlib import Path; '
-                          'Path("sandbox_probe.py").write_text("print(101)\\n", encoding="utf-8")\' '
-                          "&& python3 sandbox_probe.py | cat"
-                      )
-                  }),
-              )
-              assert not r_run.is_error and "101" in r_run.content, f"run_command failed: {r_run}"
+          async def _verify_sandbox_app():
+              sandbox_app = await build_app(auto_consolidate=False, auto_compact=False)
+              try:
+                  assert sandbox_app.execution_mode() == "docker-sandbox"
+                  r_run = await sandbox_app.tools.execute(
+                      "run_command",
+                      json.dumps({
+                          "command": (
+                              'python3 -c \'from pathlib import Path; '
+                              'Path("sandbox_probe.py").write_text("print(101)\\n", encoding="utf-8")\' '
+                              "&& python3 sandbox_probe.py | cat"
+                          )
+                      }),
+                  )
+                  assert not r_run.is_error and "101" in r_run.content, f"run_command failed: {r_run}"
 
-              r_edit = sandbox_app.tools.execute(
-                  "edit_file",
-                  json.dumps({
-                      "path": "sandbox_probe.py",
-                      "old_text": "print(101)",
-                      "new_text": "print(202)",
-                  }),
-              )
-              assert not r_edit.is_error, f"edit_file failed: {r_edit}"
+                  r_edit = await sandbox_app.tools.execute(
+                      "edit_file",
+                      json.dumps({
+                          "path": "sandbox_probe.py",
+                          "old_text": "print(101)",
+                          "new_text": "print(202)",
+                      }),
+                  )
+                  assert not r_edit.is_error, f"edit_file failed: {r_edit}"
 
-              r_run2 = sandbox_app.tools.execute(
-                  "run_command",
-                  json.dumps({"command": "python3 sandbox_probe.py"}),
-              )
-              assert not r_run2.is_error and "202" in r_run2.content, f"re-run failed: {r_run2}"
+                  r_run2 = await sandbox_app.tools.execute(
+                      "run_command",
+                      json.dumps({"command": "python3 sandbox_probe.py"}),
+                  )
+                  assert not r_run2.is_error and "202" in r_run2.content, f"re-run failed: {r_run2}"
 
-              r_ro = sandbox_app.tools.execute(
-                  "run_command",
-                  json.dumps({"command": "python3 -c 'from pathlib import Path; Path(\"/app/ro_probe\").write_text(\"x\")'"}),
-              )
-              assert r_ro.is_error, f"Expected EROFS failure in sandbox run_command: {r_ro}"
+                  r_ro = await sandbox_app.tools.execute(
+                      "run_command",
+                      json.dumps({"command": "python3 -c 'from pathlib import Path; Path(\"/app/ro_probe\").write_text(\"x\")'"}),
+                  )
+                  assert r_ro.is_error, f"Expected EROFS failure in sandbox run_command: {r_ro}"
 
-              r_send = sandbox_app.tools.execute(
-                  "send_file",
-                  json.dumps({"path": "sandbox_probe.py", "caption": "ci probe"}),
-              )
-              assert not r_send.is_error and "sandbox_probe.py" in r_send.content, f"send_file failed: {r_send}"
+                  r_send = await sandbox_app.tools.execute(
+                      "send_file",
+                      json.dumps({"path": "sandbox_probe.py", "caption": "ci probe"}),
+                  )
+                  assert not r_send.is_error and "sandbox_probe.py" in r_send.content, f"send_file failed: {r_send}"
 
-              r_send_bad = sandbox_app.tools.execute(
-                  "send_file",
-                  json.dumps({"path": "data/config/models.dsl"}),
-              )
-              assert r_send_bad.is_error and "sk-ci-docker-key" not in r_send_bad.content
+                  r_send_bad = await sandbox_app.tools.execute(
+                      "send_file",
+                      json.dumps({"path": "data/config/models.dsl"}),
+                  )
+                  assert r_send_bad.is_error and "sk-ci-docker-key" not in r_send_bad.content
 
-              r_stat = sandbox_app.tools.execute("get_runtime_status", "{}")
-              assert not r_stat.is_error and "sk-ci-docker-key" not in r_stat.content
-              rt_payload = json.loads(r_stat.content)
-              assert rt_payload["execution_mode"] == "docker-sandbox"
-              assert rt_payload["active_model"]["model"] == "deepseek-chat"
-              assert rt_payload["workspace_path"] == "/app/data/workspace"
-          finally:
-              sandbox_app.close()
+                  r_stat = await sandbox_app.tools.execute("get_runtime_status", "{}")
+                  assert not r_stat.is_error and "sk-ci-docker-key" not in r_stat.content
+                  rt_payload = json.loads(r_stat.content)
+                  assert rt_payload["execution_mode"] == "docker-sandbox"
+                  assert rt_payload["active_model"]["model"] == "deepseek-chat"
+                  assert rt_payload["workspace_path"] == "/app/data/workspace"
+              finally:
+                  await sandbox_app.aclose()
+
+          asyncio.run(_verify_sandbox_app())
           print("REAL LINUX KERNEL DOCKER SANDBOX VERIFIED OK!")
           PY
           grep -q "REAL LINUX KERNEL DOCKER SANDBOX VERIFIED OK!" "$TMP_ROOT/out.log"
