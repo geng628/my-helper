@@ -362,7 +362,7 @@ async def test_app_runs_cleanly_with_readonly_config_dir(tmp_path: Path) -> None
             assert st["status"] == "ok" and st["llm_configured"] is True
             app.reload_llm(model_name="deepseek")
             assert isinstance(app.llm, ModelClient) and app.llm.profile.model == "deepseek-chat"
-            engine = app.create_watchman_engine(target_chat_id="telegram:1", deliver=lambda _t: None)
+            engine = app.create_watchman_engine(target_chat_id="telegram:1", deliver=lambda _c, _t: None)
             assert (await engine.tick()).status == "empty"
             sched = app.create_scheduler_engine(deliver=lambda _c, _t: None)
             assert await sched.tick() == []

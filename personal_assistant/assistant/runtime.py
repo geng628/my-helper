@@ -160,8 +160,10 @@ class AssistantRuntime:
         self._unsubscribers.append(self.bus.subscribe(ConfigReloadRequested, self._on_config_reload))
         self._unsubscribers.append(self.bus.subscribe(SystemShutdown, self._on_system_shutdown))
 
-    # Pipe B 故障关闭入站守卫：校验 chat_id 存在唯一授权归属通道，且若携带 channel_id 必须精确匹配防伪造
+    # Pipe B 故障关闭入站守卫：运行已关闭直接拒收；校验 chat_id 存在唯一授权归属通道且 channel_id 精确匹配防伪造
     def _guard_inbound_channel(self, event: InboundMessage) -> bool:
+        if self._closed:
+            return False
         owner = self.channels.owner_for(event.chat_id)
         if owner is None:
             return False
@@ -217,19 +219,31 @@ class AssistantRuntime:
             )
         return report
 
-    # 定时调度出站投递适配器：将 SchedulerEngine 送达请求统一交由 ChannelRegistry 能力路由
+    # 定时调度出站投递适配器：停机后以取消态干净退出防误写失败日志，否则交由 ChannelRegistry 能力路由
     async def _deliver_scheduled(self, chat_id: str, text: str) -> None:
+        if self._closed:
+            raise asyncio.CancelledError("AssistantRuntime 已关闭，中止定时投递。")
         await self.deliver_proactive(chat_id, text, source="proactive", mirror_proactive=True)
 
-    # 值班与每日复盘出站投递适配器：动态解析首选主动目标会话并经 ChannelRegistry 能力路由送达
-    async def _deliver_watch(self, text: str) -> None:
-        target_chat = self.channels.primary_proactive_chat_id()
-        if not target_chat:
-            raise ValueError("当前无可用主动投递目标通道。")
-        await self.deliver_proactive(target_chat, text, source="proactive", mirror_proactive=True)
+    # 值班与每日复盘出站投递适配器：严格钉定起始解析的 chat_id 并复核其属主就绪态，杜绝半途切换造成跨会话投递或账本裂脑
+    async def _deliver_watch(self, chat_id: str, text: str) -> None:
+        if self._closed:
+            raise asyncio.CancelledError("AssistantRuntime 已关闭，中止值班投递。")
+        owner = self.channels.owner_for(chat_id)
+        ready = False
+        if owner is not None:
+            try:
+                ready = bool(owner.is_ready())
+            except Exception:  # noqa: BLE001
+                ready = False
+        if owner is None or not ready:
+            raise RuntimeError(f"已钉定的主动投递目标会话 {chat_id!r} 当前不可用，拒绝改道投递。")
+        await self.deliver_proactive(chat_id, text, source="proactive", mirror_proactive=True)
 
-    # 公共入站提交入口：先过 Pipe B 故障关闭守卫，再经事件总线发布并等待目标会话邮箱排程落定
+    # 公共入站提交入口：停机态故障关闭，运行态先过 Pipe B 守卫再派发至目标会话邮箱
     async def dispatch_inbound(self, message: InboundMessage) -> asyncio.Future[None]:
+        if self._closed:
+            raise GuardDeniedError("AssistantRuntime 已关闭，拒绝处理入站请求。", guard_name="runtime_closed")
         await self.bus.check_inbound(message)
         fut = self.mailboxes.dispatch(message)
         return fut
@@ -478,7 +492,7 @@ class AssistantRuntime:
         if not self.bus.closed:
             await self.bus.publish(SystemShutdown(reason=reason))
 
-    # 幂等 LIFO 有界优雅停机：摘除信号 -> 停全部通道 -> 停值班与调度 -> 退订总线 -> 关闭底层 AssistantApp
+    # 幂等严格 LIFO 有界优雅停机：摘除信号 -> 排空停机任务 -> 停值班与调度 -> 停全部通道 -> 解绑总线 -> 关闭底层 AssistantApp
     async def aclose(self, *, timeout: float = 5.0, close_app: bool = True) -> None:
         valid_timeout = require_non_negative_float(timeout, "timeout")
         if self._closed:
@@ -486,21 +500,26 @@ class AssistantRuntime:
         self._closed = True
         self._shutdown_event.set()
         self.remove_signal_handlers()
+        if self.watchman_service is not None:
+            self.watchman_service.request_stop()
+        self.scheduler_service.request_stop()
 
         if self._shutdown_tasks:
             done, pending = await asyncio.wait(list(self._shutdown_tasks), timeout=min(1.0, valid_timeout))
             for task in pending:
                 task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
             for task in done:
                 with contextlib.suppress(BaseException):
                     task.result()
             self._shutdown_tasks.clear()
 
-        await self.channels.stop_all()
-
         if self.watchman_service is not None:
             await self.watchman_service.aclose(timeout=valid_timeout)
         await self.scheduler_service.aclose(timeout=valid_timeout)
+
+        await self.channels.stop_all()
 
         self.app.set_schedule_change_hook(None)
         for unsub in reversed(self._unsubscribers):

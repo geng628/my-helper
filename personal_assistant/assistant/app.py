@@ -1752,7 +1752,7 @@ class AssistantApp:
         self,
         *,
         target_chat_id: str | Callable[[], str],
-        deliver: DeliverFn,
+        deliver: Callable[[str, str], None | Awaitable[None]],
         policy: WatchmanPolicy | None = None,
         now_fn: Callable[[], datetime] | None = None,
     ) -> WatchmanEngine:
