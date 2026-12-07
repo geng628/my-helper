@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import importlib
 import inspect
 import os
 import sys
@@ -15,35 +14,28 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from personal_assistant.assistant.app import AssistantApp, build_app
-from personal_assistant.assistant.channels import ChannelAdapter
+from personal_assistant.assistant.channels.telegram import TelegramChannel
 from personal_assistant.assistant.channels.web import (
     WebChannel,
     _parse_bind_host,
     _resolve_public_port,
     _warn_if_non_loopback,
 )
-from personal_assistant.assistant.runtime import AssistantRuntime
+from personal_assistant.assistant.runtime import (
+    DEFAULT_SCHEDULER_INTERVAL_SECONDS,
+    AssistantRuntime,
+)
+from personal_assistant.assistant.watchman import (
+    DEFAULT_WATCH_INTERVAL_SECONDS,
+    WatchmanPolicy,
+)
 from personal_assistant.assistant.web_auth import DEFAULT_TICKET_TTL_SECONDS, WebAuthStore
 from personal_assistant.shared.primitives import load_dotenv, require_positive_int
 
 
-# 按需懒加载并装配可选 TelegramChannel（4A-2 尚未合入或未配置时静默回退至 WebChannel 内置纯 httpx 探针）
-def _try_build_telegram_channel(app: AssistantApp) -> ChannelAdapter | None:
-    try:
-        mod = importlib.import_module("personal_assistant.assistant.channels.telegram")
-    except ModuleNotFoundError:
-        return None
-    tg_cls = getattr(mod, "TelegramChannel", None)
-    if tg_cls is None:
-        return None
-    from_app = getattr(tg_cls, "from_app", None)
-    try:
-        candidate = from_app(app) if callable(from_app) else tg_cls(app)
-    except Exception as exc:  # noqa: BLE001
-        safe = app.bus.redactor.redact_text(str(exc))
-        print(f"[proactive] 初始化 TelegramChannel 失败，已降级为内置探针：{safe}", file=sys.stderr, flush=True)
-        return None
-    return candidate if isinstance(candidate, ChannelAdapter) else None
+# 按需装配真实单循环 TelegramChannel（自动读取并容错磁盘 telegram.json）
+def _build_telegram_channel(app: AssistantApp) -> TelegramChannel:
+    return TelegramChannel.from_app(app)
 
 
 # 构造统一命令行参数解析器（完整兼容 Dockerfile ENTRYPOINT、--login-url、--allow-remote 与 --no-open）
@@ -108,10 +100,28 @@ async def _serve_async(
         consolidator_model=args.consolidator_model,
     )
     app = await built if inspect.isawaitable(built) else built
+    tg_channel = _build_telegram_channel(app) if args.enable_proactive else None
+    tg_cfg = tg_channel.config if tg_channel is not None else None
+    watch_policy = (
+        WatchmanPolicy(
+            max_wakes_per_day=tg_cfg.watch_max_wakes,
+            daily_review_time=tg_cfg.daily_review_time,
+        )
+        if tg_cfg is not None
+        else None
+    )
     runtime = AssistantRuntime(
         app,
+        scheduler_interval=(
+            tg_cfg.scheduler_interval if tg_cfg is not None else DEFAULT_SCHEDULER_INTERVAL_SECONDS
+        ),
+        watch_interval=(
+            tg_cfg.watch_interval if tg_cfg is not None else DEFAULT_WATCH_INTERVAL_SECONDS
+        ),
+        watch_policy=watch_policy,
+        enable_watch_probes=bool(tg_cfg.enable_watch_probes) if tg_cfg is not None else False,
         start_scheduler=bool(args.enable_proactive),
-        start_watchman=bool(args.enable_proactive),
+        start_watchman=bool(args.enable_proactive) and (tg_cfg is None or tg_cfg.watch_interval > 0.0),
     )
     auth_store = WebAuthStore(app.data_root, ticket_ttl_seconds=ticket_ttl) if args.require_auth else None
     web_channel = WebChannel(
@@ -124,10 +134,8 @@ async def _serve_async(
         proactive_enabled=bool(args.enable_proactive),
     )
     runtime.register_channel(web_channel)
-    if args.enable_proactive:
-        tg_channel = _try_build_telegram_channel(app)
-        if tg_channel is not None:
-            runtime.register_channel(tg_channel)
+    if tg_channel is not None:
+        runtime.register_channel(tg_channel)
 
     try:
         await runtime.start(install_signals=True)

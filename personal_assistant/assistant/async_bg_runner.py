@@ -232,7 +232,7 @@ class AsyncBackgroundRunner(Generic[TResult]):
         }
 
 
-# 纯异步周期巡检循环：以 asyncio.Event 驱动立即唤醒与零延迟停机，以原生 Task 取消替代线程与 AbortController
+# 纯异步周期巡检循环：以 asyncio.Event 驱动立即唤醒与零延迟停机，以原生 Task 取消替代线程与旧取消令牌
 class AsyncPeriodicLoop:
     # 初始化轮询间隔、任务名、脱敏日志前缀、可选巡检回调与事件原语
     def __init__(

@@ -638,13 +638,6 @@ class AssistantApp:
                 output_tail=str(payload.get("output_tail") or ""),
             )
             await self.bus.publish(event)
-            await self.bus.publish(
-                StateChanged(
-                    scope="tasks",
-                    chat_id=resolved_chat_id,
-                    detail=f"execution#{exec_id}:{event.status}",
-                )
-            )
 
         return _on_complete
 
@@ -1723,17 +1716,27 @@ class AssistantApp:
         deliver: Callable[[str, str], None | Awaitable[None]],
         chat_id: str | None = None,
         chat_filter: Callable[[str], bool] | None = None,
+        is_busy: Callable[[str], bool] | None = None,
         now_fn: Callable[[], datetime] | None = None,
     ) -> SchedulerEngine:
         from personal_assistant.assistant.scheduler import SchedulerEngine
 
-        # 异步向 StateStore 投影主动送达消息并返回自增编号
+        # 异步向 StateStore 投影主动送达消息并返回自增编号，落库后再发 messages 失效防浏览器读旧历史
         async def _append_proactive(cid: str, text: str, ts: str) -> int:
-            return await self.state.append_proactive_message(cid, text, created_at=ts)
+            msg_id = await self.state.append_proactive_message(cid, text, created_at=ts)
+            if not self.bus.closed:
+                await self.bus.publish(
+                    StateChanged(
+                        scope="messages",
+                        chat_id=cid,
+                        detail=f"proactive:scheduled:{msg_id}",
+                    )
+                )
+            return msg_id
 
         return SchedulerEngine(
             store=self.schedule_store,
-            is_busy=self.is_session_busy,
+            is_busy=is_busy if is_busy is not None else self.is_session_busy,
             deliver=deliver,
             append_proactive=_append_proactive,
             run_background_turn=self.run_background_turn,
