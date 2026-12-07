@@ -137,7 +137,7 @@ uv run python -m evals --mode memory --model deepseek --workers 3 --output /tmp/
 
 ## 测试基线与评测结果
 
-- **当前质量基线**：确定性单测 **`491 passed`**（含 6 场全链路整车黑盒联合测试、真实无头 Chrome/Chromium 浏览器 CDP E2E、离线新手用户旅程与 Node 前端纯函数/XSS 校验），语句覆盖率 **`>= 91%`**（CI 门禁 `>= 90%`），离线检索 `fts5_bm25` 回归 **`38/40 (95.0%)`**，统一由 [scripts/check.py](scripts/check.py) 与 GitHub Actions Linux CI（受 `main` 分支保护 `verify` + `docker-sandbox` 强制门禁）同步守卫 13 项门禁：单测、覆盖率、离线检索、5 树 AST 中文注释、4 树零 `# type: ignore`、TOML/JSON/YAML/CI `bash -n`/Compose、ADR 0003 依赖白名单、隐私/怪字符、测试棘轮、Markdown 0 断链、文档体积上限与只读 Docker 沙箱实容器验真。
+- **当前质量基线**：确定性单测 **`492 passed`**（含 6 场全链路整车黑盒联合测试、真实无头 Chrome/Chromium 浏览器 CDP E2E、离线新手用户旅程与 Node 前端纯函数/XSS 校验），语句覆盖率 **`>= 91%`**（CI 门禁 `>= 90%`），离线检索 `fts5_bm25` 回归 **`38/40 (95.0%)`**，统一由 [scripts/check.py](scripts/check.py) 与 GitHub Actions Linux CI（受 `main` 分支保护 `verify` + `docker-sandbox` 强制门禁）同步守卫 13 项门禁：单测、覆盖率、离线检索、5 树 AST 中文注释、4 树零 `# type: ignore`、TOML/JSON/YAML/CI `bash -n`/Compose、ADR 0003 依赖白名单、隐私/怪字符、测试棘轮、Markdown 0 断链、文档体积上限与只读 Docker 沙箱实容器验真。
 - **评测方法与局限说明**（当前基线见 [docs/dev-log.md](docs/dev-log.md)，历史逐轮明细见 [docs/archive/dev-log-history.md](docs/archive/dev-log-history.md)）：
   1. [evals/sample_cases.jsonl](evals/sample_cases.jsonl)（40 题）与 [evals/memory_scenarios.jsonl](evals/memory_scenarios.jsonl)（16 场景）为**仓库内开发回归集**，外部泛化请重点参考公开集。
   2. `LongMemEval_oracle` 为仅含证据会话的官方 Oracle 子集分层抽样（`70/500`，每类 10 题），衡量多轮提炼、更新与时序问答准确率，**非全库噪声检索召回率**。
