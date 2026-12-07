@@ -1,30 +1,77 @@
-"""极简 SQLite 状态存储：维护对话历史 messages、读路径压缩状态 session_compactions 与写路径沉淀游标 session_consolidations。"""
+"""全异步 aiosqlite 状态存储：单连接 WAL + asyncio.Lock 串行化、BEGIN IMMEDIATE 与取消安全回滚，零线程锁。"""
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import inspect
+import math
 import re
 import sqlite3
-import threading
-from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
-
-# 打开 SQLite 连接并开启 WAL 日志模式与行字典映射，支持安全并发读写
-def connect_sqlite(path: Path | str, timeout: float = 5.0) -> sqlite3.Connection:
-    path_obj = Path(path)
-    path_obj.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path_obj, timeout=timeout, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    conn.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}").close()
-    conn.execute("PRAGMA journal_mode=WAL").close()
-    return conn
-
+import aiosqlite
 
 VALID_MESSAGE_SOURCES = frozenset({"chat", "proactive"})
 _DATE_ENVELOPE_PREFIX_RE = re.compile(r"^\[当前日期：[^\]]+\]\s*")
 _ATTACHMENT_FILENAME_RE = re.compile(r"（文件名：([^，）]+)")
 _ATTACHMENT_HEADER = "【用户本轮附带以下工作区文件】"
+
+StateChangeCallback = Callable[[str, str, str], Awaitable[None] | None]
+
+
+# 严格校验正数超时秒数（拒绝 bool、非有限浮点与非正值）
+def _require_positive_timeout(timeout: float) -> float:
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        raise ValueError(f"timeout 必须是正数，收到：{timeout!r}")
+    val = float(timeout)
+    if not math.isfinite(val) or val <= 0:
+        raise ValueError(f"timeout 必须是有限正数，收到：{timeout!r}")
+    return val
+
+
+# 在取消或异常路径下屏蔽二次取消，强制向 aiosqlite 工作队列排入并完成 ROLLBACK，杜绝悬挂事务泄漏
+async def _shielded_rollback(conn: aiosqlite.Connection) -> None:
+    # 无条件入队 ROLLBACK 而非先同步读取 in_transaction：即使 BEGIN IMMEDIATE 仍在后台线程执行，FIFO 队列仍能保证先完成再回滚
+    async def _do_rollback() -> None:
+        with contextlib.suppress(Exception):
+            async with conn.execute("ROLLBACK"):
+                pass
+
+    rollback_task = asyncio.ensure_future(_do_rollback())
+    # 遭遇嵌套二次 CancelledError 时继续等待同一回滚任务落定，避免提前释放写锁导致后续写者撞上未回滚事务
+    while not rollback_task.done():
+        try:
+            await asyncio.shield(rollback_task)
+        except asyncio.CancelledError:
+            continue
+        except BaseException:
+            break
+
+
+# 打开单连接 aiosqlite（显式事务 isolation_level=None + WAL + busy_timeout），初始化异常时立即关连接防泄漏
+async def connect_aiosqlite(path: Path | str, timeout: float = 5.0) -> aiosqlite.Connection:
+    valid_timeout = _require_positive_timeout(timeout)
+    path_obj = Path(path)
+    path_obj.parent.mkdir(parents=True, exist_ok=True)
+    conn = await aiosqlite.connect(
+        path_obj,
+        timeout=valid_timeout,
+        isolation_level=None,
+    )
+    try:
+        conn.row_factory = aiosqlite.Row
+        busy_ms = max(1, int(valid_timeout * 1000))
+        async with conn.execute(f"PRAGMA busy_timeout={busy_ms}"):
+            pass
+        async with conn.execute("PRAGMA journal_mode=WAL"):
+            pass
+    except BaseException:
+        with contextlib.suppress(Exception):
+            await asyncio.shield(conn.close())
+        raise
+    return conn
 
 
 # 从首条用户消息（回退首条任意消息）提炼简洁会话标题：剥离日期信封与附件提示头并按上限截断
@@ -62,10 +109,19 @@ def _validate_message_source(source: str) -> str:
     return source
 
 
-# 幂等初始化 messages、session_compactions 与 session_consolidations 表结构及兼容迁移
-def init_schema(conn: sqlite3.Connection) -> None:
+# 读取 SQLite 表结构列名集合（兼容 Row 与普通元组）
+async def _table_columns(conn: aiosqlite.Connection, table_name: str) -> set[str]:
+    async with conn.execute(f"PRAGMA table_info({table_name})") as cursor:
+        rows = await cursor.fetchall()
+    return {str(row["name"] if isinstance(row, sqlite3.Row) else row[1]) for row in rows}
+
+
+# 幂等初始化 messages、session_compactions 与 session_consolidations 表结构及旧库兼容迁移（BEGIN IMMEDIATE + 取消安全回滚）
+async def init_schema(conn: aiosqlite.Connection) -> None:
     try:
-        conn.execute(
+        async with conn.execute("BEGIN IMMEDIATE"):
+            pass
+        async with conn.execute(
             """
             CREATE TABLE IF NOT EXISTS messages (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -76,22 +132,23 @@ def init_schema(conn: sqlite3.Connection) -> None:
                 source TEXT NOT NULL DEFAULT 'chat'
             )
             """
-        )
-        msg_cols = {
-            str(row["name"] if isinstance(row, sqlite3.Row) else row[1])
-            for row in conn.execute("PRAGMA table_info(messages)").fetchall()
-        }
+        ):
+            pass
+        msg_cols = await _table_columns(conn, "messages")
         if "source" not in msg_cols:
-            conn.execute(
+            async with conn.execute(
                 "ALTER TABLE messages ADD COLUMN source TEXT NOT NULL DEFAULT 'chat'"
-            )
-        conn.execute(
+            ):
+                pass
+        async with conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_messages_chat_id ON messages (chat_id, id)"
-        )
-        conn.execute(
+        ):
+            pass
+        async with conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_messages_source ON messages (source, chat_id, id)"
-        )
-        conn.execute(
+        ):
+            pass
+        async with conn.execute(
             """
             CREATE TABLE IF NOT EXISTS session_compactions (
                 chat_id TEXT PRIMARY KEY,
@@ -102,20 +159,20 @@ def init_schema(conn: sqlite3.Connection) -> None:
                 degraded INTEGER NOT NULL DEFAULT 0
             )
             """
-        )
-        existing_cols = {
-            str(row["name"] if isinstance(row, sqlite3.Row) else row[1])
-            for row in conn.execute("PRAGMA table_info(session_compactions)").fetchall()
-        }
+        ):
+            pass
+        existing_cols = await _table_columns(conn, "session_compactions")
         if "retry_failures" not in existing_cols:
-            conn.execute(
+            async with conn.execute(
                 "ALTER TABLE session_compactions ADD COLUMN retry_failures INTEGER NOT NULL DEFAULT 0"
-            )
+            ):
+                pass
         if "degraded" not in existing_cols:
-            conn.execute(
+            async with conn.execute(
                 "ALTER TABLE session_compactions ADD COLUMN degraded INTEGER NOT NULL DEFAULT 0"
-            )
-        conn.execute(
+            ):
+                pass
+        async with conn.execute(
             """
             CREATE TABLE IF NOT EXISTS session_consolidations (
                 chat_id TEXT PRIMARY KEY,
@@ -123,37 +180,106 @@ def init_schema(conn: sqlite3.Connection) -> None:
                 updated_at TEXT NOT NULL
             )
             """
-        )
-        conn.commit()
+        ):
+            pass
+        async with conn.execute("COMMIT"):
+            pass
     except BaseException:
-        conn.rollback()
+        await _shielded_rollback(conn)
         raise
 
 
-# 线程安全的对话历史与压缩游标存储类
+# 单线程全异步对话历史与双游标状态存储类（单连接 aiosqlite + asyncio.Lock + 取消安全事务 + 锁外 fail-open 变更通知）
 class StateStore:
-    # 初始化数据库连接、可重入锁并确保表结构存在
-    def __init__(self, db_path: Path | str) -> None:
+    # 绑定已打开的 aiosqlite 连接、协程写锁与可选提交后通知回调（外部请使用异步工厂 StateStore.open()）
+    def __init__(
+        self,
+        db_path: Path | str,
+        *,
+        conn: aiosqlite.Connection,
+        on_change: StateChangeCallback | None = None,
+    ) -> None:
         self.db_path = Path(db_path)
-        self._lock = threading.RLock()
-        self.conn = connect_sqlite(self.db_path)
-        init_schema(self.conn)
+        self.conn = conn
+        self._tx_lock = asyncio.Lock()
+        self._on_change: StateChangeCallback | None = on_change
+        self._closed = False
 
-    # 关闭底层 SQLite 连接
-    def close(self) -> None:
-        with self._lock:
-            self.conn.close()
+    # 异步打开 SQLite 连接并幂等建表，返回就绪的 StateStore 实例（失败自动关闭连接防资源泄漏）
+    @classmethod
+    async def open(
+        cls,
+        db_path: Path | str,
+        *,
+        timeout: float = 5.0,
+        on_change: StateChangeCallback | None = None,
+    ) -> "StateStore":
+        conn = await connect_aiosqlite(db_path, timeout=timeout)
+        try:
+            await init_schema(conn)
+        except BaseException:
+            with contextlib.suppress(Exception):
+                await asyncio.shield(conn.close())
+            raise
+        return cls(db_path, conn=conn, on_change=on_change)
 
-    # 单源受保护写事务上下文：在互斥锁内提交，任何异常立即 rollback 杜绝 in_transaction 泄漏与 SQLITE_BUSY_SNAPSHOT
-    @contextmanager
-    def _write_transaction(self) -> Iterator[None]:
-        with self._lock:
+    # 支持 async with await StateStore.open(...) 上下文管理协议
+    async def __aenter__(self) -> "StateStore":
+        return self
+
+    # 退出异步上下文时自动释放数据库连接
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: object,
+    ) -> None:
+        del exc_type, exc, tb
+        await self.close()
+
+    # 注册或替换提交后状态变更回调（严格在释放 asyncio.Lock 后 fail-open 触发）
+    def set_on_change(self, callback: StateChangeCallback | None) -> None:
+        self._on_change = callback
+
+    # 幂等关闭底层 aiosqlite 连接（在锁内等待在途事务结束再关闭）
+    async def close(self) -> None:
+        async with self._tx_lock:
+            if self._closed:
+                return
+            self._closed = True
+            await self.conn.close()
+
+    # 校验存储尚未关闭（需在已持有 self._tx_lock 时调用）
+    def _ensure_open_locked(self) -> None:
+        if self._closed:
+            raise RuntimeError("StateStore 已关闭，无法继续执行数据库操作。")
+
+    # 单源受保护异步写事务上下文：BEGIN IMMEDIATE + COMMIT，任何 BaseException（含 CancelledError）均屏蔽二次取消并强制 ROLLBACK
+    @contextlib.asynccontextmanager
+    async def _write_transaction(self) -> AsyncIterator[None]:
+        async with self._tx_lock:
+            self._ensure_open_locked()
             try:
+                async with self.conn.execute("BEGIN IMMEDIATE"):
+                    pass
                 yield
-                self.conn.commit()
+                async with self.conn.execute("COMMIT"):
+                    pass
             except BaseException:
-                self.conn.rollback()
+                await _shielded_rollback(self.conn)
                 raise
+
+    # 锁外 fail-open 派发提交后变更通知（兼容同步/异步回调，吞掉普通 Exception 绝不影响已提交写结果，绝不吞 CancelledError）
+    async def _notify_change(self, scope: str, chat_id: str, detail: str) -> None:
+        callback = self._on_change
+        if callback is None:
+            return
+        try:
+            maybe_awaitable = callback(scope, chat_id, detail)
+            if inspect.isawaitable(maybe_awaitable):
+                await maybe_awaitable
+        except Exception:  # noqa: BLE001
+            return
 
     # 将数据库查询行转换为标准消息字典
     @staticmethod
@@ -167,8 +293,8 @@ class StateStore:
             "source": str(row["source"]),
         }
 
-    # 在已持有锁的事务内插入单条消息并返回自增编号
-    def _insert_message(
+    # 在已持有写事务的临界区内插入单条消息并返回自增编号
+    async def _insert_message_locked(
         self,
         chat_id: str,
         role: str,
@@ -178,15 +304,16 @@ class StateStore:
         source: str = "chat",
     ) -> int:
         valid_source = _validate_message_source(source)
-        cursor = self.conn.execute(
+        async with self.conn.execute(
             "INSERT INTO messages (chat_id, role, content, created_at, source) VALUES (?, ?, ?, ?, ?)",
             (chat_id, role, content, created_at, valid_source),
-        )
-        assert cursor.lastrowid is not None
-        return int(cursor.lastrowid)
+        ) as cursor:
+            last_id = cursor.lastrowid
+        assert last_id is not None
+        return int(last_id)
 
     # 追加一条对话消息（user 或 assistant），可选指定逻辑时间戳与消息来源 source，返回自增消息编号
-    def append_message(
+    async def append_message(
         self,
         chat_id: str,
         role: str,
@@ -195,13 +322,37 @@ class StateStore:
         created_at: str | None = None,
         source: str = "chat",
     ) -> int:
+        return await self._append_message_with_detail(
+            chat_id,
+            role,
+            content,
+            created_at=created_at,
+            source=source,
+            detail="append_message",
+        )
+
+    # 统一内部单条消息写入入口：在事务提交释放锁后触发一次带 detail 的变更通知
+    async def _append_message_with_detail(
+        self,
+        chat_id: str,
+        role: str,
+        content: str,
+        *,
+        created_at: str | None,
+        source: str,
+        detail: str,
+    ) -> int:
         valid_source = _validate_message_source(source)
         stamp = created_at or datetime.now(UTC).isoformat()
-        with self._write_transaction():
-            return self._insert_message(chat_id, role, content, stamp, source=valid_source)
+        async with self._write_transaction():
+            msg_id = await self._insert_message_locked(
+                chat_id, role, content, stamp, source=valid_source
+            )
+        await self._notify_change("messages", chat_id, detail)
+        return msg_id
 
     # 在真实通道送达后向目标会话投影一条主动助手消息（source='proactive'），返回自增编号
-    def append_proactive_message(
+    async def append_proactive_message(
         self,
         chat_id: str,
         content: str,
@@ -211,16 +362,17 @@ class StateStore:
         clean = content.strip()
         if not clean:
             raise ValueError("主动消息内容不能为空。")
-        return self.append_message(
+        return await self._append_message_with_detail(
             chat_id,
             "assistant",
             clean,
             created_at=created_at,
             source="proactive",
+            detail="append_proactive_message",
         )
 
     # 在同一事务内原子成对写入本轮 user 与 assistant 消息，可选传入本轮逻辑时间戳，返回 (user_msg_id, assistant_msg_id)
-    def append_turn(
+    async def append_turn(
         self,
         chat_id: str,
         user_content: str,
@@ -229,30 +381,35 @@ class StateStore:
         created_at: str | None = None,
     ) -> tuple[int, int]:
         stamp = created_at or datetime.now(UTC).isoformat()
-        with self._write_transaction():
-            user_id = self._insert_message(chat_id, "user", user_content, stamp)
-            assistant_id = self._insert_message(chat_id, "assistant", assistant_content, stamp)
-            return user_id, assistant_id
+        async with self._write_transaction():
+            user_id = await self._insert_message_locked(chat_id, "user", user_content, stamp)
+            assistant_id = await self._insert_message_locked(
+                chat_id, "assistant", assistant_content, stamp
+            )
+        await self._notify_change("messages", chat_id, "append_turn")
+        return user_id, assistant_id
 
     # 返回当前 messages 表的最大自增编号（空表返回 0），供流前锁定历史检索快照边界
-    def max_message_id(self) -> int:
-        with self._lock:
-            row = self.conn.execute(
+    async def max_message_id(self) -> int:
+        async with self._tx_lock:
+            self._ensure_open_locked()
+            async with self.conn.execute(
                 "SELECT COALESCE(MAX(id), 0) AS max_id FROM messages"
-            ).fetchone()
+            ) as cursor:
+                row = await cursor.fetchone()
         return int(row["max_id"]) if row is not None else 0
 
-    # 读取指定会话的上下文压缩状态（前情摘要、已压缩截止编号与降级失败计数）
-    def get_compaction(self, chat_id: str) -> dict[str, object]:
-        with self._lock:
-            row = self.conn.execute(
-                """
-                SELECT summary, compacted_until_id, updated_at, retry_failures, degraded
-                FROM session_compactions
-                WHERE chat_id = ?
-                """,
-                (chat_id,),
-            ).fetchone()
+    # 在已持有锁的临界区内读取会话压缩状态（供 get_compaction 与写事务复用，避免 asyncio.Lock 自死锁）
+    async def _get_compaction_locked(self, chat_id: str) -> dict[str, object]:
+        async with self.conn.execute(
+            """
+            SELECT summary, compacted_until_id, updated_at, retry_failures, degraded
+            FROM session_compactions
+            WHERE chat_id = ?
+            """,
+            (chat_id,),
+        ) as cursor:
+            row = await cursor.fetchone()
         if row is None:
             return {
                 "summary": "",
@@ -269,14 +426,21 @@ class StateStore:
             "degraded": bool(row["degraded"]),
         }
 
+    # 读取指定会话的上下文压缩状态（前情摘要、已压缩截止编号与降级失败计数）
+    async def get_compaction(self, chat_id: str) -> dict[str, object]:
+        async with self._tx_lock:
+            self._ensure_open_locked()
+            return await self._get_compaction_locked(chat_id)
+
     # 原子保存会话前情摘要并单调推进已压缩游标，同时清除失败计数与降级标志
-    def save_compaction(self, chat_id: str, summary: str, compacted_until_id: int) -> None:
+    async def save_compaction(self, chat_id: str, summary: str, compacted_until_id: int) -> None:
         updated_at = datetime.now(UTC).isoformat()
-        with self._write_transaction():
-            current = self.get_compaction(chat_id)
-            if compacted_until_id < int(current["compacted_until_id"]):
+        committed = False
+        async with self._write_transaction():
+            current = await self._get_compaction_locked(chat_id)
+            if compacted_until_id < int(str(current["compacted_until_id"])):
                 return
-            self.conn.execute(
+            async with self.conn.execute(
                 """
                 INSERT INTO session_compactions (
                     chat_id, summary, compacted_until_id, updated_at, retry_failures, degraded
@@ -290,56 +454,68 @@ class StateStore:
                     degraded = 0
                 """,
                 (chat_id, summary.strip(), int(compacted_until_id), updated_at),
-            )
+            ):
+                pass
+            committed = True
+        if committed:
+            await self._notify_change("sessions", chat_id, "save_compaction")
 
     # 记录一次压缩失败并累加 retry_failures，达到 retry_budget 时置为 degraded（绝不推进游标或覆盖旧摘要）
-    def record_compaction_failure(self, chat_id: str, *, retry_budget: int = 2) -> dict[str, object]:
+    async def record_compaction_failure(
+        self, chat_id: str, *, retry_budget: int = 2
+    ) -> dict[str, object]:
         updated_at = datetime.now(UTC).isoformat()
         budget = max(1, int(retry_budget))
-        with self._lock:
-            with self._write_transaction():
-                current = self.get_compaction(chat_id)
-                new_failures = int(current["retry_failures"]) + 1
-                degraded = 1 if (bool(current["degraded"]) or new_failures >= budget) else 0
-                self.conn.execute(
-                    """
-                    INSERT INTO session_compactions (
-                        chat_id, summary, compacted_until_id, updated_at, retry_failures, degraded
-                    )
-                    VALUES (?, '', 0, ?, ?, ?)
-                    ON CONFLICT(chat_id) DO UPDATE SET
-                        updated_at = excluded.updated_at,
-                        retry_failures = excluded.retry_failures,
-                        degraded = excluded.degraded
-                    """,
-                    (chat_id, updated_at, new_failures, degraded),
+        async with self._write_transaction():
+            current = await self._get_compaction_locked(chat_id)
+            new_failures = int(str(current["retry_failures"])) + 1
+            degraded = 1 if (bool(current["degraded"]) or new_failures >= budget) else 0
+            async with self.conn.execute(
+                """
+                INSERT INTO session_compactions (
+                    chat_id, summary, compacted_until_id, updated_at, retry_failures, degraded
                 )
-            return self.get_compaction(chat_id)
+                VALUES (?, '', 0, ?, ?, ?)
+                ON CONFLICT(chat_id) DO UPDATE SET
+                    updated_at = excluded.updated_at,
+                    retry_failures = excluded.retry_failures,
+                    degraded = excluded.degraded
+                """,
+                (chat_id, updated_at, new_failures, degraded),
+            ):
+                pass
+            updated = await self._get_compaction_locked(chat_id)
+        await self._notify_change("sessions", chat_id, "record_compaction_failure")
+        return updated
 
     # 重置指定会话的压缩降级状态与失败计数（仅在行存在时更新）
-    def reset_compaction_degraded(self, chat_id: str) -> None:
+    async def reset_compaction_degraded(self, chat_id: str) -> None:
         updated_at = datetime.now(UTC).isoformat()
-        with self._write_transaction():
-            self.conn.execute(
+        changed = False
+        async with self._write_transaction():
+            async with self.conn.execute(
                 """
                 UPDATE session_compactions
                 SET retry_failures = 0, degraded = 0, updated_at = ?
                 WHERE chat_id = ?
                 """,
                 (updated_at, chat_id),
-            )
+            ) as cursor:
+                changed = cursor.rowcount > 0
+        if changed:
+            await self._notify_change("sessions", chat_id, "reset_compaction_degraded")
 
-    # 读取指定会话的后台记忆沉淀写路径游标（与压缩游标完全独立）
-    def get_consolidation_cursor(self, chat_id: str) -> dict[str, object]:
-        with self._lock:
-            row = self.conn.execute(
-                """
-                SELECT consolidated_until_id, updated_at
-                FROM session_consolidations
-                WHERE chat_id = ?
-                """,
-                (chat_id,),
-            ).fetchone()
+    # 在已持有锁的临界区内读取会话沉淀写路径游标（与压缩游标完全独立）
+    async def _get_consolidation_cursor_locked(self, chat_id: str) -> dict[str, object]:
+        async with self.conn.execute(
+            """
+            SELECT consolidated_until_id, updated_at
+            FROM session_consolidations
+            WHERE chat_id = ?
+            """,
+            (chat_id,),
+        ) as cursor:
+            row = await cursor.fetchone()
         if row is None:
             return {"consolidated_until_id": 0, "updated_at": ""}
         return {
@@ -347,15 +523,22 @@ class StateStore:
             "updated_at": str(row["updated_at"]),
         }
 
+    # 读取指定会话的后台记忆沉淀写路径游标（与压缩游标完全独立）
+    async def get_consolidation_cursor(self, chat_id: str) -> dict[str, object]:
+        async with self._tx_lock:
+            self._ensure_open_locked()
+            return await self._get_consolidation_cursor_locked(chat_id)
+
     # 单调推进指定会话的记忆沉淀游标（不回退，也不触碰 session_compactions 表）
-    def advance_consolidation_cursor(self, chat_id: str, consolidated_until_id: int) -> None:
+    async def advance_consolidation_cursor(self, chat_id: str, consolidated_until_id: int) -> None:
         target_id = int(consolidated_until_id)
         updated_at = datetime.now(UTC).isoformat()
-        with self._write_transaction():
-            current = self.get_consolidation_cursor(chat_id)
-            if target_id <= int(current["consolidated_until_id"]):
+        committed = False
+        async with self._write_transaction():
+            current = await self._get_consolidation_cursor_locked(chat_id)
+            if target_id <= int(str(current["consolidated_until_id"])):
                 return
-            self.conn.execute(
+            async with self.conn.execute(
                 """
                 INSERT INTO session_consolidations (chat_id, consolidated_until_id, updated_at)
                 VALUES (?, ?, ?)
@@ -364,10 +547,14 @@ class StateStore:
                     updated_at = excluded.updated_at
                 """,
                 (chat_id, target_id, updated_at),
-            )
+            ):
+                pass
+            committed = True
+        if committed:
+            await self._notify_change("sessions", chat_id, "advance_consolidation_cursor")
 
     # 在已持有锁的临界区内按游标下界正序查询会话消息，可选截取尾部 limit 条
-    def _messages_after(
+    async def _messages_after_locked(
         self,
         chat_id: str,
         after_id: int,
@@ -375,7 +562,7 @@ class StateStore:
         limit: int | None = None,
     ) -> list[dict[str, object]]:
         if limit is None:
-            rows = self.conn.execute(
+            async with self.conn.execute(
                 """
                 SELECT id, chat_id, role, content, created_at, source
                 FROM messages
@@ -383,11 +570,12 @@ class StateStore:
                 ORDER BY id ASC
                 """,
                 (chat_id, after_id),
-            ).fetchall()
+            ) as cursor:
+                rows = await cursor.fetchall()
             return [self._row_to_message(row) for row in rows]
         if limit <= 0:
             return []
-        rows = self.conn.execute(
+        async with self.conn.execute(
             """
             SELECT id, chat_id, role, content, created_at, source
             FROM messages
@@ -396,11 +584,12 @@ class StateStore:
             LIMIT ?
             """,
             (chat_id, after_id, limit),
-        ).fetchall()
-        return [self._row_to_message(row) for row in reversed(rows)]
+        ) as cursor:
+            rows = await cursor.fetchall()
+        return [self._row_to_message(row) for row in reversed(list(rows))]
 
     # 按时间正序现查指定会话最近的普通被动对话（source='chat'，排除主动推送消息）
-    def recent_passive_messages(
+    async def recent_passive_messages(
         self,
         chat_id: str,
         *,
@@ -408,8 +597,9 @@ class StateStore:
     ) -> list[dict[str, object]]:
         if limit <= 0:
             return []
-        with self._lock:
-            rows = self.conn.execute(
+        async with self._tx_lock:
+            self._ensure_open_locked()
+            async with self.conn.execute(
                 """
                 SELECT id, chat_id, role, content, created_at, source
                 FROM messages
@@ -418,11 +608,12 @@ class StateStore:
                 LIMIT ?
                 """,
                 (chat_id, int(limit)),
-            ).fetchall()
-        return [self._row_to_message(row) for row in reversed(rows)]
+            ) as cursor:
+                rows = await cursor.fetchall()
+        return [self._row_to_message(row) for row in reversed(list(rows))]
 
     # 按时间正序现查近期已送达的主动助手消息，并附带之后同一会话用户是否接话（user_replied）
-    def recent_proactive_messages(
+    async def recent_proactive_messages(
         self,
         chat_id: str | None = None,
         *,
@@ -451,8 +642,9 @@ class StateStore:
             params.append(since_utc)
         params.append(int(limit))
         where_sql = " AND ".join(clauses)
-        with self._lock:
-            rows = self.conn.execute(
+        async with self._tx_lock:
+            self._ensure_open_locked()
+            async with self.conn.execute(
                 f"""
                 SELECT
                     m.id,
@@ -474,47 +666,52 @@ class StateStore:
                 LIMIT ?
                 """,
                 params,
-            ).fetchall()
+            ) as cursor:
+                rows = await cursor.fetchall()
         result: list[dict[str, object]] = []
-        for row in reversed(rows):
+        for row in reversed(list(rows)):
             item = self._row_to_message(row)
             item["user_replied"] = bool(row["user_replied"])
             result.append(item)
         return result
 
-    # 在单个互斥锁临界区内原子读取会话压缩状态与活跃消息列表，避免后台推进游标导致空洞
-    def get_context_snapshot(
+    # 在单个协程锁临界区内原子读取会话压缩状态与活跃消息列表，避免跨 await 与 save_compaction 竞态撕裂
+    async def get_context_snapshot(
         self,
         chat_id: str,
         *,
         limit: int | None = None,
     ) -> tuple[dict[str, object], list[dict[str, object]]]:
-        with self._lock:
-            compaction = self.get_compaction(chat_id)
-            compacted_until = int(compaction["compacted_until_id"])
-            return compaction, self._messages_after(chat_id, compacted_until, limit=limit)
+        async with self._tx_lock:
+            self._ensure_open_locked()
+            compaction = await self._get_compaction_locked(chat_id)
+            compacted_until = int(str(compaction["compacted_until_id"]))
+            messages = await self._messages_after_locked(chat_id, compacted_until, limit=limit)
+            return compaction, messages
 
     # 按时间正序返回指定会话尚未被压缩的活跃消息（id > compacted_until_id）
-    def active_messages(
+    async def active_messages(
         self, chat_id: str, *, limit: int | None = None
     ) -> list[dict[str, object]]:
-        _, messages = self.get_context_snapshot(chat_id, limit=limit)
+        _, messages = await self.get_context_snapshot(chat_id, limit=limit)
         return messages
 
     # 按时间正序返回指定会话尚未被记忆沉淀的原始消息（id > consolidated_until_id，对压缩游标完全盲视）
-    def unconsolidated_messages(
+    async def unconsolidated_messages(
         self, chat_id: str, *, limit: int | None = None
     ) -> list[dict[str, object]]:
-        with self._lock:
-            cursor = self.get_consolidation_cursor(chat_id)
-            return self._messages_after(
-                chat_id, int(cursor["consolidated_until_id"]), limit=limit
+        async with self._tx_lock:
+            self._ensure_open_locked()
+            cursor = await self._get_consolidation_cursor_locked(chat_id)
+            return await self._messages_after_locked(
+                chat_id, int(str(cursor["consolidated_until_id"])), limit=limit
             )
 
     # 统计全部会话的压缩降级数量与占比（用于监控降级会话率）
-    def degraded_session_stats(self) -> dict[str, object]:
-        with self._lock:
-            total_row = self.conn.execute(
+    async def degraded_session_stats(self) -> dict[str, object]:
+        async with self._tx_lock:
+            self._ensure_open_locked()
+            async with self.conn.execute(
                 """
                 SELECT COUNT(*) AS total FROM (
                     SELECT chat_id FROM messages
@@ -522,10 +719,12 @@ class StateStore:
                     SELECT chat_id FROM session_compactions
                 )
                 """
-            ).fetchone()
-            degraded_row = self.conn.execute(
+            ) as cursor:
+                total_row = await cursor.fetchone()
+            async with self.conn.execute(
                 "SELECT COUNT(*) AS total FROM session_compactions WHERE degraded = 1"
-            ).fetchone()
+            ) as cursor:
+                degraded_row = await cursor.fetchone()
         total_sessions = int(total_row["total"]) if total_row is not None else 0
         degraded_sessions = int(degraded_row["total"]) if degraded_row is not None else 0
         ratio = round(degraded_sessions / total_sessions, 4) if total_sessions > 0 else 0.0
@@ -536,15 +735,16 @@ class StateStore:
         }
 
     # 返回指定会话的读写双游标诊断信息（含重叠消息数、重叠率与降级状态）
-    def cursor_diagnostics(self, chat_id: str) -> dict[str, object]:
-        with self._lock:
-            comp = self.get_compaction(chat_id)
-            cons = self.get_consolidation_cursor(chat_id)
-            comp_id = int(comp["compacted_until_id"])
-            cons_id = int(cons["consolidated_until_id"])
+    async def cursor_diagnostics(self, chat_id: str) -> dict[str, object]:
+        async with self._tx_lock:
+            self._ensure_open_locked()
+            comp = await self._get_compaction_locked(chat_id)
+            cons = await self._get_consolidation_cursor_locked(chat_id)
+            comp_id = int(str(comp["compacted_until_id"]))
+            cons_id = int(str(cons["consolidated_until_id"]))
             low_id = min(comp_id, cons_id)
             high_id = max(comp_id, cons_id)
-            row = self.conn.execute(
+            async with self.conn.execute(
                 """
                 SELECT
                     COALESCE(MAX(id), 0) AS max_id,
@@ -554,7 +754,8 @@ class StateStore:
                 WHERE chat_id = ?
                 """,
                 (low_id, high_id, chat_id),
-            ).fetchone()
+            ) as cursor:
+                row = await cursor.fetchone()
         max_id = int(row["max_id"]) if row is not None else 0
         overlap_cnt = int(row["overlap_cnt"] or 0) if row is not None else 0
         union_cnt = int(row["union_cnt"] or 0) if row is not None else 0
@@ -570,7 +771,7 @@ class StateStore:
         }
 
     # 按最新活跃时间倒序返回只读会话摘要列表（支持按前缀排除通道会话并限制返回条数）
-    def list_sessions(
+    async def list_sessions(
         self,
         *,
         limit: int = 50,
@@ -586,8 +787,9 @@ class StateStore:
                 params.extend((len(prefix), prefix))
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         params.append(int(limit))
-        with self._lock:
-            rows = self.conn.execute(
+        async with self._tx_lock:
+            self._ensure_open_locked()
+            async with self.conn.execute(
                 f"""
                 SELECT
                     m.chat_id,
@@ -620,12 +822,17 @@ class StateStore:
                 LIMIT ?
                 """,
                 params,
-            ).fetchall()
+            ) as cursor:
+                rows = await cursor.fetchall()
         sessions: list[dict[str, object]] = []
         for row in rows:
             cid = str(row["chat_id"])
-            first_user = str(row["first_user_content"]) if row["first_user_content"] is not None else None
-            first_any = str(row["first_any_content"]) if row["first_any_content"] is not None else None
+            first_user = (
+                str(row["first_user_content"]) if row["first_user_content"] is not None else None
+            )
+            first_any = (
+                str(row["first_any_content"]) if row["first_any_content"] is not None else None
+            )
             sessions.append(
                 {
                     "chat_id": cid,
@@ -637,13 +844,16 @@ class StateStore:
         return sessions
 
     # 统计全部或单个会话已保存的消息总数
-    def count_messages(self, chat_id: str | None = None) -> int:
-        with self._lock:
+    async def count_messages(self, chat_id: str | None = None) -> int:
+        async with self._tx_lock:
+            self._ensure_open_locked()
             if chat_id is None:
-                row = self.conn.execute("SELECT COUNT(*) AS total FROM messages").fetchone()
+                async with self.conn.execute("SELECT COUNT(*) AS total FROM messages") as cursor:
+                    row = await cursor.fetchone()
             else:
-                row = self.conn.execute(
+                async with self.conn.execute(
                     "SELECT COUNT(*) AS total FROM messages WHERE chat_id = ?",
                     (chat_id,),
-                ).fetchone()
+                ) as cursor:
+                    row = await cursor.fetchone()
         return int(row["total"]) if row is not None else 0
