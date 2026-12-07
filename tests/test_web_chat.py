@@ -2284,3 +2284,687 @@ console.log("WEB_UI_PAPER_WORKBENCH_OK");
 """
     proc = subprocess.run(["node", "-e", node_script], capture_output=True, text=True, check=False)
     assert proc.returncode == 0 and "WEB_UI_PAPER_WORKBENCH_OK" in proc.stdout
+
+
+# 通过实时 GET / 拉取完整封箱网页脚本，使用 Node.js 真执行验证 7 项 Markdown 边界修复与 22 组 XSS 载荷拦截
+async def test_web_ui_live_served_markdown_7_fixes_and_22_xss_payloads(tmp_path: Path) -> None:
+    if shutil.which("node") is None:
+        pytest.skip("本机未安装 node，跳过实时拉取前端 Markdown/XSS 行为测试")
+
+    async with _open_web_runtime(tmp_path / "ui_md") as (_runtime, web):
+        transport = httpx.ASGITransport(app=web.asgi_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8765") as client:
+            resp = await client.get("/")
+            assert resp.status_code == 200
+            html = resp.text
+
+    # 封箱硬契约：严禁使用浏览器原生 EventSource（会破坏 Bearer 鉴权），严禁外部 CDN
+    assert "EventSource" not in html
+    assert re.search(r"<(?:script|link|img|iframe)\b[^>]*(?:src|href)\s*=\s*[\"']https?://", html, flags=re.IGNORECASE) is None
+    match = re.search(r"<script>([\s\S]*)</script>", html)
+    assert match is not None
+    full_js = match.group(1)
+
+    syntax = subprocess.run(["node", "--check"], input=full_js, capture_output=True, text=True, check=False)
+    assert syntax.returncode == 0, f"实时拉取的 web_ui.html JS 语法错误：{syntax.stderr}"
+
+    js_file = tmp_path / "live_ui_md.js"
+    js_file.write_text(full_js, encoding="utf-8")
+
+    harness = r"""
+const fs = require("node:fs");
+const vm = require("node:vm");
+const assert = require("node:assert/strict");
+
+const fullJs = fs.readFileSync(process.argv[1], "utf8");
+const start = fullJs.indexOf("function escapeHtml(");
+const end = fullJs.indexOf("function formatCacheLine(");
+assert(start !== -1 && end > start, "missing renderMarkdownLite region");
+const sandbox = {};
+vm.runInNewContext(fullJs.slice(start, end), sandbox);
+const { renderMarkdownLite, isSafeMarkdownHref } = sandbox;
+assert.equal(typeof renderMarkdownLite, "function");
+
+// 1) 行首锚定围栏：行中 ``` 与同行闭合 ```inline``` 不应触发代码块
+const midFence = renderMarkdownLite("前缀 ```not_block``` 后缀");
+assert(!midFence.includes("code-block"), "mid-line backticks became fence: " + midFence);
+assert(midFence.includes("<code>not_block</code>"), "mid-line inline code missing: " + midFence);
+const inlineTriple = renderMarkdownLite("```inline_code```");
+assert(!inlineTriple.includes("code-block") && inlineTriple.includes("<code>inline_code</code>"), "line-start inline triple ticks failed: " + inlineTriple);
+
+// 2) 四反引号外层围栏包裹三反引号内层代码块
+const nestedFence = renderMarkdownLite("````markdown\n```python\nprint('hi')\n```\n````");
+assert(nestedFence.includes('<span class="code-lang">markdown</span>'), "outer fence lang missing: " + nestedFence);
+assert(nestedFence.includes("```python") && nestedFence.includes("print(&#39;hi&#39;)") && nestedFence.includes("\n```</code>"), "inner triple fence prematurely closed: " + nestedFence);
+
+// 3) 多层嵌套列表缩进保留（无序 + 有序混合）
+const nestedList = renderMarkdownLite("- 父级一\n  - 子级 1a\n    - 孙级 1a1\n  - 子级 1b\n- 父级二\n  1. 有序子项一\n  2. 有序子项二");
+assert(nestedList.includes("<ul><li>父级一<ul><li>子级 1a<ul><li>孙级 1a1</li></ul></li><li>子级 1b</li></ul></li>"), "nested ul failed: " + nestedList);
+assert(nestedList.includes("<li>父级二<ol><li>有序子项一</li><li>有序子项二</li></ol></li>"), "nested ul->ol failed: " + nestedList);
+
+// 4) 粗体包裹行内代码、多反引号行内代码与粗斜体嵌套（含紧邻逗号边界）
+const boldCode = renderMarkdownLite("**`npm run test`** 和 ``a `b` c`` 以及 **粗体 *斜体***, ***双强***");
+assert(boldCode.includes("<strong><code>npm run test</code></strong>"), "bold wrapping inline code failed: " + boldCode);
+assert(boldCode.includes("<code>a `b` c</code>"), "double-backtick inline code failed: " + boldCode);
+assert(boldCode.includes("<strong>粗体 <em>斜体</em></strong>, <strong><em>双强</em></strong>") && !boldCode.includes("</strong>*"), "bold+italic left stray star: " + boldCode);
+
+// 5) URL 平衡括号支持 + 拒绝 NUL(\u0000)/控制字符/未闭合括号/占位符注入
+const wiki = renderMarkdownLite("[Rust](https://en.wikipedia.org/wiki/Rust_(programming_language)) [Multi](https://example.com/a_(b)_(c)?x=1&y=2)");
+assert(wiki.includes('<a href="https://en.wikipedia.org/wiki/Rust_(programming_language)" target="_blank" rel="noopener noreferrer">Rust</a>'), "balanced parens url failed: " + wiki);
+assert(wiki.includes('<a href="https://example.com/a_(b)_(c)?x=1&amp;y=2" target="_blank" rel="noopener noreferrer">Multi</a>'), "multi balanced parens url failed: " + wiki);
+const nulUrl = renderMarkdownLite("[bad](https://example.com/\u0000evil)");
+assert(!nulUrl.includes("<a "), "NUL sentinel url must be rejected: " + nulUrl);
+assert.equal(isSafeMarkdownHref("https://example.com/\u0000x", "@@MKDPH"), false);
+const unbalancedUrl = renderMarkdownLite("[broken](https://example.com/a_(b)");
+assert(!unbalancedUrl.includes("<a "), "unbalanced paren url must not become link: " + unbalancedUrl);
+const phSpoof = renderMarkdownLite("[spoof](https://example.com/@@MKDPHC0@@MKDPH)");
+assert(phSpoof.includes('href="https://example.com/@@MKDPHC0@@MKDPH"') && !phSpoof.includes("<script"), "placeholder collision broke link");
+
+// 6) 代码感知表格管道切分（行内代码 `a|b` 与转义 \| 不误切列）+ .table-wrap 横向滚动容器
+const tbl = renderMarkdownLite("| 表达式 | 说明 |\n|---|---|\n| `a|b` | x\\|y |");
+assert(tbl.includes('<div class="table-wrap"><table>'), "table-wrap missing: " + tbl);
+assert(tbl.includes("<td><code>a|b</code></td><td>x|y</td>"), "code-aware pipe split failed: " + tbl);
+
+// 7) ##### / ###### 标题、*斜体*（不误伤 2 * 3 * 4）与 ~~删除线~~
+const h56 = renderMarkdownLite("##### 五级标题\n###### 六级标题\n*斜体文本* 2 * 3 * 4 ~~删除线~~");
+assert(h56.includes("<h6>五级标题</h6>") && h56.includes("<h6>六级标题</h6>"), "h5/h6 failed: " + h56);
+assert(!h56.includes("#####") && !h56.includes("######"), "heading hashes leaked: " + h56);
+assert(h56.includes("<em>斜体文本</em>") && h56.includes("2 * 3 * 4") && h56.includes("<del>删除线</del>"), "italic/strike failed: " + h56);
+
+// 22 组真实 XSS 载荷全量拦截验证
+const xssPayloads = [
+  "<script>alert(1)</script>",
+  "<img src=x onerror=alert(1)>",
+  "<svg/onload=alert(1)>",
+  '<iframe src="javascript:alert(1)"></iframe>',
+  "<body onload=alert(1)>",
+  "<details open ontoggle=alert(1)>",
+  "[click](javascript:alert(1))",
+  "[click](JAVASCRIPT:alert(1))",
+  "[click](data:text/html,<script>alert(1)</script>)",
+  "[click](vbscript:msgbox(1))",
+  '[click](https://example.com/"onclick="alert(1))',
+  "[click](https://example.com/'onmouseover='alert(1))",
+  "[click](https://example.com/\u0000alert(1))",
+  "[click](https://example.com/\njavascript:alert(1))",
+  "[click](https://example.com/<script>)",
+  "[click](https://example.com/`alert`)",
+  "```<script>alert(1)</script>\ncode\n```",
+  "| <img src=x onerror=alert(1)> | [bad](javascript:alert(1)) |\n|---|---|\n| <svg onload=alert(1)> | ok |",
+  "##### <script>alert(1)</script>",
+  "- <img src=x onerror=alert(1)>\n  - <svg onload=alert(1)>",
+  "**`<script>alert(1)</script>`**",
+  "[<img src=x onerror=alert(1)>](https://example.com/safe)",
+];
+assert(xssPayloads.length >= 20);
+const allowedTags = new Set([
+  "p", "br", "h2", "h3", "h4", "h5", "h6", "hr", "blockquote",
+  "ul", "ol", "li", "strong", "em", "del", "code", "pre",
+  "div", "span", "button", "table", "thead", "tbody", "tr", "th", "td", "a",
+]);
+for (const payload of xssPayloads) {
+  const rendered = renderMarkdownLite(payload);
+  for (const tagMatch of rendered.matchAll(/<\s*(\/?)\s*([a-zA-Z0-9-]+)([^>]*)>/g)) {
+    const isClose = tagMatch[1] === "/";
+    const tagName = tagMatch[2].toLowerCase();
+    const attrs = tagMatch[3] || "";
+    assert(allowedTags.has(tagName), `disallowed HTML tag <${tagName}> in output!\npayload=${payload}\nrendered=${rendered}`);
+    if (!isClose) {
+      assert(!/\bon[a-z]+\s*=/i.test(attrs), `event handler attribute injected!\npayload=${payload}\nrendered=${rendered}`);
+      assert(!/\b(?:src|style|srcdoc)\s*=/i.test(attrs), `dangerous attribute injected!\npayload=${payload}\nrendered=${rendered}`);
+      const hrefMatch = attrs.match(/\bhref\s*=\s*"([^"]*)"/i);
+      if (tagName === "a") {
+        assert(hrefMatch !== null, `<a> missing quoted href!\npayload=${payload}\nrendered=${rendered}`);
+        assert(/^https?:\/\//i.test(hrefMatch[1]), `unsafe href protocol!\npayload=${payload}\nrendered=${rendered}`);
+        assert(!/[\x00-\x1f\x7f"'<>`]/.test(hrefMatch[1]), `unsafe char in href!\npayload=${payload}\nrendered=${rendered}`);
+        assert(attrs.includes('rel="noopener noreferrer"'), `<a> missing rel=noopener noreferrer!\nrendered=${rendered}`);
+      } else {
+        assert(hrefMatch === null, `unexpected href on <${tagName}>`);
+      }
+    }
+  }
+}
+console.log("LIVE_MD_AND_22_XSS_OK");
+"""
+    proc = subprocess.run(["node", "-e", harness, str(js_file)], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"Node Markdown/XSS 行为测试失败：{proc.stderr or proc.stdout}"
+    assert "LIVE_MD_AND_22_XSS_OK" in proc.stdout
+
+
+# 通过实时 GET / 拉取完整网页脚本，在 Node.js 模拟 DOM/流环境中实跑 /api/events、智能滚动、实时工具输出、Toast、任务报错、防误覆写、拖拽拦截与隐私模式存储
+async def test_web_ui_live_served_events_smart_scroll_tool_updates_and_ux_guards(tmp_path: Path) -> None:
+    if shutil.which("node") is None:
+        pytest.skip("本机未安装 node，跳过实时拉取前端 DOM/事件流行为测试")
+
+    async with _open_web_runtime(tmp_path / "ui_dom") as (_runtime, web):
+        transport = httpx.ASGITransport(app=web.asgi_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8765") as client:
+            resp = await client.get("/")
+            assert resp.status_code == 200
+            html = resp.text
+
+    match = re.search(r"<script>([\s\S]*)</script>", html)
+    assert match is not None
+    js_file = tmp_path / "live_ui_full.js"
+    js_file.write_text(match.group(1), encoding="utf-8")
+
+    harness = r"""
+const fs = require("node:fs");
+const vm = require("node:vm");
+const assert = require("node:assert/strict");
+
+const fullJs = fs.readFileSync(process.argv[1], "utf8");
+
+function makeClassList(initial = []) {
+  const set = new Set(initial);
+  return {
+    add(...cls) { for (const c of cls) if (c) set.add(c); },
+    remove(...cls) { for (const c of cls) set.delete(c); },
+    contains(c) { return set.has(c); },
+    toggle(c, force) {
+      if (force === undefined) {
+        if (set.has(c)) { set.delete(c); return false; }
+        set.add(c); return true;
+      }
+      if (force) { set.add(c); return true; }
+      set.delete(c); return false;
+    },
+    toArray() { return Array.from(set); },
+  };
+}
+
+function makeEl(tag, id = "") {
+  const listeners = Object.create(null);
+  const el = {
+    id,
+    tagName: String(tag || "div").toUpperCase(),
+    _className: "",
+    classList: makeClassList(),
+    attrs: Object.create(null),
+    children: [],
+    parentNode: null,
+    style: {},
+    value: "",
+    checked: false,
+    disabled: false,
+    open: false,
+    title: "",
+    placeholder: "",
+    scrollTop: 0,
+    scrollHeight: 0,
+    clientHeight: 400,
+    _innerHTML: "",
+    _textContent: "",
+    get className() { return this._className; },
+    set className(val) {
+      this._className = String(val || "");
+      const parts = this._className.split(/\s+/).filter(Boolean);
+      this.classList = makeClassList(parts);
+    },
+    get innerHTML() { return this._innerHTML; },
+    set innerHTML(val) { this._innerHTML = String(val); },
+    get textContent() { return this._textContent; },
+    set textContent(val) {
+      this._textContent = String(val);
+      if (val === "") this.children = [];
+    },
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; },
+    appendChild(child) {
+      child.parentNode = this;
+      this.children.push(child);
+      return child;
+    },
+    insertBefore(newNode, refNode) {
+      newNode.parentNode = this;
+      const idx = this.children.indexOf(refNode);
+      if (idx === -1) this.children.push(newNode);
+      else this.children.splice(idx, 0, newNode);
+      return newNode;
+    },
+    remove() {
+      if (this.parentNode && Array.isArray(this.parentNode.children)) {
+        const idx = this.parentNode.children.indexOf(this);
+        if (idx !== -1) this.parentNode.children.splice(idx, 1);
+      }
+      this.parentNode = null;
+    },
+    contains(other) {
+      if (other === this) return true;
+      for (const ch of this.children) {
+        if (ch.contains && ch.contains(other)) return true;
+      }
+      return false;
+    },
+    querySelector(sel) {
+      const wantCls = sel.startsWith(".") ? sel.slice(1) : null;
+      const walk = (node) => {
+        for (const ch of node.children) {
+          if (wantCls && (ch.classList.contains(wantCls) || ch.className.split(/\s+/).includes(wantCls))) return ch;
+          if (!wantCls && ch.tagName === sel.toUpperCase()) return ch;
+          const deep = walk(ch);
+          if (deep) return deep;
+        }
+        return null;
+      };
+      return walk(this);
+    },
+    querySelectorAll() { return []; },
+    addEventListener(type, fn) {
+      if (!listeners[type]) listeners[type] = [];
+      listeners[type].push(fn);
+    },
+    dispatchEvent(ev) {
+      const evt = {
+        defaultPrevented: false,
+        preventDefault() { this.defaultPrevented = true; },
+        stopPropagation() {},
+        target: this,
+        currentTarget: this,
+        ...ev,
+      };
+      for (const fn of (listeners[evt.type] || [])) {
+        fn(evt);
+      }
+      return evt;
+    },
+    focus() {},
+    click() { this.dispatchEvent({ type: "click" }); },
+  };
+  return el;
+}
+
+function createHarness({ throwingStorage = false, bearerToken = "" } = {}) {
+  const byId = Object.create(null);
+  const ensureId = (id, tag = "div") => {
+    if (!byId[id]) byId[id] = makeEl(tag, id);
+    return byId[id];
+  };
+  const chatEl = ensureId("chat", "div");
+  const scrollBtn = ensureId("btnScrollBottom", "button");
+  scrollBtn.className = "scroll-bottom-btn hidden";
+  const toastStack = ensureId("toastStack", "div");
+  const watchDot = ensureId("watchDot", "span");
+  const watchInput = ensureId("watchInstructionsInput", "textarea");
+  const jobsList = ensureId("jobsList", "div");
+  const composerBox = ensureId("composerBox", "div");
+  const loginOverlay = ensureId("loginOverlay", "div");
+
+  const docListeners = Object.create(null);
+  const winListeners = Object.create(null);
+  const document = {
+    documentElement: makeEl("html"),
+    body: makeEl("body"),
+    hidden: false,
+    activeElement: null,
+    getElementById: (id) => ensureId(id),
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    createElement: (tag) => makeEl(tag),
+    addEventListener(type, fn) {
+      if (!docListeners[type]) docListeners[type] = [];
+      docListeners[type].push(fn);
+    },
+    dispatchEvent(ev) {
+      const evt = { defaultPrevented: false, preventDefault() { this.defaultPrevented = true; }, ...ev };
+      for (const fn of (docListeners[evt.type] || [])) fn(evt);
+      return evt;
+    },
+  };
+  const windowObj = {
+    innerWidth: 1280,
+    location: { hash: "", pathname: "/", search: "" },
+    matchMedia: () => ({ matches: false }),
+    addEventListener(type, fn) {
+      if (!winListeners[type]) winListeners[type] = [];
+      winListeners[type].push(fn);
+    },
+    dispatchEvent(ev) {
+      const evt = { defaultPrevented: false, preventDefault() { this.defaultPrevented = true; }, ...ev };
+      for (const fn of (winListeners[evt.type] || [])) fn(evt);
+      return evt;
+    },
+  };
+
+  const localMap = Object.create(null);
+  const sessMap = Object.create(null);
+  if (bearerToken) sessMap["my_helper_web_token"] = bearerToken;
+  const makeStorage = (map) => throwingStorage ? {
+    getItem() { throw new Error("QuotaExceededError"); },
+    setItem() { throw new Error("QuotaExceededError"); },
+    removeItem() { throw new Error("QuotaExceededError"); },
+  } : {
+    getItem(k) { return Object.prototype.hasOwnProperty.call(map, k) ? map[k] : null; },
+    setItem(k, v) { map[k] = String(v); },
+    removeItem(k) { delete map[k]; },
+  };
+
+  const fetchCalls = [];
+  let sseController = null;
+  let sseAbortedCount = 0;
+  let watchServerContent = "# 初始嘱托";
+  let serverJobs = [];
+
+  const mockFetch = async (url, opts = {}) => {
+    fetchCalls.push({ url: String(url), opts });
+    if (String(url).startsWith("/api/events")) {
+      if (opts.signal) {
+        opts.signal.addEventListener("abort", () => {
+          sseAbortedCount += 1;
+          if (sseController) {
+            try { sseController.close(); } catch (_) {}
+            sseController = null;
+          }
+        });
+      }
+      const stream = new ReadableStream({
+        start(ctrl) {
+          sseController = ctrl;
+          ctrl.enqueue(new TextEncoder().encode(": connected\n\n"));
+        },
+      });
+      return { ok: true, status: 200, headers: new Headers(), body: stream };
+    }
+    if (url === "/api/auth/status") {
+      return { ok: true, status: 200, json: async () => ({ auth_required: false, authenticated: true }) };
+    }
+    if (url === "/api/status") {
+      return { ok: true, status: 200, json: async () => ({ llm_configured: true, active_model: { model: "mock" }, tools: [], cache: {}, scheduled_jobs: 0, pending_inbox: 0 }) };
+    }
+    if (url === "/api/telegram") {
+      return { ok: true, status: 200, json: async () => ({ available: true, state: "unconfigured", config_redacted: {} }) };
+    }
+    if (String(url).startsWith("/api/sessions")) {
+      return { ok: true, status: 200, json: async () => ({ sessions: [] }) };
+    }
+    if (String(url).startsWith("/api/history")) {
+      return { ok: true, status: 200, json: async () => ({ messages: [], summary: "" }) };
+    }
+    if (url === "/api/watch") {
+      return { ok: true, status: 200, json: async () => ({ today: "2026-12-07", summary: {}, watch_md: watchServerContent, inbox_md: "", day_log: "" }) };
+    }
+    if (url === "/api/jobs") {
+      return { ok: true, status: 200, json: async () => ({ jobs: serverJobs }) };
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  };
+
+  const sandbox = {
+    window: windowObj,
+    document,
+    history: { replaceState() {} },
+    navigator: { clipboard: { writeText: async () => {} } },
+    localStorage: makeStorage(localMap),
+    sessionStorage: makeStorage(sessMap),
+    fetch: mockFetch,
+    AbortController,
+    Headers,
+    TextDecoder,
+    TextEncoder,
+    URLSearchParams,
+    setTimeout,
+    clearTimeout,
+    console,
+    Date,
+    Math,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Object,
+    JSON,
+    RegExp,
+    Error,
+    Promise,
+    encodeURIComponent,
+    decodeURIComponent,
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(fullJs, sandbox);
+
+  const pushSse = (rawFrame) => {
+    assert(sseController !== null, "SSE stream not connected");
+    sseController.enqueue(new TextEncoder().encode(rawFrame));
+  };
+
+  return {
+    sandbox,
+    document,
+    windowObj,
+    byId,
+    chatEl,
+    scrollBtn,
+    toastStack,
+    watchDot,
+    watchInput,
+    jobsList,
+    composerBox,
+    loginOverlay,
+    fetchCalls,
+    pushSse,
+    getSseAbortedCount: () => sseAbortedCount,
+    setWatchServerContent: (v) => { watchServerContent = v; },
+    setServerJobs: (j) => { serverJobs = j; },
+  };
+}
+
+function tick(ms = 25) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+(async () => {
+  // 1) 隐私模式（localStorage / sessionStorage 全抛异常）降级到内存存储，页面零崩溃
+  {
+    const priv = createHarness({ throwingStorage: true });
+    await tick(30);
+    priv.sandbox.safeLocalSet("my_helper_theme", "ochre-dark");
+    assert.equal(priv.sandbox.safeLocalGet("my_helper_theme"), "ochre-dark");
+    priv.sandbox.safeSessionSet("my_helper_web_token", "priv-tok");
+    assert.equal(priv.sandbox.safeSessionGet("my_helper_web_token"), "priv-tok");
+    priv.sandbox.safeSessionRemove("my_helper_web_token");
+    assert.equal(priv.sandbox.safeSessionGet("my_helper_web_token"), "");
+    priv.sandbox.stopLiveEvents();
+  }
+
+  // 2) 完整运行时行为校验（带 Bearer 鉴权的 /api/events + 智能滚动 + 工具滚动输出 + Toast + 任务错误 + 防覆写 + 拖拽拦截）
+  const h = createHarness({ throwingStorage: false, bearerToken: "bearer-live-token-xyz" });
+  await tick(40);
+
+  // 2a. 验证 /api/events 走 auth_fetch 并附带 Authorization: Bearer（Trap #3，绝不用原生 EventSource）
+  const evCall = h.fetchCalls.find((c) => c.url === "/api/events");
+  assert(evCall, "expected /api/events fetch on boot");
+  assert.equal(evCall.opts.headers["Authorization"], "Bearer bearer-live-token-xyz");
+
+  // 2b. 智能自动滚动：<80px 贴底跟随；上滚后绝不劫持阅读位置并显示 ↓ 回到底部按钮；点击回底重贴底
+  const wrap = h.sandbox.appendMessage("assistant", "初始内容", { streaming: true });
+  const bubble = wrap.querySelector(".bubble");
+  const ctx = {
+    wrap,
+    bubble,
+    toolState: { details: null, summary: null, count: 0, pending: [] },
+    thinkingState: { details: null, summary: null, body: null, text: "", collapsed: false, stepBreak: false },
+    replyText: "",
+    textStepBreak: false,
+  };
+  h.chatEl.clientHeight = 400;
+  h.chatEl.scrollHeight = 1000;
+  h.chatEl.scrollTop = 550; // 距底 50px < 80px
+  h.chatEl.dispatchEvent({ type: "scroll" });
+  h.chatEl.scrollHeight = 1150;
+  h.sandbox.applyStreamEvent(ctx, { type: "text_delta", text: "贴底追加" });
+  assert.equal(h.chatEl.scrollTop, 1150, "near-bottom reader must stay pinned");
+  assert.equal(h.scrollBtn.classList.contains("hidden"), true);
+
+  // 用户手动上滚至顶部阅读历史（距底 650px > 80px）
+  h.chatEl.scrollTop = 100;
+  h.chatEl.dispatchEvent({ type: "scroll" });
+  assert.equal(h.scrollBtn.classList.contains("hidden"), false, "scroll-to-bottom pill must show when scrolled up");
+  h.chatEl.scrollHeight = 1600;
+  h.sandbox.applyStreamEvent(ctx, { type: "text_delta", text: "更多流式内容" });
+  assert.equal(h.chatEl.scrollTop, 100, "scrolled-up reader must NOT be hijacked back to bottom!");
+  assert.equal(h.scrollBtn.classList.contains("hidden"), false);
+
+  // 点击 ↓ 回到底部按钮 -> 立即滚到底并重新贴底隐藏按钮
+  h.scrollBtn.click();
+  assert.equal(h.chatEl.scrollTop, 1600);
+  assert.equal(h.scrollBtn.classList.contains("hidden"), true);
+
+  // 2c. tool_execution_update 滚动输出：限制尾 4000 字符且仅用 textContent 防 XSS
+  h.sandbox.applyStreamEvent(ctx, { type: "tool_start", tool: "run_command", arguments: '{"cmd":"tail"}', call_id: "c_live" });
+  h.sandbox.applyStreamEvent(ctx, { type: "tool_execution_update", tool: "run_command", call_id: "c_live", chunk: "<img src=x onerror=alert(1)>\n" });
+  h.sandbox.applyStreamEvent(ctx, { type: "tool_execution_update", tool: "run_command", call_id: "c_live", chunk: "A".repeat(3000) });
+  h.sandbox.applyStreamEvent(ctx, { type: "tool_execution_update", tool: "run_command", call_id: "c_live", chunk: "B".repeat(2500) });
+  const pendingItem = ctx.toolState.pending[0].item;
+  const livePre = pendingItem.querySelector(".tool-live-out");
+  assert(livePre !== null, "missing pre.tool-live-out inside .tool-item.pending");
+  assert.equal(livePre.tagName, "PRE");
+  assert.equal(livePre.textContent.length, 4000, "tool live output must cap at 4000 chars");
+  assert(livePre.textContent.startsWith("A".repeat(1500)) && livePre.textContent.endsWith("B".repeat(2500)));
+  assert.equal(livePre.innerHTML, "", "tool-live-out must use textContent only (zero innerHTML)");
+  h.sandbox.applyStreamEvent(ctx, { type: "tool_execution_update", tool: "run_command", call_id: "c_live", chunk: "<script>alert(1)</script>" });
+  assert(livePre.textContent.endsWith("<script>alert(1)</script>") && livePre.innerHTML === "");
+
+  // 2d. 静默纸面 Toast：最多 4 条（超限逐出最旧）+ 仅 textContent 防 XSS
+  for (let i = 1; i <= 6; i += 1) {
+    h.sandbox.showLiveToast(`标题 #${i} <script>alert(${i})</script>`, `详情 <img src=x onerror=alert(${i})>`, { ttlMs: 0 });
+  }
+  assert.equal(h.toastStack.children.length, 4, "toast stack must cap at 4 cards");
+  assert(h.toastStack.children[0].querySelector(".toast-title").textContent.includes("#3"));
+  assert(h.toastStack.children[3].querySelector(".toast-title").textContent.includes("#6"));
+  const assertNoInnerHtml = (node) => {
+    assert.equal(node.innerHTML, "", "node must not use innerHTML: " + node.className);
+    for (const ch of node.children) assertNoInnerHtml(ch);
+  };
+  assertNoInnerHtml(h.toastStack);
+
+  // 2e. Workbench Jobs j.last_error 安全渲染 + #watchInstructionsInput 脏/聚焦绝不被覆盖
+  h.setServerJobs([
+    { job_id: "j1", status: "failed", payload: "每日同步", schedule_type: "cron", spec: "0 9 * * *", kind: "agent", last_error: "<img src=x onerror=alert(1)> 网络超时" },
+    { job_id: "j2", status: "active", payload: "交周报", schedule_type: "once", spec: "2026-12-08T09:00", kind: "notify", last_error: "" },
+  ]);
+  h.setWatchServerContent("# 服务端版本 1");
+  await h.sandbox.loadWorkbenchWatch();
+  assert.equal(h.watchInput.value, "# 服务端版本 1");
+  const jobErrEl = h.jobsList.querySelector(".job-error");
+  assert(jobErrEl !== null && jobErrEl.textContent.includes("<img src=x onerror=alert(1)> 网络超时"));
+  assertNoInnerHtml(h.jobsList);
+
+  // 聚焦态不覆盖
+  h.document.activeElement = h.watchInput;
+  h.setWatchServerContent("# 服务端版本 2（聚焦不应覆盖）");
+  await h.sandbox.loadWorkbenchWatch();
+  assert.equal(h.watchInput.value, "# 服务端版本 1", "focused #watchInstructionsInput must NOT be overwritten");
+
+  // 失焦但已编辑（dirty）不覆盖
+  h.document.activeElement = null;
+  h.watchInput.value = "# 用户正在编辑的草稿";
+  h.watchInput.dispatchEvent({ type: "input" });
+  h.setWatchServerContent("# 服务端版本 3（脏稿不应覆盖）");
+  await h.sandbox.loadWorkbenchWatch();
+  assert.equal(h.watchInput.value, "# 用户正在编辑的草稿", "dirty #watchInstructionsInput must NOT be overwritten");
+
+  // 2f. /api/events 实时分发：jobs_updated 点亮 watchDot、background_task_done 弹 Toast、busy 时不覆写当前流式会话
+  h.watchDot.classList.remove("visible");
+  h.pushSse('event: jobs_updated\ndata: {"scope":"jobs","detail":"due"}\n\n');
+  await tick(30);
+  assert.equal(h.watchDot.classList.contains("visible"), true, "jobs_updated must light up watchDotEl");
+
+  const toastsBefore = h.toastStack.children.length;
+  h.pushSse('event: background_task_done\ndata: {"command":"pytest -q","exit_code":0,"detail":"green"}\n\n');
+  await tick(30);
+  assert(h.toastStack.children[h.toastStack.children.length - 1].querySelector(".toast-detail").textContent.includes("pytest -q"));
+  assert(h.toastStack.children.length <= 4 && toastsBefore <= 4);
+
+  // busy === true 时收到当前 chatId 的 chat_updated：绝不调用 /api/history 覆盖正在流式输出的回复
+  const histCountBeforeBusy = h.fetchCalls.filter((c) => c.url.startsWith("/api/history")).length;
+  vm.runInContext('busy = true; chatId = "web";', h.sandbox);
+  h.pushSse('event: chat_updated\ndata: {"scope":"messages","chat_id":"web"}\n\n');
+  await tick(220);
+  const histCountAfterBusy = h.fetchCalls.filter((c) => c.url.startsWith("/api/history")).length;
+  assert.equal(histCountAfterBusy, histCountBeforeBusy, "live chat_updated must NOT clobber active streaming chat while busy");
+
+  // busy === false 时收到当前 chatId 的 proactive_message：自动拉取 /api/history
+  vm.runInContext("busy = false;", h.sandbox);
+  h.pushSse('event: proactive_message\ndata: {"scope":"messages","chat_id":"web","detail":"proactive:reminder"}\n\n');
+  await tick(220);
+  const histCountAfterIdle = h.fetchCalls.filter((c) => c.url.startsWith("/api/history")).length;
+  assert(histCountAfterIdle > histCountBeforeBusy, "proactive_message when idle must refresh history");
+
+  // 2g. 全局防拖拽导航守卫：文件拖拽 preventDefault，普通文本拖拽不拦截；busy/登录态禁止 composer 高亮
+  const fileOver = h.windowObj.dispatchEvent({ type: "dragover", dataTransfer: { types: ["Files"] } });
+  const fileDrop = h.windowObj.dispatchEvent({ type: "drop", dataTransfer: { types: ["Files"] } });
+  assert.equal(fileOver.defaultPrevented, true, "window file dragover must preventDefault");
+  assert.equal(fileDrop.defaultPrevented, true, "window file drop must preventDefault");
+  const textOver = h.windowObj.dispatchEvent({ type: "dragover", dataTransfer: { types: ["text/plain"] } });
+  const textDrop = h.windowObj.dispatchEvent({ type: "drop", dataTransfer: { types: ["text/plain"] } });
+  assert.equal(textOver.defaultPrevented, false, "non-file text dragover must NOT preventDefault");
+  assert.equal(textDrop.defaultPrevented, false, "non-file text drop must NOT preventDefault");
+
+  vm.runInContext("busy = true;", h.sandbox);
+  h.composerBox.dispatchEvent({ type: "dragenter", dataTransfer: { types: ["Files"] } });
+  assert.equal(h.composerBox.classList.contains("drag-over"), false, "composer must not highlight drag-over while busy");
+  vm.runInContext("busy = false;", h.sandbox);
+
+  // 2h. document.hidden 切后台 60s 挂起、切回可见自动重连并全量 resyncAllAfterReconnect
+  const realSetTimeout = setTimeout;
+  const scheduledHiddenTimers = [];
+  const origSetTimeout = h.sandbox.setTimeout;
+  h.sandbox.setTimeout = (fn, ms) => {
+    if (ms === 60000) {
+      const handle = { fn, cleared: false };
+      scheduledHiddenTimers.push(handle);
+      return handle;
+    }
+    return realSetTimeout(fn, ms);
+  };
+  const origClearTimeout = h.sandbox.clearTimeout;
+  h.sandbox.clearTimeout = (handle) => {
+    if (handle && typeof handle === "object" && "cleared" in handle) {
+      handle.cleared = true;
+      return;
+    }
+    return origClearTimeout(handle);
+  };
+  const abortsBeforeHidden = h.getSseAbortedCount();
+  h.document.hidden = true;
+  h.document.dispatchEvent({ type: "visibilitychange" });
+  assert.equal(scheduledHiddenTimers.length, 1, "expected 60s hidden suspend timer");
+  scheduledHiddenTimers[0].fn();
+  assert(h.getSseAbortedCount() > abortsBeforeHidden, "60s hidden timer must abort /api/events stream");
+  assert.equal(vm.runInContext("liveEventsSuspendedForHidden", h.sandbox), true);
+  const eventsCountBeforeResume = h.fetchCalls.filter((c) => c.url === "/api/events").length;
+  const statusCountBeforeResume = h.fetchCalls.filter((c) => c.url === "/api/status").length;
+  h.document.hidden = false;
+  h.document.dispatchEvent({ type: "visibilitychange" });
+  await tick(40);
+  assert(h.fetchCalls.filter((c) => c.url === "/api/events").length > eventsCountBeforeResume, "visibility resume must reconnect /api/events");
+  assert(h.fetchCalls.filter((c) => c.url === "/api/status").length > statusCountBeforeResume, "visibility resume must trigger resyncAllAfterReconnect");
+  h.sandbox.setTimeout = origSetTimeout;
+  h.sandbox.clearTimeout = origClearTimeout;
+
+  // 2i. auth_expired 帧立即停流、清 Bearer 并弹出登录遮罩；pagehide 立即断开活连接
+  h.pushSse('event: auth_expired\ndata: {"reason":"session_expired"}\n\n');
+  await tick(40);
+  assert.equal(h.loginOverlay.classList.contains("open"), true, "auth_expired must open login overlay");
+  assert.equal(h.sandbox.safeSessionGet("my_helper_web_token"), "", "auth_expired must clear stored bearer token");
+  assert.equal(vm.runInContext("liveEventsEnabled", h.sandbox), false);
+
+  // 重启活流后触发 pagehide 确认立即中止连接
+  h.loginOverlay.classList.remove("open");
+  h.sandbox.startLiveEvents();
+  await tick(30);
+  const abortsBeforeHide = h.getSseAbortedCount();
+  h.windowObj.dispatchEvent({ type: "pagehide" });
+  await tick(20);
+  assert(h.getSseAbortedCount() > abortsBeforeHide, "pagehide must abort active /api/events stream");
+  assert.equal(vm.runInContext("liveEventsEnabled", h.sandbox), false);
+
+  console.log("LIVE_DOM_EVENTS_UX_OK");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    proc = subprocess.run(["node", "-e", harness, str(js_file)], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"Node DOM/事件流行为测试失败：{proc.stderr or proc.stdout}"
+    assert "LIVE_DOM_EVENTS_UX_OK" in proc.stdout
