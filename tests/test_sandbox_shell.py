@@ -1,39 +1,38 @@
-"""Docker 沙箱完整 Shell、统一执行句柄、增量读取、进程组清理与完成回调 TDD 单元测试。"""
+"""Docker 沙箱完整 Shell、统一执行句柄、增量读取、实时 ToolUpdate、进程组清理与完成回调纯异步单元测试。"""
 from __future__ import annotations
 
+import asyncio
 import errno
 import json
 import os
 import shlex
 import sys
-import threading
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from personal_assistant.ai import AbortController
-from personal_assistant.assistant.app import AssistantApp
-from personal_assistant.assistant.proactive_runtime import (
-    ProactiveRuntime,
-    _format_background_task_notice,
-)
+from personal_assistant.agent.tools import ToolRegistry
+from personal_assistant.assistant.commands import ToolsConfig
 from personal_assistant.shared.primitives import REPO_ROOT
 import plugins.tools.shell_tools as shell_tools_mod
 from plugins.tools.shell_tools import (
     SandboxExecutionResult,
     SandboxProcessManager,
+    TaskCompleteCallback,
     _build_sandbox_env,
     _format_sandbox_result,
     _kill_process_group,
+    is_sandbox_shell_enabled,
     read_task_output,
     run_command,
     stop_task,
 )
 
 
-# 检查指定 OS PID 是否已彻底退出（ESRCH 表示进程已不存在，杜绝孤儿/孙进程残留）
-def _pid_is_dead(pid: int, *, timeout: float = 3.0) -> bool:
+# 异步检查指定 OS PID 是否已彻底退出（ESRCH 表示进程已不存在，杜绝孤儿/孙进程残留）
+async def _pid_is_dead(pid: int, *, timeout: float = 3.0) -> bool:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
@@ -46,22 +45,30 @@ def _pid_is_dead(pid: int, *, timeout: float = 3.0) -> bool:
             if exc.errno == errno.ESRCH:
                 return True
             return False
-        time.sleep(0.03)
+        await asyncio.sleep(0.03)
     return False
 
 
+# 构造真实 ToolsConfig + ToolsPlugin 工具注册表（脱离 Layer 3 AssistantApp，独立验证 L2/工具插件生命周期）
+def _build_tools_registry(
+    data_root: Path,
+    *,
+    on_task_complete: TaskCompleteCallback | None = None,
+) -> tuple[ToolsConfig, ToolRegistry]:
+    cfg = ToolsConfig.load(REPO_ROOT / "config" / "tools.json", project_root=REPO_ROOT)
+    extra_ctx: dict[str, object] = {}
+    if on_task_complete is not None:
+        extra_ctx["on_task_complete"] = on_task_complete
+    registry = cfg.build_registry(data_root=data_root, tool_context=extra_ctx)
+    return cfg, registry
+
+
 # 测试默认宿主机只读模式（host-readonly）依然严格拦截 python3/bash/rm/管道，且后台任务工具安全拒绝
-def test_host_readonly_mode_preserves_whitelist_and_blocks_arbitrary_shell(tmp_path: Path) -> None:
-    app = AssistantApp(
-        data_root=tmp_path / "data",
-        config_path=REPO_ROOT / "config" / "tools.json",
-        project_root=REPO_ROOT,
-        auto_consolidate=False,
-        auto_compact=False,
-    )
+async def test_host_readonly_mode_preserves_whitelist_and_blocks_arbitrary_shell(tmp_path: Path) -> None:
+    cfg, registry = _build_tools_registry(tmp_path / "data")
     try:
-        assert app.execution_mode() == "host-readonly"
-        assert {"run_command", "read_task_output", "stop_task"} <= set(app.tools.names)
+        assert is_sandbox_shell_enabled(cfg.raw_config.get("shell")) is False
+        assert {"run_command", "read_task_output", "stop_task"} <= set(registry.names)
 
         for blocked in (
             f"{sys.executable} -c 'print(1)'",
@@ -71,31 +78,31 @@ def test_host_readonly_mode_preserves_whitelist_and_blocks_arbitrary_shell(tmp_p
             "ls | wc -l",
             "echo a && echo b",
         ):
-            res = app.tools.execute("run_command", json.dumps({"command": blocked}))
+            res = await registry.execute("run_command", json.dumps({"command": blocked}))
             assert res.is_error is True and res.content.startswith("错误："), f"宿主机只读模式必须拦截：{blocked!r}"
 
         # 宿主机只读模式下显式传入 cwd 或 run_in_background 均明确拒绝
-        bg_res = app.tools.execute(
+        bg_res = await registry.execute(
             "run_command", json.dumps({"command": "pwd", "run_in_background": True})
         )
         assert bg_res.is_error is True and "只读" in bg_res.content
 
-        cwd_res = app.tools.execute(
+        cwd_res = await registry.execute(
             "run_command", json.dumps({"command": "pwd", "cwd": str(tmp_path)})
         )
         assert cwd_res.is_error is True and "只读" in cwd_res.content
 
         # read_task_output 与 stop_task 在只读模式下安全返回提示错误
-        out_res = app.tools.execute("read_task_output", json.dumps({"execution_id": 1}))
+        out_res = await registry.execute("read_task_output", json.dumps({"execution_id": 1}))
         assert out_res.is_error is True and "只读" in out_res.content
-        stop_res = app.tools.execute("stop_task", json.dumps({"execution_id": 1}))
+        stop_res = await registry.execute("stop_task", json.dumps({"execution_id": 1}))
         assert stop_res.is_error is True and "只读" in stop_res.content
     finally:
-        app.close()
+        await cfg.plugin_manager.terminate_all()
 
 
 # 测试沙箱模式执行 python3 脚本、bash 管道、工作区落盘、cwd 覆盖与敏感环境变量脱敏
-def test_sandbox_mode_runs_python_pipelines_cwd_and_scrubs_secrets(
+async def test_sandbox_mode_runs_python_pipelines_cwd_and_scrubs_secrets(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("MY_HELPER_SANDBOX_SHELL", "1")
@@ -109,15 +116,9 @@ def test_sandbox_mode_runs_python_pipelines_cwd_and_scrubs_secrets(
     sub_dir = tmp_path / "custom_cwd"
     sub_dir.mkdir()
 
-    app = AssistantApp(
-        data_root=data_root,
-        config_path=REPO_ROOT / "config" / "tools.json",
-        project_root=REPO_ROOT,
-        auto_consolidate=False,
-        auto_compact=False,
-    )
+    cfg, registry = _build_tools_registry(data_root)
     try:
-        assert app.execution_mode() == "docker-sandbox"
+        assert is_sandbox_shell_enabled(cfg.raw_config.get("shell")) is True
 
         # 1. 默认 cwd 落在 data/workspace/，执行 python 脚本与 bash 管道并真实创建文件
         py_cmd = (
@@ -125,14 +126,14 @@ def test_sandbox_mode_runs_python_pipelines_cwd_and_scrubs_secrets(
             "Path('hello.txt').write_text('line1\\nline2\\nline3\\n', encoding='utf-8')\" "
             "&& cat hello.txt | wc -l"
         )
-        res_py = app.tools.execute("run_command", json.dumps({"command": py_cmd}))
+        res_py = await registry.execute("run_command", json.dumps({"command": py_cmd}))
         assert res_py.is_error is False
         assert "退出码：0" in res_py.content
         assert "3" in res_py.content
-        assert (app.memory.workspace_dir / "hello.txt").read_text(encoding="utf-8") == "line1\nline2\nline3\n"
+        assert (data_root / "workspace" / "hello.txt").read_text(encoding="utf-8") == "line1\nline2\nline3\n"
 
         # 2. 支持显式 cwd（绝对路径与相对 workspace 路径）
-        res_cwd = app.tools.execute("run_command", json.dumps({"command": "pwd", "cwd": str(sub_dir)}))
+        res_cwd = await registry.execute("run_command", json.dumps({"command": "pwd", "cwd": str(sub_dir)}))
         assert res_cwd.is_error is False
         assert str(sub_dir.resolve()) in res_cwd.content
 
@@ -143,7 +144,7 @@ def test_sandbox_mode_runs_python_pipelines_cwd_and_scrubs_secrets(
             "'LLM_API_KEY', 'TELEGRAM_BOT_TOKEN', 'MY_HELPER_WEB_TOKEN', 'HTTPS_PROXY', "
             "'SAFE_CUSTOM_FLAG', 'NO_COLOR', 'TERM', 'PAGER', 'GIT_PAGER', 'PYTHONUNBUFFERED')}))\""
         )
-        res_env = app.tools.execute("run_command", json.dumps({"command": env_cmd}))
+        res_env = await registry.execute("run_command", json.dumps({"command": env_cmd}))
         assert res_env.is_error is False
         for leaked in (
             "sk-never-leak-sandbox-llm",
@@ -165,32 +166,33 @@ def test_sandbox_mode_runs_python_pipelines_cwd_and_scrubs_secrets(
         assert observed_env["GIT_PAGER"] == "cat"
         assert observed_env["PYTHONUNBUFFERED"] == "1"
     finally:
-        app.close()
+        await cfg.plugin_manager.terminate_all()
 
 
-# 测试长命令超初始等待转 execution_id、增量 read_task_output 零重复分片与退出后自动收尾
-def test_sandbox_long_command_incremental_read_task_output_no_duplicates(
+# 测试长命令超初始等待转 execution_id、增量 read_task_output 零重复分片、前台 ToolUpdate 流与转后台自动解绑
+async def test_sandbox_long_command_incremental_read_task_output_no_duplicates(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("MY_HELPER_SANDBOX_SHELL", "1")
-    app = AssistantApp(
-        data_root=tmp_path / "data",
-        config_path=REPO_ROOT / "config" / "tools.json",
-        project_root=REPO_ROOT,
-        auto_consolidate=False,
-        auto_compact=False,
-    )
+    cfg, registry = _build_tools_registry(tmp_path / "data")
     try:
         # 分三批吐出唯一标记行，总耗时约 0.5s，超过初始 yield_time_ms=100ms
+        live_chunks: list[tuple[str, str]] = []
+
+        # 记录前台窗口收到的实时输出块
+        def _on_live_update(chunk: str, *, stream: str = "stdout") -> None:
+            live_chunks.append((stream, chunk))
+
         cmd = (
             f'"{sys.executable}" -c "import time; '
             "print('CHUNK_ONE', flush=True); time.sleep(0.25); "
             "print('CHUNK_TWO', flush=True); time.sleep(0.25); "
             "print('CHUNK_THREE', flush=True)\""
         )
-        first = app.tools.execute(
+        first = await registry.execute(
             "run_command",
-            json.dumps({"command": cmd, "yield_time_ms": 80, "timeout": 10}),
+            json.dumps({"command": cmd, "yield_time_ms": 120, "timeout": 10}),
+            context={"on_update": _on_live_update},
         )
         assert first.is_error is False
         assert first.details is not None
@@ -198,11 +200,15 @@ def test_sandbox_long_command_incremental_read_task_output_no_duplicates(
         assert isinstance(exec_id, int) and exec_id >= 1
         assert first.details.get("status") == "running"
 
+        # 转入后台 execution_id 后，前台 on_update 回调必须彻底解绑（后续 CHUNK_TWO/CHUNK_THREE 绝不再触发回调）
+        live_snapshot_after_handoff = list(live_chunks)
+        assert any("CHUNK_ONE" in chunk for _, chunk in live_snapshot_after_handoff)
+
         chunks = [first.content]
         final_details: dict[str, object] = dict(first.details)
         deadline = time.monotonic() + 5.0
         while final_details.get("status") == "running" and time.monotonic() < deadline:
-            nxt = app.tools.execute(
+            nxt = await registry.execute(
                 "read_task_output",
                 json.dumps({"execution_id": exec_id, "wait_seconds": 1.0}),
             )
@@ -212,35 +218,31 @@ def test_sandbox_long_command_incremental_read_task_output_no_duplicates(
 
         assert final_details.get("status") == "completed"
         assert final_details.get("exit_code") == 0
+        # 校验转后台后零滞后 ToolUpdate 泄漏
+        assert live_chunks == live_snapshot_after_handoff
+        assert all("CHUNK_TWO" not in chunk and "CHUNK_THREE" not in chunk for _, chunk in live_chunks)
+
         combined = "\n".join(chunks)
-        # 每个标记必须严格只出现 1 次（增量游标零重复泛洪）
         assert combined.count("CHUNK_ONE") == 1
         assert combined.count("CHUNK_TWO") == 1
         assert combined.count("CHUNK_THREE") == 1
 
         # 终态消费完毕后再次读取应明确提示任务不存在
-        after_done = app.tools.execute("read_task_output", json.dumps({"execution_id": exec_id}))
+        after_done = await registry.execute("read_task_output", json.dumps({"execution_id": exec_id}))
         assert after_done.is_error is True
     finally:
-        app.close()
+        await cfg.plugin_manager.terminate_all()
 
 
-# 测试 stop_task 按 POSIX 进程组彻底回收父进程与孙子进程（验证真实 PID 均死亡，零孤儿残留）
-def test_sandbox_stop_task_kills_entire_process_group_including_grandchildren(
+# 测试 stop_task 按 POSIX 进程组彻底回收父进程与孙子进程（含僵尸组长 + 忽略 SIGTERM 孙子进程，零孤儿残留）
+async def test_sandbox_stop_task_kills_entire_process_group_including_grandchildren(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("MY_HELPER_SANDBOX_SHELL", "1")
     pid_file = tmp_path / "pids.json"
 
-    app = AssistantApp(
-        data_root=tmp_path / "data",
-        config_path=REPO_ROOT / "config" / "tools.json",
-        project_root=REPO_ROOT,
-        auto_consolidate=False,
-        auto_compact=False,
-    )
+    cfg, registry = _build_tools_registry(tmp_path / "data")
     try:
-        # 父脚本派生一个长休眠孙子进程，并把两者 PID 写入文件后进入阻塞
         spawn_script = (
             "import json, os, subprocess, sys, time; "
             "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
@@ -248,7 +250,7 @@ def test_sandbox_stop_task_kills_entire_process_group_including_grandchildren(
             "print('SPAWNED', flush=True); "
             "time.sleep(60)"
         )
-        res = app.tools.execute(
+        res = await registry.execute(
             "run_command",
             json.dumps({"command": f'"{sys.executable}" -c "{spawn_script}"', "yield_time_ms": 150}),
         )
@@ -257,20 +259,19 @@ def test_sandbox_stop_task_kills_entire_process_group_including_grandchildren(
         exec_id = res.details["execution_id"]
         assert isinstance(exec_id, int)
 
-        # 等待 pid 文件就绪
         deadline = time.monotonic() + 3.0
         while not pid_file.exists() and time.monotonic() < deadline:
-            time.sleep(0.03)
+            await asyncio.sleep(0.03)
         assert pid_file.is_file()
         pids = json.loads(pid_file.read_text(encoding="utf-8"))
         parent_pid, child_pid = int(pids["parent"]), int(pids["child"])
 
-        stopped = app.tools.execute("stop_task", json.dumps({"execution_id": exec_id}))
+        stopped = await registry.execute("stop_task", json.dumps({"execution_id": exec_id}))
         assert stopped.is_error is False
         assert stopped.details is not None and stopped.details.get("status") == "stopped"
 
-        assert _pid_is_dead(parent_pid, timeout=3.0), f"父进程未死亡：{parent_pid}"
-        assert _pid_is_dead(child_pid, timeout=3.0), f"孙子进程未随进程组死亡：{child_pid}"
+        assert await _pid_is_dead(parent_pid, timeout=3.0), f"父进程未死亡：{parent_pid}"
+        assert await _pid_is_dead(child_pid, timeout=3.0), f"孙子进程未随进程组死亡：{child_pid}"
 
         # 僵尸组长 + 忽略 SIGTERM 的存活孙子进程：stop_task 仍须继续发送 SIGKILL 回收孙子进程
         gc_pid_file = tmp_path / "zombie_leader_gc.pid"
@@ -280,7 +281,7 @@ def test_sandbox_stop_task_kills_entire_process_group_including_grandchildren(
             f"open({str(gc_pid_file)!r}, 'w').write(str(os.getpid())); time.sleep(60)\" & "
             "echo LEADER_EXITED"
         )
-        z_res = app.tools.execute(
+        z_res = await registry.execute(
             "run_command",
             json.dumps({"command": zombie_leader_cmd, "yield_time_ms": 200}),
         )
@@ -289,33 +290,33 @@ def test_sandbox_stop_task_kills_entire_process_group_including_grandchildren(
         assert isinstance(z_exec_id, int), f"期望僵尸组长留下存活孙子进程返回 execution_id：{z_res!r}"
         deadline = time.monotonic() + 3.0
         while not gc_pid_file.exists() and time.monotonic() < deadline:
-            time.sleep(0.03)
+            await asyncio.sleep(0.03)
         assert gc_pid_file.is_file()
         gc_pid = int(gc_pid_file.read_text(encoding="utf-8").strip())
-        z_stop = app.tools.execute("stop_task", json.dumps({"execution_id": z_exec_id}))
+        z_stop = await registry.execute("stop_task", json.dumps({"execution_id": z_exec_id}))
         assert z_stop.is_error is False
-        assert _pid_is_dead(gc_pid, timeout=3.0), f"僵尸组长下的孙子进程未被 SIGKILL 回收：{gc_pid}"
+        assert await _pid_is_dead(gc_pid, timeout=3.0), f"僵尸组长下的孙子进程未被 SIGKILL 回收：{gc_pid}"
     finally:
-        app.close()
+        await cfg.plugin_manager.terminate_all()
 
 
-# 测试 run_in_background=True 完成后触发 on_task_complete 回调，以及 manager.terminate_all/close 清理全部运行中作业
-def test_sandbox_background_completion_callback_and_manager_shutdown_cleanup(
+# 测试 run_in_background=True 完成后触发同步/异步 on_task_complete 回调，以及 terminate_all/aclose 与插件卸载彻底清理
+async def test_sandbox_background_completion_callback_and_manager_shutdown_cleanup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # 1. 后台任务完成触发回调，携带 execution_id / exit_code / status / output_tail
+    # 1. 后台任务完成触发异步回调，携带 execution_id / exit_code / status / output_tail
     completed_events: list[dict[str, object]] = []
-    done_flag = threading.Event()
+    done_flag = asyncio.Event()
 
-    # 记录后台命令完成事件并唤醒主测试线程
-    def _on_complete(payload: dict[str, object]) -> None:
+    # 记录后台命令完成事件并唤醒等待协程
+    async def _on_complete(payload: dict[str, object]) -> None:
         completed_events.append(dict(payload))
         done_flag.set()
 
     manager = SandboxProcessManager(max_executions=4, max_buffer_bytes=256)
     try:
         bg_cmd = f'"{sys.executable}" -c "import time; time.sleep(0.15); print(\'BG_FINISHED_OK\', flush=True)"'
-        res = manager.start_command(
+        res = await manager.start_command(
             bg_cmd,
             cwd=tmp_path,
             yield_time_ms=20,
@@ -324,7 +325,7 @@ def test_sandbox_background_completion_callback_and_manager_shutdown_cleanup(
             on_complete=_on_complete,
         )
         assert res.status == "running" and isinstance(res.execution_id, int)
-        assert done_flag.wait(timeout=5.0), "后台任务完成回调未在超时内触发"
+        await asyncio.wait_for(done_flag.wait(), timeout=5.0)
         assert len(completed_events) == 1
         ev = completed_events[0]
         assert ev["execution_id"] == res.execution_id
@@ -334,63 +335,61 @@ def test_sandbox_background_completion_callback_and_manager_shutdown_cleanup(
 
         # 2. 有界环形缓冲截断验证（仅保留尾部有界字节，绝不 OOM）
         flood_cmd = f'"{sys.executable}" -c "print(\'A\' * 1200 + \'TAIL_MARKER\')"'
-        flood_res = manager.start_command(flood_cmd, cwd=tmp_path, yield_time_ms=3000, hard_timeout_s=10.0)
+        flood_res = await manager.start_command(flood_cmd, cwd=tmp_path, yield_time_ms=3000, hard_timeout_s=10.0)
         assert flood_res.exit_code == 0
         assert "TAIL_MARKER" in flood_res.output
         assert "已省略" in flood_res.output
 
-        # 3. 挂起长任务后调用 terminate_all() 与 close() 彻底杀掉进程组并禁止后续启动
+        # 3. 挂起长任务后调用 terminate_all() 与 aclose() 彻底杀掉进程组并禁止后续启动
         pid_file = tmp_path / "shutdown_pid.txt"
         hang_cmd = (
             f'"{sys.executable}" -c "import os, time; '
             f"open({str(pid_file)!r}, 'w').write(str(os.getpid())); time.sleep(60)\""
         )
-        hang_res = manager.start_command(hang_cmd, cwd=tmp_path, yield_time_ms=120, hard_timeout_s=0.0)
+        hang_res = await manager.start_command(hang_cmd, cwd=tmp_path, yield_time_ms=120, hard_timeout_s=0.0)
         assert hang_res.status == "running"
         deadline = time.monotonic() + 3.0
         while not pid_file.exists() and time.monotonic() < deadline:
-            time.sleep(0.03)
+            await asyncio.sleep(0.03)
         hang_pid = int(pid_file.read_text(encoding="utf-8").strip())
 
-        killed = manager.terminate_all()
+        killed = await manager.terminate_all()
         assert killed >= 1
-        assert _pid_is_dead(hang_pid, timeout=3.0)
+        assert await _pid_is_dead(hang_pid, timeout=3.0)
     finally:
-        manager.close()
+        await manager.aclose()
 
     with pytest.raises(RuntimeError, match="已关闭"):
-        manager.start_command("echo nope", cwd=tmp_path)
+        await manager.start_command("echo nope", cwd=tmp_path)
 
-    # 4. 集成 AssistantApp：set_background_task_notifier 收到后台完成通知，app.close() 自动关闭插件进程管理器
+    # 4. 集成 ToolsPlugin：on_task_complete 收到后台完成通知，plugin_manager.terminate_all() 自动关闭沙箱进程管理器
     monkeypatch.setenv("MY_HELPER_SANDBOX_SHELL", "1")
-    app_notified = threading.Event()
-    app_events: list[dict[str, object]] = []
-    app = AssistantApp(
-        data_root=tmp_path / "app_data",
-        config_path=REPO_ROOT / "config" / "tools.json",
-        project_root=REPO_ROOT,
-        auto_consolidate=False,
-        auto_compact=False,
-    )
-    app.set_background_task_notifier(lambda ev: (app_events.append(dict(ev)), app_notified.set()))
+    plugin_notified = asyncio.Event()
+    plugin_events: list[dict[str, object]] = []
+
+    # 记录插件后台任务完成事件
+    def _on_plugin_bg(ev: dict[str, object]) -> None:
+        plugin_events.append(dict(ev))
+        plugin_notified.set()
+
+    cfg, registry = _build_tools_registry(tmp_path / "plugin_data", on_task_complete=_on_plugin_bg)
     try:
-        bg_tool_res = app.tools.execute(
+        bg_tool_res = await registry.execute(
             "run_command",
             json.dumps(
                 {
-                    "command": f'"{sys.executable}" -c "import time; time.sleep(0.12); print(\'APP_BG_OK\')"',
+                    "command": f'"{sys.executable}" -c "import time; time.sleep(0.12); print(\'PLUGIN_BG_OK\')"',
                     "run_in_background": True,
                     "yield_time_ms": 20,
                 }
             ),
         )
         assert bg_tool_res.is_error is False
-        assert app_notified.wait(timeout=5.0)
-        assert app_events and app_events[0]["exit_code"] == 0
+        await asyncio.wait_for(plugin_notified.wait(), timeout=5.0)
+        assert plugin_events and plugin_events[0]["exit_code"] == 0
 
-        # 启动常驻任务后由 app.close() 自动终止清理
-        pid_file2 = tmp_path / "app_hang_pid.txt"
-        app.tools.execute(
+        pid_file2 = tmp_path / "plugin_hang_pid.txt"
+        await registry.execute(
             "run_command",
             json.dumps(
                 {
@@ -405,21 +404,21 @@ def test_sandbox_background_completion_callback_and_manager_shutdown_cleanup(
         )
         deadline = time.monotonic() + 3.0
         while not pid_file2.exists() and time.monotonic() < deadline:
-            time.sleep(0.03)
-        app_hang_pid = int(pid_file2.read_text(encoding="utf-8").strip())
+            await asyncio.sleep(0.03)
+        plugin_hang_pid = int(pid_file2.read_text(encoding="utf-8").strip())
     finally:
-        app.close()
-    assert _pid_is_dead(app_hang_pid, timeout=3.0)
+        await cfg.plugin_manager.terminate_all()
+    assert await _pid_is_dead(plugin_hang_pid, timeout=3.0)
 
 
-# 测试硬超时强杀、容量淘汰（LRU 杀最旧进程）、协同取消语义、非零退出码与后台通知格式化脱敏
-def test_sandbox_hard_timeout_eviction_abort_and_error_edges(
+# 测试硬超时强杀、容量淘汰（LRU 杀最旧进程）、原生 asyncio 取消语义与边界参数校验
+async def test_sandbox_hard_timeout_eviction_cancel_and_error_edges(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # 1. 硬超时按进程组终止，状态为 timeout
     manager = SandboxProcessManager(max_executions=2)
     try:
-        to_res = manager.start_command(
+        to_res = await manager.start_command(
             f'"{sys.executable}" -c "import time; time.sleep(30)"',
             cwd=tmp_path,
             yield_time_ms=5000,
@@ -430,7 +429,7 @@ def test_sandbox_hard_timeout_eviction_abort_and_error_edges(
 
         # 2. 容量上限 max_executions=2：启动第 3 个运行中任务自动按 LRU 淘汰并杀死第 1 个进程
         p1_file = tmp_path / "evict1.pid"
-        r1 = manager.start_command(
+        r1 = await manager.start_command(
             f'"{sys.executable}" -c "import os, time; open({str(p1_file)!r}, \'w\').write(str(os.getpid())); time.sleep(60)"',
             cwd=tmp_path,
             yield_time_ms=100,
@@ -439,102 +438,100 @@ def test_sandbox_hard_timeout_eviction_abort_and_error_edges(
         assert r1.status == "running" and r1.execution_id is not None
         deadline = time.monotonic() + 3.0
         while not p1_file.exists() and time.monotonic() < deadline:
-            time.sleep(0.02)
+            await asyncio.sleep(0.02)
         evicted_pid = int(p1_file.read_text(encoding="utf-8").strip())
 
-        r2 = manager.start_command(
-            f'"{sys.executable}" -c "import time; time.sleep(60)"',
+        r2_pid_file = tmp_path / "r2.pid"
+        r2 = await manager.start_command(
+            f'"{sys.executable}" -c "import os, time; open({str(r2_pid_file)!r}, \'w\').write(str(os.getpid())); time.sleep(60)"',
             cwd=tmp_path,
             yield_time_ms=50,
             hard_timeout_s=0.0,
         )
-        assert r2.status == "running"
+        assert r2.status == "running" and r2.execution_id is not None
+        deadline = time.monotonic() + 3.0
+        while not r2_pid_file.exists() and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
+        r2_pid = int(r2_pid_file.read_text(encoding="utf-8").strip())
 
         # 触发第 3 个任务，淘汰并杀死 r1
-        r3 = manager.start_command(
+        r3 = await manager.start_command(
             f'"{sys.executable}" -c "print(\'EVICT_TRIGGER\')"',
             cwd=tmp_path,
             yield_time_ms=2000,
             hard_timeout_s=10.0,
         )
         assert r3.exit_code == 0
-        assert _pid_is_dead(evicted_pid, timeout=3.0)
+        assert await _pid_is_dead(evicted_pid, timeout=3.0)
 
-        # 3. read_output 等待期收到 AbortSignal 立即返回且不杀死后台进程
-        abort_ctrl = AbortController()
-        threading.Timer(0.1, lambda: abort_ctrl.abort("cancel-wait")).start()
-        assert r2.execution_id is not None
-        wait_res = manager.read_output(r2.execution_id, wait_seconds=10.0, abort_signal=abort_ctrl.signal)
-        assert wait_res.status == "running"
+        # 3. read_output 等待期收到 asyncio.CancelledError 立即退出且绝不杀死后台进程 r2
+        read_task = asyncio.create_task(manager.read_output(r2.execution_id, wait_seconds=10.0))
+        await asyncio.sleep(0.08)
+        read_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await read_task
+        # 验证 r2 仍在运行且句柄完好
+        os.kill(r2_pid, 0)
+        peek_r2 = await manager.read_output(r2.execution_id, wait_seconds=0.0)
+        assert peek_r2.status == "running"
 
-        # 4. 前台 start_command 等待期收到 AbortSignal 会立即终止进程组
-        fg_ctrl = AbortController()
-        threading.Timer(0.1, lambda: fg_ctrl.abort("cancel-fg")).start()
-        fg_res = manager.start_command(
-            f'"{sys.executable}" -c "import time; time.sleep(60)"',
-            cwd=tmp_path,
-            yield_time_ms=5000,
-            hard_timeout_s=30.0,
-            abort_signal=fg_ctrl.signal,
+        # 4. 前台 start_command 等待期收到 CancelledError 会立即同步按组强杀进程树并重抛 CancelledError
+        fg_pid_file = tmp_path / "fg_cancel.pid"
+        fg_task = asyncio.create_task(
+            manager.start_command(
+                f'"{sys.executable}" -c "import os, time; open({str(fg_pid_file)!r}, \'w\').write(str(os.getpid())); time.sleep(60)"',
+                cwd=tmp_path,
+                yield_time_ms=5000,
+                hard_timeout_s=30.0,
+            )
         )
-        assert fg_res.status == "stopped"
+        deadline = time.monotonic() + 3.0
+        while not fg_pid_file.exists() and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
+        fg_pid = int(fg_pid_file.read_text(encoding="utf-8").strip())
+        t0 = time.monotonic()
+        fg_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await fg_task
+        assert time.monotonic() - t0 < 1.5
+        assert await _pid_is_dead(fg_pid, timeout=3.0)
     finally:
-        manager.close()
+        await manager.aclose()
 
-    # 5. 工具层边界校验：非零退出码、非法 cwd、非法 execution_id、不存在的任务编号与通知脱敏
+    # 5. 工具层边界校验：非零退出码、非法 cwd、非法 execution_id、不存在的任务编号
     monkeypatch.setenv("MY_HELPER_SANDBOX_SHELL", "1")
-    app = AssistantApp(
-        data_root=tmp_path / "edge_data",
-        config_path=REPO_ROOT / "config" / "tools.json",
-        project_root=REPO_ROOT,
-        auto_consolidate=False,
-        auto_compact=False,
-    )
+    cfg, registry = _build_tools_registry(tmp_path / "edge_data")
     try:
-        fail_res = app.tools.execute(
+        fail_res = await registry.execute(
             "run_command",
             json.dumps({"command": f'"{sys.executable}" -c "import sys; sys.exit(7)"'}),
         )
         assert fail_res.is_error is True
         assert fail_res.details is not None and fail_res.details.get("exit_code") == 7
 
-        bad_cwd = app.tools.execute(
+        bad_cwd = await registry.execute(
             "run_command", json.dumps({"command": "pwd", "cwd": "/nonexistent_dir_xyz_999"})
         )
         assert bad_cwd.is_error is True and "工作目录不存在" in bad_cwd.content
 
-        bad_stop = app.tools.execute("stop_task", json.dumps({"execution_id": 99999}))
+        bad_stop = await registry.execute("stop_task", json.dumps({"execution_id": 99999}))
         assert bad_stop.is_error is True
 
-        bad_id = app.tools.execute("read_task_output", json.dumps({"execution_id": 0}))
+        bad_id = await registry.execute("read_task_output", json.dumps({"execution_id": 0}))
         assert bad_id.is_error is True
-
-        notice = _format_background_task_notice(
-            {
-                "execution_id": 3,
-                "status": "completed",
-                "exit_code": 0,
-                "duration_ms": 1250.0,
-                "command": "echo sk-secret-abc-1234567890",
-                "output_tail": "done 123456789:AAHsecretBotTokenXYZ",
-            },
-            "123456789:AAHsecretBotTokenXYZ",
-        )
-        assert "[后台命令完成] #3" in notice
-        assert "sk-secret-abc-1234567890" not in notice
-        assert "AAHsecretBotTokenXYZ" not in notice
     finally:
-        app.close()
+        await cfg.plugin_manager.terminate_all()
 
 
-# 测试并发竞态与安全加固：_collect_result 原子终态不丢尾输出、已回收 PID 不触发 killpg、close/Popen 竞态不漏 FD、并发 max_executions 不变量
-def test_sandbox_concurrency_races_pid_reuse_and_strict_bounds(
+# 测试并发竞态与安全加固：_collect_result 原子终态不丢尾输出、已回收 PID 不触发 killpg、aclose/spawn 竞态不漏进程、并发 max_executions 不变量
+async def test_sandbox_concurrency_races_pid_reuse_and_strict_bounds(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # 1. Blocker 1 回归：consume_new_output 返回后、_collect_result 判定前发生 mark_finished 时不丢末尾输出且不返回退出码 None
+    # 1. Blocker 1 回归：consume_new_output 返回后、_collect_result 判定前发生终态更新时不丢末尾输出且不返回退出码 None
     manager1 = SandboxProcessManager(max_executions=4)
+    rec: shell_tools_mod._ExecutionRecord | None = None
     try:
-        res_start = manager1.start_command(
+        res_start = await manager1.start_command(
             f'"{sys.executable}" -c "import time; print(\'PART1\', flush=True); time.sleep(0.4)"',
             cwd=tmp_path,
             yield_time_ms=80,
@@ -546,13 +543,17 @@ def test_sandbox_concurrency_races_pid_reuse_and_strict_bounds(
         orig_consume = rec.consume_new_output
         injected = {"done": False}
 
-        # 精确复现消费释放锁后、_collect_result 读取终态前的竞态窗口
-        def _racy_consume() -> tuple[str, str, int | None, str, float, bool]:
+        # 精确复现消费后、_collect_result 读取终态前的竞态窗口
+        def _racy_consume() -> tuple[str, shell_tools_mod.SandboxStatus, int | None, shell_tools_mod.SandboxFinishReason, float, bool]:
             out = orig_consume()
             if not injected["done"]:
                 injected["done"] = True
-                rec.append_bytes(b"FINAL_RACE_CHUNK\n")
-                rec.mark_finished(0)
+                rec._buffer.extend(b"FINAL_RACE_CHUNK\n")
+                rec._total_bytes_received += len(b"FINAL_RACE_CHUNK\n")
+                rec.exit_code = 0
+                rec.status = "completed"
+                rec.finish_reason = "natural"
+                rec.done_event.set()
             return out
 
         monkeypatch.setattr(rec, "consume_new_output", _racy_consume)
@@ -561,26 +562,29 @@ def test_sandbox_concurrency_races_pid_reuse_and_strict_bounds(
         assert exec_id in manager1._records
 
         monkeypatch.setattr(rec, "consume_new_output", orig_consume)
-        final = manager1.read_output(exec_id, wait_seconds=0.0)
+        final = await manager1.read_output(exec_id, wait_seconds=0.0)
         assert final.status == "completed" and final.exit_code == 0 and final.execution_id is None
         assert "FINAL_RACE_CHUNK" in final.output
         assert exec_id not in manager1._records
     finally:
-        manager1.close()
+        if rec is not None:
+            await manager1._reap_record(rec, graceful_timeout=0.0)
+        await manager1.aclose()
 
-    # 2. Blocker 2a 回归：已自然退出并回收（returncode != None）的进程绝不再调用 os.killpg，杜绝 PID 复用误杀
+    # 2. Blocker 2a 回归：已自然退出且管道 EOF（returncode != None 且 pipe_eof）的进程绝不再调用 os.killpg，杜绝 PID 复用误杀
     manager2 = SandboxProcessManager(max_executions=4)
     try:
-        fast = manager2.start_command(
-            f'"{sys.executable}" -c "import time; time.sleep(0.15); print(\'FAST_DONE\')"',
+        fast = await manager2.start_command(
+            f'"{sys.executable}" -c "import time; time.sleep(0.1); print(\'FAST_DONE\')"',
             cwd=tmp_path,
             yield_time_ms=0,
             hard_timeout_s=5.0,
         )
         assert fast.execution_id is not None
         rec2 = manager2._records[fast.execution_id]
-        assert rec2.done_event.wait(timeout=5.0)
+        await asyncio.wait_for(rec2.done_event.wait(), timeout=5.0)
         assert rec2.proc.returncode == 0
+        assert rec2.pipe_eof_event.is_set()
         killpg_calls: list[tuple[int, int]] = []
         real_killpg = os.killpg
 
@@ -590,30 +594,31 @@ def test_sandbox_concurrency_races_pid_reuse_and_strict_bounds(
             real_killpg(pgid, sig)
 
         monkeypatch.setattr(shell_tools_mod.os, "killpg", _guarded_killpg)
-        _kill_process_group(rec2.proc, graceful_timeout=0.1)
-        stop_res = manager2.stop_execution(fast.execution_id)
+        await _kill_process_group(rec2.proc, pipe_eof_event=rec2.pipe_eof_event, graceful_timeout=0.1)
+        await _kill_process_group(rec2.proc, graceful_timeout=0.1)
+        stop_res = await manager2.stop_execution(fast.execution_id)
         assert stop_res.status == "completed" and stop_res.exit_code == 0
         assert killpg_calls == []
     finally:
         monkeypatch.undo()
-        manager2.close()
+        await manager2.aclose()
 
-    # 3. Blocker 2b 回归：Popen 后并发 close() 时释放锁再关闭 stdout 并强杀子进程（零 FD 泄漏、零孤儿）
+    # 3. Blocker 2b 回归：create_subprocess_exec 后并发 aclose() 时立即强杀并排空子进程（零孤儿泄漏）
     manager3 = SandboxProcessManager(max_executions=4)
-    real_popen = shell_tools_mod.subprocess.Popen
-    spawned_procs: list[object] = []
+    real_spawn = shell_tools_mod.asyncio.create_subprocess_exec
+    spawned_procs: list[asyncio.subprocess.Process] = []
 
-    # 包装 Popen 在子进程创建后立即关闭 manager3，精确触发 start_command 与 close 的竞态窗口
-    def _close_after_popen(*args: object, **kwargs: object) -> object:
-        proc = real_popen(*args, **kwargs)
+    # 包装 create_subprocess_exec 在子进程创建后立即关闭 manager3，精确触发 start_command 与 aclose 的竞态窗口
+    async def _close_after_spawn(*args: Any, **kwargs: Any) -> asyncio.subprocess.Process:
+        proc = await real_spawn(*args, **kwargs)
         spawned_procs.append(proc)
-        manager3.close()
+        await manager3.aclose()
         return proc
 
-    monkeypatch.setattr(shell_tools_mod.subprocess, "Popen", _close_after_popen)
+    monkeypatch.setattr(shell_tools_mod.asyncio, "create_subprocess_exec", _close_after_spawn)
     try:
         with pytest.raises(RuntimeError, match="已关闭"):
-            manager3.start_command(
+            await manager3.start_command(
                 f'"{sys.executable}" -c "import time; time.sleep(30)"',
                 cwd=tmp_path,
                 yield_time_ms=50,
@@ -622,54 +627,43 @@ def test_sandbox_concurrency_races_pid_reuse_and_strict_bounds(
         monkeypatch.undo()
     assert len(spawned_procs) == 1
     leaked_proc = spawned_procs[0]
-    assert getattr(leaked_proc, "stdout").closed is True
-    assert _pid_is_dead(int(getattr(leaked_proc, "pid")), timeout=3.0)
+    assert leaked_proc.returncode is not None
+    assert await _pid_is_dead(int(leaked_proc.pid), timeout=3.0)
 
-    # 4. Blocker 2c 回归：6 线程并发启动长任务严格满足 len(_records) <= max_executions=2 不变量
+    # 4. Blocker 2c 回归：6 协程并发启动长任务严格满足 len(_records) <= max_executions=2 不变量
     manager4 = SandboxProcessManager(max_executions=2)
-    barrier = threading.Barrier(6)
     pid_dir = tmp_path / "conc_pids"
     pid_dir.mkdir()
-    errors: list[BaseException] = []
 
     # 并发启动受管长休眠子进程以压测原子容量淘汰
-    def _worker(idx: int) -> None:
-        try:
-            barrier.wait(timeout=5.0)
-            pfile = pid_dir / f"p{idx}.pid"
-            manager4.start_command(
-                f'"{sys.executable}" -c "import os, time; open({str(pfile)!r}, \'w\').write(str(os.getpid())); time.sleep(30)"',
-                cwd=tmp_path,
-                yield_time_ms=20,
-                hard_timeout_s=0.0,
-            )
-        except BaseException as exc:  # noqa: BLE001
-            errors.append(exc)
+    async def _worker(idx: int) -> None:
+        pfile = pid_dir / f"p{idx}.pid"
+        await manager4.start_command(
+            f'"{sys.executable}" -c "import os, time; open({str(pfile)!r}, \'w\').write(str(os.getpid())); time.sleep(30)"',
+            cwd=tmp_path,
+            yield_time_ms=20,
+            hard_timeout_s=0.0,
+        )
 
-    threads = [threading.Thread(target=_worker, args=(i,)) for i in range(6)]
-    for th in threads:
-        th.start()
-    for th in threads:
-        th.join(timeout=10.0)
     try:
-        assert not errors, f"并发启动不应抛异常：{errors}"
+        await asyncio.gather(*(_worker(i) for i in range(6)))
         assert len(manager4._records) <= 2
     finally:
-        manager4.close()
+        await manager4.aclose()
     assert len(manager4._records) == 0
     for pfile in pid_dir.glob("*.pid"):
-        assert _pid_is_dead(int(pfile.read_text(encoding="utf-8").strip()), timeout=3.0)
+        assert await _pid_is_dead(int(pfile.read_text(encoding="utf-8").strip()), timeout=3.0)
 
 
-# 测试显式缺失 sandbox_manager 报错、复数敏感环境变量与泛化 *_PROXY 脱敏、前台取消无 None 句柄、回调抛异常韧性与 ProactiveRuntime 解绑
-def test_sandbox_explicit_manager_error_env_scrubbing_formatting_and_callback_resilience(
+# 测试显式缺失 sandbox_manager 报错、复数敏感环境变量与泛化 *_PROXY 脱敏、前台取消无 None 句柄、同步/异步回调抛异常韧性
+async def test_sandbox_explicit_manager_error_env_scrubbing_formatting_and_callback_resilience(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # 1. Blocker 4：未注入 sandbox_manager 时沙箱工具显式返回错误（无隐式全局单例兜底）
-    cfg = {"sandbox_shell": True}
-    assert run_command("echo hi", shell_config=cfg, sandbox_manager=None).is_error is True
-    assert read_task_output(1, shell_config=cfg, sandbox_manager=None).is_error is True
-    assert stop_task(1, shell_config=cfg, sandbox_manager=None).is_error is True
+    cfg_dict = {"sandbox_shell": True}
+    assert (await run_command("echo hi", shell_config=cfg_dict, sandbox_manager=None)).is_error is True
+    assert (await read_task_output(1, shell_config=cfg_dict, sandbox_manager=None)).is_error is True
+    assert (await stop_task(1, shell_config=cfg_dict, sandbox_manager=None)).is_error is True
 
     # 2. Nit 1：复数形态凭据键与任意含 @ 的 *_PROXY 均被剥离，不含凭据代理与普通变量保留
     scrubbed = _build_sandbox_env(
@@ -714,17 +708,17 @@ def test_sandbox_explicit_manager_error_env_scrubbing_formatting_and_callback_re
     assert "execution_id=None" not in fmt_abort.content
     assert "状态：stopped（进程组已终止" in fmt_abort.content
 
-    # 4. Nit 3：on_task_complete 回调抛异常绝不拖垮回收线程与 AssistantApp；ProactiveRuntime.close() 必须解绑状态提供器
-    raised_in_mgr = threading.Event()
+    # 4. Nit 3：on_task_complete 回调抛异常（同步与异步）绝不拖垮回收协程与 ToolsPlugin
+    raised_in_mgr = asyncio.Event()
 
-    # 模拟抛异常的底层后台完成回调以验证回收线程韧性
+    # 模拟抛异常的底层同步后台完成回调以验证回收协程韧性
     def _boom_mgr(_payload: dict[str, object]) -> None:
         raised_in_mgr.set()
         raise RuntimeError("callback boom")
 
     mgr = SandboxProcessManager(max_executions=2)
     try:
-        r_bg = mgr.start_command(
+        r_bg = await mgr.start_command(
             f'"{sys.executable}" -c "import time; time.sleep(0.08); print(\'BOOM_OK\')"',
             cwd=tmp_path,
             yield_time_ms=10,
@@ -733,49 +727,39 @@ def test_sandbox_explicit_manager_error_env_scrubbing_formatting_and_callback_re
             on_complete=_boom_mgr,
         )
         assert r_bg.execution_id is not None
-        assert raised_in_mgr.wait(timeout=5.0)
-        done_res = mgr.read_output(r_bg.execution_id, wait_seconds=2.0)
+        await asyncio.wait_for(raised_in_mgr.wait(), timeout=5.0)
+        done_res = await mgr.read_output(r_bg.execution_id, wait_seconds=2.0)
         assert done_res.status == "completed" and done_res.exit_code == 0
     finally:
-        mgr.close()
+        await mgr.aclose()
 
     monkeypatch.setenv("MY_HELPER_SANDBOX_SHELL", "1")
-    raised_in_app = threading.Event()
-    app = AssistantApp(
-        data_root=tmp_path / "cb_data",
-        config_path=REPO_ROOT / "config" / "tools.json",
-        project_root=REPO_ROOT,
-        auto_consolidate=False,
-        auto_compact=False,
-    )
+    raised_in_plugin = asyncio.Event()
 
-    # 模拟抛异常的 app 级后台完成通知回调以验证安全分发
-    def _boom_app(_payload: object) -> None:
-        raised_in_app.set()
-        raise RuntimeError("app notifier boom")
+    # 模拟抛异常的异步后台完成回调以验证安全分发
+    async def _boom_async_plugin(_payload: dict[str, object]) -> None:
+        raised_in_plugin.set()
+        raise RuntimeError("async notifier boom")
 
-    app.set_background_task_notifier(_boom_app)
-    runtime = ProactiveRuntime(app)
+    cfg, registry = _build_tools_registry(tmp_path / "cb_data", on_task_complete=_boom_async_plugin)
     try:
-        pro_before = app.runtime_status_snapshot()["proactive"]
-        assert isinstance(pro_before, dict) and pro_before.get("wired") is True
-        bg_res = app.tools.execute(
+        bg_res = await registry.execute(
             "run_command",
             json.dumps(
                 {
-                    "command": f'"{sys.executable}" -c "import time; time.sleep(0.08); print(\'APP_CB_OK\')"',
+                    "command": f'"{sys.executable}" -c "import time; time.sleep(0.08); print(\'PLUGIN_CB_OK\')"',
                     "run_in_background": True,
                     "yield_time_ms": 10,
                 }
             ),
         )
         assert bg_res.is_error is False and bg_res.details is not None
-        assert raised_in_app.wait(timeout=5.0)
+        await asyncio.wait_for(raised_in_plugin.wait(), timeout=5.0)
         exec_id = bg_res.details["execution_id"]
-        final_tool = app.tools.execute("read_task_output", json.dumps({"execution_id": exec_id, "wait_seconds": 2.0}))
+        final_tool = await registry.execute(
+            "read_task_output",
+            json.dumps({"execution_id": exec_id, "wait_seconds": 2.0}),
+        )
         assert final_tool.is_error is False and "退出码：0" in final_tool.content
-        runtime.close()
-        assert app.runtime_status_snapshot()["proactive"] == {"wired": False, "state": "not_wired"}
     finally:
-        runtime.close()
-        app.close()
+        await cfg.plugin_manager.terminate_all()

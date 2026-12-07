@@ -1,15 +1,17 @@
-"""学习助手知识卡片与间隔复习插件（plugins/tools/study_tools.py）单元测试（TDD）。"""
+"""学习助手知识卡片与间隔复习插件（plugins/tools/study_tools.py）异步单元测试（TDD）。"""
 from __future__ import annotations
 
+import asyncio
+import inspect
 import json
-from collections.abc import Iterator
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import AsyncIterator
 from datetime import date
 from pathlib import Path
 
 import pytest
 
 from personal_assistant.agent.plugins import PluginManager
+from personal_assistant.agent.react import run_react
 from personal_assistant.agent.tools import ToolMetadata
 from personal_assistant.ai import (
     AssistantMessage,
@@ -20,26 +22,26 @@ from personal_assistant.ai import (
     TextDelta,
     TokenUsage,
     ToolCall,
+    UserMessage,
 )
-from personal_assistant.assistant.app import AssistantApp
 from personal_assistant.assistant.commands import ToolsConfig
-from personal_assistant.shared.primitives import REPO_ROOT
 from personal_assistant.assistant.memory import MemoryStore
+from personal_assistant.shared.primitives import REPO_ROOT
 
 
-# 测试用脚本化模拟模型（实现 ModelInvoker）
+# 测试用纯异步脚本化模拟模型（实现 ModelInvoker）
 class ScriptedStudyLLM:
     # 初始化预设回复序列
     def __init__(self, responses: list[AssistantMessage]) -> None:
         self._responses = list(responses)
         self.last_usage: TokenUsage | None = None
 
-    # 流式弹出并返回下一条预设回复
-    def stream(
+    # 异步流式弹出并返回下一条预设回复
+    async def stream(
         self,
         context: Context,
         options: StreamOptions | None = None,
-    ) -> Iterator[AssistantMessageEvent]:
+    ) -> AsyncIterator[AssistantMessageEvent]:
         del context, options
         msg = self._responses.pop(0)
         if msg.text:
@@ -47,8 +49,8 @@ class ScriptedStudyLLM:
         reason = "toolUse" if msg.tool_calls else "stop"
         yield StreamDone(reason=reason, message=msg, usage=msg.usage)
 
-    # 同步弹出并返回下一条预设回复
-    def complete(
+    # 异步弹出并返回下一条预设回复
+    async def complete(
         self,
         context: Context,
         options: StreamOptions | None = None,
@@ -58,126 +60,133 @@ class ScriptedStudyLLM:
 
 
 # 测试 ToolsPlugin 自动发现、默认 tools.json 白名单启用、Schema 隐藏注入参数与关闭拦截
-def test_study_plugin_discovery_allowlist_and_schema_isolation(tmp_path: Path) -> None:
+async def test_study_plugin_discovery_allowlist_and_schema_isolation(tmp_path: Path) -> None:
     manager = PluginManager.from_entries(["plugins"], REPO_ROOT)
-    tool_names = {item.name for item in manager.build_tools()}
-    assert {"save_study_card", "list_due_reviews"}.issubset(tool_names)
-
     cfg = ToolsConfig.load(REPO_ROOT / "config" / "tools.json", project_root=REPO_ROOT)
-    assert "save_study_card" in cfg.enabled_tools
-    assert "list_due_reviews" in cfg.enabled_tools
-
-    registry = cfg.build_registry(
-        data_root=tmp_path / "data",
-        tool_context={"today": date(2026, 11, 26)},
-    )
-    assert "save_study_card" in registry.names
-    assert "list_due_reviews" in registry.names
-    assert registry.metadata("save_study_card") == ToolMetadata(risk="write", always_on=False, parallel=False)
-    assert registry.metadata("list_due_reviews") == ToolMetadata(risk="read", always_on=False, parallel=True)
-
-    save_tool = next(t for t in registry if t.name == "save_study_card")
-    list_tool = next(t for t in registry if t.name == "list_due_reviews")
-    assert set(save_tool.parameters) == {"topic", "concept", "summary", "grade"}
-    assert save_tool.param_enums == {"grade": ("again", "hard", "good", "easy")}
-    assert set(list_tool.parameters) == {"scope"}
-    assert "切勿调用此工具" in save_tool.description
-
-    # 从 enabled_tools 移除后应立即被注册表白名单拦截
     disabled_cfg_path = tmp_path / "tools_disabled.json"
     disabled_cfg_path.write_text(
         json.dumps({"enabled_tools": ["list_files"], "plugins": ["plugins"], "commands": []}),
         encoding="utf-8",
     )
-    disabled_reg = ToolsConfig.load(disabled_cfg_path, project_root=REPO_ROOT).build_registry(
-        data_root=tmp_path / "data",
-        tool_context={"today": date(2026, 11, 26)},
-    )
-    disabled_save = disabled_reg.execute(
-        "save_study_card",
-        json.dumps(
-            {
-                "topic": "python",
-                "concept": "GIL",
-                "summary": "全局解释器锁",
-                "grade": "good",
-            }
-        ),
-    )
-    assert disabled_save.is_error is True and "不在白名单中" in disabled_save.content
-    disabled_due = disabled_reg.execute("list_due_reviews", '{"scope": "due"}')
-    assert disabled_due.is_error is True and "不在白名单中" in disabled_due.content
+    disabled_cfg = ToolsConfig.load(disabled_cfg_path, project_root=REPO_ROOT)
+    try:
+        tool_names = {item.name for item in manager.build_tools()}
+        assert {"save_study_card", "list_due_reviews"}.issubset(tool_names)
+
+        assert "save_study_card" in cfg.enabled_tools
+        assert "list_due_reviews" in cfg.enabled_tools
+
+        registry = cfg.build_registry(
+            data_root=tmp_path / "data",
+            tool_context={"today": date(2026, 11, 26)},
+        )
+        assert "save_study_card" in registry.names
+        assert "list_due_reviews" in registry.names
+        assert registry.metadata("save_study_card") == ToolMetadata(risk="write", always_on=False, parallel=False)
+        assert registry.metadata("list_due_reviews") == ToolMetadata(risk="read", always_on=False, parallel=True)
+
+        save_tool = next(t for t in registry if t.name == "save_study_card")
+        list_tool = next(t for t in registry if t.name == "list_due_reviews")
+        assert set(save_tool.parameters) == {"topic", "concept", "summary", "grade"}
+        assert save_tool.param_enums == {"grade": ("again", "hard", "good", "easy")}
+        assert set(list_tool.parameters) == {"scope"}
+        assert "切勿调用此工具" in save_tool.description
+
+        # 从 enabled_tools 移除后应立即被注册表白名单拦截
+        disabled_reg = disabled_cfg.build_registry(
+            data_root=tmp_path / "data",
+            tool_context={"today": date(2026, 11, 26)},
+        )
+        disabled_save = await disabled_reg.execute(
+            "save_study_card",
+            json.dumps(
+                {
+                    "topic": "python",
+                    "concept": "GIL",
+                    "summary": "全局解释器锁",
+                    "grade": "good",
+                }
+            ),
+        )
+        assert disabled_save.is_error is True and "不在白名单中" in disabled_save.content
+        disabled_due = await disabled_reg.execute("list_due_reviews", '{"scope": "due"}')
+        assert disabled_due.is_error is True and "不在白名单中" in disabled_due.content
+    finally:
+        await manager.terminate_all()
+        await cfg.plugin_manager.terminate_all()
+        await disabled_cfg.plugin_manager.terminate_all()
 
 
 # 测试逻辑日期注入下同一概念演进、幂等更新及掌握度单调性与上限封顶
-def test_study_card_idempotent_update_and_spaced_repetition_progression(tmp_path: Path) -> None:
+async def test_study_card_idempotent_update_and_spaced_repetition_progression(tmp_path: Path) -> None:
     from plugins.tools.study_tools import _compute_schedule, parse_study_file
 
     cfg = ToolsConfig.load(REPO_ROOT / "config" / "tools.json", project_root=REPO_ROOT)
     data_root = tmp_path / "data"
+    try:
+        steps = [
+            (date(2026, 11, 26), "  Attention   Mechanism ", "good", 1, 1, "2026-11-27"),
+            (date(2026, 11, 27), "attention mechanism", "good", 2, 3, "2026-11-30"),
+            (date(2026, 11, 30), "ATTENTION  mechanism", "easy", 3, 8, "2026-12-08"),
+            (date(2026, 12, 8), "Attention Mechanism", "again", 0, 1, "2026-12-09"),
+            (date(2026, 12, 9), "attention mechanism", "hard", 1, 1, "2026-12-10"),
+            (date(2026, 12, 10), "Attention Mechanism", "hard", 2, 2, "2026-12-12"),
+        ]
+        for idx, (day, concept_variant, grade, exp_reps, exp_interval, exp_due) in enumerate(steps, start=1):
+            registry = cfg.build_registry(
+                data_root=data_root,
+                tool_context={"today": day},
+            )
+            res = await registry.execute(
+                "save_study_card",
+                json.dumps(
+                    {
+                        "topic": "Transformer Basics",
+                        "concept": concept_variant,
+                        "summary": f"第 {idx} 轮复习总结：QKV 缩放点积除以 sqrt(d_k)。",
+                        "grade": grade,
+                    },
+                    ensure_ascii=False,
+                ),
+            )
+            assert res.is_error is False
+            assert "data/workspace/study/transformer-basics.md" in res.content
+            assert f"复习次数: {exp_reps}" in res.content
+            assert f"间隔天数: {exp_interval}" in res.content
+            assert f"下次复习: {exp_due}" in res.content
 
-    # 借助统一日期序列验证 good -> good -> easy -> again -> hard 的精确状态转移
-    steps = [
-        (date(2026, 11, 26), "  Attention   Mechanism ", "good", 1, 1, "2026-11-27"),
-        (date(2026, 11, 27), "attention mechanism", "good", 2, 3, "2026-11-30"),
-        (date(2026, 11, 30), "ATTENTION  mechanism", "easy", 3, 8, "2026-12-08"),
-        (date(2026, 12, 8), "Attention Mechanism", "again", 0, 1, "2026-12-09"),
-        (date(2026, 12, 9), "attention mechanism", "hard", 1, 1, "2026-12-10"),
-        (date(2026, 12, 10), "Attention Mechanism", "hard", 2, 2, "2026-12-12"),
-    ]
-    for idx, (day, concept_variant, grade, exp_reps, exp_interval, exp_due) in enumerate(steps, start=1):
-        registry = cfg.build_registry(
-            data_root=data_root,
-            tool_context={"today": day},
-        )
-        res = registry.execute(
-            "save_study_card",
-            json.dumps(
-                {
-                    "topic": "Transformer Basics",
-                    "concept": concept_variant,
-                    "summary": f"第 {idx} 轮复习总结：QKV 缩放点积除以 sqrt(d_k)。",
-                    "grade": grade,
-                },
-                ensure_ascii=False,
-            ),
-        )
-        assert res.is_error is False
-        assert "data/workspace/study/transformer-basics.md" in res.content
-        assert f"复习次数: {exp_reps}" in res.content
-        assert f"间隔天数: {exp_interval}" in res.content
-        assert f"下次复习: {exp_due}" in res.content
+        card_file = data_root / "workspace" / "study" / "transformer-basics.md"
+        assert card_file.is_file()
+        topic_title, cards = parse_study_file(card_file.read_text(encoding="utf-8"))
+        assert topic_title == "Transformer Basics"
+        assert len(cards) == 1
+        card = cards[0]
+        assert card.grade == "hard"
+        assert card.reps == 2
+        assert card.interval_days == 2
+        assert card.due.isoformat() == "2026-12-12"
+        assert card.updated.isoformat() == "2026-12-10"
+        assert "第 6 轮复习总结" in card.summary
 
-    card_file = data_root / "workspace" / "study" / "transformer-basics.md"
-    assert card_file.is_file()
-    topic_title, cards = parse_study_file(card_file.read_text(encoding="utf-8"))
-    assert topic_title == "Transformer Basics"
-    assert len(cards) == 1
-    card = cards[0]
-    assert card.grade == "hard"
-    assert card.reps == 2
-    assert card.interval_days == 2
-    assert card.due.isoformat() == "2026-12-12"
-    assert card.updated.isoformat() == "2026-12-10"
-    assert "第 6 轮复习总结" in card.summary
-
-    # 验证单调性边界：good(1)->easy(4) 不倒挂，easy(4)->hard(5)/good(8)/easy(10) 严格递增，且 hard/good<=180、easy<=365
-    ref = date(2026, 11, 26)
-    assert _compute_schedule("easy", 1, 1, ref)[1] == 4
-    assert _compute_schedule("hard", 1, 4, ref)[1] == 5
-    assert _compute_schedule("good", 1, 4, ref)[1] == 8
-    assert _compute_schedule("easy", 1, 4, ref)[1] == 10
-    assert _compute_schedule("hard", 5, 170, ref)[1] == 180
-    assert _compute_schedule("good", 5, 170, ref)[1] == 180
-    assert _compute_schedule("easy", 5, 170, ref)[1] == 365
-    for prev_reps in (0, 1, 2, 5):
-        for prev_iv in (1, 2, 3, 4, 15, 160, 180, 300):
-            ivs = [_compute_schedule(g, prev_reps, prev_iv, ref)[1] for g in ("again", "hard", "good", "easy")]
-            assert ivs[0] <= ivs[1] <= ivs[2] <= ivs[3], f"单调性倒挂：{prev_reps=}, {prev_iv=}, {ivs=}"
+        # 验证单调性边界：good(1)->easy(4) 不倒挂，easy(4)->hard(5)/good(8)/easy(10) 严格递增，且 hard/good<=180、easy<=365
+        ref = date(2026, 11, 26)
+        assert _compute_schedule("easy", 1, 1, ref)[1] == 4
+        assert _compute_schedule("hard", 1, 4, ref)[1] == 5
+        assert _compute_schedule("good", 1, 4, ref)[1] == 8
+        assert _compute_schedule("easy", 1, 4, ref)[1] == 10
+        assert _compute_schedule("hard", 5, 170, ref)[1] == 180
+        assert _compute_schedule("good", 5, 170, ref)[1] == 180
+        assert _compute_schedule("easy", 5, 170, ref)[1] == 365
+        for prev_reps in (0, 1, 2, 5):
+            for prev_iv in (1, 2, 3, 4, 15, 160, 180, 300):
+                ivs = [_compute_schedule(g, prev_reps, prev_iv, ref)[1] for g in ("again", "hard", "good", "easy")]
+                assert ivs[0] <= ivs[1] <= ivs[2] <= ivs[3], f"单调性倒挂：{prev_reps=}, {prev_iv=}, {ivs=}"
+    finally:
+        await cfg.plugin_manager.terminate_all()
 
 
 # 测试多行 summary（含代码块与伪造 ## 注入标题）无损往返且可直接被 MemoryStore FTS5 检索命中
-def test_multiline_summary_roundtrip_and_fts5_search_integration(tmp_path: Path) -> None:
+async def test_multiline_summary_roundtrip_and_fts5_search_integration(tmp_path: Path) -> None:
     from plugins.tools.study_tools import parse_study_file, save_study_card
 
     data_root = tmp_path / "data"
@@ -224,11 +233,14 @@ def test_multiline_summary_roundtrip_and_fts5_search_integration(tmp_path: Path)
 
     # 挂载真实 FTS5 检索插件，验证落盘学习卡片可直接被 MemoryStore.search_markdown(..., root="data/workspace") 检索命中
     cfg = ToolsConfig.load(REPO_ROOT / "config" / "tools.json", project_root=REPO_ROOT)
-    retriever = cfg.build_retriever()
-    memory = MemoryStore(data_root, retriever=retriever)
-    search_out = memory.search_markdown("列随机矩阵转置方向", root="data/workspace")
-    assert "data/workspace/study/linear-algebra.md" in search_out
-    assert "行随机矩阵与列随机矩阵转置方向切勿混淆" in search_out
+    try:
+        retriever = cfg.build_retriever()
+        memory = MemoryStore(data_root, retriever=retriever)
+        search_out = memory.search_markdown("列随机矩阵转置方向", root="data/workspace")
+        assert "data/workspace/study/linear-algebra.md" in search_out
+        assert "行随机矩阵与列随机矩阵转置方向切勿混淆" in search_out
+    finally:
+        await cfg.plugin_manager.terminate_all()
 
     # 验证 \u2028 / \u2029 / \x85 / \f 等非常规换行符与尾随纯空格行无法注入伪造卡片且重读 100% 一致
     unicode_break_summary = (
@@ -283,7 +295,6 @@ def test_list_due_reviews_modes_sorting_and_empty_states(tmp_path: Path) -> None
     data_root = tmp_path / "data"
     ref_day = date(2026, 11, 26)
 
-    # 1. 空目录友好提示
     empty_due = list_due_reviews("due", data_root=data_root, today=ref_day)
     empty_all = list_due_reviews("all", data_root=data_root, today=ref_day)
     empty_topic = list_due_reviews("agent-loop", data_root=data_root, today=ref_day)
@@ -291,17 +302,11 @@ def test_list_due_reviews_modes_sorting_and_empty_states(tmp_path: Path) -> None
     assert "暂无" in empty_all or "为空" in empty_all or "没有" in empty_all
     assert "暂无" in empty_topic or "为空" in empty_topic or "未找到" in empty_topic
 
-    # 2. 构造多专题、不同到期时间与间隔天数的卡片
-    # 卡1：2026-11-20 创建 good -> due 2026-11-21（相对 11-26 逾期 5 天，interval=1）
     save_study_card("Agent Loop", "ReAct 循环边界", "控制最大步数防止死循环", "good", data_root=data_root, today="2026-11-20")
-    # 卡2：2026-11-24 创建 good (due 11-25) -> 11-22? 用 11-22 good (11-23), 再 11-22 good -> due 11-25（逾期 1 天，interval=3）
     save_study_card("Agent Loop", "KV Cache 前缀冻结", "系统提示词稳定不变", "good", data_root=data_root, today="2026-11-22")
     save_study_card("Agent Loop", "KV Cache 前缀冻结", "系统提示词稳定不变", "good", data_root=data_root, today="2026-11-22")
-    # 卡3：2026-11-24 创建 again -> due 2026-11-25（逾期 1 天，interval=1，同天到期应排在 interval=3 之前）
     save_study_card("数据库索引", "B+树聚簇索引", "叶子节点存储完整行记录", "again", data_root=data_root, today="2026-11-24")
-    # 卡4：2026-11-25 创建 good -> due 2026-11-26（今日到期，interval=1）
     save_study_card("数据库索引", "MVCC 快照读", "ReadView 判断事务可见性", "good", data_root=data_root, today="2026-11-25")
-    # 卡5：2026-11-26 创建 easy -> due 2026-11-30（未到期，不应出现在 due 中）
     save_study_card("数据库索引", "WAL 预写日志", "先写日志再刷脏页", "easy", data_root=data_root, today="2026-11-26")
 
     due_out = list_due_reviews("due", data_root=data_root, today=ref_day)
@@ -314,26 +319,22 @@ def test_list_due_reviews_modes_sorting_and_empty_states(tmp_path: Path) -> None
     assert "逾期 1 天" in due_out
     assert "今日到期" in due_out
 
-    # 验证排序：逾期 5 天 < (逾期 1 天, interval=1) < (逾期 1 天, interval=3) < 今日到期
     pos_react = due_out.index("ReAct 循环边界")
     pos_btree = due_out.index("B+树聚簇索引")
     pos_kv = due_out.index("KV Cache 前缀冻结")
     pos_mvcc = due_out.index("MVCC 快照读")
     assert pos_react < pos_btree < pos_kv < pos_mvcc
 
-    # 3. 全部未到期时 due 返回空队列友好提示
     early_due = list_due_reviews("due", data_root=data_root, today=date(2026, 11, 19))
     assert "没有" in early_due or "暂无" in early_due
     assert "ReAct 循环边界" not in early_due
 
-    # 4. all 概览汇总全部 5 张卡片与统计数字
     all_out = list_due_reviews("all", data_root=data_root, today=ref_day)
     assert "5" in all_out
     assert "4" in all_out
     assert "WAL 预写日志" in all_out
     assert "ReAct 循环边界" in all_out
 
-    # 5. 指定专题名筛选（同时支持 slug 风格与原始专题名风格）
     topic_out = list_due_reviews("数据库索引", data_root=data_root, today=ref_day)
     assert "B+树聚簇索引" in topic_out
     assert "MVCC 快照读" in topic_out
@@ -346,14 +347,12 @@ def test_list_due_reviews_modes_sorting_and_empty_states(tmp_path: Path) -> None
     assert "MVCC 快照读" not in slug_out
 
 
-# 测试非法 topic 拦截、缺失 data_root 显式报错、符号链接逃逸拦截与 8 线程并发写入同专题不同概念零丢失
-def test_security_validation_symlink_escape_and_concurrent_writes(
+# 测试非法 topic 拦截、缺失 data_root 显式报错、符号链接逃逸拦截与单线程异步并发写入 24 张卡片零丢失
+async def test_security_validation_symlink_escape_and_concurrent_writes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import inspect
     from plugins.tools.study_tools import list_due_reviews, parse_study_file, save_study_card
 
-    # 显式校验移除 project_root 冗余参数，且缺失 data_root 时报错绝不静默写到 CWD/data
     assert "project_root" not in inspect.signature(save_study_card).parameters
     assert "project_root" not in inspect.signature(list_due_reviews).parameters
     cwd_sandbox = tmp_path / "cwd_guard"
@@ -367,99 +366,101 @@ def test_security_validation_symlink_escape_and_concurrent_writes(
 
     data_root = tmp_path / "data"
     cfg = ToolsConfig.load(REPO_ROOT / "config" / "tools.json", project_root=REPO_ROOT)
-    registry = cfg.build_registry(data_root=data_root, tool_context={"today": date(2026, 11, 26)})
+    try:
+        registry = cfg.build_registry(data_root=data_root, tool_context={"today": date(2026, 11, 26)})
 
-    # 1. 非法 topic、概念、要点、评分与日期格式拦截
-    for bad_topic in ("", "   ", "!@#$%^&*", ".", "..", "...", "../secret", "a/b", "a\\b", "___---"):
+        for bad_topic in ("", "   ", "!@#$%^&*", ".", "..", "...", "../secret", "a/b", "a\\b", "___---"):
+            with pytest.raises(ValueError):
+                save_study_card(bad_topic, "概念", "总结", "good", data_root=data_root)
+            err = await registry.execute(
+                "save_study_card",
+                json.dumps({"topic": bad_topic, "concept": "概念", "summary": "总结", "grade": "good"}),
+            )
+            assert err.is_error is True and err.content.startswith("错误：")
         with pytest.raises(ValueError):
-            save_study_card(bad_topic, "概念", "总结", "good", data_root=data_root)
-        err = registry.execute(
-            "save_study_card",
-            json.dumps({"topic": bad_topic, "concept": "概念", "summary": "总结", "grade": "good"}),
-        )
-        assert err.is_error is True and err.content.startswith("错误：")
-    with pytest.raises(ValueError):
-        save_study_card("python", "  ", "总结", "good", data_root=data_root)
-    with pytest.raises(ValueError):
-        save_study_card("python", "GIL", "  \n ", "good", data_root=data_root)
-    with pytest.raises(ValueError):
-        save_study_card("python", "GIL", "总结", "invalid", data_root=data_root)
-    with pytest.raises(ValueError):
-        save_study_card("python", "GIL", "总结", "good", data_root=data_root, today="2026-99-99")
-    with pytest.raises(ValueError):
-        list_due_reviews("../secret", data_root=data_root)
-    with pytest.raises(ValueError):
-        list_due_reviews("   ", data_root=data_root)
-    for bad_dot_scope in (".", "..", "..."):
+            save_study_card("python", "  ", "总结", "good", data_root=data_root)
         with pytest.raises(ValueError):
-            list_due_reviews(bad_dot_scope, data_root=data_root)
-    with pytest.raises(ValueError, match="过长"):
-        save_study_card("超长专题" * 15, "概念", "总结", "good", data_root=data_root)
+            save_study_card("python", "GIL", "  \n ", "good", data_root=data_root)
+        with pytest.raises(ValueError):
+            save_study_card("python", "GIL", "总结", "invalid", data_root=data_root)
+        with pytest.raises(ValueError):
+            save_study_card("python", "GIL", "总结", "good", data_root=data_root, today="2026-99-99")
+        with pytest.raises(ValueError):
+            list_due_reviews("../secret", data_root=data_root)
+        with pytest.raises(ValueError):
+            list_due_reviews("   ", data_root=data_root)
+        for bad_dot_scope in (".", "..", "..."):
+            with pytest.raises(ValueError):
+                list_due_reviews(bad_dot_scope, data_root=data_root)
+        with pytest.raises(ValueError, match="过长"):
+            save_study_card("超长专题" * 15, "概念", "总结", "good", data_root=data_root)
 
-    # 禁止覆盖已存在且非空、非学习卡片格式的普通 Markdown 笔记
-    study_dir = data_root / "workspace" / "study"
-    study_dir.mkdir(parents=True, exist_ok=True)
-    plain_note = study_dir / "plain-note.md"
-    plain_note.write_text("# 我的日常随笔\n请勿覆盖我的私人笔记本内容。", encoding="utf-8")
-    with pytest.raises(ValueError, match="拒绝覆盖"):
-        save_study_card("plain-note", "新概念", "新总结", "good", data_root=data_root)
-    assert plain_note.read_text(encoding="utf-8") == "# 我的日常随笔\n请勿覆盖我的私人笔记本内容。"
-    plain_note.unlink()
+        study_dir = data_root / "workspace" / "study"
+        study_dir.mkdir(parents=True, exist_ok=True)
+        plain_note = study_dir / "plain-note.md"
+        plain_note.write_text("# 我的日常随笔\n请勿覆盖我的私人笔记本内容。", encoding="utf-8")
+        with pytest.raises(ValueError, match="拒绝覆盖"):
+            save_study_card("plain-note", "新概念", "新总结", "good", data_root=data_root)
+        assert plain_note.read_text(encoding="utf-8") == "# 我的日常随笔\n请勿覆盖我的私人笔记本内容。"
+        plain_note.unlink()
 
-    # 2. 符号链接与非普通文件逃逸拦截
-    outside_file = tmp_path / "outside_secret.md"
-    outside_file.write_text("# 机密\n绝不可被读取或覆写", encoding="utf-8")
-    (study_dir / "escape-file.md").symlink_to(outside_file)
+        outside_file = tmp_path / "outside_secret.md"
+        outside_file.write_text("# 机密\n绝不可被读取或覆写", encoding="utf-8")
+        (study_dir / "escape-file.md").symlink_to(outside_file)
 
-    with pytest.raises(ValueError, match="符号链接"):
-        save_study_card("escape-file", "注入", "覆盖内容", "again", data_root=data_root)
-    with pytest.raises(ValueError, match="符号链接"):
-        list_due_reviews("escape-file", data_root=data_root)
-    with pytest.raises(ValueError, match="符号链接"):
-        list_due_reviews("all", data_root=data_root)
-    assert outside_file.read_text(encoding="utf-8") == "# 机密\n绝不可被读取或覆写"
-    (study_dir / "escape-file.md").unlink()
+        with pytest.raises(ValueError, match="符号链接"):
+            save_study_card("escape-file", "注入", "覆盖内容", "again", data_root=data_root)
+        with pytest.raises(ValueError, match="符号链接"):
+            list_due_reviews("escape-file", data_root=data_root)
+        with pytest.raises(ValueError, match="符号链接"):
+            list_due_reviews("all", data_root=data_root)
+        assert outside_file.read_text(encoding="utf-8") == "# 机密\n绝不可被读取或覆写"
+        (study_dir / "escape-file.md").unlink()
 
-    # 3. 父目录符号链接逃逸拦截
-    outside_dir = tmp_path / "outside_dir"
-    outside_dir.mkdir()
-    symlink_data = tmp_path / "sym_data"
-    (symlink_data / "workspace").mkdir(parents=True)
-    (symlink_data / "workspace" / "study").symlink_to(outside_dir)
-    with pytest.raises(ValueError, match="符号链接"):
-        save_study_card("python", "装饰器", "高阶函数包装", "good", data_root=symlink_data)
-    with pytest.raises(ValueError, match="符号链接"):
-        list_due_reviews("due", data_root=symlink_data)
-    assert list(outside_dir.iterdir()) == []
+        outside_dir = tmp_path / "outside_dir"
+        outside_dir.mkdir()
+        symlink_data = tmp_path / "sym_data"
+        (symlink_data / "workspace").mkdir(parents=True)
+        (symlink_data / "workspace" / "study").symlink_to(outside_dir)
+        with pytest.raises(ValueError, match="符号链接"):
+            save_study_card("python", "装饰器", "高阶函数包装", "good", data_root=symlink_data)
+        with pytest.raises(ValueError, match="符号链接"):
+            list_due_reviews("due", data_root=symlink_data)
+        assert list(outside_dir.iterdir()) == []
 
-    # 4. 8 线程并发写入同专题 24 个不同概念卡片零丢失、零半截文件
-    total_cards = 24
-
-    # 并发工作线程：写入指定索引的学习卡片
-    def _worker(idx: int) -> str:
-        return save_study_card(
-            topic="Concurrency Lab",
-            concept=f"并发概念-{idx:02d}",
-            summary=f"要点 {idx:02d}：\n  锁与原子替换保障零丢卡。",
-            grade="good",
-            data_root=data_root,
-            today=date(2026, 11, 26),
+        # 单线程异步并发写入同专题 24 个不同概念卡片零丢失、零半截 .tmp 文件（无线程锁依赖）
+        total_cards = 24
+        results = await asyncio.gather(
+            *(
+                registry.execute(
+                    "save_study_card",
+                    json.dumps(
+                        {
+                            "topic": "Concurrency Lab",
+                            "concept": f"并发概念-{idx:02d}",
+                            "summary": f"要点 {idx:02d}：\n  单线程事件循环与原子替换保障零丢卡。",
+                            "grade": "good",
+                        },
+                        ensure_ascii=False,
+                    ),
+                )
+                for idx in range(total_cards)
+            )
         )
+        assert len(results) == total_cards
+        assert all(not r.is_error for r in results)
+        concurrent_file = study_dir / "concurrency-lab.md"
+        assert concurrent_file.is_file()
+        assert not list(study_dir.glob("*.tmp"))
+        _, parsed = parse_study_file(concurrent_file.read_text(encoding="utf-8"))
+        assert len(parsed) == total_cards
+        assert {c.concept for c in parsed} == {f"并发概念-{idx:02d}" for idx in range(total_cards)}
+    finally:
+        await cfg.plugin_manager.terminate_all()
 
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        results = list(pool.map(_worker, range(total_cards)))
 
-    assert len(results) == total_cards
-    concurrent_file = study_dir / "concurrency-lab.md"
-    assert concurrent_file.is_file()
-    assert not list(study_dir.glob("*.tmp"))
-    _, parsed = parse_study_file(concurrent_file.read_text(encoding="utf-8"))
-    assert len(parsed) == total_cards
-    assert {c.concept for c in parsed} == {f"并发概念-{idx:02d}" for idx in range(total_cards)}
-
-
-# 测试 AssistantApp 在零微内核改动下自动加载学习助手工具并完成一次 ReAct 调用
-def test_assistant_app_integrates_study_plugin_end_to_end(tmp_path: Path) -> None:
+# 测试 Layer 2 ReAct 循环在零微内核改动下自动加载学习助手工具并完成一次异步工具调用闭环
+async def test_react_agent_integrates_study_plugin_end_to_end(tmp_path: Path) -> None:
     llm = ScriptedStudyLLM(
         [
             AssistantMessage(
@@ -485,20 +486,23 @@ def test_assistant_app_integrates_study_plugin_end_to_end(tmp_path: Path) -> Non
             ),
         ]
     )
-    app = AssistantApp(
-        data_root=tmp_path / "data",
-        config_path=REPO_ROOT / "config" / "tools.json",
-        project_root=REPO_ROOT,
-        llm=llm,
-        today_fn=lambda: date(2026, 11, 26),
-    )
+    data_root = tmp_path / "data"
+    cfg = ToolsConfig.load(REPO_ROOT / "config" / "tools.json", project_root=REPO_ROOT)
     try:
-        registry = app.tools
+        registry = cfg.build_registry(
+            data_root=data_root,
+            tool_context={"today": date(2026, 11, 26)},
+        )
         assert {"save_study_card", "list_due_reviews"}.issubset(set(registry.names))
-        result = app.chat("帮我记录今天刚学的二分查找边界，我已经掌握了", chat_id="s1")
-        assert "二分查找边界" in str(result["reply"])
-        saved = tmp_path / "data" / "workspace" / "study" / "algorithms.md"
+        context = Context(
+            system_prompt="你是学习助手。",
+            messages=(UserMessage("帮我记录今天刚学的二分查找边界，我已经掌握了"),),
+            tools=registry.schemas(),
+        )
+        result = await run_react(llm, context, registry)
+        assert "二分查找边界" in result
+        saved = data_root / "workspace" / "study" / "algorithms.md"
         assert saved.is_file()
         assert "左闭右开区间 [l, r) 下终止条件为 l < r。" in saved.read_text(encoding="utf-8")
     finally:
-        app.close()
+        await cfg.plugin_manager.terminate_all()
