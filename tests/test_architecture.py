@@ -435,14 +435,14 @@ print(json.dumps({"reply": reply_text, "cached": cached, "leaked": leaked}))
     assert out_ai["cached"] == 120
     assert out_ai["leaked"] == []
 
-    # 2. 单独使用 Layer 1 + 2 (ai + agent)：跑完全无关业务的计算器 Agent，零加载 assistant/evals
+    # 2. 单独使用 Layer 1 + 2 (ai + agent)：纯异步跑完全无关业务的计算器 Agent，零加载 shared/assistant/evals
     code_agent = """
-import json, sys
+import asyncio, json, sys
 from personal_assistant.ai import AssistantMessage, Context, StreamDone, ToolCall, UserMessage
 from personal_assistant.agent import ToolRegistry, run_react, tool
 
 @tool(description="两数相乘", parameters={"a": "左操作数", "b": "右操作数"})
-def multiply(a: str, b: str) -> str:
+async def multiply(a: str, b: str) -> str:
     return str(int(a) * int(b))
 
 class FakeLLM:
@@ -452,15 +452,20 @@ class FakeLLM:
             AssistantMessage(blocks=(ToolCall(id="c1", name="multiply", arguments='{"a": "6", "b": "7"}'),), stop_reason="toolUse"),
             AssistantMessage.from_text("6 * 7 = 42", stop_reason="stop"),
         ]
-    def stream(self, context, options=None):
+    async def stream(self, context, options=None):
         msg = self.turns.pop(0)
         yield StreamDone(reason="toolUse" if msg.tool_calls else "stop", message=msg)
-    def complete(self, context, options=None):
+    async def complete(self, context, options=None):
         return self.turns.pop(0)
+    async def aclose(self):
+        return None
 
-registry = ToolRegistry(multiply.__agent_tool__)
-ctx = Context(system_prompt="You are a calculator.", messages=(UserMessage("6*7?"),))
-reply = run_react(FakeLLM(), ctx, registry)
+async def main():
+    registry = ToolRegistry(multiply.__agent_tool__)
+    ctx = Context(system_prompt="You are a calculator.", messages=(UserMessage("6*7?"),))
+    return await run_react(FakeLLM(), ctx, registry)
+
+reply = asyncio.run(main())
 leaked = [m for m in sys.modules if m == "evals" or m.startswith(("personal_assistant.shared", "personal_assistant.assistant", "personal_assistant.eval", "evals."))]
 print(json.dumps({"reply": reply, "leaked": leaked}))
 """
@@ -783,27 +788,31 @@ def test_plugins_ast_dependency_boundaries(tmp_path: Path) -> None:
     assert _plugin_import_violations("plugins/fts5_retriever.py", _internal_imports(good_fts)) == []
 
 
-# 方法 7：子进程插件独立运行隔离测试——加载工具/编译/观测插件并实跑工具后，sys.modules 零加载 assistant 层
+# 方法 7：子进程插件独立运行隔离测试——加载工具/编译/观测插件并纯异步实跑工具后，sys.modules 零加载 assistant 层
 def test_generic_plugins_run_without_importing_assistant_in_subprocess() -> None:
     code = """
-import json, sys
+import asyncio, json, sys
 from pathlib import Path
 from personal_assistant.agent import PluginManager, ToolRegistry
 
-repo_root = Path(sys.argv[1]).resolve()
-pm = PluginManager.from_entries(
-    ["plugins/tools", "plugins/models_dsl.py", "plugins/telemetry.py"],
-    repo_root,
-)
-registry = ToolRegistry()
-registry.register_provider(pm)
+async def main():
+    repo_root = Path(sys.argv[1]).resolve()
+    pm = PluginManager.from_entries(
+        ["plugins/tools", "plugins/models_dsl.py", "plugins/telemetry.py"],
+        repo_root,
+    )
+    registry = ToolRegistry()
+    registry.register_provider(pm)
 
-r_time = registry.execute("get_current_time", "{}")
-r_add = registry.execute("add_numbers", '{"a": "17", "b": "25"}')
-r_pwd = registry.execute("run_command", '{"command": "pwd"}')
-presets = pm.compilers["models_dsl"].presets()
-obs_snapshot = pm.observers["telemetry"]({}).snapshot()
-pm.terminate_all()
+    r_time = await registry.execute("get_current_time", "{}")
+    r_add = await registry.execute("add_numbers", '{"a": "17", "b": "25"}')
+    r_pwd = await registry.execute("run_command", '{"command": "pwd"}')
+    presets = pm.compilers["models_dsl"].presets()
+    obs_snapshot = pm.observers["telemetry"]({}).snapshot()
+    await pm.terminate_all()
+    return pm, registry, r_time, r_add, r_pwd, presets, obs_snapshot
+
+pm, registry, r_time, r_add, r_pwd, presets, obs_snapshot = asyncio.run(main())
 
 assistant_leaked = [
     m

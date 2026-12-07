@@ -1,20 +1,23 @@
-"""Unit tests for the Plugin(ABC) motherboard and purified PluginContext."""
+"""Unit tests for the pure-async Plugin(ABC) motherboard and purified PluginContext."""
 from __future__ import annotations
 
 import json
 import sys
-from collections.abc import Iterator
+from collections.abc import AsyncIterator
 from pathlib import Path
 
 import pytest
 
 from personal_assistant.agent.plugins import (
     ConfigCompilerProtocol,
+    ObserverProtocol,
     Plugin,
     PluginContext,
     PluginManager,
+    RetrieverProtocol,
 )
 from personal_assistant.agent.react import TurnEnd, iter_react, run_react
+from personal_assistant.agent.tools import Tool, ToolRegistry
 from personal_assistant.ai import (
     ApiProvider,
     ApiProviderRegistry,
@@ -23,6 +26,7 @@ from personal_assistant.ai import (
     Context,
     ModelClient,
     ModelProfile,
+    OpenAIReasoningProvider,
     StreamDone,
     StreamOptions,
     TextDelta,
@@ -33,21 +37,22 @@ from personal_assistant.ai import (
     from_model_profile,
 )
 from personal_assistant.assistant.commands import ToolsConfig
+from personal_assistant.shared.primitives import REPO_ROOT
 
 
-# 测试用脚本化模拟模型（实现 ModelInvoker）
+# 测试用纯异步脚本化模拟模型（实现 ModelInvoker）
 class ScriptedLLM:
     # 初始化预设回复序列
     def __init__(self, responses: list[AssistantMessage]) -> None:
         self._responses = list(responses)
         self.last_usage: TokenUsage | None = None
 
-    # 弹出并以规范流式事件返回下一条预设回复
-    def stream(
+    # 异步弹出并以规范流式事件返回下一条预设回复
+    async def stream(
         self,
         context: Context,
         options: StreamOptions | None = None,
-    ) -> Iterator[AssistantMessageEvent]:
+    ) -> AsyncIterator[AssistantMessageEvent]:
         del context, options
         msg = self._responses.pop(0)
         if msg.text:
@@ -55,8 +60,8 @@ class ScriptedLLM:
         reason = "toolUse" if msg.tool_calls else "stop"
         yield StreamDone(reason=reason, message=msg, usage=msg.usage)
 
-    # 同步弹出并返回下一条预设回复
-    def complete(
+    # 异步弹出并返回下一条预设回复
+    async def complete(
         self,
         context: Context,
         options: StreamOptions | None = None,
@@ -64,12 +69,17 @@ class ScriptedLLM:
         del context, options
         return self._responses.pop(0)
 
+    # 异步关闭句柄
+    async def aclose(self) -> None:
+        return None
+
 
 # 测试显式 Plugin 子类挂载 @tool 函数与裸 Tool 实例，且无 Plugin 子类的孤儿脚本不再被静默包装
-def test_load_plugins_supports_decorator_and_plugin_class_and_allowlist(tmp_path: Path) -> None:
+async def test_load_plugins_supports_decorator_and_plugin_class_and_allowlist(tmp_path: Path) -> None:
     import personal_assistant.agent.plugins as plugins_mod
 
     assert not hasattr(plugins_mod, "_AutoScriptPlugin")
+    assert not hasattr(plugins_mod, "_IMPORT_LOCK")
 
     plugins_dir = tmp_path / "plugins"
     plugins_dir.mkdir()
@@ -151,14 +161,15 @@ class ShoutPlugin(Plugin):
     registry = cfg.build_registry()
 
     assert registry.names == ["shout", "reverse_text"]
-    r_ghost = registry.execute("ghost_tool", "{}")
+    r_ghost = await registry.execute("ghost_tool", "{}")
     assert r_ghost.is_error is True and "未知工具" in r_ghost.content
-    r_rev = registry.execute("reverse_text", '{"text": "abc"}')
+    r_rev = await registry.execute("reverse_text", '{"text": "abc"}')
     assert r_rev.is_error is False and r_rev.content == "cba"
-    r_shout = registry.execute("shout", '{"text": "hello"}')
+    r_shout = await registry.execute("shout", '{"text": "hello"}')
     assert r_shout.is_error is False and r_shout.content == "HELLO"
-    r_dis = registry.execute("disabled_plugin", "{}")
+    r_dis = await registry.execute("disabled_plugin", "{}")
     assert r_dis.is_error is True and "不在白名单中" in r_dis.content
+    await cfg.plugin_manager.terminate_all()
 
 
 # 测试 PluginManager.from_entries 拒绝越界路径并拦截跨文件重名工具
@@ -193,8 +204,8 @@ class DupPlugin(Plugin):
         PluginManager.from_entries(["plugins"], tmp_path)
 
 
-# 测试插件工具在完整 ReAct 循环中的执行与观察回传
-def test_plugin_tool_runs_inside_react_loop(tmp_path: Path) -> None:
+# 测试插件工具在完整纯异步 ReAct 循环中的执行与观察回传
+async def test_plugin_tool_runs_inside_react_loop(tmp_path: Path) -> None:
     plugins_dir = tmp_path / "plugins"
     plugins_dir.mkdir()
     (plugins_dir / "math_plugin.py").write_text(
@@ -202,9 +213,9 @@ def test_plugin_tool_runs_inside_react_loop(tmp_path: Path) -> None:
 from personal_assistant.agent.plugins import Plugin
 from personal_assistant.agent.tools import tool
 
-# 计算两数乘积
+# 计算两数乘积（异步工具）
 @tool(description="计算两数乘积", parameters={"x": "乘数1", "y": "乘数2"})
-def multiply(x: str, y: str) -> str:
+async def multiply(x: str, y: str) -> str:
     return str(int(x) * int(y))
 
 # 显式数学工具插件
@@ -233,24 +244,18 @@ class MathPlugin(Plugin):
         AssistantMessage.from_text("6 乘以 7 等于 42。", stop_reason="stop"),
     ]
     ctx = Context(messages=(UserMessage("6 乘 7 等于多少？"),))
-    events = list(iter_react(ScriptedLLM(responses), ctx, registry))
+    events = [ev async for ev in iter_react(ScriptedLLM(responses), ctx, registry)]
     end = events[-1]
     assert isinstance(end, TurnEnd)
     assert end.reply == "6 乘以 7 等于 42。"
     assert isinstance(end.messages[-2], ToolResultMessage)
     assert end.messages[-2].content == "42"
-    assert run_react(ScriptedLLM(responses), ctx, registry) == "6 乘以 7 等于 42。"
+    assert await run_react(ScriptedLLM(responses), ctx, registry) == "6 乘以 7 等于 42。"
+    await cfg.plugin_manager.terminate_all()
 
 
 # 测试外层统一主板基类 Plugin(ABC)（4 个仓库内建插件 + Slot 4 外部协议插件）与内层全部 5 个子协议插槽
-def test_plugin_motherboard_abc_and_all_five_inner_protocols(tmp_path: Path) -> None:
-    from personal_assistant.agent.plugins import (
-        ObserverProtocol,
-        RetrieverProtocol,
-    )
-    from personal_assistant.agent.tools import Tool
-    from personal_assistant.ai import OpenAIReasoningProvider
-    from personal_assistant.shared.primitives import REPO_ROOT
+async def test_plugin_motherboard_abc_and_all_five_inner_protocols(tmp_path: Path) -> None:
     from plugins.models_dsl import ModelsDSLCompiler
 
     manager = PluginManager.from_entries(["plugins"], REPO_ROOT)
@@ -342,14 +347,15 @@ def test_plugin_motherboard_abc_and_all_five_inner_protocols(tmp_path: Path) -> 
     assert isinstance(ext_client, ModelClient)
     assert ext_client.api == "custom-slot4-demo"
 
-    # 6. 内层子协议 5：ObserverProtocol（AssistantApp 只认 on_event / snapshot）
+    # 6. 内层子协议 5：ObserverProtocol（微内核只认 on_event / snapshot）
     obs = manager.observers["telemetry"]({})
     assert isinstance(obs, ObserverProtocol)
     assert obs.name == "telemetry"
 
-    # 7. 统一生命周期清理钩子可正常调用
-    ext_manager.terminate_all()
-    manager.terminate_all()
+    # 7. 统一异步生命周期清理钩子可正常调用
+    await ext_manager.terminate_all()
+    await manager.terminate_all()
+    await reg.aclose_all()
 
 
 # 测试所有已移除的历史兼容胶水、旧版全局变量写法与非法插槽对象均严格拒绝（统一 TypeError）
@@ -431,8 +437,6 @@ compile_config = lambda text, source="": {}
 
 # 测试第 5 插槽 ObserverProtocol 的实例/工厂注册、重名校验与 ToolsConfig.build_observers 装配
 def test_observer_protocol_slot_registration_and_app_isolation(tmp_path: Path) -> None:
-    from personal_assistant.agent.plugins import ObserverProtocol
-
     plugins_dir = tmp_path / "plugins"
     plugins_dir.mkdir()
     (plugins_dir / "mem_observer.py").write_text(
@@ -503,11 +507,8 @@ class MemObserverPlugin(Plugin):
         ctx.register_observer("bad", 123)  # type: ignore[arg-type]
 
 
-# 测试自定义 Plugin 与非工具插件在多次 build_tools/app.chat 中仅 initialize() 一次，且工具每轮拿到最新动态上下文
-def test_plugin_initialize_runs_once_while_tools_rebind_dynamic_context(tmp_path: Path) -> None:
-    from personal_assistant.assistant.app import AssistantApp
-    from personal_assistant.shared.primitives import REPO_ROOT
-
+# 测试自定义 Plugin 与非工具插件在多次 build_tools/跨轮 iter_react 中仅 initialize() 一次，且工具每轮拿到最新动态上下文
+async def test_plugin_initialize_runs_once_while_tools_rebind_dynamic_context(tmp_path: Path) -> None:
     plugins_dir = tmp_path / "plugins"
     plugins_dir.mkdir()
     (plugins_dir / "counter_plugins.py").write_text(
@@ -600,54 +601,57 @@ class CounterObserverPlugin(Plugin):
     reg2 = cfg.build_registry(data_root=tmp_path / "data", tool_context={"before_msg_id": 25})
     assert mod.TOOL_INIT_CALLS == 1
     assert mod.OBSERVER_INIT_CALLS == 1
-    assert reg1.execute("peek_turn_ctx", '{"tag": "t1"}').content == "t1:10:none"
-    assert reg2.execute("peek_turn_ctx", '{"tag": "t2"}').content == "t2:25:none"
-    assert reg1.execute("peek_explicit_tool", "{}").content == "explicit:10"
-    assert reg2.execute("peek_explicit_tool", "{}").content == "explicit:25"
+    assert (await reg1.execute("peek_turn_ctx", '{"tag": "t1"}')).content == "t1:10:none"
+    assert (await reg2.execute("peek_turn_ctx", '{"tag": "t2"}')).content == "t2:25:none"
+    assert (await reg1.execute("peek_explicit_tool", "{}")).content == "explicit:10"
+    assert (await reg2.execute("peek_explicit_tool", "{}")).content == "explicit:25"
     meta = reg2.metadata("peek_explicit_tool")
     assert meta is not None and meta.always_on is True
 
-    # 2. 跨多轮 AssistantApp.chat() 与 status()：initialize() 仍严格保持单次加载语义，before_msg_id 逐轮递增
-    llm = ScriptedLLM(
-        [
-            AssistantMessage(blocks=(ToolCall(id="c1", name="peek_turn_ctx", arguments='{"tag": "r1"}'),), stop_reason="toolUse"),
-            AssistantMessage.from_text("第1轮完成", stop_reason="stop"),
-            AssistantMessage(blocks=(ToolCall(id="c2", name="peek_turn_ctx", arguments='{"tag": "r2"}'),), stop_reason="toolUse"),
-            AssistantMessage.from_text("第2轮完成", stop_reason="stop"),
-            AssistantMessage(blocks=(ToolCall(id="c3", name="peek_explicit_tool", arguments="{}"),), stop_reason="toolUse"),
-            AssistantMessage.from_text("第3轮完成", stop_reason="stop"),
+    # 2. 跨多轮纯异步 iter_react：initialize() 严格保持单次加载语义，每轮通过 tool_context 动态注入 before_msg_id 与 db 路径
+    db_path = tmp_path / "app_data" / "state" / "chat_history.sqlite3"
+    shared_reg = cfg.build_registry(data_root=tmp_path / "app_data")
+    turn_specs = [
+        (ToolCall(id="c1", name="peek_turn_ctx", arguments='{"tag": "r1"}'), 1, "r1:1:chat_history.sqlite3"),
+        (ToolCall(id="c2", name="peek_turn_ctx", arguments='{"tag": "r2"}'), 3, "r2:3:chat_history.sqlite3"),
+        (ToolCall(id="c3", name="peek_explicit_tool", arguments="{}"), 5, "explicit:5"),
+    ]
+    for tc, msg_id, expected_obs in turn_specs:
+        llm = ScriptedLLM(
+            [
+                AssistantMessage(blocks=(tc,), stop_reason="toolUse"),
+                AssistantMessage.from_text("完成", stop_reason="stop"),
+            ]
+        )
+        events = [
+            ev
+            async for ev in iter_react(
+                llm,
+                Context(messages=(UserMessage(f"turn-{msg_id}"),)),
+                shared_reg,
+                tool_context={"before_msg_id": msg_id, "history_db_path": db_path},
+            )
         ]
-    )
-    app = AssistantApp(data_root=tmp_path / "app_data", config_path=cfg_path, project_root=tmp_path, llm=llm)
-    try:
-        app_mod = sys.modules[type(app.tools_config.plugin_manager.plugins[0]).__module__]
-        assert app_mod.TOOL_INIT_CALLS == 2
-        assert app_mod.OBSERVER_INIT_CALLS == 2
-
-        t1 = app.chat("第一句", chat_id="s1")
-        t2 = app.chat("第二句", chat_id="s1")
-        t3 = app.chat("第三句", chat_id="s1")
-        _ = app.status()
-
-        assert app_mod.TOOL_INIT_CALLS == 2
-        assert app_mod.OBSERVER_INIT_CALLS == 2
-        assert t1["tool_calls"][0]["observation"] == "r1:1:chat_history.sqlite3"  # type: ignore[index]
-        assert t2["tool_calls"][0]["observation"] == "r2:3:chat_history.sqlite3"  # type: ignore[index]
-        assert t3["tool_calls"][0]["observation"] == "explicit:5"  # type: ignore[index]
-    finally:
-        app.close()
+        end = events[-1]
+        assert isinstance(end, TurnEnd)
+        assert isinstance(end.messages[-2], ToolResultMessage)
+        assert end.messages[-2].content == expected_obs
+    assert mod.TOOL_INIT_CALLS == 1
+    assert mod.OBSERVER_INIT_CALLS == 1
+    await cfg.plugin_manager.terminate_all()
 
     # 3. 验证项目自带 4 个真实插件在真实 config/tools.json 下多轮调用同样只初始化一次
     real_cfg = ToolsConfig.load(REPO_ROOT / "config" / "tools.json", project_root=REPO_ROOT)
-    for msg_id in (1, 3, 5):
-        reg = real_cfg.build_registry(data_root=tmp_path / "real", tool_context={"before_msg_id": msg_id})
-        assert "search_chat_history" in reg.names
+    try:
+        for msg_id in (1, 3, 5):
+            reg = real_cfg.build_registry(data_root=tmp_path / "real", tool_context={"before_msg_id": msg_id})
+            assert "search_chat_history" in reg.names
+    finally:
+        await real_cfg.plugin_manager.terminate_all()
 
 
 # 测试纯值对象 Tool 的 accept_context=False 上下文隔离与 PluginManager 初始 bindings 合并重绑
-def test_accept_context_false_isolation_and_base_bindings_merged(tmp_path: Path) -> None:
-    from personal_assistant.agent.tools import Tool, ToolRegistry
-
+async def test_accept_context_false_isolation_and_base_bindings_merged(tmp_path: Path) -> None:
     plugins_dir = tmp_path / "plugins"
     plugins_dir.mkdir()
     (plugins_dir / "fn_and_isolated_plugin.py").write_text(
@@ -732,8 +736,8 @@ class MixedToolPlugin(Plugin):
     assert type(iso_a) is Tool
     meta = reg.metadata("isolated_tool")
     assert meta is not None and meta.always_on is True
-    assert reg.execute("isolated_tool", '{"text": "ok"}').content == "isolated:ok"
-    assert reg.execute("probe_bindings", '{"tag": "t1"}').content == "t1:data_turn_a:tools.json:9:31"
+    assert (await reg.execute("isolated_tool", '{"text": "ok"}')).content == "isolated:ok"
+    assert (await reg.execute("probe_bindings", '{"tag": "t1"}')).content == "t1:data_turn_a:tools.json:9:31"
 
     reg2 = ToolRegistry(allowed_names=["probe_bindings"])
     manager.register_into(
@@ -743,13 +747,12 @@ class MixedToolPlugin(Plugin):
             "before_msg_id": 45,
         },
     )
-    assert reg2.execute("probe_bindings", '{"tag": "t2"}').content == "t2:data_turn_b:tools.json:9:45"
+    assert (await reg2.execute("probe_bindings", '{"tag": "t2"}')).content == "t2:data_turn_b:tools.json:9:45"
+    await manager.terminate_all()
 
 
 # 测试 register_tools_from_module 公开方法与裸 Tool 实例零猴子补丁签名推断及重绑
-def test_register_tools_from_module_and_bare_tool_rebind(tmp_path: Path) -> None:
-    from personal_assistant.agent.tools import ToolRegistry
-
+async def test_register_tools_from_module_and_bare_tool_rebind(tmp_path: Path) -> None:
     plugins_dir = tmp_path / "plugins"
     plugins_dir.mkdir()
     (plugins_dir / "_sub_tools.py").write_text(
@@ -801,13 +804,14 @@ class BareToolPlugin(Plugin):
     )
     reg = ToolRegistry(allowed_names=["bare_probe", "prefix_word"])
     manager.register_into(reg)
-    assert reg.execute("bare_probe", '{"query": "hello"}').content == "hello:fast:7"
-    assert reg.execute("prefix_word", '{"word": "ok"}').content == "init:ok"
+    assert (await reg.execute("bare_probe", '{"query": "hello"}')).content == "hello:fast:7"
+    assert (await reg.execute("prefix_word", '{"word": "ok"}')).content == "init:ok"
 
     reg_override = ToolRegistry(allowed_names=["bare_probe", "prefix_word"])
     manager.register_into(reg_override, context={"custom_mod_config": {"limit": 15}, "prefix": "override"})
-    assert reg_override.execute("bare_probe", '{"query": "hi", "mode": "deep"}').content == "hi:deep:15"
-    assert reg_override.execute("prefix_word", '{"word": "ok"}').content == "override:ok"
+    assert (await reg_override.execute("bare_probe", '{"query": "hi", "mode": "deep"}')).content == "hi:deep:15"
+    assert (await reg_override.execute("prefix_word", '{"word": "ok"}')).content == "override:ok"
+    await manager.terminate_all()
 
 
 # 测试 register_tools_from_module 严格拦截项目外软链/非 .py 文件及同文件重名工具（允许同一对象别名去重）
@@ -873,34 +877,42 @@ def second_fn() -> str:
 
 
 # 测试 Slot 4 ApiProvider 插槽与 ApiProviderRegistry 均统一小写归一化并拒绝大小写冲突
-def test_provider_registration_and_local_lookup_case_insensitive(tmp_path: Path) -> None:
-    # 测试用大写名称 ApiProvider 翻译器实现
+async def test_provider_registration_and_local_lookup_case_insensitive(tmp_path: Path) -> None:
+    # 测试用大写名称异步 ApiProvider 翻译器实现
     class _MixedCaseProvider:
         api = "Custom-Proto"
 
-        # 产出包含模型名的单条完成事件
-        def stream(
+        # 异步产出包含模型名的单条完成事件
+        async def stream(
             self,
             model: ModelProfile,
             context: Context,
             options: StreamOptions | None = None,
-        ) -> Iterator[AssistantMessageEvent]:
+        ) -> AsyncIterator[AssistantMessageEvent]:
             del context, options
             yield StreamDone(reason="stop", message=AssistantMessage.from_text(model.model, stop_reason="stop"))
 
-    # 测试用同义全大写冲突 ApiProvider 实现
+        # 异步关闭句柄
+        async def aclose(self) -> None:
+            return None
+
+    # 测试用同义全大写冲突异步 ApiProvider 实现
     class _UpperProvider:
         api = "CUSTOM-PROTO"
 
-        # 空流占位
-        def stream(
+        # 异步空流占位
+        async def stream(
             self,
             model: ModelProfile,
             context: Context,
             options: StreamOptions | None = None,
-        ) -> Iterator[AssistantMessageEvent]:
+        ) -> AsyncIterator[AssistantMessageEvent]:
             del model, context, options
             yield StreamDone(reason="stop", message=AssistantMessage.from_text("dup", stop_reason="stop"))
+
+        # 异步关闭句柄
+        async def aclose(self) -> None:
+            return None
 
     ctx = PluginContext(project_root=tmp_path)
     ctx.register_provider(_MixedCaseProvider())
@@ -919,4 +931,5 @@ def test_provider_registration_and_local_lookup_case_insensitive(tmp_path: Path)
     client_from_ctx = from_model_profile(prof, registry=reg)
     assert isinstance(client_from_ctx, ModelClient)
     assert client_from_ctx.profile.api == "custom-proto"
-    assert client_from_ctx.complete(Context(messages=(UserMessage("hi"),))).text == "demo-x"
+    assert (await client_from_ctx.complete(Context(messages=(UserMessage("hi"),)))).text == "demo-x"
+    await reg.aclose_all()
