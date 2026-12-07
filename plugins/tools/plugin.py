@@ -40,10 +40,12 @@ class ToolsPlugin(Plugin):
                     spec, {"sandbox_manager": self._sandbox_manager}
                 )
 
-    # 统一停用清理生命周期：按进程组彻底终止并回收本插件实例启动的全部沙箱后台任务
-    def terminate(self) -> None:
+    # 统一异步停用清理生命周期：按进程组彻底终止并回收本插件实例启动的全部沙箱后台任务
+    async def terminate(self) -> None:
         if self._sandbox_manager is not None:
-            close_fn = getattr(self._sandbox_manager, "close", None)
-            if callable(close_fn):
-                close_fn()
+            aclose_fn = getattr(self._sandbox_manager, "aclose", None)
+            if callable(aclose_fn):
+                res = aclose_fn()
+                if inspect.isawaitable(res):
+                    await res
             self._sandbox_manager = None

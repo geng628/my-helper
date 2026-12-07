@@ -64,7 +64,7 @@ def test_sensitive_path_normalization_blocks_data_config_and_web_auth_tokens() -
 
 
 # 测试 FilesPolicy 与 MemoryStore 在读/写/列举/线性与 FTS5 检索全链路封锁 data/config/* 与 web_auth.token（含硬链接/软链接与自定义数据目录名）
-def test_files_policy_and_memory_tools_block_data_config_and_web_auth_via_path_symlink_and_hardlink(
+async def test_files_policy_and_memory_tools_block_data_config_and_web_auth_via_path_symlink_and_hardlink(
     tmp_path: Path,
 ) -> None:
     data_root = tmp_path / "custom_runtime_store"
@@ -187,21 +187,21 @@ def test_files_policy_and_memory_tools_block_data_config_and_web_auth_via_path_s
     tcfg = ToolsConfig.load(REPO_ROOT / "config" / "tools.json", project_root=REPO_ROOT)
     try:
         reg = tcfg.build_registry(providers=[MemoryToolsetProvider(mem)], data_root=data_root)
-        res_read = reg.execute("read_markdown", json.dumps({"path": "data/config/telegram.json"}))
-        res_write = reg.execute("write_file", json.dumps({"path": "data/config/pwn.txt", "content": "x"}))
-        res_write_tok = reg.execute("write_file", json.dumps({"path": "data/workspace/web_auth.token", "content": "x"}))
-        res_list = reg.execute("list_files", json.dumps({"root": "data/config", "pattern": "*"}))
-        res_hl = reg.execute("read_markdown", json.dumps({"path": "data/workspace/hl_token.md"}))
+        res_read = await reg.execute("read_markdown", json.dumps({"path": "data/config/telegram.json"}))
+        res_write = await reg.execute("write_file", json.dumps({"path": "data/config/pwn.txt", "content": "x"}))
+        res_write_tok = await reg.execute("write_file", json.dumps({"path": "data/workspace/web_auth.token", "content": "x"}))
+        res_list = await reg.execute("list_files", json.dumps({"root": "data/config", "pattern": "*"}))
+        res_hl = await reg.execute("read_markdown", json.dumps({"path": "data/workspace/hl_token.md"}))
         for res in (res_read, res_write, res_write_tok, res_list, res_hl):
             assert res.is_error is True
             assert "XTGSECRET776655" not in res.content
             assert "XWEBAUTH998877" not in res.content
     finally:
-        tcfg.plugin_manager.terminate_all()
+        await tcfg.plugin_manager.terminate_all()
 
 
 # 测试 Shell 插件对 data/config/*、web_auth.token、web_tickets.json 的直接访问、Unicode 变体、硬/软链接与递归检索拦截
-def test_shell_sandbox_blocks_data_config_and_web_auth_across_commands_and_links(tmp_path: Path) -> None:
+async def test_shell_sandbox_blocks_data_config_and_web_auth_across_commands_and_links(tmp_path: Path) -> None:
     (tmp_path / "data" / "config" / "nested").mkdir(parents=True)
     (tmp_path / "data" / "state").mkdir(parents=True)
     (tmp_path / "data" / "workspace").mkdir(parents=True)
@@ -235,7 +235,7 @@ def test_shell_sandbox_blocks_data_config_and_web_auth_across_commands_and_links
 
     # grep -r 递归扫描整个仓库与 data/ 时自动排除 data/config/* 与 data/state/*，绝不泄漏敏感文件
     for grep_cmd in ("grep -r SHELL_ .", "grep -r SHELL_ data"):
-        res = execute_safe_command(grep_cmd, policy)
+        res = await execute_safe_command(grep_cmd, policy)
         for secret in all_secrets:
             assert secret not in res.content
 
@@ -271,7 +271,7 @@ def test_shell_sandbox_blocks_data_config_and_web_auth_across_commands_and_links
         "rg -g '*config*' SHELL .",
     ]
     for cmd in blocked_cmds:
-        out = execute_safe_command(cmd, policy)
+        out = await execute_safe_command(cmd, policy)
         assert out.is_error is True and out.content.startswith("错误："), f"应拦截命令：{cmd!r} -> {out!r}"
         assert "找不到可执行程序" not in out.content
         for secret in all_secrets:
@@ -292,12 +292,12 @@ def test_shell_sandbox_blocks_data_config_and_web_auth_across_commands_and_links
     assert "--exclude=web_tickets.json" in aug_grep
 
     # 正常只读命令仍放行
-    ok_res = execute_safe_command("cat docs/ok.md", policy)
+    ok_res = await execute_safe_command("cat docs/ok.md", policy)
     assert ok_res.is_error is False and "PUBLIC_DOC_OK" in ok_res.content
 
 
 # 回归测试：Shell rg 自定义 data_root / cwd=data 排除、以及 BSD/GNU grep 对大写 data/CONFIG 的大小写无关排除
-def test_shell_sandbox_rg_custom_data_root_cwd_data_and_grep_uppercase_config(tmp_path: Path) -> None:
+async def test_shell_sandbox_rg_custom_data_root_cwd_data_and_grep_uppercase_config(tmp_path: Path) -> None:
     import shutil
 
     # 1) 大写 data/CONFIG：大小写敏感的 grep --exclude-dir 必须经字符类通配符与兄弟目录扫描彻底屏蔽
@@ -315,7 +315,7 @@ def test_shell_sandbox_rg_custom_data_root_cwd_data_and_grep_uppercase_config(tm
     aug_upper_grep = _augment_safe_argv(["grep", "-r", "UPPER_", "."], upper_policy)
     assert "--exclude-dir=[cC][oO][nN][fF][iI][gG]" in aug_upper_grep
     for grep_cmd in ("grep -r UPPER_ .", "grep -r UPPER_ data"):
-        res = execute_safe_command(grep_cmd, upper_policy)
+        res = await execute_safe_command(grep_cmd, upper_policy)
         assert "UPPER_CFG_SECRET" not in res.content
 
     # 2) 自定义 data_root 位于项目内（offload_dir = <root>/custom_data/workspace/tool_outputs）与 cwd = <root>/data
@@ -338,7 +338,7 @@ def test_shell_sandbox_rg_custom_data_root_cwd_data_and_grep_uppercase_config(tm
     assert "--iglob=!custom_data/config/**" in aug_custom_rg
     assert "--iglob=!**/custom_data/config/**" in aug_custom_rg
     # 即使目标文件尚不存在，访问自定义数据目录下的 config 路径也必须被拦截
-    cat_uncreated = execute_safe_command("cat custom_data/config/uncreated.txt", custom_policy)
+    cat_uncreated = await execute_safe_command("cat custom_data/config/uncreated.txt", custom_policy)
     assert cat_uncreated.is_error is True and cat_uncreated.content.startswith("错误：")
 
     cwd_data_policy = ShellPolicy(
@@ -359,5 +359,5 @@ def test_shell_sandbox_rg_custom_data_root_cwd_data_and_grep_uppercase_config(tm
             ("rg CUSTOM_DATA_CFG_SECRET custom_data", custom_policy, "CUSTOM_DATA_CFG_SECRET"),
             ("rg CWD_DATA_CFG_SECRET .", cwd_data_policy, "CWD_DATA_CFG_SECRET"),
         ):
-            r = execute_safe_command(cmd, pol)
+            r = await execute_safe_command(cmd, pol)
             assert secret not in r.content
