@@ -386,6 +386,25 @@ def test_commit1_telegram_saved_token_and_proxy_forwarding_guard(tmp_path: Path)
             assert "ProxyPassSECRET" not in text
             assert saved_token not in text
         assert attacker_hits == []
+
+        # 5) /api/telegram/detect-chat-id 抛出含已存代理密码的 ValueError 时必须全链路脱敏（与 test/setup 对齐）
+        orig_detect = runtime.detect_chat_id
+
+        # 注入携带已存代理密码的 ValueError 验证响应脱敏
+        def _boom_detect(**_kwargs: object) -> dict[str, object]:
+            raise ValueError("proxy error detail: ProxyPassSECRET")
+
+        setattr(runtime, "detect_chat_id", _boom_detect)
+        try:
+            st_red, text_red = _post_json(
+                f"{web_base}/api/telegram/detect-chat-id",
+                {},
+                auth_token="web-secret",
+            )
+            assert st_red == 400
+            assert "ProxyPassSECRET" not in text_red
+        finally:
+            setattr(runtime, "detect_chat_id", orig_detect)
     finally:
         web_srv.shutdown()
         web_srv.server_close()
@@ -1067,7 +1086,35 @@ def test_commit3_bounded_http_and_sse_and_file_page_reads(
     assert "second-line-ok" in page2
 
 
-# 验证宿主机只读模式 find 注入 -prune 剪枝（含 -mindepth/data/.）、禁 -regex/-depth/括号逃逸，且 ls 严格白名单禁 -R/--deref
+    # 4) 当 max_line_bytes <= max_bytes 时，超长单行绝不能静默截断，必须输出显式截断提示；精确贴边行零误报
+    med_file = tmp_path / "med_single_line.txt"
+    med_file.write_text(("B" * 5000) + "\n", encoding="utf-8")
+    med_page = read_text_file_page(
+        med_file,
+        display_path="data/workspace/med_single_line.txt",
+        start_line=1,
+        end_line=1,
+        max_bytes=65536,
+        max_line_bytes=200,
+    )
+    assert "输出已截断" in med_page and "200 字符" in med_page
+    assert "已截断" in med_page
+
+    exact_file = tmp_path / "exact_line.txt"
+    exact_file.write_text(("C" * 200) + "\n", encoding="utf-8")
+    exact_page = read_text_file_page(
+        exact_file,
+        display_path="data/workspace/exact_line.txt",
+        start_line=1,
+        end_line=1,
+        max_bytes=65536,
+        max_line_bytes=200,
+    )
+    assert "输出已截断" not in exact_page and "已截断" not in exact_page
+    assert ("C" * 200) in exact_page
+
+
+# 验证宿主机只读模式 find 注入 -prune 剪枝（含 -mindepth/data/.）、禁 -regex/-depth/括号逃逸，且 ls 严格白名单禁 -R/--deref/-w
 def test_commit3_host_readonly_find_and_ls_hardening(tmp_path: Path) -> None:
     from plugins.tools.shell_tools import ShellPolicy, execute_safe_command
 
@@ -1079,6 +1126,8 @@ def test_commit3_host_readonly_find_and_ls_hardening(tmp_path: Path) -> None:
     (tmp_path / "data" / "state" / "web_auth.token").write_text("SECRET_TOKEN\n", encoding="utf-8")
     (tmp_path / "data" / "workspace" / "ok.md").write_text("# OK\n", encoding="utf-8")
     (tmp_path / ".env").write_text("OPENAI_API_KEY=sk-secret\n", encoding="utf-8")
+    (tmp_path / ".env.dir").mkdir(parents=True)
+    (tmp_path / ".env.dir" / "secret_inside_env_dir.txt").write_text("ENV_DIR_SECRET\n", encoding="utf-8")
     (tmp_path / ".env.example").write_text("OPENAI_API_KEY=\n", encoding="utf-8")
     (tmp_path / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
 
@@ -1094,12 +1143,14 @@ def test_commit3_host_readonly_find_and_ls_hardening(tmp_path: Path) -> None:
         "find data -type f",
         "find . -type f",
         "find data -mindepth 2 -type f",
+        "find . -mindepth 2 -type f",
+        "find . -mindepth 2",
         "find data/. -type f",
     ):
         res = execute_safe_command(cmd, policy)
         assert res.is_error is False, f"{cmd} 应正常执行：{res.content}"
         assert "ok.md" in res.content, f"{cmd} 应返回合法文件 ok.md：{res.content}"
-        for leaked in ("custom_cred.txt", "web_auth.token", ".git/HEAD"):
+        for leaked in ("custom_cred.txt", "web_auth.token", ".git/HEAD", "secret_inside_env_dir.txt"):
             assert leaked not in res.content, f"{cmd} 泄漏受保护路径 {leaked}：{res.content}"
     res_dot = execute_safe_command("find . -maxdepth 1 -type f", policy)
     assert res_dot.is_error is False
@@ -1119,6 +1170,7 @@ def test_commit3_host_readonly_find_and_ls_hardening(tmp_path: Path) -> None:
         "ls --rec data",
         "ls --deref .",
         "ls --dereference-command-line .",
+        "ls -w 80 .",
     ):
         res_bad = execute_safe_command(blocked_cmd, policy)
         assert res_bad.is_error is True and res_bad.content.startswith("错误："), (
@@ -1147,7 +1199,7 @@ def test_commit3_net_http_noncanonical_ipv4_fake_ip_guard_and_tls_handshake_abor
         del host
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.18.0.1", port))]
 
-    # 1) 各类非规范 IPv4 字面量（含短格式/整数/十六进制/八进制/尾点/前导零）在 allow_fake_ip=True 下均必须被拦死
+    # 1) 各类非规范 IPv4 字面量（含短格式/整数/十六进制/八进制/尾点/前导零/IDNA 表意句号）与内网后缀在 allow_fake_ip=True 下均必须被拦死
     for bad_url in (
         "http://198.18.1/",
         "http://198.1179649/",
@@ -1158,9 +1210,23 @@ def test_commit3_net_http_noncanonical_ipv4_fake_ip_guard_and_tls_handshake_abor
         "http://198.18.0.1./",
         "http://198.018.0.1/",
         "http://[::ffff:198.18.0.1]/",
+        "http://198。18。0。1/",
+        "http://198。18。1/",
+        "http://0306。022。0。1/",
+        "http://0xc6120001。/",
+        "http://198｡18｡0｡1/",
     ):
         with pytest.raises(ValueError, match="SSRF|非公网"):
             resolve_and_validate_public_url(bad_url, resolve_dns=_fake_dns, allow_fake_ip=True)
+
+    for bad_local in (
+        "http://foo.internal。/",
+        "http://foo.local。/",
+        "http://foo。localhost/",
+        "http://localhost。/",
+    ):
+        with pytest.raises(ValueError, match="本机|内网"):
+            resolve_and_validate_public_url(bad_local, resolve_dns=_fake_dns, allow_fake_ip=True)
 
     # 2) 真实域名在 allow_fake_ip=True 下仍可正常放行 198.18.0.1，关闭时拦截
     _, resolved_host, _, pinned = resolve_and_validate_public_url(

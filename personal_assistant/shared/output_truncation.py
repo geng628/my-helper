@@ -473,6 +473,7 @@ def read_text_file_page(
         off, page_lim = 0, None
 
     page_lines: list[str] = []
+    truncated_lines: list[int] = []
     page_bytes_accum = 0
     page_cap = max_bytes + 4096
     # 每次 readline 上限与单行保留前缀均严格有界，防止百兆单行在截断前撑爆内存
@@ -488,15 +489,23 @@ def read_text_file_page(
                 total += 1
                 in_page = s_line <= total <= e_line and page_bytes_accum <= page_cap
                 kept = chunk[:keep_limit] if in_page else ""
+                line_truncated = bool(in_page and len(chunk) > keep_limit and chunk[keep_limit:].rstrip("\r\n"))
                 while not chunk.endswith("\n"):
                     nxt = stream.readline(chunk_limit)
                     if not nxt:
                         break
-                    if in_page and len(kept) < keep_limit:
-                        kept += nxt[: keep_limit - len(kept)]
+                    if in_page:
+                        rem_keep = keep_limit - len(kept)
+                        if rem_keep > 0:
+                            kept += nxt[:rem_keep]
+                        if len(nxt) > rem_keep and nxt[rem_keep:].rstrip("\r\n"):
+                            line_truncated = True
                     chunk = nxt
                 if in_page:
                     clean_line = kept.rstrip("\r\n")
+                    if line_truncated:
+                        truncated_lines.append(total)
+                        clean_line = f"{clean_line} …[单行超过安全读取上限，已截断]"
                     page_lines.append(clean_line)
                     page_bytes_accum += len(clean_line.encode("utf-8")) + 16
     except UnicodeDecodeError as error:
@@ -511,7 +520,7 @@ def read_text_file_page(
         raise ValueError(
             f"文件：{display_path} 共 {total} 行，没有第 {s_line} 行；请使用 1 到 {total} 之间的有效行号范围重试。"
         )
-    return _render_numbered_page(
+    rendered = _render_numbered_page(
         page_lines,
         display_path=display_path,
         total=total,
@@ -521,6 +530,14 @@ def read_text_file_page(
         arrow_format=use_offset,
         page_limit=page_lim,
     )
+    if truncated_lines and "输出已截断" not in rendered:
+        shown_lines = ", ".join(str(n) for n in truncated_lines[:5])
+        suffix = "…" if len(truncated_lines) > 5 else ""
+        rendered = (
+            f"{rendered}\n"
+            f"…（输出已截断：第 {shown_lines}{suffix} 行超过单行 {max_line_bytes} 字符安全读取上限，仅显示安全前缀）"
+        )
+    return rendered
 
 
 # 以先 lstat/大小预检再 O_NONBLOCK/O_NOFOLLOW 限长读的方式安全读取常规 UTF-8 文本文件（免疫 FIFO 阻塞与大文件 OOM）
