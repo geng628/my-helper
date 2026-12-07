@@ -1,10 +1,10 @@
-"""Layer 3 隔离后台回合原语：为定时 run、值班 wake 与每日复盘提供受控执行、显式 push_message 与记忆写入隔离。"""
+"""Layer 3 纯异步隔离后台回合原语：为定时 run、值班 wake 与每日复盘提供受控执行、显式 push_message 与记忆/路径写入隔离。"""
 from __future__ import annotations
 
+import contextlib
+import inspect
 import time
-import uuid
-from collections.abc import Callable
-from contextlib import closing
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 
@@ -13,12 +13,11 @@ from personal_assistant.agent.tools import (
     BeforeToolCallDecision,
     ToolCallContext,
     ToolExecutionResult,
+    ToolHandler,
     ToolRegistry,
     build_tool,
 )
 from personal_assistant.ai import (
-    AbortController,
-    AbortSignal,
     CacheMonitor,
     Context,
     ModelInvoker,
@@ -29,7 +28,6 @@ from personal_assistant.ai import (
 from personal_assistant.assistant.context import ContextAssembler
 from personal_assistant.assistant.db import StateStore
 from personal_assistant.assistant.memory import MemoryStore
-from personal_assistant.assistant.session_runtime import SessionRuntime
 from personal_assistant.assistant.turn_guard import GuardedTurnLLM
 from personal_assistant.shared.files_policy import normalize_segment
 from personal_assistant.shared.primitives import (
@@ -60,6 +58,8 @@ BLOCKED_BACKGROUND_TOOLS = frozenset(
 _BACKGROUND_FILE_WRITE_TOOLS = frozenset({"write_file", "edit_file"})
 _PROTECTED_BACKGROUND_WATCH_CHILDREN = frozenset({"watch.md", "sources", "events"})
 
+DeliverFn = Callable[[str], None | Awaitable[None]]
+
 __all__ = [
     "BLOCKED_BACKGROUND_TOOLS",
     "BackgroundTurnResult",
@@ -67,6 +67,7 @@ __all__ = [
     "DEFAULT_BACKGROUND_MAX_SECONDS",
     "DEFAULT_BACKGROUND_MAX_STEPS",
     "DEFAULT_BACKGROUND_MAX_TOKENS",
+    "DeliverFn",
     "PushedMessage",
     "build_background_context",
     "build_background_registry",
@@ -129,11 +130,11 @@ def format_proactive_section(messages: list[dict[str, object]], max_item_chars: 
     return "\n".join(lines)
 
 
-# 构建后台隔离回合的受控工具表：剥离长期记忆/全局规则写入工具，并注入显式 push_message 工具
+# 构建后台隔离回合的受控工具表：剥离长期记忆/全局规则/Shell/定时写入工具，并注入显式 push_message 工具
 def build_background_registry(
     base_registry: ToolRegistry,
     *,
-    push_handler: Callable[[str], str | ToolExecutionResult],
+    push_handler: ToolHandler,
 ) -> ToolRegistry:
     scoped = ToolRegistry()
     for item in base_registry:
@@ -158,7 +159,7 @@ def build_background_registry(
     return scoped
 
 
-# 构建无人值守后台回合的失败闭环工具前置守卫：阻断受禁工具及对 watch/WATCH.md、watch/sources/、watch/events/ 的篡改
+# 构建无人值守后台回合的 Pipe B 故障关闭工具前置守卫：阻断受禁工具及对 watch/WATCH.md、watch/sources/、watch/events/ 的篡改
 def _make_background_before_tool_call(
     memory: MemoryStore,
 ) -> Callable[[ToolCallContext], BeforeToolCallDecision | None]:
@@ -202,8 +203,8 @@ def _make_background_before_tool_call(
     return _before_tool_call
 
 
-# 组装隔离后台回合的中立 Context：只读载入记忆索引、规则、主会话近期被动对话与 7 天主动记录
-def build_background_context(
+# 异步组装隔离后台回合的中立 Context：只读载入记忆索引、规则、主会话近期被动对话与 7 天主动记录
+async def build_background_context(
     *,
     purpose: str,
     prompt: str,
@@ -218,12 +219,12 @@ def build_background_context(
 ) -> Context:
     index_text = memory.read_memory_index() or "（暂无记忆索引）"
     rules_text = memory.read_rules_summary() or "（暂无行为规则）"
-    passive_msgs = state.recent_passive_messages(target_chat_id, limit=passive_limit)
+    passive_msgs = await state.recent_passive_messages(target_chat_id, limit=passive_limit)
     lookback_day = today - timedelta(days=DEFAULT_PROACTIVE_LOOKBACK_DAYS)
     since_iso = datetime(
         lookback_day.year, lookback_day.month, lookback_day.day, tzinfo=SHANGHAI_TZ
     ).isoformat()
-    proactive_msgs = state.recent_proactive_messages(
+    proactive_msgs = await state.recent_proactive_messages(
         target_chat_id,
         limit=proactive_limit,
         since_iso=since_iso,
@@ -254,18 +255,18 @@ def build_background_context(
     )
 
 
-# 在隔离内部会话中运行一轮后台 ReAct：遵循先送达后投影、零记忆污染与主对话忙时让位不变量
-def run_isolated_background_turn(
+# 在纯异步隔离内部会话中运行一轮后台 ReAct：遵循先送达后投影、零记忆污染、主对话忙时让位与原生 CancelledError 取消
+async def run_isolated_background_turn(
     *,
     prompt: str,
     target_chat_id: str,
-    deliver: Callable[[str], None],
+    deliver: DeliverFn,
     llm: ModelInvoker,
     state: StateStore,
     memory: MemoryStore,
     context_assembler: ContextAssembler,
     base_registry: ToolRegistry,
-    session_runtime: SessionRuntime,
+    is_busy: Callable[[str], bool],
     cache_monitor: CacheMonitor,
     turn_day: date,
     turn_created_at: str,
@@ -277,7 +278,6 @@ def run_isolated_background_turn(
     max_seconds: float = DEFAULT_BACKGROUND_MAX_SECONDS,
     max_repeated_tool_calls: int = 3,
     clock: Callable[[], float] | None = None,
-    abort_signal: AbortSignal | None = None,
 ) -> BackgroundTurnResult:
     clean_prompt = prompt.strip()
     if not clean_prompt:
@@ -288,15 +288,7 @@ def run_isolated_background_turn(
     seconds_limit = require_non_negative_float(max_seconds, "max_seconds")
     resolved_clock = clock if clock is not None else time.monotonic
 
-    if abort_signal is not None and abort_signal.aborted:
-        return BackgroundTurnResult(
-            purpose=purpose,
-            target_chat_id=target_chat_id,
-            internal_reply="",
-            aborted=True,
-            abort_reason=abort_signal.reason or "外部已取消后台任务",
-        )
-    if skip_if_busy and session_runtime.is_busy(target_chat_id):
+    if skip_if_busy and is_busy(target_chat_id):
         return BackgroundTurnResult(
             purpose=purpose,
             target_chat_id=target_chat_id,
@@ -304,132 +296,106 @@ def run_isolated_background_turn(
             busy_skipped=True,
         )
 
-    bg_session_id = f"bg:{purpose}:{uuid.uuid4().hex[:8]}"
     cache_session_key = f"bg:{purpose}"
-    turn_controller = AbortController()
-    unsub_external = (
-        abort_signal.subscribe(
-            lambda: turn_controller.abort(abort_signal.reason or "外部已取消后台任务")
-        )
-        if abort_signal is not None
-        else None
-    )
-
     pushed: list[PushedMessage] = []
     traces: list[dict[str, object]] = []
     internal_reply = ""
     aborted_reason: str | None = None
     busy_deferred_push = False
-    registered = False
-    guarded_llm: GuardedTurnLLM | None = None
 
-    try:
-        # 显式推送工具实现：先复核主对话空闲并真正送达外部通道，成功后再向主会话投影 source='proactive' 消息
-        def _push_message(text: str) -> str | ToolExecutionResult:
-            nonlocal busy_deferred_push
-            clean_text = text.strip()
-            if not clean_text:
-                return ToolExecutionResult(content="错误：推送消息正文不能为空。", is_error=True)
-            if len(pushed) >= push_limit:
-                return ToolExecutionResult(
-                    content=f"错误：本轮主动推送已达上限（{push_limit} 条），禁止继续发送。",
-                    is_error=True,
-                )
-            if skip_if_busy and session_runtime.is_busy(target_chat_id):
-                busy_deferred_push = True
-                return ToolExecutionResult(
-                    content="错误：用户正在主会话实时对话，本次后台推送已自动让位暂停。",
-                    is_error=True,
-                )
-            try:
-                deliver(clean_text)
-            except Exception as exc:
-                return ToolExecutionResult(
-                    content=f"错误：消息送达失败（{type(exc).__name__}: {exc}），未写入对话历史。",
-                    is_error=True,
-                )
-            msg_id = state.append_proactive_message(
-                target_chat_id,
-                clean_text,
-                created_at=turn_created_at,
+    # 显式异步推送工具实现：先复核主对话空闲并真正送达外部通道，成功后再向主会话投影 source='proactive' 消息
+    async def _push_message(text: str) -> str | ToolExecutionResult:
+        nonlocal busy_deferred_push
+        clean_text = text.strip()
+        if not clean_text:
+            return ToolExecutionResult(content="错误：推送消息正文不能为空。", is_error=True)
+        if len(pushed) >= push_limit:
+            return ToolExecutionResult(
+                content=f"错误：本轮主动推送已达上限（{push_limit} 条），禁止继续发送。",
+                is_error=True,
             )
-            pushed.append(
-                PushedMessage(text=clean_text, message_id=msg_id, created_at=turn_created_at)
+        if skip_if_busy and is_busy(target_chat_id):
+            busy_deferred_push = True
+            return ToolExecutionResult(
+                content="错误：用户正在主会话实时对话，本次后台推送已自动让位暂停。",
+                is_error=True,
             )
-            return f"已成功送达并投影主动消息（msg#{msg_id}）。"
-
-        scoped_registry = build_background_registry(base_registry, push_handler=_push_message)
-        context = build_background_context(
-            purpose=purpose,
-            prompt=clean_prompt,
-            target_chat_id=target_chat_id,
-            memory=memory,
-            state=state,
-            registry=scoped_registry,
-            today=turn_day,
-            now_iso=turn_created_at,
+        try:
+            deliver_res = deliver(clean_text)
+            if inspect.isawaitable(deliver_res):
+                await deliver_res
+        except Exception as exc:  # noqa: BLE001
+            return ToolExecutionResult(
+                content=f"错误：消息送达失败（{type(exc).__name__}: {exc}），未写入对话历史。",
+                is_error=True,
+            )
+        msg_id = await state.append_proactive_message(
+            target_chat_id,
+            clean_text,
+            created_at=turn_created_at,
         )
-        turn_ctx: dict[str, object] = {
-            "chat_id": target_chat_id,
-            "before_msg_id": state.max_message_id() + 1,
-            "today": turn_day,
-            "history_db_path": state.db_path,
-        }
-        guarded_llm = GuardedTurnLLM(
-            cache_monitor.wrap(llm, session_key=cache_session_key),
-            max_steps=step_limit,
-            max_tokens=token_limit,
-            max_seconds=seconds_limit,
-            max_repeated_tool_calls=max_repeated_tool_calls,
-            clock=resolved_clock,
+        pushed.append(
+            PushedMessage(text=clean_text, message_id=msg_id, created_at=turn_created_at)
         )
+        return f"已成功送达并投影主动消息（msg#{msg_id}）。"
 
-        session_runtime.register_abort(bg_session_id, turn_controller)
-        registered = True
-        with closing(
-            iter_react(
-                guarded_llm,
-                context,
-                scoped_registry,
-                convert_to_llm=context_assembler.create_turn_projector(),
-                tool_context=turn_ctx,
-                options=StreamOptions(
-                    session_id=cache_session_key,
-                    abort_signal=turn_controller.signal,
-                ),
-                before_tool_call=_make_background_before_tool_call(memory),
-            )
-        ) as react_events:
-            for event in react_events:
-                if isinstance(event, ToolStart):
-                    guarded_llm.observe_tool_call(event.tool, event.arguments)
-                elif isinstance(event, ToolStep):
-                    step_dict: dict[str, object] = {
-                        "tool": event.tool,
-                        "label": event.label,
-                        "arguments": event.arguments,
-                        "observation": event.observation,
-                        "call_id": event.call_id,
-                        "duration_ms": event.duration_ms,
-                        "is_error": event.is_error,
-                    }
-                    traces.append(step_dict)
-                elif isinstance(event, StreamError):
-                    if event.reason == "aborted":
-                        aborted_reason = (
-                            event.error_message
-                            or turn_controller.signal.reason
-                            or "后台任务已取消"
-                        )
-                        break
-                    raise RuntimeError(event.error_message)
-                elif isinstance(event, TurnEnd):
-                    internal_reply = event.reply
-    finally:
-        if registered:
-            session_runtime.unregister_abort(bg_session_id, turn_controller)
-        if unsub_external is not None:
-            unsub_external()
+    scoped_registry = build_background_registry(base_registry, push_handler=_push_message)
+    context = await build_background_context(
+        purpose=purpose,
+        prompt=clean_prompt,
+        target_chat_id=target_chat_id,
+        memory=memory,
+        state=state,
+        registry=scoped_registry,
+        today=turn_day,
+        now_iso=turn_created_at,
+    )
+    turn_ctx: dict[str, object] = {
+        "chat_id": target_chat_id,
+        "before_msg_id": await state.max_message_id() + 1,
+        "today": turn_day,
+        "history_db_path": state.db_path,
+    }
+    guarded_llm = GuardedTurnLLM(
+        cache_monitor.wrap(llm, session_key=cache_session_key),
+        max_steps=step_limit,
+        max_tokens=token_limit,
+        max_seconds=seconds_limit,
+        max_repeated_tool_calls=max_repeated_tool_calls,
+        clock=resolved_clock,
+    )
+
+    react_events = iter_react(
+        guarded_llm,
+        context,
+        scoped_registry,
+        convert_to_llm=context_assembler.create_turn_projector(),
+        tool_context=turn_ctx,
+        options=StreamOptions(session_id=cache_session_key),
+        before_tool_call=_make_background_before_tool_call(memory),
+    )
+    async with contextlib.aclosing(react_events):
+        async for event in react_events:
+            if isinstance(event, ToolStart):
+                guarded_llm.observe_tool_call(event.tool, event.arguments)
+            elif isinstance(event, ToolStep):
+                step_dict: dict[str, object] = {
+                    "tool": event.tool,
+                    "label": event.label,
+                    "arguments": event.arguments,
+                    "observation": event.observation,
+                    "call_id": event.call_id,
+                    "duration_ms": event.duration_ms,
+                    "is_error": event.is_error,
+                }
+                traces.append(step_dict)
+            elif isinstance(event, StreamError):
+                if event.reason == "aborted":
+                    aborted_reason = event.error_message or "后台任务已取消"
+                    break
+                raise RuntimeError(event.error_message)
+            elif isinstance(event, TurnEnd):
+                internal_reply = event.reply
 
     return BackgroundTurnResult(
         purpose=purpose,
@@ -437,12 +403,10 @@ def run_isolated_background_turn(
         internal_reply=internal_reply,
         pushed_messages=tuple(pushed),
         tool_calls=tuple(traces),
-        aborted=aborted_reason is not None or turn_controller.signal.aborted,
-        abort_reason=aborted_reason or (turn_controller.signal.reason if turn_controller.signal.aborted else ""),
+        aborted=aborted_reason is not None,
+        abort_reason=aborted_reason or "",
         budget_exceeded=(
-            guarded_llm.breach.reason
-            if (guarded_llm is not None and guarded_llm.breach is not None)
-            else ""
+            guarded_llm.breach.reason if guarded_llm.breach is not None else ""
         ),
         busy_skipped=False,
         busy_deferred_push=busy_deferred_push and not pushed,

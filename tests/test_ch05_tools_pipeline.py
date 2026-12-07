@@ -430,7 +430,7 @@ async def test_structured_is_error_eliminates_prefix_heuristic_and_sets_plugin_d
         params={},
         cwd=tmp_path,
     )
-    assert bad_spec.run().is_error is True
+    assert (await bad_spec.run()).is_error is True
 
     ls_spec = CommandSpec(
         name="check_file",
@@ -439,7 +439,7 @@ async def test_structured_is_error_eliminates_prefix_heuristic_and_sets_plugin_d
         params={"target": ParamSpec("目标")},
         cwd=tmp_path,
     )
-    cmd_fail = ls_spec.run(target="__missing__")
+    cmd_fail = await ls_spec.run(target="__missing__")
     assert cmd_fail.is_error is True and cmd_fail.details is not None and cmd_fail.details["returncode"] != 0
 
 
@@ -584,10 +584,10 @@ async def test_three_phase_parallel_batch_hooks_order_and_terminate(tmp_path: Pa
     assert term_events[-1].__class__.__name__ == "TurnEnd"
 
 
-# 验证 Layer 3 真实接线：app.py 网络污染阻断 save_rule、cli.py 工具目录渲染、[失败] 前缀与 prompts.py 静态指引
-def test_layer3_wiring_network_taint_cli_catalog_and_prompt_snippets(tmp_path: Path) -> None:
+# 验证 Layer 3 真实接线：app.py 网络污染阻断 save_rule、ToolPresentationCatalog 自定义渲染与 prompts.py 静态指引
+async def test_layer3_wiring_network_taint_cli_catalog_and_prompt_snippets(tmp_path: Path) -> None:
     from personal_assistant.assistant.app import AssistantApp
-    from personal_assistant.assistant.cli import _stream_printer
+
     # 1) 构造含 network 与 exec 工具的真实 ToolsConfig 与 AssistantApp，验证同轮联网后阻断 save_rule 及 details 透传
     cfg_path = tmp_path / "tools.json"
     cfg_path.write_text(
@@ -614,16 +614,17 @@ def test_layer3_wiring_network_taint_cli_catalog_and_prompt_snippets(tmp_path: P
             AssistantMessage.from_text("已拒绝保存规则", stop_reason="stop"),
         ]
     )
-    app = AssistantApp(
+    app = await AssistantApp.create(
         data_root=tmp_path / "data",
         tools_config=tools_cfg,
         llm=llm,
         auto_consolidate=False,
     )
     try:
-        frames = list(app.stream_chat("执行命令、抓网页并尝试写规则", chat_id="taint-1"))
+        frames = [frame async for frame in app.stream_chat("执行命令、抓网页并尝试写规则", chat_id="taint-1")]
     finally:
-        app.close()
+        await app.aclose()
+        await tools_cfg.plugin_manager.terminate_all()
 
     step_frames = [f for f in frames if f["type"] == "tool_step"]
     assert len(step_frames) == 3
@@ -640,7 +641,7 @@ def test_layer3_wiring_network_taint_cli_catalog_and_prompt_snippets(tmp_path: P
     assert "安全拦截" in str(step_frames[2]["observation"])
     assert not list((tmp_path / "data" / "memory" / "rules").glob("*.md"))
 
-    # 2) 验证 cli.py _stream_printer 使用 ToolPresentationCatalog 的自定义渲染与 [失败] 前缀
+    # 2) 验证 ToolPresentationCatalog 的自定义调用/结果渲染及失败标签回退
     custom_catalog = ToolPresentationCatalog(
         [
             ToolDefinition(
@@ -661,38 +662,29 @@ def test_layer3_wiring_network_taint_cli_catalog_and_prompt_snippets(tmp_path: P
             ),
         ]
     )
-    on_event, finish = _stream_printer(tool_catalog=custom_catalog)
-    buf = io.StringIO()
-
-    with contextlib.redirect_stdout(buf):
-        on_event(ToolStart(tool="list_files", arguments='{"root": "docs"}', call_id="c1", label="列出文件"))
-        on_event(
-            ToolStep(
-                tool="list_files",
-                arguments='{"root": "docs"}',
-                observation="docs/mvp-design.md",
-                duration_ms=1.2,
-                call_id="c1",
-                is_error=False,
-                label="列出文件",
-            )
-        )
-        on_event(
-            ToolStep(
-                tool="save_rule",
-                arguments='{"statement": "x"}',
-                observation="错误：安全拦截",
-                duration_ms=0.5,
-                call_id="c2",
-                is_error=True,
-                label="保存规则",
-            )
-        )
-        finish("完成")
-    out = buf.getvalue()
-    assert "[自定义CALL:目录清单]" in out
-    assert "[自定义RES:OK] docs/mvp-design.md" in out
-    assert "[失败] [Act] 保存规则(" in out
+    start_ev = ToolStart(tool="list_files", arguments='{"root": "docs"}', call_id="c1", label="列出文件")
+    assert custom_catalog.render_call(start_ev) == '[自定义CALL:目录清单] {"root": "docs"}'
+    ok_step = ToolStep(
+        tool="list_files",
+        arguments='{"root": "docs"}',
+        observation="docs/mvp-design.md",
+        duration_ms=1.2,
+        call_id="c1",
+        is_error=False,
+        label="列出文件",
+    )
+    assert custom_catalog.render_result(ok_step) == "[自定义RES:OK] docs/mvp-design.md"
+    err_step = ToolStep(
+        tool="save_rule",
+        arguments='{"statement": "x"}',
+        observation="错误：安全拦截",
+        duration_ms=0.5,
+        call_id="c2",
+        is_error=True,
+        label="保存规则",
+    )
+    assert "[失败]" in custom_catalog.render_result(err_step) and "保存规则" in custom_catalog.render_result(err_step)
+    assert custom_catalog.label_for("save_rule") == "保存规则"
 
     # 3) 验证 prompts.py & context.py 确定性 tool_snippets 拼装及 tool_catalog=None 零破坏兼容
     mem = MemoryStore(tmp_path / "mem2")

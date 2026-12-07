@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import functools
 import inspect
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -12,15 +12,17 @@ from personal_assistant.agent.tools import (
     ArgumentPreparer,
     Tool,
     ToolExecutionResult,
+    ToolHandler,
+    ToolReturn,
     build_tool,
 )
 
 
-# Layer 3 工具扩展上下文：向业务层工具执行函数按需注入记忆库与脱敏运行时状态快照回调，绝不泄漏进 Layer 2 Tool
+# Layer 3 工具扩展上下文：向业务层工具执行函数按需注入记忆库与脱敏运行时状态快照回调（支持同步或异步），绝不泄漏进 Layer 2 Tool
 @dataclass(frozen=True)
 class ToolExtensionContext:
     memory: Any = None
-    runtime_status: Callable[[], Mapping[str, object]] | None = None
+    runtime_status: Callable[[], Mapping[str, object] | Awaitable[Mapping[str, object]]] | None = None
 
 
 # Layer 3 业务工具完整定义：在纯净 ToolSchema 之外承载中文展示标签、提示片段与终端渲染钩子
@@ -30,7 +32,7 @@ class ToolDefinition:
     label: str
     description: str
     parameters: dict[str, str]
-    execute: Callable[..., str | ToolExecutionResult]
+    execute: ToolHandler
     param_enums: dict[str, tuple[str, ...]] | None = None
     required: tuple[str, ...] | None = None
     risk: str = "read"
@@ -63,7 +65,7 @@ def wrap_tool_definition(
 
     # 包装执行底层 ToolDefinition.execute，并在其声明接收 ctx 时注入 ToolExtensionContext
     @functools.wraps(execute_fn)
-    def _wrapped(**kwargs: object) -> str | ToolExecutionResult:
+    def _wrapped(**kwargs: object) -> ToolReturn | Awaitable[ToolReturn]:
         if accepts_ctx and "ctx" not in kwargs:
             resolved_ctx = ctx_factory() if ctx_factory is not None else ToolExtensionContext()
             return execute_fn(ctx=resolved_ctx, **kwargs)

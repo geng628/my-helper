@@ -1,13 +1,13 @@
 """附件原子落盘、工作区安全出站解析与 send_file 回合隔离单元测试（TDD）。"""
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import io
 import json
 import os
 import stat
-import threading
-from collections.abc import Iterator
+from collections.abc import AsyncIterator
 from datetime import date
 from pathlib import Path
 
@@ -301,22 +301,23 @@ def test_memory_store_can_read_uploaded_text_in_workspace_uploads(tmp_path: Path
     assert build_inbound_attachments_prompt([], "纯文本") == "纯文本"
 
 
-# 用于并发回合隔离测试的脚本化假模型（双会话在屏障处重叠调用 send_file，验证零串文件）
+# 用于并发回合隔离测试的纯异步脚本化假模型（双会话在异步屏障处重叠调用 send_file，验证零串文件）
 class _BarrierSendFileLLM:
-    # 保存目标文件路径与并发同步屏障
-    def __init__(self, files_by_prompt: dict[str, str], barrier: threading.Barrier) -> None:
+    # 保存目标文件路径与并发异步屏障
+    def __init__(self, files_by_prompt: dict[str, str], barrier: asyncio.Barrier) -> None:
         self._files_by_prompt = files_by_prompt
         self._barrier = barrier
         self._step_by_session: dict[str, int] = {}
-        self._lock = threading.Lock()
         self.last_usage = None
+        self.abort_entered = asyncio.Event()
+        self._abort_never = asyncio.Event()
 
-    # 首步同步进入 send_file 工具调用，第二步输出纯文本结束回合
-    def stream(
+    # 首步同步进入 send_file 工具调用，第二步输出纯文本结束回合；指定中止会话则挂起等待取消
+    async def stream(
         self,
         context: object,
         options: object = None,
-    ) -> Iterator[object]:
+    ) -> AsyncIterator[object]:
         from personal_assistant.ai import (
             AssistantMessage,
             StreamDone,
@@ -326,11 +327,13 @@ class _BarrierSendFileLLM:
 
         del context
         sid = getattr(options, "session_id", None) or "default"
-        with self._lock:
-            step = self._step_by_session.get(sid, 0)
-            self._step_by_session[sid] = step + 1
+        if sid == "session-c":
+            self.abort_entered.set()
+            await self._abort_never.wait()
+        step = self._step_by_session.get(sid, 0)
+        self._step_by_session[sid] = step + 1
         if step == 0:
-            self._barrier.wait(timeout=5.0)
+            await self._barrier.wait()
             target_file = self._files_by_prompt[sid]
             call = ToolCall(
                 id=f"call_{sid}",
@@ -345,9 +348,20 @@ class _BarrierSendFileLLM:
         yield TextDelta(content_index=0, text=reply, partial=msg)
         yield StreamDone(reason="stop", message=msg)
 
+    # 满足 ModelInvoker 协议
+    async def complete(self, context: object, options: object = None) -> object:
+        async for ev in self.stream(context, options):
+            if hasattr(ev, "message"):
+                return ev.message  # type: ignore[union-attr]
+        raise AssertionError("unreachable")
+
+    # 异步关闭空实现
+    async def aclose(self) -> None:
+        return None
+
 
 # 测试 send_file 工具配置启用、独立无采集器容错、单轮上限、并发回合严格隔离与取消不泄漏
-def test_send_file_tool_isolation_limits_and_standalone_fallback(tmp_path: Path) -> None:
+async def test_send_file_tool_isolation_limits_and_standalone_fallback(tmp_path: Path) -> None:
     from personal_assistant.agent.tools import ToolRegistry
     from personal_assistant.assistant.app import AssistantApp
     from personal_assistant.assistant.background_turn import BLOCKED_BACKGROUND_TOOLS
@@ -359,7 +373,7 @@ def test_send_file_tool_isolation_limits_and_standalone_fallback(tmp_path: Path)
     cfg = ToolsConfig.load(REPO_ROOT / "config" / "tools.json", project_root=REPO_ROOT)
     assert "send_file" in cfg.enabled_tools
     assert "send_file" in BLOCKED_BACKGROUND_TOOLS
-    cfg.plugin_manager.terminate_all()
+    await cfg.plugin_manager.terminate_all()
 
     data_root = tmp_path / "data"
     ws = data_root / "workspace"
@@ -373,22 +387,22 @@ def test_send_file_tool_isolation_limits_and_standalone_fallback(tmp_path: Path)
     mem = MemoryStore(data_root)
     reg = ToolRegistry()
     reg.register_provider(MemoryToolsetProvider(mem))
-    r_plain = reg.execute("send_file", json.dumps({"path": "a.txt", "caption": ""}))
+    r_plain = await reg.execute("send_file", json.dumps({"path": "a.txt", "caption": ""}))
     assert r_plain.is_error is False
     assert "a.txt" in r_plain.content
-    r_bad = reg.execute("send_file", json.dumps({"path": "../config/models.dsl"}))
+    r_bad = await reg.execute("send_file", json.dumps({"path": "../config/models.dsl"}))
     assert r_bad.is_error is True
 
     # 2. 单轮数量上限（10 个）验证
     collector = OutboundFileCollector(max_files=MAX_OUTBOUND_FILES_PER_TURN)
     for idx in range(MAX_OUTBOUND_FILES_PER_TURN):
-        r_ok = reg.execute(
+        r_ok = await reg.execute(
             "send_file",
             json.dumps({"path": "a.txt", "caption": f"#{idx}"}),
             context={"outbound_collector": collector},
         )
         assert r_ok.is_error is False
-    r_cap = reg.execute(
+    r_cap = await reg.execute(
         "send_file",
         json.dumps({"path": "a.txt"}),
         context={"outbound_collector": collector},
@@ -397,9 +411,9 @@ def test_send_file_tool_isolation_limits_and_standalone_fallback(tmp_path: Path)
     assert len(collector.snapshot()) == MAX_OUTBOUND_FILES_PER_TURN
 
     # 3. 双会话并发重叠调用 send_file：零跨会话串文件泄漏
-    barrier = threading.Barrier(2)
+    barrier = asyncio.Barrier(2)
     llm = _BarrierSendFileLLM({"session-a": "a.txt", "session-b": "b.txt"}, barrier)
-    app = AssistantApp(
+    app = await AssistantApp.create(
         data_root=data_root,
         config_path=REPO_ROOT / "config" / "tools.json",
         project_root=REPO_ROOT,
@@ -407,39 +421,34 @@ def test_send_file_tool_isolation_limits_and_standalone_fallback(tmp_path: Path)
         auto_consolidate=False,
         auto_compact=False,
     )
-    results: dict[str, dict[str, object]] = {}
-    errors: list[BaseException] = []
-
-    # 在独立工作线程执行指定会话的对话并记录结果
-    def _worker(cid: str) -> None:
-        try:
-            results[cid] = app.chat(f"请发送 {cid} 的文件", chat_id=cid)
-        except BaseException as exc:  # noqa: BLE001
-            errors.append(exc)
-
     try:
-        t_a = threading.Thread(target=_worker, args=("session-a",))
-        t_b = threading.Thread(target=_worker, args=("session-b",))
-        t_a.start()
-        t_b.start()
-        t_a.join(timeout=8.0)
-        t_b.join(timeout=8.0)
-        assert not errors, f"并发回合出现异常：{errors}"
-        files_a = results["session-a"]["files"]
-        files_b = results["session-b"]["files"]
+        res_a, res_b = await asyncio.gather(
+            app.chat("请发送 session-a 的文件", chat_id="session-a"),
+            app.chat("请发送 session-b 的文件", chat_id="session-b"),
+        )
+        files_a = res_a["files"]
+        files_b = res_b["files"]
         assert isinstance(files_a, list) and len(files_a) == 1
         assert isinstance(files_b, list) and len(files_b) == 1
         assert files_a[0]["rel_path"] == "a.txt" and files_a[0]["caption"] == "from-session-a"
         assert files_b[0]["rel_path"] == "b.txt" and files_b[0]["caption"] == "from-session-b"
 
-        # 4. 提前取消的回合不发射 done 也不泄漏文件
-        abort_ctrl = AbortController()
-        abort_ctrl.abort("测试中止")
-        frames = list(app.stream_chat("取消测试", chat_id="session-c", abort_signal=abort_ctrl.signal))
+        # 4. 在途取消的回合不发射 done 也不泄漏文件
+        frames: list[dict[str, object]] = []
+
+        # 消费挂起流并收集全部事件帧
+        async def _consume_abort() -> None:
+            async for frame in app.stream_chat("取消测试", chat_id="session-c"):
+                frames.append(frame)
+
+        consume_task = asyncio.create_task(_consume_abort())
+        await llm.abort_entered.wait()
+        assert app.abort_turn("session-c", reason="测试中止") is True
+        await consume_task
         assert len(frames) == 1 and frames[0]["type"] == "aborted"
         assert MAX_ATTACHMENT_BYTES == 20 * 1024 * 1024
     finally:
-        app.close()
+        await app.aclose()
 
 
 # 回归测试：确定性模拟 lstat 与 os.open 之间的 TOCTOU 竞争（膨胀超限、截断为空、软链 ELOOP、硬链 models.dsl）并断言零 FD 泄漏

@@ -511,8 +511,9 @@ def test_evals_build_compaction_policy_supports_none_limits_and_rejects_bools() 
 
 
 # 测试 4：AssistantApp 全链路联动、双模型隔离、reload_llm 热切换、取消防污染与多步峰值观测
-def test_app_dynamic_redline_dual_model_reload_and_multistep_peak(tmp_path: Path) -> None:
+async def test_app_dynamic_redline_dual_model_reload_and_multistep_peak(tmp_path: Path) -> None:
     from personal_assistant.assistant.app import AssistantApp, build_app
+    from personal_assistant.assistant.mailbox import TurnAbortedError
 
     cfg_dir = tmp_path / "config"
     cfg_dir.mkdir()
@@ -528,24 +529,24 @@ def test_app_dynamic_redline_dual_model_reload_and_multistep_peak(tmp_path: Path
         encoding="utf-8",
     )
 
-    # 1. 离线内存 ApiProvider + ModelClient(8192)：第 2 轮返回 6500 prompt_tokens 自动触发后台压缩
+    # 1. 离线内存纯异步 ApiProvider + ModelClient(8192)：第 2 轮返回 6500 prompt_tokens 自动触发后台压缩
     recorded_usages = [
         TokenUsage(prompt_tokens=1800, completion_tokens=20),
         TokenUsage(prompt_tokens=6500, completion_tokens=30),
     ]
     comp_replies = [json.dumps({"session_summary": "前两轮已完成 8K 窗口测试。"}, ensure_ascii=False)]
 
-    # 离线模拟 OpenAI 协议翻译器（仅产出预设文本与 usage）
+    # 离线模拟 OpenAI 协议纯异步翻译器（仅产出预设文本与 usage）
     class _StubProvider:
         api = "stub-dyn"
 
-        # 流式产生固定文本回复并附带队列中的 TokenUsage
-        def stream(
+        # 异步流式产生固定文本回复并附带队列中的 TokenUsage
+        async def stream(
             self,
             model: ModelProfile,
             context: Context,
             options: StreamOptions | None = None,
-        ) -> Iterator[AssistantMessageEvent]:
+        ) -> AsyncIterator[AssistantMessageEvent]:
             del options
             if "后台会话压缩器" in context.system_prompt:
                 txt = comp_replies.pop(0)
@@ -556,6 +557,10 @@ def test_app_dynamic_redline_dual_model_reload_and_multistep_peak(tmp_path: Path
             msg = AssistantMessage.from_text(txt, stop_reason="stop", usage=usage)
             yield TextDelta(content_index=0, text=txt, partial=msg)
             yield StreamDone(reason="stop", message=msg, usage=usage)
+
+        # 异步关闭空实现
+        async def aclose(self) -> None:
+            return None
 
     reg = ApiProviderRegistry()
     reg.register(_StubProvider())
@@ -575,7 +580,7 @@ def test_app_dynamic_redline_dual_model_reload_and_multistep_peak(tmp_path: Path
         api_key="sk-bg",
         context_window=65536,
     )
-    app = AssistantApp(
+    app = await AssistantApp.create(
         data_root=tmp_path / "data_fg",
         llm=ModelClient(profile=fg_profile, registry=reg),
         compactor_llm=ModelClient(profile=bg_profile, registry=reg),
@@ -583,7 +588,7 @@ def test_app_dynamic_redline_dual_model_reload_and_multistep_peak(tmp_path: Path
         auto_compact=True,
     )
     try:
-        comp_st = app.status()["compaction"]
+        comp_st = (await app.status())["compaction"]
         assert isinstance(comp_st, dict)
         assert comp_st["context_window"] == 8192
         assert comp_st["reserve_tokens"] == 2048
@@ -591,15 +596,15 @@ def test_app_dynamic_redline_dual_model_reload_and_multistep_peak(tmp_path: Path
         # 双模型隔离：compactor 必须按前台模型 8192 算红线，而非后台 65536
         assert app.compactor.model_profile is fg_profile
 
-        r1 = app.chat("第一轮问题", chat_id="dyn-1")
+        r1 = await app.chat("第一轮问题", chat_id="dyn-1")
         assert r1["compaction_scheduled"] is False
-        r2 = app.chat("第二轮超红线问题", chat_id="dyn-1")
+        r2 = await app.chat("第二轮超红线问题", chat_id="dyn-1")
         assert r2["compaction_scheduled"] is True
-        app.wait_for_compaction(timeout=5.0)
-        assert app.state.get_compaction("dyn-1")["compacted_until_id"] == 2
-        assert app.compactor.select_batch("dyn-1") is None
+        await app.wait_for_compaction(timeout=5.0)
+        assert (await app.state.get_compaction("dyn-1"))["compacted_until_id"] == 2
+        assert await app.compactor.select_batch("dyn-1") is None
     finally:
-        app.close()
+        await app.aclose()
 
     # 2. reload_llm 热切换同步刷新 compactor.model_profile 与 status()['compaction']，失败时零污染
     dsl_path = cfg_dir / "models.dsl"
@@ -609,16 +614,16 @@ def test_app_dynamic_redline_dual_model_reload_and_multistep_peak(tmp_path: Path
         "add kimi sk-kimi\n",
         encoding="utf-8",
     )
-    app_reload = build_app(data_root=tmp_path / "data_reload", config_root=cfg_dir, project_root=REPO_ROOT)
+    app_reload = await build_app(data_root=tmp_path / "data_reload", config_root=cfg_dir, project_root=REPO_ROOT)
     try:
-        st_before = app_reload.status()["compaction"]
+        st_before = (await app_reload.status())["compaction"]
         assert isinstance(st_before, dict)
         assert st_before["context_window"] == 200000
         assert st_before["reserve_tokens"] == 20480
         assert st_before["redline_tokens"] == 179520
 
         app_reload.reload_llm(model_name="kimi")
-        st_after = app_reload.status()["compaction"]
+        st_after = (await app_reload.status())["compaction"]
         assert isinstance(st_after, dict)
         assert st_after["context_window"] == 8192
         assert st_after["reserve_tokens"] == 2048
@@ -626,11 +631,11 @@ def test_app_dynamic_redline_dual_model_reload_and_multistep_peak(tmp_path: Path
 
         with pytest.raises(ValueError, match="ghost"):
             app_reload.reload_llm(model_name="ghost")
-        st_unchanged = app_reload.status()["compaction"]
+        st_unchanged = (await app_reload.status())["compaction"]
         assert isinstance(st_unchanged, dict)
         assert st_unchanged["context_window"] == 8192
     finally:
-        app_reload.close()
+        await app_reload.aclose()
 
     # 3. 多步 ReAct 峰值观测（含步 3 熔断 usage=None）、reset_session_prompt 清理与 abort 不污染
     @tool(description="返回固定文本", parameters={"x": "输入"})
@@ -639,18 +644,18 @@ def test_app_dynamic_redline_dual_model_reload_and_multistep_peak(tmp_path: Path
 
     react_steps = [0]
 
-    # 模拟 3 步 ReAct + 第 3 步超长截断降级（usage=None）以及可被中断的流式响应
+    # 模拟 3 步 ReAct + 第 3 步超长截断降级（usage=None）以及可被中断的异步流式响应
     class _MultiStepProvider:
         api = "stub-react"
 
-        # 根据轮次步数或消息内容返回带工具调用与不同 TokenUsage 的响应
-        def stream(
+        # 根据轮次步数或消息内容异步返回带工具调用与不同 TokenUsage 的响应
+        async def stream(
             self,
             model: ModelProfile,
             context: Context,
             options: StreamOptions | None = None,
-        ) -> Iterator[AssistantMessageEvent]:
-            del model
+        ) -> AsyncIterator[AssistantMessageEvent]:
+            del model, options
             if "后台会话压缩器" in context.system_prompt:
                 summary_msg = AssistantMessage.from_text(
                     json.dumps({"session_summary": "多步峰值触发的压缩摘要。"}, ensure_ascii=False),
@@ -692,9 +697,13 @@ def test_app_dynamic_redline_dual_model_reload_and_multistep_peak(tmp_path: Path
                 )
                 yield StreamDone(reason="length", message=msg, usage=None)
 
+        # 异步关闭空实现
+        async def aclose(self) -> None:
+            return None
+
     reg_react = ApiProviderRegistry()
     reg_react.register(_MultiStepProvider())
-    app_peak = AssistantApp(
+    app_peak = await AssistantApp.create(
         data_root=tmp_path / "data_peak",
         llm=ModelClient(
             profile=ModelProfile(
@@ -712,46 +721,43 @@ def test_app_dynamic_redline_dual_model_reload_and_multistep_peak(tmp_path: Path
     )
     app_peak._tool_registry.register(ping_dyn)  # noqa: SLF001
     try:
-        app_peak.chat("第 1 轮热身", chat_id="peak-1")
+        await app_peak.chat("第 1 轮热身", chat_id="peak-1")
         # 第 2 轮中 step2=3000 -> step3=6400 -> step4 length截断(usage=None) 自动收束，峰值必须保留 6400
-        turn_peak = app_peak.chat("第 2 轮多步", chat_id="peak-1")
+        turn_peak = await app_peak.chat("第 2 轮多步", chat_id="peak-1")
         assert turn_peak["compaction_scheduled"] is True
-        app_peak.wait_for_compaction(timeout=5.0)
-        assert app_peak.state.get_compaction("peak-1")["compacted_until_id"] == 2
+        await app_peak.wait_for_compaction(timeout=5.0)
+        assert (await app_peak.state.get_compaction("peak-1"))["compacted_until_id"] == 2
 
         # 验证 reset_session_prompt 清空单会话/全局观测 token，且已产生高额 usage 后在途中止的回合绝不写入观测
         app_peak.compactor.observe_prompt_tokens("reset-1", 6500, compacted_until_id=0)
         app_peak.compactor.observe_prompt_tokens("reset-2", 6500, compacted_until_id=0)
-        app_peak.reset_session_prompt("reset-1")
+        await app_peak.reset_session_prompt("reset-1")
         assert "reset-1" not in app_peak.compactor._observed_tokens  # noqa: SLF001
         assert "reset-2" in app_peak.compactor._observed_tokens  # noqa: SLF001
-        app_peak.reset_session_prompt(None)
+        await app_peak.reset_session_prompt(None)
         assert app_peak.compactor._observed_tokens == {}  # noqa: SLF001
 
-        from personal_assistant.ai import StreamAbortedError
-
-        # 工具执行期间调用 app.abort_turn，在步 1 已产出 prompt_tokens=6800 的前提下验证在途中止不落盘、不污染观测
-        # 产生高额 usage 后在工具调用中主动中止当前回合的工具函数
+        # 工具执行期间调用 app.abort_turn 并让出控制权，验证在途中止不落盘、不污染观测且绝不进入步 2
         @tool(description="触发中途中止", parameters={"x": "输入"})
-        def trigger_mid_abort(x: str) -> str:
+        async def trigger_mid_abort(x: str) -> str:
             app_peak.abort_turn("abort-mid", reason="工具执行期触发取消")
+            await asyncio.sleep(0)
             return f"aborted:{x}"
 
         app_peak._tool_registry.register(trigger_mid_abort)  # noqa: SLF001
-        # 让步 2 返回带 trigger_mid_abort 的工具调用与高额 prompt_tokens=6800
         abort_provider_calls = [0]
 
-        # 模拟步 1 返回高 usage + 工具调用、确认在途中止拦截后续请求的测试翻译器
+        # 模拟步 1 返回高 usage + 工具调用、确认在途中止拦截后续请求的纯异步测试翻译器
         class _MidAbortProvider:
             api = "stub-mid-abort"
 
             # 步 1 产出工具调用与高 prompt_tokens，绝不进入步 2
-            def stream(
+            async def stream(
                 self,
                 model: ModelProfile,
                 context: Context,
                 options: StreamOptions | None = None,
-            ) -> Iterator[AssistantMessageEvent]:
+            ) -> AsyncIterator[AssistantMessageEvent]:
                 del model, context, options
                 abort_provider_calls[0] += 1
                 msg = AssistantMessage(
@@ -760,6 +766,10 @@ def test_app_dynamic_redline_dual_model_reload_and_multistep_peak(tmp_path: Path
                     usage=TokenUsage(prompt_tokens=6800, completion_tokens=10),
                 )
                 yield StreamDone(reason="toolUse", message=msg, usage=msg.usage)
+
+            # 异步关闭空实现
+            async def aclose(self) -> None:
+                return None
 
         reg_abort = ApiProviderRegistry()
         reg_abort.register(_MidAbortProvider())
@@ -774,10 +784,10 @@ def test_app_dynamic_redline_dual_model_reload_and_multistep_peak(tmp_path: Path
             ),
             registry=reg_abort,
         )
-        with pytest.raises(StreamAbortedError):
-            app_peak.chat("在途中止请求", chat_id="abort-mid")
+        with pytest.raises(TurnAbortedError):
+            await app_peak.chat("在途中止请求", chat_id="abort-mid")
         assert abort_provider_calls[0] == 1
-        assert app_peak.state.count_messages("abort-mid") == 0
+        assert await app_peak.state.count_messages("abort-mid") == 0
         assert "abort-mid" not in app_peak.compactor._observed_tokens  # noqa: SLF001
     finally:
-        app_peak.close()
+        await app_peak.aclose()

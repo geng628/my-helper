@@ -52,7 +52,7 @@ async def _aiter_lines(lines: list[str]) -> AsyncIterator[str]:
         yield line
 
 
-# 通用脚本化测试模型（实现 ModelInvoker）：支持逐轮事件列表、静态 AssistantMessage 与动态回调
+# 通用脚本化纯异步测试模型（实现 ModelInvoker）：支持逐轮事件列表、静态 AssistantMessage 与动态回调
 class ScriptedStreamLLM:
     # 保存逐轮剧本或动态生成回调
     def __init__(
@@ -63,8 +63,8 @@ class ScriptedStreamLLM:
         self._turns = turns if callable(turns) else list(turns)
         self.last_usage: TokenUsage | None = None
 
-    # 将静态 AssistantMessage 展开为规范流式事件序列
-    def _emit_message(self, msg: AssistantMessage) -> Iterator[AssistantMessageEvent]:
+    # 将静态 AssistantMessage 异步展开为规范流式事件序列
+    async def _emit_message(self, msg: AssistantMessage) -> AsyncIterator[AssistantMessageEvent]:
         self.last_usage = msg.usage if msg.usage is not None else self.last_usage
         yield StreamStart(partial=AssistantMessage())
         for idx, block in enumerate(msg.blocks):
@@ -76,18 +76,23 @@ class ScriptedStreamLLM:
                 yield ToolCallStart(content_index=idx, call_id=block.id, name=block.name, partial=msg)
                 yield ToolCallEnd(content_index=idx, tool_call=block, partial=msg)
         reason = "toolUse" if msg.tool_calls else "stop"
-        yield StreamDone(reason=reason, message=msg, usage=msg.usage if msg.usage is not None else self.last_usage)
+        yield StreamDone(
+            reason=reason,
+            message=msg,
+            usage=msg.usage if msg.usage is not None else self.last_usage,
+        )
 
-    # 回放逐轮流式事件序列；静态 AssistantMessage 或回调自动包装为事件流
-    def stream(
+    # 异步回放逐轮流式事件序列；静态 AssistantMessage 或回调自动包装为事件流
+    async def stream(
         self,
         context: Context,
         options: StreamOptions | None = None,
-    ) -> Iterator[AssistantMessageEvent]:
+    ) -> AsyncIterator[AssistantMessageEvent]:
         del options
         if callable(self._turns):
             msg = self._turns(self, context)
-            yield from self._emit_message(msg)
+            async for ev in self._emit_message(msg):
+                yield ev
             return
         item = self._turns.pop(0)
         if isinstance(item, list):
@@ -96,20 +101,25 @@ class ScriptedStreamLLM:
                     self.last_usage = ev.usage
                 yield ev
             return
-        yield from self._emit_message(item)
+        async for ev in self._emit_message(item):
+            yield ev
 
-    # 同步消费一轮调用并返回 AssistantMessage
-    def complete(
+    # 异步消费一轮调用并返回 AssistantMessage
+    async def complete(
         self,
         context: Context,
         options: StreamOptions | None = None,
     ) -> AssistantMessage:
-        for ev in self.stream(context, options):
+        async for ev in self.stream(context, options):
             if isinstance(ev, StreamError):
                 raise RuntimeError(ev.error_message)
             if isinstance(ev, StreamDone):
                 return ev.message
         raise AssertionError("ScriptedStreamLLM did not emit StreamDone")
+
+    # 异步关闭空实现
+    async def aclose(self) -> None:
+        return None
 
 
 # 测试 OpenAICompletionsProvider.stream 异步解析多帧 SSE 文本、计算 ttft/latency 并由 TrackingModelClient 单次记账
@@ -314,7 +324,7 @@ async def test_iter_react_emits_slim_typed_events() -> None:
 
 
 # 测试 TelemetryObserver 与 AssistantApp 处理 ThinkingDelta / ToolStart 统计精确
-def test_telemetry_and_app_handle_thinking_delta_and_tool_start(tmp_path: Path) -> None:
+async def test_telemetry_and_app_handle_thinking_delta_and_tool_start(tmp_path: Path) -> None:
     from personal_assistant.agent import ToolStart
     from personal_assistant.assistant.app import AssistantApp
     from plugins.telemetry import TelemetryObserver
@@ -344,11 +354,11 @@ def test_telemetry_and_app_handle_thinking_delta_and_tool_start(tmp_path: Path) 
         ]
     )
     seen_events: list[object] = []
-    app = AssistantApp(data_root=tmp_path / "data", llm=llm, observers=[obs])
+    app = await AssistantApp.create(data_root=tmp_path / "data", llm=llm, observers=[obs])
     try:
-        frames = list(app.stream_chat("现在几点", chat_id="s-think", on_event=seen_events.append))
+        frames = [frame async for frame in app.stream_chat("现在几点", chat_id="s-think", on_event=seen_events.append)]
     finally:
-        app.close()
+        await app.aclose()
 
     assert any(isinstance(ev, ThinkingDelta) for ev in seen_events)
     assert any(isinstance(ev, ToolStart) and ev.tool == "get_current_time" and ev.call_id == "tc_1" for ev in seen_events)
@@ -386,7 +396,7 @@ def test_telemetry_and_app_handle_thinking_delta_and_tool_start(tmp_path: Path) 
 
 
 # 测试 AssistantApp.stream_chat、后台沉淀 TaskEvent 广播及坏观测插件的故障隔离
-def test_assistant_app_stream_chat_and_observer_fault_isolation(tmp_path: Path) -> None:
+async def test_assistant_app_stream_chat_and_observer_fault_isolation(tmp_path: Path) -> None:
     from personal_assistant.agent import ObserverProtocol, TaskEvent
     from personal_assistant.assistant.app import AssistantApp
     from personal_assistant.assistant.consolidator import ConsolidationPolicy
@@ -436,18 +446,23 @@ def test_assistant_app_stream_chat_and_observer_fault_isolation(tmp_path: Path) 
     rec, broken = RecordingObserver(), BrokenObserver()
     assert isinstance(rec, ObserverProtocol) and isinstance(broken, ObserverProtocol)
     policy = ConsolidationPolicy(max_unconsolidated_messages=2, max_unconsolidated_chars=10000, keep_recent_messages=0, min_batch_messages=2)
-    app = AssistantApp(data_root=tmp_path / "data", llm=ScriptedStreamLLM(dynamic_reply), consolidation_policy=policy, observers=[broken, rec])
+    app = await AssistantApp.create(
+        data_root=tmp_path / "data",
+        llm=ScriptedStreamLLM(dynamic_reply),
+        consolidation_policy=policy,
+        observers=[broken, rec],
+    )
     try:
-        frames = list(app.stream_chat("你好", chat_id="c1"))
+        frames = [frame async for frame in app.stream_chat("你好", chat_id="c1")]
         assert [(f["type"], f.get("text") or f.get("reply")) for f in frames] == [("text_delta", "收到啦！"), ("done", "收到啦！")]
-        app.wait_for_consolidation(timeout=5.0)
+        await app.wait_for_consolidation(timeout=5.0)
         bg = [(sk, ev) for sk, ev in rec.events if isinstance(ev, TaskEvent)]
         assert len(bg) == 1 and bg[0][0] == "c1" and bg[0][1].kind == "consolidation"
         assert bg[0][1].usage == TokenUsage(prompt_tokens=90, cached_tokens=30, completion_tokens=20)
-        st = app.status()
+        st = await app.status()
         assert st["observers"] == ["broken", "recorder"] and st["telemetry"]["recorder"]["count"] == len(rec.events)  # type: ignore[index]
     finally:
-        app.close()
+        await app.aclose()
 
 
 # 测试 POST /api/chat/stream 的 400 空消息、503 未配置模型与 200 实时 SSE 端到端链路
@@ -670,7 +685,7 @@ def test_cli_stream_printer_three_state_thinking_tool_start_and_fallback(
 
 
 # 测试 AssistantApp.tools 常驻注册表通过执行期 context 注入逻辑日期 today，按签名自动绑定插件且不影响未声明插件
-def test_assistant_app_tools_injects_logical_today_into_plugins(tmp_path: Path) -> None:
+async def test_assistant_app_tools_injects_logical_today_into_plugins(tmp_path: Path) -> None:
     from datetime import date
     from personal_assistant.assistant.app import AssistantApp
 
@@ -722,7 +737,7 @@ class ClockProbePlugin(Plugin):
     )
 
     current_day = date(2026, 5, 1)
-    app = AssistantApp(
+    app = await AssistantApp.create(
         data_root=tmp_path / "data",
         config_path=tools_json,
         project_root=tmp_path,
@@ -732,20 +747,20 @@ class ClockProbePlugin(Plugin):
     try:
         reg = app.tools
         assert not hasattr(app, "build_tools")
-        r1 = reg.execute("peek_logical_today", '{"topic": "math"}', context={"today": app._today()})
+        r1 = await reg.execute("peek_logical_today", '{"topic": "math"}', context={"today": app._today()})
         assert not r1.is_error and r1.content == "math@2026-05-01"
-        r2 = reg.execute("plain_echo", '{"text": "ok"}', context={"today": app._today()})
+        r2 = await reg.execute("plain_echo", '{"text": "ok"}', context={"today": app._today()})
         assert not r2.is_error and r2.content == "ok"
 
         current_day = date(2026, 5, 2)
-        r3 = reg.execute("peek_logical_today", '{"topic": "math"}', context={"today": app._today()})
+        r3 = await reg.execute("peek_logical_today", '{"topic": "math"}', context={"today": app._today()})
         assert not r3.is_error and r3.content == "math@2026-05-02"
     finally:
-        app.close()
+        await app.aclose()
 
     # 验证真实插件 get_current_time 在注入 today_fn 时自动对齐逻辑日期且保持对模型零参数
     repo_root = Path(__file__).resolve().parent.parent
-    real_app = AssistantApp(
+    real_app = await AssistantApp.create(
         data_root=tmp_path / "real_data",
         config_path=repo_root / "config" / "tools.json",
         project_root=repo_root,
@@ -754,13 +769,13 @@ class ClockProbePlugin(Plugin):
     )
     try:
         real_reg = real_app.tools
-        time_res = real_reg.execute("get_current_time", "{}", context={"today": real_app._today()})
+        time_res = await real_reg.execute("get_current_time", "{}", context={"today": real_app._today()})
         assert not time_res.is_error
         assert time_res.content.startswith("2026-11-16 ") and "(Asia/Shanghai)" in time_res.content
         time_schema = next(s for s in real_reg.schemas() if s.name == "get_current_time")
         assert time_schema.parameters == {}
     finally:
-        real_app.close()
+        await real_app.aclose()
 
     from plugins.tools.custom_tools import get_current_time
 

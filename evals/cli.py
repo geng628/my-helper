@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import os
 import sys
@@ -202,7 +203,7 @@ def main(argv: list[str] | None = None) -> int:
             )
     finally:
         if loaded_cfg is not None:
-            loaded_cfg.plugin_manager.terminate_all()
+            asyncio.run(loaded_cfg.plugin_manager.terminate_all())
 
     if args.output:
         safe_write_report(Path(args.output), data_dir, report)

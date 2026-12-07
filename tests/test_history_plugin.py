@@ -258,7 +258,7 @@ async def test_history_fts5_incremental_sync_db_reset_missing_and_abstention(tmp
 
 
 # 测试 AssistantApp 端到端 ReAct 调用 search_chat_history 找回已压缩历史推荐并隔离当前提问
-def test_assistant_app_react_uses_search_chat_history_with_turn_isolation(tmp_path: Path) -> None:
+async def test_assistant_app_react_uses_search_chat_history_with_turn_isolation(tmp_path: Path) -> None:
     from personal_assistant.assistant.app import AssistantApp
 
     assert len(SYSTEM_PROMPT) <= 300
@@ -283,23 +283,23 @@ def test_assistant_app_react_uses_search_chat_history_with_turn_isolation(tmp_pa
             ),
         ]
     )
-    app = AssistantApp(
+    app = await AssistantApp.create(
         data_root=tmp_path / "data",
         config_path=REPO_ROOT / "config" / "tools.json",
         project_root=REPO_ROOT,
         llm=llm,
     )
     try:
-        app.state.append_message("s-app", "user", "推荐几本实用木工书。")
-        until_id = app.state.append_message(
+        await app.state.append_message("s-app", "user", "推荐几本实用木工书。")
+        until_id = await app.state.append_message(
             "s-app",
             "assistant",
             "木工入门推荐《The Anarchist's Tool Chest》（作者 Christopher Schwarz），适合打磨手工工具基础。",
         )
-        app.state.save_compaction("s-app", "早期曾讨论过木工入门书籍推荐。", until_id)
+        await app.state.save_compaction("s-app", "早期曾讨论过木工入门书籍推荐。", until_id)
 
         current_question = "你之前推荐过哪本木工书来着？作者 Christopher Schwarz 那本"
-        result = app.chat(current_question, chat_id="s-app")
+        result = await app.chat(current_question, chat_id="s-app")
 
         assert "Christopher Schwarz" in str(result["reply"])
         calls = result["tool_calls"]
@@ -311,7 +311,7 @@ def test_assistant_app_react_uses_search_chat_history_with_turn_isolation(tmp_pa
         hist_tool = next(t for t in app.tools if t.name == "search_chat_history")
         assert "data/memory/" in hist_tool.description
     finally:
-        app.close()
+        await app.aclose()
 
 
 # 测试有界 LRU 淘汰下的租约钉住机制与多协程并发异步检索（淘汰后不崩且不静默漏查，释放后延迟关闭）
@@ -362,7 +362,7 @@ async def test_history_lru_eviction_lease_pinning_and_concurrency(tmp_path: Path
 
 
 # 测试 AssistantApp 多轮 chat() 复用同一缓存插件模块并保持增量游标跨轮递增（不重复全表重扫）
-def test_assistant_app_multi_turn_reuses_incremental_history_index(tmp_path: Path) -> None:
+async def test_assistant_app_multi_turn_reuses_incremental_history_index(tmp_path: Path) -> None:
     from personal_assistant.assistant.app import AssistantApp
 
     llm = ScriptedHistoryLLM(
@@ -391,15 +391,15 @@ def test_assistant_app_multi_turn_reuses_incremental_history_index(tmp_path: Pat
             AssistantMessage.from_text("第2轮已查到 HeliosSecondMilestone。", stop_reason="stop"),
         ]
     )
-    app = AssistantApp(
+    app = await AssistantApp.create(
         data_root=tmp_path / "data",
         config_path=REPO_ROOT / "config" / "tools.json",
         project_root=REPO_ROOT,
         llm=llm,
     )
     try:
-        app.state.append_message("s-multi", "assistant", "早期记录 HeliosFirstMilestone 完成。")
-        r1 = app.chat("查一下 HeliosFirstMilestone", chat_id="s-multi")
+        await app.state.append_message("s-multi", "assistant", "早期记录 HeliosFirstMilestone 完成。")
+        r1 = await app.chat("查一下 HeliosFirstMilestone", chat_id="s-multi")
         assert "HeliosFirstMilestone" in str(r1["tool_calls"][0]["observation"])
 
         hist_mods = [m for name, m in sys.modules.items() if name.startswith("my_helper_plugin_history_tools_")]
@@ -411,8 +411,8 @@ def test_assistant_app_multi_turn_reuses_incremental_history_index(tmp_path: Pat
         assert last_id_turn1 > 0
 
         # 轮间追加新记录后执行第2轮对话，模块与索引实例均应复用且游标向前增量推进
-        new_msg_id = app.state.append_message("s-multi", "assistant", "新增记录 HeliosSecondMilestone 上线。")
-        r2 = app.chat("查一下 HeliosSecondMilestone", chat_id="s-multi")
+        new_msg_id = await app.state.append_message("s-multi", "assistant", "新增记录 HeliosSecondMilestone 上线。")
+        r2 = await app.chat("查一下 HeliosSecondMilestone", chat_id="s-multi")
         obs_turn2 = str(r2["tool_calls"][0]["observation"])
         assert "新增记录 HeliosSecondMilestone 上线。" in obs_turn2
         assert "查一下 HeliosSecondMilestone" not in obs_turn2
@@ -425,7 +425,7 @@ def test_assistant_app_multi_turn_reuses_incremental_history_index(tmp_path: Pat
         assert idx_turn2.last_indexed_id >= new_msg_id
         assert idx_turn2.last_indexed_id > last_id_turn1
     finally:
-        app.close()
+        await app.aclose()
 
 
 # 测试长消息裁剪（配对助手长推荐保留至 1800 字符 vs 普通邻居 600 字符）、总字节上限与 retrieval_config 透传

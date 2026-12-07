@@ -6,34 +6,28 @@ import random
 import sqlite3
 import time
 import unicodedata
-from collections import deque
-from collections.abc import Iterator
+from collections.abc import AsyncIterator
 from datetime import date, timedelta
 from pathlib import Path
 
 import pytest
 
 from personal_assistant.ai import (
-    AbortController,
     AssistantMessage,
     CacheMonitor,
     Context,
-    StreamAbortedError,
     StreamDone,
     StreamError,
     StreamOptions,
     StreamStart,
     TextBlock,
-    TextDelta,
-    TextEnd,
-    TextStart,
     ThinkingBlock,
     TokenUsage,
     ToolCall,
     ToolResultMessage,
     UserMessage,
 )
-from personal_assistant.ai.providers.http import iter_sse_events
+from personal_assistant.ai.providers.http import aiter_sse_events
 from personal_assistant.assistant import common, memory as memory_mod, memory_lifecycle, prompts
 from personal_assistant.shared import output_truncation
 from personal_assistant.assistant.app import AssistantApp
@@ -47,6 +41,7 @@ from personal_assistant.assistant.context import (
     TurnContextProjector,
 )
 from personal_assistant.assistant.db import StateStore
+from personal_assistant.assistant.mailbox import TurnAbortedError
 from personal_assistant.assistant.memory import LinearRetriever, MemoryStore
 from plugins import models_dsl
 from plugins.fts5_retriever import FTS5Config, FTS5Retriever
@@ -105,9 +100,9 @@ def _oracle_select_chunked(
 
 
 # 1. 双游标状态机（StateStore + ContextAssembler）250 步随机交错差分 Oracle 测试
-def test_dual_cursor_state_machine_oracle_difftest(tmp_path: Path) -> None:
+async def test_dual_cursor_state_machine_oracle_difftest(tmp_path: Path) -> None:
     rng = random.Random(SEED)
-    state = StateStore(tmp_path / "state.sqlite3")
+    state = await StateStore.open(tmp_path / "state.sqlite3")
     memory = MemoryStore(tmp_path / "data")
     assembler = ContextAssembler(memory)
     sessions = ("c1", "c2")
@@ -147,7 +142,7 @@ def test_dual_cursor_state_machine_oracle_difftest(tmp_path: Path) -> None:
                 user_text = f"u-{step}-" + ("甲乙" * (u_len // 2))
                 asst_text = f"a-{step}-" + ("丙丁" * (a_len // 2))
                 stamp = f"2026-12-0{(step % 9) + 1}T10:00:00+08:00"
-                u_id, a_id = state.append_turn(cid, user_text, asst_text, created_at=stamp)
+                u_id, a_id = await state.append_turn(cid, user_text, asst_text, created_at=stamp)
                 assert (u_id, a_id) == (next_id, next_id + 1)
                 oracle_msgs[cid].append(
                     {
@@ -183,7 +178,7 @@ def test_dual_cursor_state_machine_oracle_difftest(tmp_path: Path) -> None:
                     ]
                 )
                 summary = f"  摘要-{step}-{target}  "
-                state.save_compaction(cid, summary, target)
+                await state.save_compaction(cid, summary, target)
                 if target >= oracle_C[cid]:
                     oracle_C[cid] = target
                     oracle_summary[cid] = summary.strip()
@@ -193,7 +188,7 @@ def test_dual_cursor_state_machine_oracle_difftest(tmp_path: Path) -> None:
 
             elif action == "record_failure":
                 budget = rng.randint(1, 4)
-                res = state.record_compaction_failure(cid, retry_budget=budget)
+                res = await state.record_compaction_failure(cid, retry_budget=budget)
                 oracle_fail[cid] += 1
                 if oracle_fail[cid] >= budget:
                     oracle_deg[cid] = True
@@ -213,17 +208,17 @@ def test_dual_cursor_state_machine_oracle_difftest(tmp_path: Path) -> None:
                         rng.randint(1, hi),
                     ]
                 )
-                state.advance_consolidation_cursor(cid, target)
+                await state.advance_consolidation_cursor(cid, target)
                 if target > oracle_S[cid]:
                     oracle_S[cid] = target
 
             elif action == "reset_degraded":
-                state.reset_compaction_degraded(cid)
+                await state.reset_compaction_degraded(cid)
                 oracle_fail[cid] = 0
                 oracle_deg[cid] = False
 
             else:
-                active_all = state.active_messages(cid)
+                active_all = await state.active_messages(cid)
                 selected, elision_notice = assembler.select_history(cid, active_all)
                 expected_sel, new_floor = _oracle_select_chunked(active_all, oracle_floor[cid])
                 assert new_floor >= oracle_floor[cid]
@@ -238,18 +233,18 @@ def test_dual_cursor_state_machine_oracle_difftest(tmp_path: Path) -> None:
                     assert elision_notice == ""
 
             # 每步核对计数绝不回缩 + 双游标/活跃/未沉淀/降级全量不变量
-            total_count = state.count_messages()
+            total_count = await state.count_messages()
             assert total_count >= prev_total_count
             assert total_count == sum(len(oracle_msgs[s]) for s in sessions)
             prev_total_count = total_count
 
             for s in sessions:
-                s_count = state.count_messages(s)
+                s_count = await state.count_messages(s)
                 assert s_count >= prev_session_counts[s]
                 assert s_count == len(oracle_msgs[s])
                 prev_session_counts[s] = s_count
 
-                comp, snap_active = state.get_context_snapshot(s)
+                comp, snap_active = await state.get_context_snapshot(s)
                 expected_active = [m for m in oracle_msgs[s] if int(m["id"]) > oracle_C[s]]
                 expected_uncons = [m for m in oracle_msgs[s] if int(m["id"]) > oracle_S[s]]
                 assert int(comp["compacted_until_id"]) == oracle_C[s]
@@ -257,22 +252,22 @@ def test_dual_cursor_state_machine_oracle_difftest(tmp_path: Path) -> None:
                 assert bool(comp["degraded"]) is oracle_deg[s]
                 assert str(comp["summary"]) == oracle_summary[s]
                 assert snap_active == expected_active
-                assert state.active_messages(s) == expected_active
-                assert state.unconsolidated_messages(s) == expected_uncons
-                assert int(state.get_consolidation_cursor(s)["consolidated_until_id"]) == oracle_S[s]
+                assert await state.active_messages(s) == expected_active
+                assert await state.unconsolidated_messages(s) == expected_uncons
+                assert int((await state.get_consolidation_cursor(s))["consolidated_until_id"]) == oracle_S[s]
 
-                diag = state.cursor_diagnostics(s)
+                diag = await state.cursor_diagnostics(s)
                 assert int(diag["compacted_until_id"]) == oracle_C[s]
                 assert int(diag["consolidated_until_id"]) == oracle_S[s]
                 assert bool(diag["degraded"]) is oracle_deg[s]
 
             known = {s for s in sessions if oracle_msgs[s] or has_compaction_row[s]}
             deg_cnt = sum(1 for s in known if oracle_deg[s])
-            stats = state.degraded_session_stats()
+            stats = await state.degraded_session_stats()
             assert int(stats["total_sessions"]) == len(known)
             assert int(stats["degraded_sessions"]) == deg_cnt
     finally:
-        state.close()
+        await state.close()
 
 
 # 2. 有界 CacheMonitor vs 无界 Oracle 400 步差分测试（验证汇总精确一致与三元 Token 守恒）
@@ -492,7 +487,7 @@ def test_fts5_vs_linear_retriever_difftest_and_symbol_terms(tmp_path: Path) -> N
 
 
 # 4. 核心解析器与安全边界随机模糊测试（JSON/TOAST/记忆信封/提示词围栏/DSL/Shell/投影/SSE）
-def test_parsers_and_security_boundaries_fuzz(tmp_path: Path) -> None:
+async def test_parsers_and_security_boundaries_fuzz(tmp_path: Path) -> None:
     rng = random.Random(SEED + 3)
 
     # 4a) common.parse_json_object：仅返回 dict 或抛出 ValueError / json.JSONDecodeError
@@ -648,7 +643,7 @@ def test_parsers_and_security_boundaries_fuzz(tmp_path: Path) -> None:
         "pytest ../outside.txt",
     ]
     for bad_cmd in adversarial_cmds:
-        out = shell_tools.execute_safe_command(bad_cmd, full_policy)
+        out = await shell_tools.execute_safe_command(bad_cmd, full_policy)
         assert out.is_error is True, f"危险命令未被拦截：{bad_cmd!r} -> {out.content!r}"
 
     fuzz_policy = shell_tools.ShellPolicy(
@@ -660,7 +655,7 @@ def test_parsers_and_security_boundaries_fuzz(tmp_path: Path) -> None:
     cmd_parts = ["ls", "find", "grep", "rg", "git", "cat", "pwd", "badbin", "-la", "--", ";", "|", "$(id)", "note.txt", ".env", "'q", '"u', "\x00", "\n", " "]
     for _ in range(300):
         cmd_str = " ".join(rng.choice(cmd_parts) for _ in range(rng.randint(0, 6)))
-        res = shell_tools.execute_safe_command(cmd_str, fuzz_policy)
+        res = await shell_tools.execute_safe_command(cmd_str, fuzz_policy)
         assert isinstance(res.is_error, bool)
         assert isinstance(res.content, str)
 
@@ -696,7 +691,12 @@ def test_parsers_and_security_boundaries_fuzz(tmp_path: Path) -> None:
             assert all(type(a) is type(b) for a, b in zip(ctx.messages, projected.messages))
             assert sum(_msg_char_len(m) for m in projected.messages) <= sum(_msg_char_len(m) for m in ctx.messages)
 
-    # 4h) http.iter_sse_events：LF vs CRLF 与有无末尾换行等价性
+    # 将行列表包装为异步迭代器供 aiter_sse_events 等价测试复用
+    async def _as_async_lines(items: list[str]) -> AsyncIterator[str]:
+        for line in items:
+            yield line
+
+    # 4h) http.aiter_sse_events：LF vs CRLF 与有无末尾换行等价性
     for _ in range(80):
         blocks: list[str] = []
         for ev_idx in range(rng.randint(1, 6)):
@@ -711,14 +711,14 @@ def test_parsers_and_security_boundaries_fuzz(tmp_path: Path) -> None:
         lf_text = "\n".join(blocks)
         crlf_text = "\r\n".join(blocks)
         lf_no_tail = lf_text.rstrip("\n")
-        events_lf = list(iter_sse_events(lf_text.splitlines(keepends=True)))
-        events_crlf = list(iter_sse_events(crlf_text.splitlines(keepends=True)))
-        events_no_tail = list(iter_sse_events(lf_no_tail.splitlines(keepends=True)))
+        events_lf = [ev async for ev in aiter_sse_events(_as_async_lines(lf_text.splitlines(keepends=True)))]
+        events_crlf = [ev async for ev in aiter_sse_events(_as_async_lines(crlf_text.splitlines(keepends=True)))]
+        events_no_tail = [ev async for ev in aiter_sse_events(_as_async_lines(lf_no_tail.splitlines(keepends=True)))]
         assert events_lf == events_crlf == events_no_tail
 
 
 # 5. "SD-Card Robot" 故障注入：沉淀写盘第 k 次 OSError 后恢复重试应自愈 MEMORY.md 索引且游标零推进
-def test_fault_injection_mid_consolidation_self_heals_index(
+async def test_fault_injection_mid_consolidation_self_heals_index(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     payload = json.dumps(
@@ -745,23 +745,29 @@ def test_fault_injection_mid_consolidation_self_heals_index(
     class _TwoTopicLLM:
         last_usage: TokenUsage | None = None
 
-        # 返回双主题沉淀 JSON 回复
-        def complete(self, context: Context, options: StreamOptions | None = None) -> AssistantMessage:
+        # 异步返回双主题沉淀 JSON 回复
+        async def complete(self, context: Context, options: StreamOptions | None = None) -> AssistantMessage:
             del context, options
             return AssistantMessage.from_text(payload, stop_reason="stop")
 
-        # 流式占位
-        def stream(self, context: Context, options: StreamOptions | None = None) -> Iterator[object]:
-            raise NotImplementedError
+        # 异步流式返回双主题沉淀 JSON（供 complete_via_stream 消费）
+        async def stream(self, context: Context, options: StreamOptions | None = None) -> AsyncIterator[object]:
+            msg = await self.complete(context, options)
+            yield StreamStart(partial=AssistantMessage())
+            yield StreamDone(reason="stop", message=msg)
+
+        # 异步关闭（无资源可释放）
+        async def aclose(self) -> None:
+            return None
 
     real_atomic_write = memory_mod.atomic_write_text
 
     for fail_at in range(1, 6):
         case_dir = tmp_path / f"case_{fail_at}"
-        state = StateStore(case_dir / "state.sqlite3")
+        state = await StateStore.open(case_dir / "state.sqlite3")
         memory = MemoryStore(case_dir / "data")
         try:
-            u_id, _ = state.append_turn("c1", "记住我的工具链和端口", "好的")
+            u_id, _ = await state.append_turn("c1", "记住我的工具链和端口", "好的")
             memory.remember_user_statement("用户偏好使用 Rust 工具链", message_id=u_id)
             consolidator = MemoryConsolidator(
                 state,
@@ -782,21 +788,21 @@ def test_fault_injection_mid_consolidation_self_heals_index(
             injected_error = False
             res_first = None
             try:
-                res_first = consolidator.consolidate_once("c1", force=True, today=date(2026, 12, 4))
+                res_first = await consolidator.consolidate_once("c1", force=True, today=date(2026, 12, 4))
             except OSError:
                 injected_error = True
                 # 故障发生时：写游标必须保持为 0，且绝不能遗留任何 .tmp-* 临时文件
-                assert int(state.get_consolidation_cursor("c1")["consolidated_until_id"]) == 0
+                assert int((await state.get_consolidation_cursor("c1"))["consolidated_until_id"]) == 0
                 assert list(memory.memory_dir.rglob(".tmp-*")) == []
             finally:
                 monkeypatch.setattr(memory_mod, "atomic_write_text", real_atomic_write)
 
             assert injected_error is True
             # 磁盘恢复后重试 consolidate_once：MEMORY.md 必须自愈登记两个主题且正文单份无重复
-            res = consolidator.consolidate_once("c1", force=True, today=date(2026, 12, 4))
+            res = await consolidator.consolidate_once("c1", force=True, today=date(2026, 12, 4))
             assert res_first is None
             assert res is not None
-            assert int(state.get_consolidation_cursor("c1")["consolidated_until_id"]) > 0
+            assert int((await state.get_consolidation_cursor("c1"))["consolidated_until_id"]) > 0
 
             mem_index = memory.memory_file.read_text(encoding="utf-8")
             assert mem_index.count("data/memory/topic_a.md") == 1
@@ -808,25 +814,25 @@ def test_fault_injection_mid_consolidation_self_heals_index(
             assert topic_b_text.count("项目端口固定为 8443") == 1
             assert list(memory.memory_dir.rglob(".tmp-*")) == []
         finally:
-            state.close()
+            await state.close()
 
 
 # 6. "SD-Card Robot" 故障注入：第 1 步调用 remember_fact 写入 (turn#...) 后在 append_turn 前中止必须回滚幽灵行
-def test_fault_injection_abort_before_append_turn_cleans_inflight_facts(tmp_path: Path) -> None:
+async def test_fault_injection_abort_before_append_turn_cleans_inflight_facts(tmp_path: Path) -> None:
     facts_path = tmp_path / "data" / "memory" / "facts.md"
     observed_inflight: list[bool] = []
-    abort_ctrl = AbortController()
 
-    # 第 1 步触发 remember_fact，第 2 步确认暂存行已落盘后触发 AbortController 并产出 StreamError(reason="aborted")
+    # 第 1 步触发 remember_fact，第 2 步确认暂存行已落盘后产出 StreamError(reason="aborted")
     class _AbortAfterFactLLM:
         last_usage: TokenUsage | None = None
 
-        # 初始化步数计数器
-        def __init__(self) -> None:
+        # 初始化步数计数器与中止原因
+        def __init__(self, reason: str = "断电中止") -> None:
             self.calls = 0
+            self._reason = reason
 
-        # 模拟工具调用后在 append_turn 前触发协同取消
-        def stream(self, context: Context, options: StreamOptions | None = None) -> Iterator[object]:
+        # 异步模拟工具调用后在 append_turn 前触发中止流事件
+        async def stream(self, context: Context, options: StreamOptions | None = None) -> AsyncIterator[object]:
             del context, options
             self.calls += 1
             if self.calls == 1:
@@ -838,69 +844,47 @@ def test_fault_injection_abort_before_append_turn_cleans_inflight_facts(tmp_path
                 yield StreamDone(reason="toolUse", message=msg)
                 return
             observed_inflight.append(facts_path.is_file() and "(turn#" in facts_path.read_text(encoding="utf-8"))
-            abort_ctrl.abort("断电中止")
             yield StreamStart(partial=AssistantMessage())
             yield StreamError(
                 reason="aborted",
-                message=AssistantMessage(stop_reason="aborted", error_message="断电中止"),
-                error_message="断电中止",
+                message=AssistantMessage(stop_reason="aborted", error_message=self._reason),
+                error_message=self._reason,
             )
 
-        # 同步占位
-        def complete(self, context: Context, options: StreamOptions | None = None) -> AssistantMessage:
+        # 异步占位
+        async def complete(self, context: Context, options: StreamOptions | None = None) -> AssistantMessage:
             raise NotImplementedError
 
-    app = AssistantApp(
+        # 异步关闭（无资源可释放）
+        async def aclose(self) -> None:
+            return None
+
+    app = await AssistantApp.create(
         tmp_path / "data",
-        llm=_AbortAfterFactLLM(),
+        llm=_AbortAfterFactLLM("断电中止"),
         auto_consolidate=False,
         auto_compact=False,
     )
     try:
-        frames = list(app.stream_chat("帮我记住这个事实", chat_id="s-abort", abort_signal=abort_ctrl.signal))
+        frames = [frame async for frame in app.stream_chat("帮我记住这个事实", chat_id="s-abort")]
         assert observed_inflight == [True]
         assert frames[-1]["type"] == "aborted"
-        assert app.state.count_messages("s-abort") == 0
+        assert await app.state.count_messages("s-abort") == 0
         if facts_path.exists():
             content = facts_path.read_text(encoding="utf-8")
             assert "(turn#" not in content
             assert "帮我记住这个事实" not in content
 
-        # 同步 chat() 路径同样在中断后抛 StreamAbortedError 且零残留
+        # chat() 路径同样在中断后抛 TurnAbortedError 且零残留
         observed_inflight.clear()
-        sync_ctrl = AbortController()
-
-        # 同步路径第 2 步直接产出 StreamError(reason="aborted")
-        class _StreamErrorAfterFactLLM(_AbortAfterFactLLM):
-            # 确认在途 (turn#...) 存在后直接返回 aborted 流错误
-            def stream(self, context: Context, options: StreamOptions | None = None) -> Iterator[object]:
-                del context, options
-                self.calls += 1
-                if self.calls == 1:
-                    msg = AssistantMessage(
-                        blocks=(ToolCall(id="tc2", name="remember_fact", arguments="{}"),),
-                        stop_reason="toolUse",
-                    )
-                    yield StreamStart(partial=AssistantMessage())
-                    yield StreamDone(reason="toolUse", message=msg)
-                    return
-                observed_inflight.append(facts_path.is_file() and "(turn#" in facts_path.read_text(encoding="utf-8"))
-                sync_ctrl.abort("流中断")
-                yield StreamStart(partial=AssistantMessage())
-                yield StreamError(
-                    reason="aborted",
-                    message=AssistantMessage(stop_reason="aborted", error_message="流中断"),
-                    error_message="流中断",
-                )
-
-        app.llm = _StreamErrorAfterFactLLM()
-        with pytest.raises(StreamAbortedError, match="流中断"):
-            app.chat("同步路径在途测试", chat_id="s-abort-sync", abort_signal=sync_ctrl.signal)
+        app.llm = _AbortAfterFactLLM("流中断")
+        with pytest.raises(TurnAbortedError, match="流中断"):
+            await app.chat("同步路径在途测试", chat_id="s-abort-sync")
         assert observed_inflight == [True]
-        assert app.state.count_messages("s-abort-sync") == 0
+        assert await app.state.count_messages("s-abort-sync") == 0
         if facts_path.exists():
             content = facts_path.read_text(encoding="utf-8")
             assert "(turn#" not in content
             assert "同步路径在途测试" not in content
     finally:
-        app.close()
+        await app.aclose()
