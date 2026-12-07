@@ -1921,10 +1921,17 @@
     function applyInlineFormatting(text) {
       let out = String(text || "");
       out = out.replace(
-        /\*\*\*(?!\s)((?:(?!\*\*\*).)+?)(?<!\s)\*\*\*|\*\*((?:(?:\*(?!\s)[^*\n]+?(?<!\s)\*)|(?:(?!\*\*).))+?)\*\*/g,
-        (_m, triple, dbl) => (triple !== undefined ? `<strong><em>${triple}</em></strong>` : `<strong>${dbl}</strong>`)
+        /\*\*\*(?!\s)([^*\n]+?)(?<!\s)\*\*\*|\*\*((?:[^*\n]|\*(?!\*))+?)(\*\*\*(?!\*)|\*\*)/g,
+        (_m, triple, dbl, close) => {
+          if (triple !== undefined) return `<strong><em>${triple}</em></strong>`;
+          if (close === "***") {
+            const innerStars = (dbl.match(/\*/g) || []).length;
+            return innerStars % 2 === 1 ? `<strong>${dbl}*</strong>` : `<strong>${dbl}</strong>*`;
+          }
+          return `<strong>${dbl}</strong>`;
+        }
       );
-      out = out.replace(/~~((?:(?!~~).)+)~~/g, "<del>$1</del>");
+      out = out.replace(/~~((?:[^~\n]|~(?!~))+?)~~/g, "<del>$1</del>");
       out = out.replace(/(?<!\*)\*(?!\s)([^*\n]+?)(?<!\s)\*(?!\*)/g, "<em>$1</em>");
       return out;
     }
