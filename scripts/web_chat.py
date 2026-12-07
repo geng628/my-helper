@@ -986,6 +986,13 @@ def create_web_server(
                     return
                 raw_token_for_redact = _extract_secret_for_redact(body, "bot_token")
                 raw_proxy_for_redact = body.get("proxy_url") if isinstance(body.get("proxy_url"), str) else ""
+                saved_token_for_redact = ""
+                saved_proxy_for_redact = ""
+                with contextlib.suppress(ValueError):
+                    saved_for_redact = load_telegram_config(proactive_runtime.config_path)
+                    if saved_for_redact is not None:
+                        saved_token_for_redact = saved_for_redact.bot_token
+                        saved_proxy_for_redact = saved_for_redact.proxy_url
                 try:
                     raw_token = (_opt_str(body, "bot_token") or "").strip()
                     proxy_opt = (
@@ -1006,7 +1013,9 @@ def create_web_server(
                             "error": _redact_error_with_tokens(
                                 str(error),
                                 raw_token_for_redact,
+                                saved_token_for_redact,
                                 proxy_url=raw_proxy_for_redact,
+                                saved_proxy_url=saved_proxy_for_redact,
                             )
                         },
                     )

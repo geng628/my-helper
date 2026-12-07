@@ -55,7 +55,7 @@ FIND_OUTPUT_ACTIONS = frozenset({"-print", "-print0", "-ls"})
 FIND_PATTERN_PRIMARIES = frozenset("-name -iname -path -ipath -wholename -iwholename".split())
 WC_SHORT_BOOL = frozenset("lwcmL")
 WC_LONG_BOOL = frozenset("--lines --words --bytes --chars --max-line-length --version --help".split())
-LS_SHORT_BOOL = frozenset("1aACdFghilmnopqrSstUuvwx")
+LS_SHORT_BOOL = frozenset("1aACdFghilmnopqrSstUuvx")
 LS_LONG_BOOL = frozenset(
     "--all --almost-all --directory --classify --human-readable --inode --reverse --size --version --help".split()
 )
@@ -697,6 +697,8 @@ def _build_find_prune_terms(policy: ShellPolicy) -> list[str]:
     for seg in (*policy.reject_segments, ".tmp-*", ".git"):
         _add_segment_prune(seg)
     groups.append(["(", "-iname", ".env.*", "!", "-name", ".env.example", ")"])
+    groups.append(["(", "-ipath", ".env.*/*", "!", "-ipath", ".env.example/*", ")"])
+    groups.append(["(", "-ipath", "*/.env.*/*", "!", "-ipath", "*/.env.example/*", ")"])
 
     cwd_res = policy.cwd.resolve(strict=False)
     for seq in policy.reject_paths:

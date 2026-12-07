@@ -154,9 +154,14 @@ def resolve_and_validate_public_url(
     scheme = parsed.scheme.lower()
     if scheme not in {"http", "https"}:
         raise ValueError(f"只允许 http 或 https 协议，已拒绝：{parsed.scheme or '空协议'}")
-    host = unicodedata.normalize("NFKC", (parsed.hostname or "").strip()).lower()
-    if not host:
+    raw_host = unicodedata.normalize("NFKC", (parsed.hostname or "").strip()).lower()
+    if not raw_host:
         raise ValueError("URL 缺少有效主机名。")
+    try:
+        # 先按 IDNA 转为规范 ASCII 主机名，统一把全角/表意句号（。/｡）归一为 '.' 再做内网后缀与字面量 IP 校验
+        host = ascii_hostname(raw_host).lower()
+    except UnicodeError as error:
+        raise ValueError(f"URL 主机名编码无效（{raw_host}）：{error}") from error
     clean_host = host.rstrip(".")
     if not clean_host or clean_host == "localhost" or clean_host.endswith(LOCAL_HOST_SUFFIXES):
         raise ValueError(f"禁止访问本机或内网域名：{host}")
