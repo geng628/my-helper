@@ -1718,8 +1718,9 @@ class SandboxProcessManager:
                 await self._reap_record(victim, graceful_timeout=0.15)
             await rec.wait_for_update(clamped_ms / 1000.0, wait_until_exit=True)
         except BaseException:
-            # 遇 CancelledError：同步解绑实时流；前台任务与未回收被淘汰任务先同步强杀进程组，再有界 shield 回收并原样重抛
+            # 遇 CancelledError：同步解绑实时流；前台任务与未回收被淘汰任务先同步强杀进程组，再统一有界 shield 回收并原样重抛
             rec.detach_live_callback(flush=False)
+            pumps_to_wait: list[asyncio.Task[None]] = []
             for victim in evicted_running:
                 victim.cancel_timeout()
                 victim.detach_live_callback(flush=False)
@@ -1728,6 +1729,8 @@ class SandboxProcessManager:
                     signal.SIGKILL,
                     pipe_eof=victim.pipe_eof_event.is_set(),
                 )
+                if victim.pump_task is not None and not victim.pump_task.done():
+                    pumps_to_wait.append(victim.pump_task)
             if not run_in_background and not rec.done_event.is_set():
                 rec.mark_finish_reason("stopped")
                 rec.cancel_timeout()
@@ -1738,10 +1741,15 @@ class SandboxProcessManager:
                 )
                 self._records.pop(rec.execution_id, None)
                 if rec.pump_task is not None and not rec.pump_task.done():
-                    try:
-                        await asyncio.wait_for(asyncio.shield(rec.pump_task), timeout=1.0)
-                    except BaseException:
-                        pass
+                    pumps_to_wait.append(rec.pump_task)
+            if pumps_to_wait:
+                try:
+                    await asyncio.wait_for(
+                        asyncio.shield(asyncio.gather(*pumps_to_wait, return_exceptions=True)),
+                        timeout=1.0,
+                    )
+                except BaseException:
+                    pass
             raise
         finally:
             # 离开前台窗口（自然完成或转入后台 execution_id）时冲刷前台缓存并彻底解绑 ToolUpdate 回调

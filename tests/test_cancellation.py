@@ -544,6 +544,199 @@ async def test_react_loop_native_cancellation_parallel_batch_and_queued_tasks() 
     assert write_called is False
 
 
+# 测试 4b：并行工具批结构化取消（Mode A 外部取消等完异步 finally 零悬挂任务；Mode B 同伴抛 CancelledError 同步清杀兄弟子进程）
+async def test_react_parallel_batch_structured_cancellation_mode_a_and_b(tmp_path: Path) -> None:
+    # Mode A：外部取消并行批（2 个带异步 finally 的只读工具 + 1 个只读 Shell 子进程）必须等完异步清理、零悬挂任务且杀尽进程组
+    a_started: set[str] = set()
+    a_cleanup_finished: set[str] = set()
+    a_all_started = asyncio.Event()
+    mode_a_pid_file = tmp_path / "mode_a_pids.txt"
+    shell_policy = shell_tools.ShellPolicy(
+        project_root=tmp_path,
+        cwd=tmp_path,
+        allowed_executables=("sh",),
+        timeout=15.0,
+    )
+
+    # 模拟带异步 finally 清理的并发只读工具
+    @tool(description="异步清理并发工具", parameters={"tag": "标记"}, parallel=True)
+    async def async_teardown_tool(tag: str) -> str:
+        a_started.add(tag)
+        if len(a_started) >= 3:
+            a_all_started.set()
+        try:
+            await asyncio.sleep(30.0)
+            return f"ok:{tag}"
+        finally:
+            await asyncio.sleep(0.05)
+            a_cleanup_finished.add(tag)
+
+    # 模拟并发只读 Shell 子进程工具（派生孙子进程并写入双 PID）
+    @tool(description="并发只读 Shell", parameters={"pid_name": "PID 文件名"}, parallel=True)
+    async def parallel_shell(pid_name: str) -> str:
+        a_started.add("shell")
+        if len(a_started) >= 3:
+            a_all_started.set()
+        cmd = f"sh -c 'sleep 60 & printf \"%s %s\\n\" $$ $! > {pid_name}; wait'"
+        res = await shell_tools.execute_safe_command(cmd, shell_policy)
+        return res.content
+
+    # 返回单轮并行工具调用的模型桩
+    class _ParallelCancelLLM:
+        last_usage = None
+
+        # 绑定待发出的工具调用列表
+        def __init__(self, calls: tuple[ToolCall, ...]) -> None:
+            self._calls = calls
+
+        # 异步产出指定并发工具批次
+        async def stream(self, context: Context, options: StreamOptions | None = None) -> AsyncIterator[Any]:
+            del context, options
+            yield StreamDone(
+                reason="toolUse",
+                message=AssistantMessage(blocks=self._calls, stop_reason="toolUse"),
+            )
+
+        # 异步占位
+        async def complete(self, context: Context, options: StreamOptions | None = None) -> AssistantMessage:
+            raise NotImplementedError
+
+    reg_a = ToolRegistry(async_teardown_tool.__agent_tool__, parallel_shell.__agent_tool__)
+    llm_a = _ParallelCancelLLM(
+        (
+            ToolCall(id="a1", name="async_teardown_tool", arguments='{"tag":"a1"}'),
+            ToolCall(id="a2", name="async_teardown_tool", arguments='{"tag":"a2"}'),
+            ToolCall(id="a3", name="parallel_shell", arguments='{"pid_name":"mode_a_pids.txt"}'),
+        )
+    )
+
+    # 驱动 Mode A iter_react 流直至被取消
+    async def _drive_a() -> None:
+        async with contextlib.aclosing(
+            iter_react(llm_a, Context(messages=(UserMessage("mode-a"),)), reg_a, max_parallel_tools=4)
+        ) as gen:
+            async for _ in gen:
+                pass
+
+    task_a = asyncio.create_task(_drive_a())
+    await asyncio.wait_for(a_all_started.wait(), timeout=2.0)
+    deadline = time.monotonic() + 3.0
+    while (
+        not mode_a_pid_file.exists() or len(mode_a_pid_file.read_text(encoding="utf-8").strip().split()) < 2
+    ) and time.monotonic() < deadline:
+        await asyncio.sleep(0.02)
+    assert mode_a_pid_file.is_file()
+    a_parent_pid, a_child_pid = (int(x) for x in mode_a_pid_file.read_text(encoding="utf-8").strip().split())
+
+    t0 = time.monotonic()
+    task_a.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task_a
+    assert (time.monotonic() - t0) < 1.5
+    # 取消返回前两个异步 finally 必须均已执行完毕，且事件循环零悬挂子任务
+    assert a_cleanup_finished == {"a1", "a2"}
+    dangling_a = {t for t in asyncio.all_tasks() if t is not asyncio.current_task() and not t.done()}
+    assert dangling_a == set(), f"Mode A 取消后遗留悬挂任务：{dangling_a}"
+    assert await _pid_is_dead(a_parent_pid, timeout=3.0)
+    assert await _pid_is_dead(a_child_pid, timeout=3.0)
+
+    # Mode B：同一并发批内一个同伴抛出 CancelledError，必须同步取消并等完兄弟 Shell 子进程与异步清理（零悬挂任务、零孤儿）
+    b_sibling_ready = asyncio.Event()
+    b_sibling_cleaned = False
+    mode_b_pid_file = tmp_path / "mode_b_pids.txt"
+
+    # 待兄弟子进程启动就绪后主动抛出 CancelledError 的并发工具
+    @tool(description="同伴抛出取消", parameters={}, parallel=True)
+    async def cancel_raiser() -> str:
+        await asyncio.wait_for(b_sibling_ready.wait(), timeout=3.0)
+        raise asyncio.CancelledError("peer cancelled")
+
+    # 并发兄弟 Shell 工具：启动长休眠子进程组并在取消时记录清理完成
+    @tool(description="兄弟 Shell 工具", parameters={}, parallel=True)
+    async def sibling_shell() -> str:
+        nonlocal b_sibling_cleaned
+        cmd = "sh -c 'sleep 60 & printf \"%s %s\\n\" $$ $! > mode_b_pids.txt; wait'"
+
+        # 轮询等待 PID 文件就绪后唤醒 cancel_raiser
+        async def _notify_ready() -> None:
+            while not mode_b_pid_file.exists() or len(mode_b_pid_file.read_text(encoding="utf-8").strip().split()) < 2:
+                await asyncio.sleep(0.02)
+            b_sibling_ready.set()
+
+        notifier = asyncio.create_task(_notify_ready())
+        try:
+            res = await shell_tools.execute_safe_command(cmd, shell_policy)
+            return res.content
+        finally:
+            if not notifier.done():
+                notifier.cancel()
+                await asyncio.gather(notifier, return_exceptions=True)
+            b_sibling_cleaned = True
+
+    reg_b = ToolRegistry(cancel_raiser.__agent_tool__, sibling_shell.__agent_tool__)
+    llm_b = _ParallelCancelLLM(
+        (
+            ToolCall(id="b1", name="cancel_raiser", arguments="{}"),
+            ToolCall(id="b2", name="sibling_shell", arguments="{}"),
+        )
+    )
+
+    t1 = time.monotonic()
+    with pytest.raises(asyncio.CancelledError):
+        async with contextlib.aclosing(
+            iter_react(llm_b, Context(messages=(UserMessage("mode-b"),)), reg_b, max_parallel_tools=4)
+        ) as gen:
+            async for _ in gen:
+                pass
+    assert (time.monotonic() - t1) < 1.5
+    assert b_sibling_cleaned is True
+    dangling_b = {t for t in asyncio.all_tasks() if t is not asyncio.current_task() and not t.done()}
+    assert dangling_b == set(), f"Mode B 取消后遗留悬挂任务：{dangling_b}"
+    b_parent_pid, b_child_pid = (int(x) for x in mode_b_pid_file.read_text(encoding="utf-8").strip().split())
+    assert await _pid_is_dead(b_parent_pid, timeout=3.0)
+    assert await _pid_is_dead(b_child_pid, timeout=3.0)
+
+    # Mode A2：aclosing() 在并行批发出首条 ToolUpdate 后立刻提前 break，所有同伴的异步 finally 必须完整收尾且零悬挂任务
+    from personal_assistant.agent import ToolUpdate, ToolUpdateCallback
+
+    a2_cleaned: set[str] = set()
+    a2_both_started = asyncio.Event()
+    a2_started: set[str] = set()
+
+    # 发出进度后挂起并在 finally 中执行异步清理的并发工具
+    @tool(description="进度后挂起并发工具", parameters={"tag": "标记"}, parallel=True)
+    async def parallel_update_and_wait(tag: str, *, on_update: ToolUpdateCallback | None = None) -> str:
+        a2_started.add(tag)
+        if len(a2_started) >= 2:
+            a2_both_started.set()
+        await asyncio.wait_for(a2_both_started.wait(), timeout=2.0)
+        if tag == "u1" and on_update is not None:
+            on_update("first-progress", stream="stdout")
+        try:
+            await asyncio.sleep(30.0)
+            return f"ok:{tag}"
+        finally:
+            await asyncio.sleep(0.04)
+            a2_cleaned.add(tag)
+
+    reg_a2 = ToolRegistry(parallel_update_and_wait.__agent_tool__)
+    llm_a2 = _ParallelCancelLLM(
+        (
+            ToolCall(id="u1", name="parallel_update_and_wait", arguments='{"tag":"u1"}'),
+            ToolCall(id="u2", name="parallel_update_and_wait", arguments='{"tag":"u2"}'),
+        )
+    )
+    async with contextlib.aclosing(
+        iter_react(llm_a2, Context(messages=(UserMessage("mode-a2"),)), reg_a2, max_parallel_tools=2)
+    ) as gen:
+        async for ev in gen:
+            if isinstance(ev, ToolUpdate) and ev.chunk == "first-progress":
+                break
+    assert a2_cleaned == {"u1", "u2"}
+    dangling_a2 = {t for t in asyncio.all_tasks() if t is not asyncio.current_task() and not t.done()}
+    assert dangling_a2 == set(), f"Mode A2 aclose 后遗留悬挂任务：{dangling_a2}"
+
+
 # 测试 5：慢 I/O 工具（shell_tools 子进程组秒杀 + 沙箱前台/读输出取消 + web_tools 挂起中断与 DDG 不回退 Bing）且零泄漏 abort_signal
 async def test_shell_and_web_tools_honor_native_cancellation_and_clean_up(
     tmp_path: Path,
