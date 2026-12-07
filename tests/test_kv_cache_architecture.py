@@ -1,17 +1,10 @@
 """全链路 KV Cache 架构升级与生产加固单元测试（Issues #95 / #113）：失配归因、选项透传、动静分离、热聊 TTL 保活与三元观测。"""
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from datetime import date
 from pathlib import Path
 
-from personal_assistant.agent import (
-    Tool,
-    ToolRegistry,
-    TurnEnd,
-    iter_react,
-    run_react,
-)
 from personal_assistant.ai import (
     AssistantMessage,
     AssistantMessageEvent,
@@ -28,18 +21,50 @@ from personal_assistant.ai import (
     context_composition,
     format_cache_summary,
 )
-from personal_assistant.assistant.app import AssistantApp
-from personal_assistant.assistant.consolidator import ConsolidationPolicy
-from personal_assistant.assistant.context import (
-    ContextAssembler,
-    TurnContextProjector,
-    select_chunked_history,
-)
-from personal_assistant.assistant.prompts import (
-    format_compaction_summary,
-    format_system_prompt,
-    format_user_envelope,
-)
+
+
+# 异步录制型测试模型（实现纯异步 ModelInvoker）：保存每轮收到的 Context 与 StreamOptions 并按剧本回放事件
+class _AsyncOptionsRecordingLLM:
+    # 初始化预设回复序列并记录每次请求上下文与选项
+    def __init__(self, replies: list[AssistantMessage]) -> None:
+        self._replies = list(replies)
+        self.requests: list[Context] = []
+        self.options_seen: list[StreamOptions | None] = []
+        self.last_usage: TokenUsage | None = None
+
+    # 弹出下一条预设回复（列表耗尽时返回简单兜底文本）
+    def _next_reply(self) -> AssistantMessage:
+        if self._replies:
+            return self._replies.pop(0)
+        return AssistantMessage.from_text("收到", stop_reason="stop")
+
+    # 异步记录上下文与选项并以流式 StreamDone 返回
+    async def stream(
+        self,
+        context: Context,
+        options: StreamOptions | None = None,
+    ) -> AsyncIterator[AssistantMessageEvent]:
+        self.requests.append(context)
+        self.options_seen.append(options)
+        msg = self._next_reply()
+        self.last_usage = msg.usage
+        reason = "toolUse" if msg.tool_calls else "stop"
+        yield StreamDone(reason=reason, message=msg, usage=msg.usage)
+
+    # 异步完成封装
+    async def complete(
+        self,
+        context: Context,
+        options: StreamOptions | None = None,
+    ) -> AssistantMessage:
+        async for ev in self.stream(context, options):
+            if isinstance(ev, StreamDone):
+                return ev.message
+        raise AssertionError("未收到 StreamDone")
+
+    # 异步关闭句柄
+    async def aclose(self) -> None:
+        return None
 
 
 # 录制型测试模型：保存每轮收到的 Context 与 StreamOptions，并按剧本回放流式响应
@@ -83,7 +108,7 @@ class _OptionsRecordingLLM:
 
 
 # 验收 1：CacheMonitor 精准归因 tools / system / message[0]:user 失配、统计上下文构成，且 TrackingModelClient 优先遵循 options.session_id
-def test_cache_monitor_attributes_prefix_breaks_and_context_composition() -> None:
+async def test_cache_monitor_attributes_prefix_breaks_and_context_composition() -> None:
     monitor = CacheMonitor()
     t1 = (ToolSchema(name="read_file", description="读文件", parameters={"path": "路径"}),)
     t2 = (
@@ -93,7 +118,7 @@ def test_cache_monitor_attributes_prefix_breaks_and_context_composition() -> Non
     sys_a = "你是个人助手。" + "静态指令" * 30
     sys_b = "你是个人助手（改了）。" + "静态指令" * 30
 
-    llm = _OptionsRecordingLLM(
+    llm = _AsyncOptionsRecordingLLM(
         [
             AssistantMessage.from_text("答1", usage=TokenUsage(100, 0, 10)),
             AssistantMessage.from_text("答2", usage=TokenUsage(140, 100, 10)),
@@ -106,7 +131,7 @@ def test_cache_monitor_attributes_prefix_breaks_and_context_composition() -> Non
     tracked = monitor.wrap(llm, session_key="default-session")
 
     c1 = Context(system_prompt=sys_a, messages=(UserMessage("第一问"),), tools=t1)
-    tracked.complete(c1)
+    await tracked.complete(c1)
     assert monitor.records[0].break_section == "cold_start"
 
     # 纯追加：break_section == "append"，不计入 prefix_breaks
@@ -119,7 +144,7 @@ def test_cache_monitor_attributes_prefix_breaks_and_context_composition() -> Non
         ),
         tools=t1,
     )
-    tracked.complete(c2)
+    await tracked.complete(c2)
     assert monitor.records[1].break_section == "append"
     comp = context_composition(c2)
     assert comp["tools"] > 0
@@ -131,12 +156,12 @@ def test_cache_monitor_attributes_prefix_breaks_and_context_composition() -> Non
 
     # 改动 system -> 精准指认 "system"
     c3 = Context(system_prompt=sys_b, messages=c2.messages, tools=t1)
-    tracked.complete(c3)
+    await tracked.complete(c3)
     assert monitor.records[2].break_section == "system"
 
     # 改动 tools -> 精准指认 "tools"
     c4 = Context(system_prompt=sys_b, messages=c2.messages, tools=t2)
-    tracked.complete(c4)
+    await tracked.complete(c4)
     assert monitor.records[3].break_section == "tools"
 
     # 改动队头消息（模拟队头滑窗）-> 精准指认 "message[0]:user"
@@ -145,11 +170,11 @@ def test_cache_monitor_attributes_prefix_breaks_and_context_composition() -> Non
         messages=(UserMessage("队头变了"), *c2.messages[1:]),
         tools=t2,
     )
-    tracked.complete(c5)
+    await tracked.complete(c5)
     assert monitor.records[4].break_section == "message[0]:user"
 
     # 通过 StreamOptions.session_id 覆盖会话键时独立冷启动，不污染 default-session
-    tracked.complete(c1, options=StreamOptions(session_id="override-session"))
+    await tracked.complete(c1, options=StreamOptions(session_id="override-session"))
     assert monitor.records[5].session_key == "override-session"
     assert monitor.records[5].break_section == "cold_start"
 
@@ -164,6 +189,8 @@ def test_cache_monitor_attributes_prefix_breaks_and_context_composition() -> Non
 
 # 验收 2：Layer 2 iter_react 与 run_react 完整透传 StreamOptions 到 ModelInvoker.stream
 def test_iter_react_and_run_react_forward_stream_options() -> None:
+    from personal_assistant.agent import Tool, ToolRegistry, TurnEnd, iter_react, run_react
+
     opts = StreamOptions(session_id="sess-42", cache_retention="long", reasoning="low")
     llm = _OptionsRecordingLLM(
         [
@@ -188,6 +215,9 @@ def test_iter_react_and_run_react_forward_stream_options() -> None:
 
 # 验收 3：动静彻底分离——日期移出 system_prompt 进入用户消息信封，跨自然日（无过期归档）零击穿缓存
 def test_static_system_prompt_and_cross_midnight_append_cache_hit(tmp_path: Path) -> None:
+    from personal_assistant.assistant.app import AssistantApp
+    from personal_assistant.assistant.prompts import format_system_prompt, format_user_envelope
+
     current_day = date(2026, 11, 26)
     fake_now = [100.0]
     llm = _OptionsRecordingLLM(
@@ -248,6 +278,8 @@ def test_static_system_prompt_and_cross_midnight_append_cache_hit(tmp_path: Path
 
 # 验收 4：前情摘要迁出 system_prompt（压缩变更摘要不伤 system 缓存）+ 5 分钟空闲 TTL 自动免费刷新
 def test_compaction_summary_kept_out_of_system_prompt_and_idle_ttl_refresh(tmp_path: Path) -> None:
+    from personal_assistant.assistant.app import AssistantApp
+
     fake_now = [1000.0]
     llm = _OptionsRecordingLLM(
         [
@@ -298,6 +330,10 @@ def test_compaction_summary_kept_out_of_system_prompt_and_idle_ttl_refresh(tmp_p
 
 # 验收 5：按块粘性边界裁剪彻底消灭超窗后“每轮滑窗 0% 历史命中”
 def test_chunked_history_eliminates_per_turn_head_slide_cache_miss(tmp_path: Path) -> None:
+    from personal_assistant.assistant.app import AssistantApp
+    from personal_assistant.assistant.consolidator import ConsolidationPolicy
+    from personal_assistant.assistant.context import select_chunked_history
+
     # 先测纯函数 select_chunked_history：未超上限保持 floor 不动；超上限一次切块并推进 floor
     msgs = [
         {"id": i + 1, "role": "user" if i % 2 == 0 else "assistant", "content": f"M{i+1}:" + ("a" * 300)}
@@ -341,6 +377,8 @@ def test_chunked_history_eliminates_per_turn_head_slide_cache_miss(tmp_path: Pat
 
 # 验收 6：激活 convert_to_llm 粘性高水位非破坏性投影——低水位 0 改动，超水位折叠旧大输出并锁定边界，原文完整保留在 TurnEnd.messages
 def test_sticky_high_water_turn_projector_folds_nondestructively_and_recovers_append(tmp_path: Path) -> None:
+    from personal_assistant.agent import Tool, TurnEnd
+    from personal_assistant.assistant.app import AssistantApp
     offload_hint = (
         '…（输出已截断：以上为第 1-20 行预览，完整共 500 行，已保存至 data/workspace/tool_outputs/demo.txt；'
         '可用 read_markdown(path="data/workspace/tool_outputs/demo.txt", start_line=21, end_line=220) 续读）'
@@ -416,6 +454,8 @@ def test_sticky_high_water_turn_projector_folds_nondestructively_and_recovers_ap
 
 # 回归测试 7（Reviewer Blocker 1）：超长不可折叠用户输入 + 连续等长工具输出不触发每步抖动，且超长 read_markdown 行绝不反向放大输出
 def test_turn_projector_hysteresis_no_thrashing_and_never_expands() -> None:
+    from personal_assistant.assistant.context import TurnContextProjector
+
     projector = TurnContextProjector(trigger_chars=5000, keep_tail_messages=4, min_result_chars=800)
     # 1. 含超长单行 read_markdown(...) 代码文本的工具结果：绝不能因拼接指针而比原文更长
     long_code_line = 'call_info = read_markdown(path="huge.md") # ' + ("z" * 900)
@@ -458,6 +498,9 @@ def test_turn_projector_hysteresis_no_thrashing_and_never_expands() -> None:
 # 回归测试 8（Reviewer Blocker 2 + Nits）：跨午夜并发归档不丢清理、ttl=0 实时刷新、空保存沉淀保住 system_prompt 且仅清 floor
 def test_concurrent_midnight_archive_ttl_zero_and_empty_consolidation_callback(tmp_path: Path) -> None:
     import json
+
+    from personal_assistant.assistant.app import AssistantApp
+    from personal_assistant.assistant.consolidator import ConsolidationPolicy
 
     fake_now = [500.0]
     current_day = date(2026, 11, 26)
@@ -584,7 +627,7 @@ def test_concurrent_midnight_archive_ttl_zero_and_empty_consolidation_callback(t
 
 
 # 回归测试 9（Reviewer CacheMonitor Nits）：有界/无界一致、system 增删/列表缩短定位、空白 session_id 回退与字典隔离
-def test_cache_monitor_edge_cases_bounded_parity_and_isolation() -> None:
+async def test_cache_monitor_edge_cases_bounded_parity_and_isolation() -> None:
     from personal_assistant.ai.cache import _context_segments, _join_segments, _locate_prefix_break
 
     bounded = CacheMonitor(max_records=3, max_sessions=2)
@@ -624,11 +667,11 @@ def test_cache_monitor_edge_cases_bounded_parity_and_isolation() -> None:
     assert rec_real.break_section == "cold_start"
 
     # TrackingModelClient 对纯空白 session_id 回退至默认 session_key，保留带空格 chat_id 不错配
-    llm = _OptionsRecordingLLM([AssistantMessage.from_text("ok"), AssistantMessage.from_text("ok2")])
+    llm = _AsyncOptionsRecordingLLM([AssistantMessage.from_text("ok"), AssistantMessage.from_text("ok2")])
     mon = CacheMonitor()
     tracked = mon.wrap(llm, session_key="  spaced-id  ")
-    tracked.complete(ctxs[0][1], options=StreamOptions(session_id="   "))
-    tracked.complete(ctxs[0][1], options=StreamOptions(session_id="  spaced-id  "))
+    await tracked.complete(ctxs[0][1], options=StreamOptions(session_id="   "))
+    await tracked.complete(ctxs[0][1], options=StreamOptions(session_id="  spaced-id  "))
     assert mon.summary(session_key="  spaced-id  ")["llm_calls"] == 2
     assert _locate_prefix_break(None, _context_segments(ctxs[0][1])) == "cold_start"
 
@@ -637,7 +680,10 @@ def test_cache_monitor_edge_cases_bounded_parity_and_isolation() -> None:
 def test_context_assembler_standalone_and_summary_reminder_isolation(tmp_path: Path) -> None:
     import pytest
 
+    from personal_assistant.agent import Tool, ToolRegistry
+    from personal_assistant.assistant.context import ContextAssembler, TurnContextProjector
     from personal_assistant.assistant.memory import MemoryStore
+    from personal_assistant.assistant.prompts import format_compaction_summary
 
     # 1. 空摘要返回空串；各类闭合/未闭合/多斜杠/嵌套/全角/Unicode 连字符/零宽 Cf 逃逸变体均须被彻底中和，且不破坏正常箭头
     assert format_compaction_summary("   ") == ""
@@ -744,6 +790,9 @@ def test_context_assembler_standalone_and_summary_reminder_isolation(tmp_path: P
 def test_hot_chat_background_consolidation_preserves_system_prompt_and_refreshes_on_ttl_or_refresh(
     tmp_path: Path,
 ) -> None:
+    from personal_assistant.assistant.app import AssistantApp
+    from personal_assistant.assistant.consolidator import ConsolidationPolicy
+    from personal_assistant.assistant.prompts import format_system_prompt
     import json
 
     from personal_assistant.assistant.cli import _handle_repl_command
@@ -832,7 +881,7 @@ def test_hot_chat_background_consolidation_preserves_system_prompt_and_refreshes
 
 
 # 验收 12（Issue #113）：TokenUsage 三元守恒（cache_read / cache_write / uncached_input）与 Anthropic 缓存写入解析及边界夹紧
-def test_ternary_token_usage_reconciliation_and_anthropic_cache_write_tokens() -> None:
+async def test_ternary_token_usage_reconciliation_and_anthropic_cache_write_tokens() -> None:
     from personal_assistant.ai import AnthropicMessagesProvider, ModelProfile
 
     # 1. TokenUsage 三元属性恒等式与越界下限夹紧
@@ -862,38 +911,35 @@ def test_ternary_token_usage_reconciliation_and_anthropic_cache_write_tokens() -
     ctx = Context(messages=(UserMessage("测试三元计数"),))
 
     # 2. Anthropic message_start + message_delta（含 null 覆盖防护）完整保留 cache_write_tokens 且严格三元守恒
-    def fake_anth_stream(
+    async def fake_anth_stream(
         url: str,
         payload: dict[str, object],
         headers: dict[str, str],
-        *,
-        abort_signal=None,
-    ) -> Iterator[str]:
-        del url, payload, headers, abort_signal
-        return iter(
-            [
-                "event: message_start\n",
-                'data: {"type":"message_start","message":{"usage":{"input_tokens":120,"cache_read_input_tokens":600,"cache_creation_input_tokens":280,"output_tokens":5}}}\n',
-                "\n",
-                "event: content_block_start\n",
-                'data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n',
-                "\n",
-                "event: content_block_delta\n",
-                'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"收到"}}\n',
-                "\n",
-                "event: content_block_stop\n",
-                'data: {"type":"content_block_stop","index":0}\n',
-                "\n",
-                "event: message_delta\n",
-                'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":null,"cache_read_input_tokens":null,"cache_creation_input_tokens":null,"output_tokens":42}}\n',
-                "\n",
-                "event: message_stop\n",
-                'data: {"type":"message_stop"}\n',
-                "\n",
-            ]
-        )
+    ) -> AsyncIterator[str]:
+        del url, payload, headers
+        for line in (
+            "event: message_start\n",
+            'data: {"type":"message_start","message":{"usage":{"input_tokens":120,"cache_read_input_tokens":600,"cache_creation_input_tokens":280,"output_tokens":5}}}\n',
+            "\n",
+            "event: content_block_start\n",
+            'data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n',
+            "\n",
+            "event: content_block_delta\n",
+            'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"收到"}}\n',
+            "\n",
+            "event: content_block_stop\n",
+            'data: {"type":"content_block_stop","index":0}\n',
+            "\n",
+            "event: message_delta\n",
+            'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":null,"cache_read_input_tokens":null,"cache_creation_input_tokens":null,"output_tokens":42}}\n',
+            "\n",
+            "event: message_stop\n",
+            'data: {"type":"message_stop"}\n',
+            "\n",
+        ):
+            yield line
 
-    evs = list(AnthropicMessagesProvider(post_stream=fake_anth_stream).stream(anth_model, ctx))
+    evs = [ev async for ev in AnthropicMessagesProvider(post_stream=fake_anth_stream).stream(anth_model, ctx)]
     done = evs[-1]
     assert isinstance(done, StreamDone) and done.usage is not None
     assert done.usage == TokenUsage(
@@ -913,29 +959,26 @@ def test_ternary_token_usage_reconciliation_and_anthropic_cache_write_tokens() -
     )
 
     # 3. 边界夹紧：异常负值/全零/仅 message_delta 更新 cache_creation_input_tokens 均保持非负与三元守恒
-    def fake_anth_edge_stream(
+    async def fake_anth_edge_stream(
         url: str,
         payload: dict[str, object],
         headers: dict[str, str],
-        *,
-        abort_signal=None,
-    ) -> Iterator[str]:
-        del url, payload, headers, abort_signal
-        return iter(
-            [
-                "event: message_start\n",
-                'data: {"type":"message_start","message":{"usage":{"input_tokens":-10,"cache_read_input_tokens":-5,"cache_creation_input_tokens":0}}}\n',
-                "\n",
-                "event: message_delta\n",
-                'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":20,"cache_creation_input_tokens":180,"output_tokens":12}}\n',
-                "\n",
-                "event: message_stop\n",
-                'data: {"type":"message_stop"}\n',
-                "\n",
-            ]
-        )
+    ) -> AsyncIterator[str]:
+        del url, payload, headers
+        for line in (
+            "event: message_start\n",
+            'data: {"type":"message_start","message":{"usage":{"input_tokens":-10,"cache_read_input_tokens":-5,"cache_creation_input_tokens":0}}}\n',
+            "\n",
+            "event: message_delta\n",
+            'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":20,"cache_creation_input_tokens":180,"output_tokens":12}}\n',
+            "\n",
+            "event: message_stop\n",
+            'data: {"type":"message_stop"}\n',
+            "\n",
+        ):
+            yield line
 
-    edge_evs = list(AnthropicMessagesProvider(post_stream=fake_anth_edge_stream).stream(anth_model, ctx))
+    edge_evs = [ev async for ev in AnthropicMessagesProvider(post_stream=fake_anth_edge_stream).stream(anth_model, ctx)]
     edge_done = edge_evs[-1]
     assert isinstance(edge_done, StreamDone) and edge_done.usage is not None
     assert edge_done.usage == TokenUsage(

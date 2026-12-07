@@ -1,15 +1,12 @@
-"""Layer 1 OpenAI Chat Completions 协议翻译器（api = "openai-completions"）：双向翻译中立 Context 与 12 种统一事件。"""
+"""Layer 1 OpenAI Chat Completions 纯异步协议翻译器（api = "openai-completions"）：双向翻译中立 Context 与 12 种统一事件。"""
 from __future__ import annotations
 
-import threading
-import time
 import json
-from collections.abc import Iterator, Mapping
+import time
+from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass, field
-from urllib.error import HTTPError
 
 from personal_assistant.ai.protocol import (
-    AbortSignal,
     AssistantBlock,
     AssistantMessage,
     AssistantMessageEvent,
@@ -38,13 +35,13 @@ from personal_assistant.ai.protocol import (
     clamp_thinking_level,
 )
 from personal_assistant.ai.providers.http import (
-    PostStream,
+    AsyncPostStream,
+    AsyncProviderHttpClient,
+    ProviderHttpStatusError,
+    _aclose_async_iter,
+    aiter_sse_events,
     build_stream_error,
-    default_post_stream,
-    format_http_error,
-    iter_sse_events,
     non_negative_int,
-    raise_if_aborted,
 )
 
 _STREAM_OPTIONS_MARKERS = ("stream_options", "include_usage")
@@ -132,13 +129,31 @@ class _ToolCallAcc:
     args: list[str] = field(default_factory=list)
 
 
-# OpenAI Chat Completions 翻译器：提供清晰子类扩展点供内建推理方言（openai_reasoning）与外部插件复用
+# OpenAI Chat Completions 纯异步翻译器：提供清晰子类扩展点供内建推理方言（openai_reasoning）与外部插件复用
 @dataclass
 class OpenAICompletionsProvider:
     api: str = "openai-completions"
-    post_stream: PostStream = field(default=default_post_stream, kw_only=True)
-    _compat_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+    http_client: AsyncProviderHttpClient | None = field(default=None, kw_only=True)
+    post_stream: AsyncPostStream | None = field(default=None, kw_only=True)
+    _owned_http_client: AsyncProviderHttpClient | None = field(default=None, init=False, repr=False)
     _stream_usage_unsupported: set[tuple[str, str]] = field(default_factory=set, init=False, repr=False)
+
+    # 解析实际使用的异步流式 POST 函数（优先显式注入，其次外部客户端，最后懒创建自有 httpx 连接池）
+    def _resolve_post_stream(self) -> AsyncPostStream:
+        if self.post_stream is not None:
+            return self.post_stream
+        if self.http_client is not None:
+            return self.http_client.post_stream
+        if self._owned_http_client is None:
+            self._owned_http_client = AsyncProviderHttpClient()
+        return self._owned_http_client.post_stream
+
+    # 异步关闭仅由本翻译器懒创建的底层 httpx 客户端（绝不误关外部注入的共享客户端）
+    async def aclose(self) -> None:
+        if self._owned_http_client is not None:
+            client = self._owned_http_client
+            self._owned_http_client = None
+            await client.aclose()
 
     # 返回流式解析时需翻译为 ThinkingStart/Delta/End 的 delta 思维链字段名（默认为空，子类可重写）
     def _thinking_delta_fields(self) -> tuple[str, ...]:
@@ -212,13 +227,11 @@ class OpenAICompletionsProvider:
 
     # 查询目标端点是否已记录不支持 stream_options
     def _supports_stream_usage(self, url: str, model_id: str) -> bool:
-        with self._compat_lock:
-            return (url, model_id) not in self._stream_usage_unsupported
+        return (url, model_id) not in self._stream_usage_unsupported
 
     # 标记目标端点不支持 stream_options，后续调用直接跳过该字段
     def _mark_stream_usage_unsupported(self, url: str, model_id: str) -> None:
-        with self._compat_lock:
-            self._stream_usage_unsupported.add((url, model_id))
+        self._stream_usage_unsupported.add((url, model_id))
 
     # 组装 /chat/completions 的请求地址、JSON 载荷与鉴权头
     def _build_request(
@@ -242,83 +255,54 @@ class OpenAICompletionsProvider:
         headers = {"Authorization": f"Bearer {model.api_key}"}
         return url, payload, headers
 
-    # 打开 OpenAI SSE 行流；首包前若明确因 stream_options/include_usage 返回 400 且未取消则降级重试一次
-    def _open_stream(
+    # 异步打开 OpenAI SSE 行流；首包前若明确因 stream_options/include_usage 返回 400 则精准降级重试一次
+    async def _open_stream(
         self,
         url: str,
         model_id: str,
         payload: dict[str, object],
         headers: dict[str, str],
-        *,
-        abort_signal: AbortSignal | None = None,
-    ) -> Iterator[str]:
-        raise_if_aborted(abort_signal)
+    ) -> AsyncIterator[str]:
+        post_stream_fn = self._resolve_post_stream()
         yielded_any = False
-        first_iter: Iterator[str] | None = None
+        first_iter: AsyncIterator[str] | None = None
         try:
             try:
-                first_iter = self.post_stream(url, payload, headers, abort_signal=abort_signal)
-                for line in first_iter:
-                    raise_if_aborted(abort_signal)
+                first_iter = post_stream_fn(url, payload, headers)
+                async for line in first_iter:
                     yielded_any = True
                     yield line
                 return
             finally:
                 if first_iter is not None:
-                    close_fn = getattr(first_iter, "close", None)
-                    if callable(close_fn):
-                        close_fn()
-        except HTTPError as error:
-            if abort_signal is not None and abort_signal.aborted:
-                try:
-                    error.close()
-                except (OSError, ValueError, AttributeError):
-                    pass
-                raise_if_aborted(abort_signal)
-            formatted_error, error_text = format_http_error(error)
-            raise_if_aborted(abort_signal)
+                    await _aclose_async_iter(first_iter)
+        except ProviderHttpStatusError as error:
+            diag_text = f"{error.reason} {error.body_preview}".strip()
             if (
-                error.code != 400
+                error.status_code != 400
                 or yielded_any
                 or "stream_options" not in payload
-                or not _is_stream_options_incompat(error_text)
+                or not _is_stream_options_incompat(diag_text)
             ):
-                if formatted_error is error:
-                    raise
-                raise formatted_error from error
+                raise
             self._mark_stream_usage_unsupported(url, model_id)
             fallback_payload = {k: v for k, v in payload.items() if k != "stream_options"}
-            second_iter: Iterator[str] | None = None
+            second_iter: AsyncIterator[str] | None = None
             try:
-                try:
-                    second_iter = self.post_stream(url, fallback_payload, headers, abort_signal=abort_signal)
-                    for line in second_iter:
-                        raise_if_aborted(abort_signal)
-                        yield line
-                finally:
-                    if second_iter is not None:
-                        close_fn2 = getattr(second_iter, "close", None)
-                        if callable(close_fn2):
-                            close_fn2()
-            except HTTPError as retry_error:
-                if abort_signal is not None and abort_signal.aborted:
-                    try:
-                        retry_error.close()
-                    except (OSError, ValueError, AttributeError):
-                        pass
-                    raise_if_aborted(abort_signal)
-                formatted_retry, _ = format_http_error(retry_error)
-                if formatted_retry is retry_error:
-                    raise
-                raise formatted_retry from retry_error
+                second_iter = post_stream_fn(url, fallback_payload, headers)
+                async for line in second_iter:
+                    yield line
+            finally:
+                if second_iter is not None:
+                    await _aclose_async_iter(second_iter)
 
-    # 执行完整 5 步翻译管道：发请求、读 SSE、按块状态机吐出 12 种统一事件，异常收敛为 StreamError
-    def stream(
+    # 执行完整 5 步纯异步翻译管道：发请求、读 SSE、按块状态机吐出 12 种统一事件；普通异常收敛为 StreamError，CancelledError 原样穿透
+    async def stream(
         self,
         model: ModelProfile,
         context: Context,
         options: StreamOptions | None = None,
-    ) -> Iterator[AssistantMessageEvent]:
+    ) -> AsyncIterator[AssistantMessageEvent]:
         t0 = time.perf_counter()
         blocks: list[AssistantBlock] = []
         usage: TokenUsage | None = None
@@ -340,34 +324,33 @@ class OpenAICompletionsProvider:
         def snapshot() -> AssistantMessage:
             return AssistantMessage(blocks=tuple(blocks))
 
-        # 闭合当前打开的思维链内容块并产出 ThinkingEnd
-        def close_thinking() -> Iterator[AssistantMessageEvent]:
+        # 闭合当前打开的思维链内容块并返回 ThinkingEnd（未打开时返回 None）
+        def close_thinking() -> AssistantMessageEvent | None:
             nonlocal thinking_open
             if thinking_open and thinking_idx is not None:
                 full = "".join(thinking_buf)
                 blocks[thinking_idx] = ThinkingBlock(text=full)
                 thinking_open = False
-                yield ThinkingEnd(content_index=thinking_idx, text=full, partial=snapshot())
+                return ThinkingEnd(content_index=thinking_idx, text=full, partial=snapshot())
+            return None
 
-        # 闭合当前打开的正文内容块并产出 TextEnd
-        def close_text() -> Iterator[AssistantMessageEvent]:
+        # 闭合当前打开的正文内容块并返回 TextEnd（未打开时返回 None）
+        def close_text() -> AssistantMessageEvent | None:
             nonlocal text_open
             if text_open and text_idx is not None:
                 full = "".join(text_buf)
                 blocks[text_idx] = TextBlock(text=full)
                 text_open = False
-                yield TextEnd(content_index=text_idx, text=full, partial=snapshot())
+                return TextEnd(content_index=text_idx, text=full, partial=snapshot())
+            return None
 
-        abort_signal = options.abort_signal if options is not None else None
         yield StreamStart(partial=snapshot())
 
-        line_iter: Iterator[str] | None = None
+        line_iter: AsyncIterator[str] | None = None
         try:
-            raise_if_aborted(abort_signal)
             url, payload, headers = self._build_request(model, context, options)
-            line_iter = self._open_stream(url, model.model, payload, headers, abort_signal=abort_signal)
-            for _, data_str in iter_sse_events(line_iter):
-                raise_if_aborted(abort_signal)
+            line_iter = self._open_stream(url, model.model, payload, headers)
+            async for _, data_str in aiter_sse_events(line_iter):
                 if data_str == "[DONE]":
                     break
                 chunk = json.loads(data_str)
@@ -391,7 +374,9 @@ class OpenAICompletionsProvider:
                     if isinstance(thinking_piece, str) and thinking_piece:
                         if ttft_ms is None:
                             ttft_ms = round((time.perf_counter() - t0) * 1000, 3)
-                        yield from close_text()
+                        closed_text = close_text()
+                        if closed_text is not None:
+                            yield closed_text
                         if not thinking_open:
                             thinking_idx = len(blocks)
                             thinking_buf = []
@@ -411,7 +396,9 @@ class OpenAICompletionsProvider:
                 if isinstance(piece, str) and piece:
                     if ttft_ms is None:
                         ttft_ms = round((time.perf_counter() - t0) * 1000, 3)
-                    yield from close_thinking()
+                    closed_thinking = close_thinking()
+                    if closed_thinking is not None:
+                        yield closed_thinking
                     if not text_open:
                         text_idx = len(blocks)
                         text_buf = []
@@ -427,8 +414,12 @@ class OpenAICompletionsProvider:
                 if isinstance(raw_tool_calls, (list, tuple)):
                     valid_tcs = [tc for tc in raw_tool_calls if isinstance(tc, dict)]
                     if valid_tcs:
-                        yield from close_thinking()
-                        yield from close_text()
+                        closed_thinking = close_thinking()
+                        if closed_thinking is not None:
+                            yield closed_thinking
+                        closed_text = close_text()
+                        if closed_text is not None:
+                            yield closed_text
                     for pos, tc in enumerate(valid_tcs):
                         if ttft_ms is None:
                             ttft_ms = round((time.perf_counter() - t0) * 1000, 3)
@@ -488,9 +479,12 @@ class OpenAICompletionsProvider:
                                 arguments="".join(acc.args),
                             )
 
-            raise_if_aborted(abort_signal)
-            yield from close_thinking()
-            yield from close_text()
+            closed_thinking = close_thinking()
+            if closed_thinking is not None:
+                yield closed_thinking
+            closed_text = close_text()
+            if closed_text is not None:
+                yield closed_text
             for slot_idx, (block_idx, acc) in sorted(tool_slots.items(), key=lambda item: item[1][0]):
                 final_call = ToolCall(
                     id=acc.id or f"call_{slot_idx}",
@@ -515,10 +509,7 @@ class OpenAICompletionsProvider:
                 blocks=blocks,
                 usage=usage,
                 started_at=t0,
-                abort_signal=abort_signal,
             )
         finally:
             if line_iter is not None:
-                close_fn = getattr(line_iter, "close", None)
-                if callable(close_fn):
-                    close_fn()
+                await _aclose_async_iter(line_iter)

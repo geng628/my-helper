@@ -5,12 +5,17 @@ import os
 import sys
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from personal_assistant.ai import default_registry
-from personal_assistant.assistant import commands as commands_mod
 from personal_assistant.shared import primitives as primitives_mod
+
+try:
+    from personal_assistant.assistant import commands as commands_mod
+except ImportError:
+    commands_mod = None
 
 _HOST_ENV_VARS = (
     "LLM_MODE",
@@ -45,7 +50,7 @@ _HOST_ENV_VARS = (
 )
 
 _ORIG_LOAD_DOTENV = primitives_mod.load_dotenv
-_ORIG_LOAD_MODELS_CONFIG = commands_mod.ToolsConfig.load_models_config
+_ORIG_LOAD_MODELS_CONFIG = commands_mod.ToolsConfig.load_models_config if commands_mod is not None else None
 _REAL_REPO_ROOT = primitives_mod.REPO_ROOT.resolve()
 _REPO_DOTENV = (_REAL_REPO_ROOT / ".env").resolve()
 _REPO_CONFIG_DIR = (_REAL_REPO_ROOT / "config").resolve()
@@ -78,23 +83,24 @@ def isolate_host_environment(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
         if current_fn is _ORIG_LOAD_DOTENV or getattr(current_fn, "__name__", "") == "_guarded_load_dotenv":
             monkeypatch.setattr(mod, "load_dotenv", _guarded_load_dotenv)
 
-    # 拦截读取仓库真实 config/models.dsl 或 models.json；测试构造的临时配置目录正常放行
-    def _guarded_load_models_config(
-        self: commands_mod.ToolsConfig,
-        config_dir: Path | None = None,
-        *,
-        write_json: bool = False,
-    ) -> object:
-        resolved_dir = (
-            Path(config_dir).resolve()
-            if config_dir is not None
-            else (self.config_path.parent.resolve() if self.config_path is not None else None)
-        )
-        if resolved_dir is None or resolved_dir == _REPO_CONFIG_DIR:
-            return None
-        return _ORIG_LOAD_MODELS_CONFIG(self, config_dir, write_json=write_json)
+    if commands_mod is not None and _ORIG_LOAD_MODELS_CONFIG is not None:
+        # 拦截读取仓库真实 config/models.dsl 或 models.json；测试构造的临时配置目录正常放行
+        def _guarded_load_models_config(
+            self: Any,
+            config_dir: Path | None = None,
+            *,
+            write_json: bool = False,
+        ) -> object:
+            resolved_dir = (
+                Path(config_dir).resolve()
+                if config_dir is not None
+                else (self.config_path.parent.resolve() if self.config_path is not None else None)
+            )
+            if resolved_dir is None or resolved_dir == _REPO_CONFIG_DIR:
+                return None
+            return _ORIG_LOAD_MODELS_CONFIG(self, config_dir, write_json=write_json)
 
-    monkeypatch.setattr(commands_mod.ToolsConfig, "load_models_config", _guarded_load_models_config)
+        monkeypatch.setattr(commands_mod.ToolsConfig, "load_models_config", _guarded_load_models_config)
 
     try:
         yield

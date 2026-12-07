@@ -379,9 +379,9 @@ def test_progressive_type_extension_tool_schema_to_tool() -> None:
 
 # 方法 3：子进程“可独立使用”测试——逐层剥离上层后，Layer 1 (ai) 与 Layer 1+2 (ai+agent) 均可独立运行，且顶层 evals 可独立调用
 def test_layers_run_independently_in_clean_subprocesses() -> None:
-    # 1. 单独使用 Layer 1 (ai)：只导 ai，零加载 agent/assistant/evals
+    # 1. 单独使用 Layer 1 (ai)：只导 ai，纯异步运行，零加载 shared/agent/assistant/evals
     code_ai = """
-import json, sys
+import asyncio, json, sys
 from personal_assistant.ai import (
     ApiProviderRegistry,
     CacheMonitor,
@@ -401,21 +401,26 @@ assert set(available_api_providers()) >= {
     "openai-reasoning",
 }
 schema = ToolSchema(name="echo", description="回显", parameters={"text": "内容"})
-def fake_stream(url, payload, headers, *, abort_signal=None):
+async def fake_stream(url, payload, headers):
     last_msg = payload["messages"][-1]["content"]
     yield 'data: ' + json.dumps({"choices": [{"delta": {"role": "assistant", "content": "ok:" + last_msg}}]}) + '\\n'
     yield 'data: ' + json.dumps({"choices": [], "usage": {"prompt_tokens": 100, "prompt_cache_hit_tokens": 60, "completion_tokens": 5}}) + '\\n'
     yield 'data: [DONE]\\n'
 
-reg = ApiProviderRegistry()
-reg.register(OpenAICompletionsProvider(post_stream=fake_stream))
-profile = ModelProfile(name="m", api="openai-completions", base_url="http://x/v1", model="m", api_key="k")
-monitor = CacheMonitor()
-llm = monitor.wrap(ModelClient(profile=profile, registry=reg), session_key="s1")
-r1 = llm.complete(Context(messages=(UserMessage("hi"),), tools=(schema,)))
-r2 = llm.complete(Context(messages=(UserMessage("hi"), r1, UserMessage("next")), tools=(schema,)))
+async def main():
+    reg = ApiProviderRegistry()
+    reg.register(OpenAICompletionsProvider(post_stream=fake_stream))
+    profile = ModelProfile(name="m", api="openai-completions", base_url="http://x/v1", model="m", api_key="k")
+    monitor = CacheMonitor()
+    llm = monitor.wrap(ModelClient(profile=profile, registry=reg), session_key="s1")
+    r1 = await llm.complete(Context(messages=(UserMessage("hi"),), tools=(schema,)))
+    r2 = await llm.complete(Context(messages=(UserMessage("hi"), r1, UserMessage("next")), tools=(schema,)))
+    await reg.aclose_all()
+    return r2.text, monitor.summary()["cached_tokens"]
+
+reply_text, cached = asyncio.run(main())
 leaked = [m for m in sys.modules if m in {"evals", "plugins"} or m.startswith(("personal_assistant.shared", "personal_assistant.agent", "personal_assistant.assistant", "personal_assistant.eval", "evals.", "plugins."))]
-print(json.dumps({"reply": r2.text, "cached": monitor.summary()["cached_tokens"], "leaked": leaked}))
+print(json.dumps({"reply": reply_text, "cached": cached, "leaked": leaked}))
 """
     res_ai = subprocess.run(
         [sys.executable, "-c", code_ai],
@@ -503,7 +508,7 @@ print(json.dumps({"has_main": callable(evals.main), "leaked": leaked}))
 
 
 # 测试 Slot-4 ApiProvider 翻译器插件加载、局部隔离注册表与全局注册表分发
-def test_api_provider_registry_and_plugin_loading(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_api_provider_registry_and_plugin_loading(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from personal_assistant.agent.plugins import PluginManager
     from personal_assistant.ai import (
         ApiProviderRegistry,
@@ -518,11 +523,11 @@ def test_api_provider_registry_and_plugin_loading(tmp_path: Path, monkeypatch: p
     plugin_file.write_text(
         "from personal_assistant.agent.plugins import Plugin\n"
         "from personal_assistant.ai import AssistantMessage, StreamDone, StreamStart, TextDelta, TextEnd, TextStart\n"
-        "# 测试用假协议翻译器实现（ApiProvider）\n"
+        "# 测试用假异步协议翻译器实现（ApiProvider）\n"
         "class DummyApiProvider:\n"
         "    api = 'dummy-test-api'\n"
-        "    # 流式产出带模型名的固定回复\n"
-        "    def stream(self, model, context, options=None):\n"
+        "    # 异步流式产出带模型名的固定回复\n"
+        "    async def stream(self, model, context, options=None):\n"
         "        text = f'dummy:{model.model}'\n"
         "        msg = AssistantMessage.from_text(text, stop_reason='stop')\n"
         "        yield StreamStart(partial=AssistantMessage())\n"
@@ -530,6 +535,9 @@ def test_api_provider_registry_and_plugin_loading(tmp_path: Path, monkeypatch: p
         "        yield TextDelta(content_index=0, text=text, partial=msg)\n"
         "        yield TextEnd(content_index=0, text=text, partial=msg)\n"
         "        yield StreamDone(reason='stop', message=msg)\n"
+        "    # 异步关闭句柄\n"
+        "    async def aclose(self):\n"
+        "        return None\n"
         "# 测试用主板插件子类\n"
         "class DummyProviderPlugin(Plugin):\n"
         "    plugin_id = 'dummy-test-api'\n"
@@ -551,13 +559,13 @@ def test_api_provider_registry_and_plugin_loading(tmp_path: Path, monkeypatch: p
     local_reg = ApiProviderRegistry(providers)
     local_client = from_env(registry=local_reg)
     assert isinstance(local_client, ModelInvoker)
-    assert local_client.complete(Context(messages=(UserMessage("hi"),))).text == "dummy:claude-test"
+    assert (await local_client.complete(Context(messages=(UserMessage("hi"),)))).text == "dummy:claude-test"
 
     # 2. 显式调用 register_api_provider 后全局亦可分发
     register_api_provider(providers["dummy-test-api"])
     client = from_env()
     assert isinstance(client, ModelInvoker)
-    assert client.complete(Context(messages=(UserMessage("hi"),))).text == "dummy:claude-test"
+    assert (await client.complete(Context(messages=(UserMessage("hi"),)))).text == "dummy:claude-test"
 
 
 # 验证 AST 依赖提取器能准确捕获产品包反向导入 evals/ 以及 evals/ 反向导入 assistant/cli.py 的各类写法

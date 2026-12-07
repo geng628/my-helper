@@ -1,4 +1,4 @@
-"""Layer 1 公共导出接口（对标 pi-ai ch04 三层抽象）：初始化内建翻译器并提供中立契约、统一入口与 KV 缓存观测。"""
+"""Layer 1 纯异步公共导出接口（对标 pi-ai ch04 三层抽象）：初始化内建翻译器并提供中立契约、统一入口与 KV 缓存观测。"""
 from __future__ import annotations
 
 from personal_assistant.ai.cache import (
@@ -15,8 +15,6 @@ from personal_assistant.ai.protocol import (
     CACHE_RETENTIONS,
     THINKING_BUDGETS,
     THINKING_LEVELS,
-    AbortController,
-    AbortSignal,
     ApiProvider,
     AssistantBlock,
     AssistantMessage,
@@ -31,7 +29,6 @@ from personal_assistant.ai.protocol import (
     ModelProfile,
     ModelsConfig,
     StopReason,
-    StreamAbortedError,
     StreamDone,
     StreamError,
     StreamOptions,
@@ -57,15 +54,17 @@ from personal_assistant.ai.protocol import (
 )
 from personal_assistant.ai.providers import (
     AnthropicMessagesProvider,
+    AsyncPostJson,
+    AsyncPostStream,
+    AsyncProviderHttpClient,
     GoogleGenAIProvider,
     OpenAICompletionsProvider,
     OpenAIReasoningProvider,
-    PostJson,
-    PostStream,
+    ProviderHttpStatusError,
+    aiter_sse_events,
     default_post_json,
     default_post_stream,
     extract_openai_usage,
-    iter_sse_events,
     register_builtin_providers,
 )
 from personal_assistant.ai.registry import (
@@ -86,14 +85,15 @@ from personal_assistant.ai.registry import (
 register_builtin_providers(default_registry())
 
 __all__ = [
-    "AbortController",
-    "AbortSignal",
     "AnthropicMessagesProvider",
     "ApiProvider",
     "ApiProviderRegistry",
     "AssistantBlock",
     "AssistantMessage",
     "AssistantMessageEvent",
+    "AsyncPostJson",
+    "AsyncPostStream",
+    "AsyncProviderHttpClient",
     "CACHE_RETENTIONS",
     "CacheMonitor",
     "CacheRetention",
@@ -111,10 +111,8 @@ __all__ = [
     "NoopModelClient",
     "OpenAICompletionsProvider",
     "OpenAIReasoningProvider",
-    "PostJson",
-    "PostStream",
+    "ProviderHttpStatusError",
     "StopReason",
-    "StreamAbortedError",
     "StreamDone",
     "StreamError",
     "StreamOptions",
@@ -139,6 +137,7 @@ __all__ = [
     "ToolSchema",
     "TrackingModelClient",
     "UserMessage",
+    "aiter_sse_events",
     "available_api_providers",
     "clamp_thinking_level",
     "complete",
@@ -150,7 +149,6 @@ __all__ = [
     "format_cache_summary",
     "from_env",
     "from_model_profile",
-    "iter_sse_events",
     "register_api_provider",
     "register_builtin_providers",
     "resolve_api_provider",
