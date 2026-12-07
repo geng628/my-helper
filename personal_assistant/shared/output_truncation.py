@@ -433,7 +433,7 @@ def _render_numbered_page(
     return f"{header}\n{prefix}\n{notice}" if prefix else f"{header}\n{notice}"
 
 
-# 流式逐行分页读取任意大小 UTF-8 文本文件（O(页大小) 内存，支持 start_line/end_line 与 0-based offset/limit）
+# 流式逐行分页读取任意大小 UTF-8 文本文件（按 readline 有界块读防超长单行 OOM，O(页大小) 内存）
 def read_text_file_page(
     target: Path,
     *,
@@ -444,7 +444,10 @@ def read_text_file_page(
     limit: int | None = None,
     max_lines: int = 400,
     max_bytes: int = 65536,
+    max_line_bytes: int = 256 * 1024,
 ) -> str:
+    if isinstance(max_line_bytes, bool) or not isinstance(max_line_bytes, int) or max_line_bytes < 1:
+        raise ValueError("max_line_bytes 必须是正整数。")
     use_offset = offset is not None or limit is not None
     if use_offset and (start_line is not None or end_line is not None):
         raise ValueError("不能同时混用 start_line/end_line 与 offset/limit，请二选一。")
@@ -470,13 +473,32 @@ def read_text_file_page(
         off, page_lim = 0, None
 
     page_lines: list[str] = []
+    page_bytes_accum = 0
+    page_cap = max_bytes + 4096
+    # 每次 readline 上限与单行保留前缀均严格有界，防止百兆单行在截断前撑爆内存
+    chunk_limit = min(max_line_bytes, max(max_bytes + 64, 65536))
+    keep_limit = min(max_line_bytes, max_bytes + 64)
     total = 0
     try:
         with target.open("r", encoding="utf-8", errors="strict") as stream:
-            for lineno, raw_line in enumerate(stream, start=1):
-                total = lineno
-                if s_line <= lineno <= e_line:
-                    page_lines.append(raw_line.rstrip("\r\n"))
+            while True:
+                chunk = stream.readline(chunk_limit)
+                if not chunk:
+                    break
+                total += 1
+                in_page = s_line <= total <= e_line and page_bytes_accum <= page_cap
+                kept = chunk[:keep_limit] if in_page else ""
+                while not chunk.endswith("\n"):
+                    nxt = stream.readline(chunk_limit)
+                    if not nxt:
+                        break
+                    if in_page and len(kept) < keep_limit:
+                        kept += nxt[: keep_limit - len(kept)]
+                    chunk = nxt
+                if in_page:
+                    clean_line = kept.rstrip("\r\n")
+                    page_lines.append(clean_line)
+                    page_bytes_accum += len(clean_line.encode("utf-8")) + 16
     except UnicodeDecodeError as error:
         raise ValueError("目标文件不是有效的 UTF-8 文本。") from error
     if total == 0:

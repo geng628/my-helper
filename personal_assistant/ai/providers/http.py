@@ -49,6 +49,9 @@ _GOOG_AIZA_RE = re.compile(r"(?<![A-Za-z0-9])AIza[A-Za-z0-9_-]{8,}")
 _QUERY_KEY_RE = re.compile(r"(?i)([?&]key=)[A-Za-z0-9._~%-]+")
 _URL_USERINFO_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)([^\s/?#]+)@")
 _MAX_HTTP_ERROR_BODY_BYTES = 1024
+MAX_HTTP_RESPONSE_BODY_BYTES = 16 * 1024 * 1024
+MAX_SSE_LINE_BYTES = 2 * 1024 * 1024
+_HTTP_READ_CHUNK_BYTES = 64 * 1024
 _SENSITIVE_REDIRECT_HEADERS = frozenset(
     {
         "authorization",
@@ -571,8 +574,53 @@ def _post_with_retry(
     raise RuntimeError("请求重试耗尽。")
 
 
-# 完整读取 HTTP 响应字节流并按 UTF-8 解码，支持读取阶段即时协同取消
-def _read_utf8_body(response: Any, abort_signal: AbortSignal | None = None) -> str:
+# 分块有界读取 HTTP 响应体字节流（预检 Content-Length 并封顶 max_bytes 防容器 OOM，兼容零参测试替身 read()）
+def _read_bounded_response_bytes(
+    response: Any,
+    *,
+    max_bytes: int,
+    abort_signal: AbortSignal | None = None,
+) -> bytes:
+    headers = getattr(response, "headers", None)
+    raw_cl = headers.get("Content-Length") if headers is not None and hasattr(headers, "get") else None
+    if raw_cl is not None:
+        try:
+            declared_len = int(str(raw_cl).strip())
+        except ValueError:
+            declared_len = -1
+        if declared_len > max_bytes:
+            raise ValueError(f"HTTP 响应体大小（{declared_len} 字节）超过上限（最大 {max_bytes} 字节）。")
+    buf = bytearray()
+    while True:
+        raise_if_aborted(abort_signal)
+        take = min(_HTTP_READ_CHUNK_BYTES, max_bytes - len(buf) + 1)
+        try:
+            chunk = response.read(take)
+        except TypeError:
+            if buf:
+                raise
+            raw = response.read()
+            raise_if_aborted(abort_signal)
+            if len(raw) > max_bytes:
+                raise ValueError(f"HTTP 响应体大小超过上限（最大 {max_bytes} 字节）。")
+            return raw
+        if not chunk:
+            break
+        buf.extend(chunk)
+        if len(buf) > max_bytes:
+            raise ValueError(f"HTTP 响应体大小超过上限（最大 {max_bytes} 字节）。")
+    raise_if_aborted(abort_signal)
+    return bytes(buf)
+
+
+# 有界读取 HTTP 响应字节流并按 UTF-8 解码，支持读取阶段即时协同取消与防 OOM 上限
+def _read_utf8_body(
+    response: Any,
+    abort_signal: AbortSignal | None = None,
+    *,
+    max_bytes: int | None = None,
+) -> str:
+    limit = MAX_HTTP_RESPONSE_BODY_BYTES if max_bytes is None else max_bytes
     unsub = (
         abort_signal.subscribe(lambda: _abort_response(response))
         if abort_signal is not None
@@ -581,8 +629,7 @@ def _read_utf8_body(response: Any, abort_signal: AbortSignal | None = None) -> s
     try:
         with response:
             raise_if_aborted(abort_signal)
-            raw = response.read()
-            raise_if_aborted(abort_signal)
+            raw = _read_bounded_response_bytes(response, max_bytes=limit, abort_signal=abort_signal)
             return raw.decode("utf-8")
     except StreamAbortedError:
         raise
@@ -638,10 +685,25 @@ def default_post_stream(
         else None
     )
     try:
+        line_limit = MAX_SSE_LINE_BYTES
+        readline_fn = getattr(response, "readline", None)
         with response:
-            for raw_line in response:
-                raise_if_aborted(abort_signal)
-                yield raw_line.decode("utf-8")
+            if callable(readline_fn):
+                while True:
+                    raise_if_aborted(abort_signal)
+                    raw_line = readline_fn(line_limit + 1)
+                    raise_if_aborted(abort_signal)
+                    if not raw_line:
+                        break
+                    if len(raw_line) > line_limit:
+                        raise ValueError(f"SSE 单行长度超过上限（最大 {line_limit} 字节）。")
+                    yield raw_line.decode("utf-8")
+            else:
+                for raw_line in response:
+                    raise_if_aborted(abort_signal)
+                    if len(raw_line) > line_limit:
+                        raise ValueError(f"SSE 单行长度超过上限（最大 {line_limit} 字节）。")
+                    yield raw_line.decode("utf-8")
             raise_if_aborted(abort_signal)
     except StreamAbortedError:
         raise

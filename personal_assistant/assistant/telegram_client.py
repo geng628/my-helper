@@ -29,6 +29,7 @@ DEFAULT_TELEGRAM_API_BASE = "https://api.telegram.org"
 TELEGRAM_MAX_MESSAGE_LEN = 4096
 TELEGRAM_MAX_CAPTION_LEN = 1024
 TELEGRAM_MAX_PHOTO_BYTES = 10 * 1024 * 1024
+MAX_TELEGRAM_JSON_RESPONSE_BYTES = 16 * 1024 * 1024
 MAX_TELEGRAM_ERROR_BODY_BYTES = 65536
 MAX_TELEGRAM_RETRY_AFTER_SECONDS = 300.0
 _DOWNLOAD_CHUNK_BYTES = 64 * 1024
@@ -377,8 +378,32 @@ class TelegramClient:
                 proxies=self._proxies,
                 allow_cross_origin_redirects=False,
             ) as response:
-                raw = response.read()
+                raw_cl = response.headers.get("Content-Length") if hasattr(response, "headers") else None
+                if raw_cl is not None:
+                    try:
+                        declared_len = int(str(raw_cl).strip())
+                    except ValueError:
+                        declared_len = -1
+                    if declared_len > MAX_TELEGRAM_JSON_RESPONSE_BYTES:
+                        raise TelegramAPIError(
+                            f"Telegram API {method} 响应体大小（{declared_len} 字节）超过上限（最大 {MAX_TELEGRAM_JSON_RESPONSE_BYTES} 字节）。",
+                            method=method,
+                        )
+                buf = bytearray()
+                while True:
+                    raise_if_aborted(abort_signal)
+                    take = min(_DOWNLOAD_CHUNK_BYTES, MAX_TELEGRAM_JSON_RESPONSE_BYTES - len(buf) + 1)
+                    chunk = response.read(take)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    if len(buf) > MAX_TELEGRAM_JSON_RESPONSE_BYTES:
+                        raise TelegramAPIError(
+                            f"Telegram API {method} 响应体大小超过上限（最大 {MAX_TELEGRAM_JSON_RESPONSE_BYTES} 字节）。",
+                            method=method,
+                        )
                 raise_if_aborted(abort_signal)
+                raw = bytes(buf)
         except StreamAbortedError:
             raise
         except urllib.error.HTTPError as exc:

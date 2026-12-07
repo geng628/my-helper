@@ -113,6 +113,33 @@ def is_public_ip(
     )
 
 
+# 解析标准与非规范 IP 字面量（覆盖短格式/八进制/十六进制/整数 IPv4、尾点与纯数字标签），防绕过 allow_fake_ip 守卫
+def _parse_literal_ip(host: str) -> tuple[bool, str | None]:
+    clean = host.split("%", 1)[0].rstrip(".")
+    if not clean:
+        return False, None
+    try:
+        return True, str(ipaddress.ip_address(clean))
+    except ValueError:
+        pass
+    try:
+        packed = socket.inet_aton(clean)
+        return True, socket.inet_ntoa(packed)
+    except OSError:
+        pass
+    labels = clean.split(".")
+    if 1 <= len(labels) <= 4 and all(
+        lbl
+        and (
+            lbl.isdigit()
+            or (lbl.startswith("0x") and len(lbl) > 2 and all(ch in "0123456789abcdef" for ch in lbl[2:]))
+        )
+        for lbl in labels
+    ):
+        return True, None
+    return False, None
+
+
 # 严格校验并解析公开 http/https URL，返回 (clean_url, hostname, port, pinned_ip)
 def resolve_and_validate_public_url(
     url: str,
@@ -142,11 +169,10 @@ def resolve_and_validate_public_url(
     port = raw_port if raw_port is not None else (443 if scheme == "https" else 80)
 
     ips: list[str] = []
-    is_literal_ip = False
-    try:
-        ips.append(str(ipaddress.ip_address(host.split("%", 1)[0])))
-        is_literal_ip = True
-    except ValueError:
+    is_literal_ip, literal_ip = _parse_literal_ip(host)
+    if literal_ip is not None:
+        ips.append(literal_ip)
+    else:
         try:
             infos = resolve_dns(host, port)
         except OSError as error:
@@ -247,7 +273,7 @@ def read_body_with_deadline(
     return b"".join(chunks)
 
 
-# 直连已校验的 pinned_ip 套接字并构造 HTTP/HTTPS 连接（忽略系统代理、消除二次 DNS 解析并复用 TLS 上下文）
+# 直连已校验的 pinned_ip 套接字并构造 HTTP/HTTPS 连接（在 TLS wrap_socket 前订阅 abort_signal 支持毫秒级打断慢握手）
 def connect_pinned(
     scheme: str,
     host: str,
@@ -255,13 +281,43 @@ def connect_pinned(
     pinned_ip: str,
     timeout: float,
     ssl_context: Any = None,
+    *,
+    abort_signal: AbortSignalLike | None = None,
+    abort_exc_factory: AbortExcFactory = FetchAbortedError,
 ) -> http.client.HTTPConnection:
+    _raise_if_aborted(abort_signal, abort_exc_factory)
     ascii_host = ascii_hostname(host)
     sock = socket.create_connection((pinned_ip, port), timeout=timeout)
+    unsub = (
+        abort_signal.subscribe(lambda s=sock: abort_http_connection(s, None))
+        if abort_signal is not None
+        else None
+    )
     try:
+        _raise_if_aborted(abort_signal, abort_exc_factory)
         if scheme == "https":
             ctx = ssl_context if ssl_context is not None else ssl.create_default_context()
-            sock = ctx.wrap_socket(sock, server_hostname=ascii_host)
+            if isinstance(ctx, ssl.SSLContext):
+                # wrap_socket 会接管底层 fd 并关闭原始 sock，延后握手以将取消回调挂在活跃 SSLSocket 上
+                tls_sock = ctx.wrap_socket(
+                    sock,
+                    server_hostname=ascii_host,
+                    do_handshake_on_connect=False,
+                )
+                sock = tls_sock
+                if unsub is not None:
+                    unsub()
+                    unsub = None
+                unsub = (
+                    abort_signal.subscribe(lambda s=tls_sock: abort_http_connection(s, None))
+                    if abort_signal is not None
+                    else None
+                )
+                _raise_if_aborted(abort_signal, abort_exc_factory)
+                tls_sock.do_handshake()
+            else:
+                sock = ctx.wrap_socket(sock, server_hostname=ascii_host)
+            _raise_if_aborted(abort_signal, abort_exc_factory)
             conn: http.client.HTTPConnection = http.client.HTTPSConnection(
                 ascii_host,
                 port,
@@ -272,9 +328,17 @@ def connect_pinned(
             conn = http.client.HTTPConnection(ascii_host, port, timeout=timeout)
         conn.sock = sock
         return conn
+    except Exception:
+        sock.close()
+        if abort_signal is not None and abort_signal.aborted:
+            raise abort_exc_factory(abort_signal.reason or "请求已取消") from None
+        raise
     except BaseException:
         sock.close()
         raise
+    finally:
+        if unsub is not None:
+            unsub()
 
 
 # 基于 http.client 直连钉住 IP 发起安全 GET 请求（逐跳重验重定向、跨源剥离敏感头、有界读与协同取消）
@@ -320,7 +384,16 @@ def pinned_http_get(
         prev_origin = origin
 
         target_path = encode_request_target(parts.path, parts.query)
-        conn = connect_pinned(scheme, host, port, pinned_ip, step_timeout, ssl_context=ssl_context)
+        conn = connect_pinned(
+            scheme,
+            host,
+            port,
+            pinned_ip,
+            step_timeout,
+            ssl_context=ssl_context,
+            abort_signal=abort_signal,
+            abort_exc_factory=abort_exc_factory,
+        )
         raw_sock = conn.sock
         unsub = (
             abort_signal.subscribe(lambda s=raw_sock, c=conn: abort_http_connection(s, c))

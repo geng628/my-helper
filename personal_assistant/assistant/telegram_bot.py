@@ -469,9 +469,13 @@ class TelegramBotRunner:
             self._log(f"对话回合异常：{safe_err}")
             self._safe_deliver(f"执行出错：{safe_err}")
 
-    # 面向后台定时/值班回合与普通回复的统一送达入口（失败时原样抛异常，绝不伪装送达）
+    # 面向后台定时/值班回合与普通回复的统一送达入口（接入轮询取消信号支持停机毫秒级打断，失败原样抛异常）
     def deliver(self, text: str) -> None:
-        self.client.send_message(self.config.allowed_chat_id, text)
+        self.client.send_message(
+            self.config.allowed_chat_id,
+            text,
+            abort_signal=self._poll_abort.signal,
+        )
 
     # 尽力送达辅助提示消息，吞掉二次网络错误并写入脱敏日志
     def _safe_deliver(self, text: str) -> None:
