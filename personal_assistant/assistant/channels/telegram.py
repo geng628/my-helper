@@ -476,8 +476,10 @@ class TelegramChannel:
         self._last_error: str = ""
         self._stopping: bool = False
         self._ready_event = asyncio.Event()
+        self._lifecycle_lock = asyncio.Lock()
         self._lifecycle_task: asyncio.Task[None] | None = None
         self._inbound_tasks: set[asyncio.Task[None]] = set()
+        self._aux_tasks: set[asyncio.Task[None]] = set()
         self._started_correlations: set[str] = set()
         self._secret_unsub: Callable[[], None] | None = None
         self._bus_unsubs: list[Callable[[], None]] = []
@@ -610,8 +612,13 @@ class TelegramChannel:
         self._client = client
         return client
 
-    # 非阻塞接入 EventBus 与 ChannelRegistry：拉起后台协程完成 getMe 握手、瞬态自动重连与长轮询
+    # 非阻塞接入 EventBus 与 ChannelRegistry：在生命周期锁保护下原子拉起后台握手、自动重连与长轮询任务
     async def start(self, bus: EventBus, registry: ChannelRegistry) -> None:
+        async with self._lifecycle_lock:
+            await self._start_locked(bus, registry)
+
+    # 持有 _lifecycle_lock 时执行启动装配，防止并发 start()/reconfigure() 覆盖孤儿轮询任务或产生凭据裂脑
+    async def _start_locked(self, bus: EventBus, registry: ChannelRegistry) -> None:
         if self._lifecycle_task is not None and not self._lifecycle_task.done():
             return
         self._bus = bus
@@ -649,14 +656,18 @@ class TelegramChannel:
         self._bot_username = ""
         self._last_error = ""
         await self._emit_status()
-
         self._lifecycle_task = asyncio.create_task(
             self._run_lifecycle(cfg, client),
             name="telegram-channel-lifecycle",
         )
 
-    # 幂等停止通道：立刻取消长轮询/重连与下载协程、解绑总线订阅并关闭底层 httpx 连接池
+    # 幂等停止通道：在生命周期锁保护下立刻取消长轮询/重连、下载与辅助协程并关闭底层 httpx 连接池
     async def stop(self) -> None:
+        async with self._lifecycle_lock:
+            await self._stop_locked()
+
+    # 持有 _lifecycle_lock 时执行确定性停机与资源回收（含清空已注入旧客户端防重启崩溃）
+    async def _stop_locked(self) -> None:
         self._stopping = True
         self._ready_event.clear()
 
@@ -673,6 +684,12 @@ class TelegramChannel:
                 tasks.append(task)
         self._inbound_tasks.clear()
 
+        for task in list(self._aux_tasks):
+            if not task.done():
+                task.cancel()
+                tasks.append(task)
+        self._aux_tasks.clear()
+
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 
@@ -686,10 +703,14 @@ class TelegramChannel:
                 self._secret_unsub()
             self._secret_unsub = None
 
+        injected = self._injected_client
+        self._injected_client = None
         client = self._client
         self._client = None
         if client is not None:
             await client.aclose()
+        if injected is not None and injected is not client:
+            await injected.aclose()
 
         self._started_correlations.clear()
         self._bot_username = ""
@@ -784,7 +805,7 @@ class TelegramChannel:
                     max(self._retry_base_seconds, poll_backoff * 2.0),
                 )
 
-    # 运行中免重启热更新 Telegram 配置：先校验配置类型、干净停止旧任务并关闭旧客户端，再原子落盘并按新配置拉起
+    # 运行中免重启热更新 Telegram 配置：在生命周期锁内原子停旧、落盘与按新配置拉起，杜绝并发热切裂脑
     async def reconfigure(
         self,
         cfg: TelegramStoredConfig | None,
@@ -793,21 +814,21 @@ class TelegramChannel:
     ) -> dict[str, object]:
         if cfg is not None and not isinstance(cfg, TelegramStoredConfig):
             raise TypeError("cfg 必须是 TelegramStoredConfig 或 None。")
-        await self.stop()
-        self._injected_client = None
-        if cfg is not None and persist:
-            save_telegram_config(self._config_path, cfg)
-        self._config = cfg
-        if self._bus is not None and self._registry is not None:
-            await self.start(self._bus, self._registry)
-        else:
-            if cfg is None:
-                self._state = "not_configured"
-            elif not cfg.enabled:
-                self._state = "disabled"
+        async with self._lifecycle_lock:
+            await self._stop_locked()
+            if cfg is not None and persist:
+                save_telegram_config(self._config_path, cfg)
+            self._config = cfg
+            if self._bus is not None and self._registry is not None:
+                await self._start_locked(self._bus, self._registry)
             else:
-                self._state = "stopped"
-        return self.status_snapshot()
+                if cfg is None:
+                    self._state = "not_configured"
+                elif not cfg.enabled:
+                    self._state = "disabled"
+                else:
+                    self._state = "stopped"
+            return self.status_snapshot()
 
     # 读取当前已生效或落盘保存的配置，供探测接口执行防令牌转发守卫与双密钥脱敏
     def _resolve_saved_config(self, *, need_saved: bool) -> TelegramStoredConfig | None:
@@ -911,8 +932,19 @@ class TelegramChannel:
             )
         return result
 
-    # 观测本通道会话回合开始：登记活跃 correlation_id 并尽力发送 typing 状态反馈
-    async def _on_turn_started(self, event: BaseEvent) -> None:
+    # 后台尽力发送短超时 typing 状态反馈，避免阻塞 EventBus.publish(TurnStarted) 扇出延迟
+    async def _send_typing_action(
+        self,
+        client: TelegramClient,
+        allowed_chat_id: str,
+    ) -> None:
+        try:
+            await client.send_chat_action(allowed_chat_id, "typing", timeout=3.0)
+        except (TelegramAPIError, RuntimeError):
+            pass
+
+    # 观测本通道会话回合开始：登记活跃 correlation_id 并派生受追踪短超时后台任务发送 typing 反馈
+    def _on_turn_started(self, event: BaseEvent) -> None:
         if not isinstance(event, TurnStarted) or self._stopping:
             return
         if not self.owns(event.chat_id):
@@ -921,12 +953,14 @@ class TelegramChannel:
             self._started_correlations.add(event.correlation_id)
         cfg = self._config
         client = self._client
-        if cfg is None or client is None:
+        if cfg is None or not cfg.enabled or client is None:
             return
-        try:
-            await client.send_chat_action(cfg.allowed_chat_id, "typing")
-        except TelegramAPIError:
-            pass
+        task = asyncio.create_task(
+            self._send_typing_action(client, cfg.allowed_chat_id),
+            name=f"telegram-typing:{cfg.allowed_chat_id}",
+        )
+        self._aux_tasks.add(task)
+        task.add_done_callback(self._aux_tasks.discard)
 
     # 观测本通道回合失败或取消事件：去重通知用户已停止或脱敏报错，停机阶段静默避免二次网络失败
     async def _on_turn_error(self, event: BaseEvent) -> None:
@@ -947,11 +981,11 @@ class TelegramChannel:
         self._log(f"对话回合异常：{safe_err}")
         await self._safe_deliver(f"执行出错：{safe_err}")
 
-    # 出站投递入口：故障关闭拦截未授权 telegram:<other>，支持 >4096 分段、原生 CancelledError 与附件回传
+    # 出站投递入口：故障关闭拦截未启用/停机态与未授权 telegram:<other>，支持 >4096 分段、原生 CancelledError 与附件回传
     async def deliver(self, event: OutboundMessage) -> None:
         cfg = self._config
         client = self._client
-        if cfg is None or client is None:
+        if cfg is None or not cfg.enabled or client is None or self._stopping:
             raise RuntimeError("Telegram 通道未就绪，无法投递消息。")
         if self.is_foreign_chat(event.chat_id):
             raise ValueError(f"拒绝向未授权 Telegram 会话投递：{event.chat_id!r}")

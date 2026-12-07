@@ -5,7 +5,7 @@ import asyncio
 import contextlib
 import signal
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Literal, TextIO
 
 from personal_assistant.agent.react import (
@@ -327,8 +327,8 @@ class CLIChannel:
         if self._active_renderer is not None:
             self._active_renderer.finish(event.reply)
         cache_info = event.cache
-        if isinstance(cache_info, dict) and cache_info.get("llm_calls"):
-            self._print(f"  [Cache] {format_cache_summary(cache_info)}")
+        if isinstance(cache_info, Mapping) and cache_info.get("llm_calls"):
+            self._print(f"  [Cache] {format_cache_summary(dict(cache_info))}")
         if event.consolidation_scheduled:
             self._print("  [Memory] 后台正在自动沉淀长期记忆…")
         if event.compaction_scheduled:

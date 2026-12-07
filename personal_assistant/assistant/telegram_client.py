@@ -7,7 +7,7 @@ import re
 import ssl
 from pathlib import Path
 from typing import BinaryIO
-from urllib.parse import quote, unquote, urlparse
+from urllib.parse import quote
 
 import httpx
 
@@ -19,6 +19,9 @@ from personal_assistant.assistant.attachments import (
 )
 from personal_assistant.assistant.channels.telegram_config import (
     DEFAULT_TELEGRAM_API_BASE,
+    _extract_url_secrets,
+    _validate_api_base,
+    _validate_proxy_url,
     redact_telegram_token as _config_redact_telegram_token,
 )
 from personal_assistant.shared.primitives import (
@@ -35,7 +38,6 @@ MAX_TELEGRAM_RETRY_AFTER_SECONDS = 300.0
 
 _BOT_PREFIX_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])bot\d+(?::|%3[aA])[A-Za-z0-9_-]+")
 _BARE_AA_TOKEN_RE = re.compile(r"\b\d{5,}(?::|%3[aA])AA[A-Za-z0-9_-]{4,}\b")
-_URL_USERINFO_AT_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s/?#]+)@([^\s/?#@]+)")
 
 __all__ = [
     "DEFAULT_TELEGRAM_API_BASE",
@@ -55,32 +57,6 @@ __all__ = [
 ]
 
 
-# 从代理或反代 URL 中提取原始与 URL 解码双形态密码列表（容错畸形 URL 与含 @ 密码，绝不抛错）
-def _extract_url_secrets(*urls: str) -> tuple[str, ...]:
-    secrets_list: list[str] = []
-    for url_val in urls:
-        clean = str(url_val or "").strip()
-        if not clean:
-            continue
-        raw_pw = ""
-        try:
-            parsed_url = urlparse(clean)
-            raw_pw = parsed_url.password or ""
-        except ValueError:
-            raw_pw = ""
-        if not raw_pw and "://" in clean:
-            match = _URL_USERINFO_AT_RE.search(clean)
-            if match is not None:
-                userinfo = match.group(2)
-                if ":" in userinfo:
-                    raw_pw = userinfo.split(":", 1)[1]
-        if raw_pw:
-            for candidate in (raw_pw, unquote(raw_pw)):
-                if candidate and candidate not in secrets_list:
-                    secrets_list.append(candidate)
-    return tuple(secrets_list)
-
-
 # 脱敏错误与日志中的 /bot<token>、bot<digits>:<token>、裸 <digits>:<token>、URL 编码令牌及代理账密
 def redact_telegram_token(text: str, bot_token: str = "") -> str:
     masked = _config_redact_telegram_token(text, bot_token)
@@ -89,7 +65,7 @@ def redact_telegram_token(text: str, bot_token: str = "") -> str:
     return masked
 
 
-# 单源全链路脱敏 bot_token 与代理/反代 URL 内嵌原始及解码双形态凭据
+# 单源全链路脱敏 bot_token、附加敏感词与代理/反代 URL 内嵌原始及解码双形态凭据（取并集绝不静默丢弃）
 def redact_telegram_secrets(
     text: str,
     *,
@@ -99,41 +75,16 @@ def redact_telegram_secrets(
     extra_secrets: tuple[str, ...] = (),
 ) -> str:
     masked = redact_telegram_token(text, bot_token)
-    all_secrets = extra_secrets or _extract_url_secrets(proxy_url, api_base)
+    url_secrets = _extract_url_secrets(proxy_url, api_base)
+    all_secrets = tuple(dict.fromkeys((*extra_secrets, *url_secrets)))
     for secret in all_secrets:
+        if not secret:
+            continue
         masked = masked.replace(secret, "***")
         enc = quote(secret, safe="")
         if enc and enc != secret:
             masked = masked.replace(enc, "***")
     return masked
-
-
-# 校验 Telegram Bot API 基地址协议并规范化去除尾部斜杠（报错前脱敏内嵌凭据）
-def _validate_api_base(api_base: str) -> str:
-    clean = str(api_base or "").strip().rstrip("/")
-    parsed = urlparse(clean)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        safe_val = redact_telegram_token(str(api_base or ""))
-        raise ValueError(f"非法的 api_base 地址（必须为 http/https URL）：{safe_val!r}")
-    return clean
-
-
-# 校验可选代理地址：空串表示直连，非空仅允许 http/https 代理（明确拦截 SOCKS 并脱敏账密）
-def _validate_proxy_url(proxy_url: str) -> str:
-    clean = str(proxy_url or "").strip()
-    if not clean:
-        return ""
-    parsed = urlparse(clean)
-    scheme = parsed.scheme.lower()
-    safe_val = redact_telegram_token(clean)
-    if scheme.startswith("socks"):
-        raise ValueError(
-            f"当前不直接支持 SOCKS 代理（{safe_val!r}）；"
-            "请在代理软件中开启 HTTP 混合端口（如 http://127.0.0.1:7890）并配置 TELEGRAM_PROXY。"
-        )
-    if scheme not in {"http", "https"} or not parsed.netloc:
-        raise ValueError(f"非法的代理地址（仅支持 http:// 或 https://）：{safe_val!r}")
-    return clean
 
 
 # 校验正数有限超时值（拒绝布尔值、NaN、Inf 与 <= 0）
@@ -238,9 +189,15 @@ def is_transient_telegram_error(exc: TelegramAPIError) -> bool:
     return code is None or code in {408, 429} or code >= 500
 
 
-# 计算 Telegram 瞬态错误重试等待秒数：仅当服务端提供有限正数 retry_after 时遵从，0/负值/非有限/缺失回退指数退避防热旋
+# 计算 Telegram 瞬态错误重试等待秒数：仅当服务端提供有限正数（且非 bool）retry_after 时遵从，否则回退指数退避防热旋
 def resolve_telegram_retry_delay(retry_after: float | None, fallback: float) -> float:
-    if retry_after is not None and math.isfinite(retry_after) and retry_after > 0.0:
+    if (
+        retry_after is not None
+        and not isinstance(retry_after, bool)
+        and isinstance(retry_after, (int, float))
+        and math.isfinite(retry_after)
+        and retry_after > 0.0
+    ):
         return float(retry_after)
     return float(fallback)
 
@@ -539,10 +496,13 @@ class TelegramClient:
         self,
         chat_id: str | int,
         action: str = "typing",
+        *,
+        timeout: float | None = None,
     ) -> bool:
         res = await self.call(
             "sendChatAction",
             {"chat_id": str(chat_id), "action": action},
+            timeout=timeout,
         )
         return bool(res)
 
