@@ -1055,6 +1055,31 @@ async def test_cli_channel_protocol_proactive_delivery_and_noop_handling(tmp_pat
 
         with pytest.raises(ValueError, match="未授权会话"):
             await ch.deliver(OutboundMessage(chat_id="telegram:777", text="越权"))
+
+        # 验证 MappingProxyType 类型的 cache 字段同样能正确渲染 [Cache] 摘要
+        from types import MappingProxyType
+
+        from personal_assistant.assistant.events import TurnFinished
+
+        ch._active_correlation_id = "corr-mp"
+        ch._on_turn_finished(
+            TurnFinished(
+                chat_id="cli",
+                reply="缓存测试",
+                correlation_id="corr-mp",
+                cache=MappingProxyType(
+                    {
+                        "llm_calls": 1,
+                        "prompt_tokens": 100,
+                        "cached_tokens": 80,
+                        "server_cache_hit_rate": 0.8,
+                        "prefix_stability_rate": 1.0,
+                    }
+                ),
+            )
+        )
+        ch._active_correlation_id = ""
+        assert "[Cache]" in out.getvalue()
     finally:
         await runtime.aclose()
     assert ch.is_ready() is False

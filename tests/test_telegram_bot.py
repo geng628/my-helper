@@ -55,6 +55,7 @@ from personal_assistant.assistant.telegram_client import (
     TelegramAPIError,
     TelegramClient,
     is_transient_telegram_error,
+    redact_telegram_secrets,
     redact_telegram_token,
     resolve_telegram_retry_delay,
     split_telegram_message,
@@ -417,7 +418,7 @@ async def test_telegram_client_httpx_redaction_429_3xx_16mib_and_cancellation(
         TelegramClient(secret_token, api_base="ftp://bob:pw999@example.com")
     assert "pw999" not in str(exc_base.value)
 
-    # 2) 验证 /bot...、bot<digits>:...、裸 <digits>:AA...、URL 编码与代理账密全覆盖脱敏
+    # 2) 验证 /bot...、bot<digits>:...、裸 <digits>:AA...、URL 编码与代理账密全覆盖脱敏，且 extra_secrets 与 URL 凭据取并集
     masked = redact_telegram_token(
         f"path=/bot{secret_token}/getMe prefix=bot654321:AAshort99 bare=987654:AAbare88 "
         f"enc=123456%3AAA-SECRET-TOKEN-999 http://u:p@ss@127.0.0.1:7890 sk-abc999",
@@ -425,8 +426,14 @@ async def test_telegram_client_httpx_redaction_429_3xx_16mib_and_cancellation(
     )
     for leaked in (secret_token, "AA-SECRET-TOKEN-999", "AAshort99", "AAbare88", "u:p@ss", "sk-abc999"):
         assert leaked not in masked
+    union_masked = redact_telegram_secrets(
+        "err myProxyPw and myExtraSec",
+        proxy_url="http://u:myProxyPw@host:7897",
+        extra_secrets=("myExtraSec",),
+    )
+    assert "myProxyPw" not in union_masked and "myExtraSec" not in union_masked
 
-    # 3) 验证瞬态/永久错误分类与 retry_after<=0 回退指数退避防热旋
+    # 3) 验证瞬态/永久错误分类与 retry_after<=0/bool 回退指数退避防热旋
     assert is_transient_telegram_error(TelegramAPIError("net", status_code=None)) is True
     assert is_transient_telegram_error(TelegramAPIError("408", status_code=408)) is True
     assert is_transient_telegram_error(TelegramAPIError("429", status_code=429)) is True
@@ -438,6 +445,8 @@ async def test_telegram_client_httpx_redaction_429_3xx_16mib_and_cancellation(
     assert resolve_telegram_retry_delay(-5.0, 2.0) == 2.0
     assert resolve_telegram_retry_delay(float("nan"), 2.0) == 2.0
     assert resolve_telegram_retry_delay(None, 2.0) == 2.0
+    assert resolve_telegram_retry_delay(True, 2.0) == 2.0
+    assert resolve_telegram_retry_delay(False, 2.0) == 2.0
 
     # 4) httpx.MockTransport 验证 3xx 跨源重定向绝对拒绝且不访问目标、16 MiB Content-Length 与分块流早停
     redirect_target_hits = 0
@@ -1357,3 +1366,153 @@ async def test_telegram_bot_script_parser_validation_and_async_shutdown(
             assert (time.monotonic() - t0) < 2.5
     finally:
         await live_mock.aclose()
+
+
+# 回归验证并发 start/reconfigure 零孤儿任务零裂脑、注入客户端重启不崩溃、停用态禁投递与 typing 非阻塞发布
+async def test_telegram_channel_lifecycle_race_injected_restart_disabled_deliver_and_typing(
+    tmp_path: Path,
+) -> None:
+    from personal_assistant.assistant.events import TurnStarted
+
+    tok_a = "111111:AA_RACE_TOKEN_A_12345"
+    tok_b = "222222:AA_RACE_TOKEN_B_12345"
+    tok_c = "333333:AA_RACE_TOKEN_C_12345"
+    send_hits: list[str] = []
+    typing_started = asyncio.Event()
+    typing_release = asyncio.Event()
+
+    # 异步 MockTransport：接受三个测试令牌并在 sendChatAction 上人为延时以验证总线不阻塞
+    class _RaceAsyncTransport(httpx.AsyncBaseTransport):
+        # 处理所有模拟 Bot API 请求
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            if path.endswith("/getMe"):
+                return httpx.Response(200, json={"ok": True, "result": {"id": 1, "username": "race_bot"}})
+            if path.endswith("/getUpdates"):
+                await asyncio.sleep(0.05)
+                return httpx.Response(200, json={"ok": True, "result": []})
+            if path.endswith("/sendMessage"):
+                send_hits.append(path)
+                return httpx.Response(200, json={"ok": True, "result": {"message_id": len(send_hits)}})
+            if path.endswith("/sendChatAction"):
+                typing_started.set()
+                try:
+                    await asyncio.wait_for(typing_release.wait(), timeout=5.0)
+                except TimeoutError:
+                    pass
+                return httpx.Response(200, json={"ok": True, "result": True})
+            return httpx.Response(404, json={"ok": False, "description": "not found"})
+
+    transport = _RaceAsyncTransport()
+
+    # 注入共享异步传输层的客户端工厂
+    def _factory(tok: str, api_base: str, proxy_url: str, timeout: float) -> TelegramClient:
+        return TelegramClient(
+            tok,
+            api_base=api_base,
+            proxy_url=proxy_url,
+            timeout=timeout,
+            transport=transport,
+        )
+
+    app = await AssistantApp.create(
+        data_root=tmp_path / "race_data",
+        project_root=tmp_path,
+        auto_consolidate=False,
+        auto_compact=False,
+    )
+    try:
+        # 含挂起点（await asyncio.sleep）的异步观测者，放大并发 start() 窗口
+        async def _slow_observer(ev: BaseEvent) -> None:
+            del ev
+            await asyncio.sleep(0.02)
+
+        app.bus.subscribe(ChannelStatusChanged, _slow_observer)
+
+        cfg_a = TelegramStoredConfig(bot_token=tok_a, allowed_chat_id="101", api_base="https://tg.test", poll_timeout=0)
+        cfg_b = TelegramStoredConfig(bot_token=tok_b, allowed_chat_id="202", api_base="https://tg.test", poll_timeout=0)
+        cfg_c = TelegramStoredConfig(bot_token=tok_c, allowed_chat_id="303", api_base="https://tg.test", poll_timeout=0)
+
+        # 1) 并发 start() 不得产生孤儿 telegram-channel-lifecycle 任务，stop() 后彻底归零
+        ch = TelegramChannel(
+            app=app,
+            config=cfg_a,
+            client_factory=_factory,
+            retry_base_seconds=0.05,
+            retry_max_seconds=0.1,
+            log_stream=io.StringIO(),
+        )
+        await asyncio.gather(ch.start(app.bus, app.channels), ch.start(app.bus, app.channels))
+        alive_before = [t for t in asyncio.all_tasks() if t.get_name() == "telegram-channel-lifecycle" and not t.done()]
+        assert len(alive_before) == 1
+        await ch.stop()
+        alive_after = [t for t in asyncio.all_tasks() if t.get_name() == "telegram-channel-lifecycle" and not t.done()]
+        assert alive_after == []
+
+        # 2) 并发 reconfigure(cfg_b) 与 reconfigure(cfg_c) 必须严格串行，配置、活跃客户端与脱敏器三方一致零裂脑
+        await ch.start(app.bus, app.channels)
+        await asyncio.gather(
+            ch.reconfigure(cfg_b, persist=False),
+            ch.reconfigure(cfg_c, persist=False),
+        )
+        assert await ch.wait_until_ready(timeout=2.0) is True
+        active_cfg = ch.config
+        assert active_cfg is not None
+        assert ch._client is not None
+        assert ch._client._bot_token == active_cfg.bot_token
+        assert active_cfg.bot_token not in app.bus.redactor.redact_text(f"leak={active_cfg.bot_token}")
+        alive_reconf = [t for t in asyncio.all_tasks() if t.get_name() == "telegram-channel-lifecycle" and not t.done()]
+        assert len(alive_reconf) == 1
+
+        # 3) _on_turn_started 发送 typing 不得阻塞 EventBus.publish(TurnStarted)，且 stop() 清理全部辅助任务
+        t_pub = time.monotonic()
+        await app.bus.publish(TurnStarted(chat_id=active_cfg.chat_id, channel_id="telegram", correlation_id="c-typ"))
+        assert (time.monotonic() - t_pub) < 0.1
+        await asyncio.wait_for(typing_started.wait(), timeout=2.0)
+        await ch.stop()
+        typing_release.set()
+        assert [t for t in asyncio.all_tasks() if t.get_name().startswith("telegram-typing:") and not t.done()] == []
+
+        # 4) 注入客户端经 stop() 后再次 start() 必须新建客户端绝不因已关闭客户端崩溃
+        inj = TelegramClient(tok_a, api_base="https://tg.test", transport=transport)
+        ch_inj = TelegramChannel(
+            app=app,
+            config=cfg_a,
+            client=inj,
+            client_factory=_factory,
+            retry_base_seconds=0.05,
+            retry_max_seconds=0.1,
+            log_stream=io.StringIO(),
+        )
+        await ch_inj.start(app.bus, app.channels)
+        assert await ch_inj.wait_until_ready(timeout=2.0) is True
+        await ch_inj.stop()
+        await ch_inj.start(app.bus, app.channels)
+        assert await ch_inj.wait_until_ready(timeout=2.0) is True
+        assert ch_inj._client is not None and ch_inj._client is not inj
+        await ch_inj.stop()
+
+        # 5) enabled=False 通道即使注入了客户端，deliver() 仍必须故障关闭拒发（0 次 HTTP sendMessage）
+        send_hits.clear()
+        inj_dis = TelegramClient(tok_a, api_base="https://tg.test", transport=transport)
+        cfg_dis = TelegramStoredConfig(
+            bot_token=tok_a,
+            allowed_chat_id="101",
+            api_base="https://tg.test",
+            enabled=False,
+            poll_timeout=0,
+        )
+        ch_dis = TelegramChannel(
+            app=app,
+            config=cfg_dis,
+            client=inj_dis,
+            client_factory=_factory,
+            log_stream=io.StringIO(),
+        )
+        await ch_dis.start(app.bus, app.channels)
+        with pytest.raises(RuntimeError, match="未就绪"):
+            await ch_dis.deliver(OutboundMessage(chat_id="telegram:101", text="should not send"))
+        assert send_hits == []
+        await ch_dis.stop()
+    finally:
+        await app.aclose()
