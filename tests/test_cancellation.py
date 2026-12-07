@@ -1250,24 +1250,22 @@ async def test_sigint_to_abort_real_signal_no_deadlock_and_second_sigint(
         await runtime.aclose()
 
 
-# 测试 7（Layer 3/Web，待 Phase 4 迁移）：Web 服务 POST /api/chat/abort 打断在途 SSE 流与安全守卫
-def test_web_chat_abort_endpoint_and_security_boundaries(tmp_path: Path) -> None:
-    from urllib.error import HTTPError
-    from urllib.request import Request, urlopen
-
+# 测试 7（Layer 3/Web）：WebChannel POST /api/chat/abort 毫秒级打断在途 SSE 与 JSON 对话流及安全守卫
+async def test_web_chat_abort_endpoint_and_security_boundaries(tmp_path: Path) -> None:
     from personal_assistant.assistant.app import AssistantApp
-    from scripts.web_chat import create_web_server
+    from personal_assistant.assistant.channels.web import WebChannel
+    from personal_assistant.assistant.runtime import AssistantRuntime
 
-    stream_entered = threading.Event()
-    blocking_entered = threading.Event()
+    stream_entered = asyncio.Event()
+    blocking_entered = asyncio.Event()
 
-    # 阻塞直到取消触发的最小模型桩
+    # 异步阻塞直至原生 asyncio.CancelledError 触发的最小模型桩
     class _WebBlockingLLM:
         last_usage = None
 
-        # 根据用户输入阻塞等待取消信号
-        def stream(self, context: Context, options: StreamOptions | None = None) -> Iterator[object]:
-            sig = getattr(options, "abort_signal", None)
+        # 吐出首包后挂起等待协同取消
+        async def stream(self, context: Context, options: StreamOptions | None = None) -> AsyncIterator[object]:
+            del options
             last_msg = context.messages[-1].content if context.messages else ""
             yield StreamStart(partial=AssistantMessage())
             yield TextStart(content_index=0, partial=AssistantMessage())
@@ -1276,121 +1274,97 @@ def test_web_chat_abort_endpoint_and_security_boundaries(tmp_path: Path) -> None
                 blocking_entered.set()
             else:
                 stream_entered.set()
-            assert sig is not None
-            sig.wait(timeout=5.0)
-            reason = sig.reason or "用户已停止生成"
-            yield StreamError(
-                reason="aborted",
-                message=AssistantMessage(stop_reason="aborted", error_message=reason),
-                error_message=reason,
-            )
+            await asyncio.Event().wait()
 
-        # 同步占位
-        def complete(self, context: Context, options: StreamOptions | None = None) -> AssistantMessage:
+        # 异步占位
+        async def complete(self, context: Context, options: StreamOptions | None = None) -> AssistantMessage:
             raise NotImplementedError
 
-    app = AssistantApp(tmp_path / "data", llm=_WebBlockingLLM(), auto_consolidate=False)
-    server = create_web_server(app, host="127.0.0.1", port=0, auth_token="secret-token")
-    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
-    srv_thread.start()
-    base = f"http://127.0.0.1:{server.server_port}"
+        # 异步关闭占位
+        async def aclose(self) -> None:
+            return None
+
+    app = await AssistantApp.create(tmp_path / "data", llm=_WebBlockingLLM(), auto_consolidate=False)
+    runtime = AssistantRuntime(app, start_scheduler=False, start_watchman=False)
+    web = WebChannel(runtime, host="127.0.0.1", port=0, auth_token="secret-token")
+    runtime.register_channel(web)
     auth_headers = {"Content-Type": "application/json", "Authorization": "Bearer secret-token"}
 
-    try:
-        with pytest.raises(HTTPError) as unauth:
-            urlopen(
-                Request(f"{base}/api/chat/abort", data=b'{"chat_id":"web"}', headers={"Content-Type": "application/json"}, method="POST"),
-                timeout=3,
+    async with runtime:
+        async with httpx.AsyncClient(base_url=web.base_url, trust_env=False, timeout=5.0) as client:
+            r_unauth = await client.post(
+                "/api/chat/abort",
+                content=b'{"chat_id":"web"}',
+                headers={"Content-Type": "application/json"},
             )
-        assert unauth.value.code == 401
+            assert r_unauth.status_code == 401
 
-        with pytest.raises(HTTPError) as cross_origin:
-            urlopen(
-                Request(
-                    f"{base}/api/chat/abort",
-                    data=b'{"chat_id":"web"}',
-                    headers={**auth_headers, "Origin": "http://evil.example"},
-                    method="POST",
-                ),
-                timeout=3,
+            r_cross = await client.post(
+                "/api/chat/abort",
+                content=b'{"chat_id":"web"}',
+                headers={**auth_headers, "Origin": "http://evil.example"},
             )
-        assert cross_origin.value.code == 403
+            assert r_cross.status_code == 403
 
-        sse_frames: list[dict[str, object]] = []
-
-        # 读取 SSE 响应帧直至流结束
-        def _consume_sse() -> None:
-            req = Request(
-                f"{base}/api/chat/stream",
-                data=json.dumps({"message": "长任务", "chat_id": "w1"}).encode("utf-8"),
+            r_foreign = await client.post(
+                "/api/chat/abort",
+                json={"chat_id": "telegram:999"},
                 headers=auth_headers,
-                method="POST",
             )
-            with urlopen(req, timeout=5) as resp:
-                for raw in resp:
-                    line = raw.decode("utf-8").strip()
-                    if line.startswith("data:"):
-                        sse_frames.append(json.loads(line[5:].strip()))
+            assert r_foreign.status_code == 403
 
-        t_sse = threading.Thread(target=_consume_sse, daemon=True)
-        t_sse.start()
-        assert stream_entered.wait(timeout=2.0)
+            sse_frames: list[dict[str, object]] = []
 
-        t0 = time.monotonic()
-        abort_req = Request(
-            f"{base}/api/chat/abort",
-            data=json.dumps({"chat_id": "w1"}).encode("utf-8"),
-            headers=auth_headers,
-            method="POST",
-        )
-        with urlopen(abort_req, timeout=3) as abort_resp:
-            abort_body = json.loads(abort_resp.read().decode("utf-8"))
-        t_sse.join(timeout=2.0)
-        assert (time.monotonic() - t0) < 1.0
-        assert abort_body == {"ok": True, "chat_id": "w1", "aborted": True}
-        assert any(f.get("type") == "text_delta" for f in sse_frames)
-        assert sse_frames[-1]["type"] == "aborted"
-        assert app.state.count_messages("w1") == 0
+            # 异步消费 SSE 响应帧直至流结束
+            async def _consume_sse() -> None:
+                async with client.stream(
+                    "POST",
+                    "/api/chat/stream",
+                    json={"message": "长任务", "chat_id": "web-w1"},
+                    headers=auth_headers,
+                ) as resp:
+                    assert resp.status_code == 200
+                    async for raw in resp.aiter_lines():
+                        line = raw.strip()
+                        if line.startswith("data:"):
+                            sse_frames.append(json.loads(line[5:].strip()))
 
-        sync_status: list[tuple[int, dict[str, object]]] = []
+            sse_task = asyncio.create_task(_consume_sse())
+            await asyncio.wait_for(stream_entered.wait(), timeout=2.0)
 
-        # 调用同步 /api/chat 并记录返回的 HTTP 状态码与体
-        def _call_sync_chat() -> None:
-            req = Request(
-                f"{base}/api/chat",
-                data=json.dumps({"message": "sync-block", "chat_id": "w2"}).encode("utf-8"),
+            t0 = time.monotonic()
+            abort_resp = await client.post(
+                "/api/chat/abort",
+                json={"chat_id": "web-w1"},
                 headers=auth_headers,
-                method="POST",
             )
-            try:
-                with urlopen(req, timeout=5) as resp:
-                    sync_status.append((resp.status, json.loads(resp.read().decode("utf-8"))))
-            except HTTPError as err:
-                sync_status.append((err.code, json.loads(err.read().decode("utf-8"))))
+            assert abort_resp.status_code == 200
+            abort_body = abort_resp.json()
+            await asyncio.wait_for(sse_task, timeout=2.0)
+            assert (time.monotonic() - t0) < 1.0
+            assert abort_body == {"ok": True, "chat_id": "web-w1", "aborted": True}
+            assert any(f.get("type") == "text_delta" for f in sse_frames)
+            assert sse_frames[-1]["type"] == "aborted"
+            assert await app.state.count_messages("web-w1") == 0
 
-        t_sync = threading.Thread(target=_call_sync_chat, daemon=True)
-        t_sync.start()
-        assert blocking_entered.wait(timeout=2.0)
-        with urlopen(
-            Request(
-                f"{base}/api/chat/abort",
-                data=json.dumps({"chat_id": "w2"}).encode("utf-8"),
+            sync_task = asyncio.create_task(
+                client.post(
+                    "/api/chat",
+                    json={"message": "sync-block", "chat_id": "web-w2"},
+                    headers=auth_headers,
+                )
+            )
+            await asyncio.wait_for(blocking_entered.wait(), timeout=2.0)
+            abort2 = await client.post(
+                "/api/chat/abort",
+                json={"chat_id": "web-w2"},
                 headers=auth_headers,
-                method="POST",
-            ),
-            timeout=3,
-        ) as resp2:
-            assert json.loads(resp2.read().decode("utf-8"))["aborted"] is True
-        t_sync.join(timeout=2.0)
-        assert len(sync_status) == 1
-        assert sync_status[0][0] == 409
-        assert sync_status[0][1]["aborted"] is True
+            )
+            assert abort2.status_code == 200 and abort2.json()["aborted"] is True
+            sync_resp = await asyncio.wait_for(sync_task, timeout=2.0)
+            assert sync_resp.status_code == 409
+            assert sync_resp.json()["aborted"] is True
 
-        html = (Path(__file__).resolve().parent.parent / "scripts" / "web_ui.html").read_text(encoding="utf-8")
-        assert 'id="btnStop"' in html
-        assert "/api/chat/abort" in html
-    finally:
-        server.shutdown()
-        server.server_close()
-        srv_thread.join(timeout=2.0)
-        app.close()
+            html = (Path(__file__).resolve().parent.parent / "scripts" / "web_ui.html").read_text(encoding="utf-8")
+            assert 'id="btnStop"' in html
+            assert "/api/chat/abort" in html

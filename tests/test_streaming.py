@@ -3,12 +3,9 @@ from __future__ import annotations
 
 import asyncio
 import json
-import threading
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.error import HTTPError
-from urllib.request import Request, urlopen
 
 import httpx
 import pytest
@@ -466,9 +463,10 @@ async def test_assistant_app_stream_chat_and_observer_fault_isolation(tmp_path: 
 
 
 # 测试 POST /api/chat/stream 的 400 空消息、503 未配置模型与 200 实时 SSE 端到端链路
-def test_web_chat_sse_stream_endpoint_end_to_end(tmp_path: Path) -> None:
+async def test_web_chat_sse_stream_endpoint_end_to_end(tmp_path: Path) -> None:
     from personal_assistant.assistant.app import AssistantApp
-    from scripts.web_chat import create_web_server
+    from personal_assistant.assistant.channels.web import WebChannel
+    from personal_assistant.assistant.runtime import AssistantRuntime
 
     m_tool = AssistantMessage(
         blocks=(ToolCall(id="w1", name="list_files", arguments='{"root": "data/memory"}'),),
@@ -488,41 +486,49 @@ def test_web_chat_sse_stream_endpoint_end_to_end(tmp_path: Path) -> None:
     for idx, (test_llm, body, expected_status) in enumerate(
         [(llm, b'{"message": "   "}', 400), (NoopModelClient(), b'{"message": "hi"}', 503)]
     ):
-        err_app = AssistantApp(data_root=tmp_path / f"err_{idx}", llm=test_llm)
-        srv = create_web_server(err_app, host="127.0.0.1", port=0)
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
-        try:
-            with pytest.raises(HTTPError) as exc:
-                urlopen(Request(f"http://127.0.0.1:{srv.server_port}/api/chat/stream", data=body, headers={"Content-Type": "application/json"}, method="POST"), timeout=5)
-            assert exc.value.code == expected_status
-        finally:
-            srv.shutdown()
-            srv.server_close()
-            err_app.close()
+        err_app = await AssistantApp.create(data_root=tmp_path / f"err_{idx}", llm=test_llm)
+        err_rt = AssistantRuntime(err_app, start_scheduler=False, start_watchman=False)
+        err_web = WebChannel(err_rt, host="127.0.0.1", port=0)
+        err_rt.register_channel(err_web)
+        async with err_rt:
+            async with httpx.AsyncClient(base_url=err_web.base_url, trust_env=False, timeout=5.0) as client:
+                resp = await client.post(
+                    "/api/chat/stream",
+                    content=body,
+                    headers={"Content-Type": "application/json"},
+                )
+                assert resp.status_code == expected_status
 
-    app = AssistantApp(data_root=tmp_path / "web_data", llm=llm)
-    srv = create_web_server(app, host="127.0.0.1", port=0)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    try:
-        req = Request(f"http://127.0.0.1:{srv.server_port}/api/chat/stream", data=json.dumps({"message": "检查目录", "chat_id": "web1"}).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST")
-        with urlopen(req, timeout=10) as resp:
-            assert resp.status == 200 and "text/event-stream" in (resp.headers.get("Content-Type") or "")
-            evs = [json.loads(ln.decode("utf-8").strip()[5:].strip()) for ln in resp if ln.decode("utf-8").strip().startswith("data:")]
-        assert [ev["type"] for ev in evs] == ["tool_start", "tool_step", "text_delta", "text_delta", "done"]
-        assert evs[0] == {
-            "type": "tool_start",
-            "tool": "list_files",
-            "label": "列出文件",
-            "arguments": '{"root": "data/memory"}',
-            "call_id": "w1",
-        }
-        assert evs[1]["tool"] == "list_files" and evs[1]["call_id"] == "w1" and float(evs[1]["duration_ms"]) >= 0.0
-        assert [ev["text"] for ev in evs[2:4]] == ["目录", "正常"]
-        assert evs[4]["reply"] == "目录正常" and evs[4]["thinking"] == ""
-    finally:
-        srv.shutdown()
-        srv.server_close()
-        app.close()
+    app = await AssistantApp.create(data_root=tmp_path / "web_data", llm=llm)
+    runtime = AssistantRuntime(app, start_scheduler=False, start_watchman=False)
+    web = WebChannel(runtime, host="127.0.0.1", port=0)
+    runtime.register_channel(web)
+    async with runtime:
+        async with httpx.AsyncClient(base_url=web.base_url, trust_env=False, timeout=10.0) as client:
+            async with client.stream(
+                "POST",
+                "/api/chat/stream",
+                json={"message": "检查目录", "chat_id": "web-1"},
+                headers={"Content-Type": "application/json"},
+            ) as resp:
+                assert resp.status_code == 200
+                assert "text/event-stream" in (resp.headers.get("content-type") or "")
+                evs = [
+                    json.loads(ln.strip()[5:].strip())
+                    async for ln in resp.aiter_lines()
+                    if ln.strip().startswith("data:")
+                ]
+            assert [ev["type"] for ev in evs] == ["tool_start", "tool_step", "text_delta", "text_delta", "done"]
+            assert evs[0] == {
+                "type": "tool_start",
+                "tool": "list_files",
+                "label": "列出文件",
+                "arguments": '{"root": "data/memory"}',
+                "call_id": "w1",
+            }
+            assert evs[1]["tool"] == "list_files" and evs[1]["call_id"] == "w1" and float(evs[1]["duration_ms"]) >= 0.0
+            assert [ev["text"] for ev in evs[2:4]] == ["目录", "正常"]
+            assert evs[4]["reply"] == "目录正常" and evs[4]["thinking"] == ""
 
 
 # 测试 OpenAICompletionsProvider 子类声明式 _thinking_delta_fields 扩展、无参 tool_calls 补 "{}" 与单线程多协程 ContextVar last_usage 隔离

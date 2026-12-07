@@ -17,6 +17,7 @@ from personal_assistant.assistant.channels import (
 from personal_assistant.assistant.events import (
     BackgroundTaskCompleted,
     BaseEvent,
+    ChannelStatusChanged,
     ConfigReloadRequested,
     EventBus,
     GuardDeniedError,
@@ -97,6 +98,7 @@ class AssistantRuntime:
         self.scheduler_engine: SchedulerEngine = app.create_scheduler_engine(
             deliver=self._deliver_scheduled,
             chat_filter=self.channels.is_authorized_chat,
+            is_busy=self._is_scheduler_chat_busy,
         )
         self.scheduler_service = SchedulerService(
             self.scheduler_engine,
@@ -158,7 +160,43 @@ class AssistantRuntime:
             self.bus.subscribe(BackgroundTaskCompleted, self._on_background_task_completed)
         )
         self._unsubscribers.append(self.bus.subscribe(ConfigReloadRequested, self._on_config_reload))
+        self._unsubscribers.append(self.bus.subscribe(ChannelStatusChanged, self._on_channel_status_changed))
         self._unsubscribers.append(self.bus.subscribe(SystemShutdown, self._on_system_shutdown))
+
+    # 判断定时调度目标会话是否正忙：含主对话忙态与通道首轮握手期（state=="starting" 暂让位，握手落定立即唤醒补发）
+    def _is_scheduler_chat_busy(self, chat_id: str) -> bool:
+        if self.app.is_session_busy(chat_id):
+            return True
+        try:
+            owner = self.channels.owner_for(chat_id)
+        except Exception:  # noqa: BLE001
+            return False
+        if owner is None:
+            return False
+        try:
+            if owner.status_snapshot().get("state") == "starting":
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+        if owner.mirrors_proactive_to_peers:
+            for peer in self.channels.list_channels():
+                if peer is owner or not peer.receives_proactive_mirror:
+                    continue
+                try:
+                    if peer.status_snapshot().get("state") == "starting":
+                        return True
+                except Exception:  # noqa: BLE001
+                    continue
+        return False
+
+    # 通道完成首轮握手进入 running 或 error 态时立刻唤醒调度器，及时补发启动期让位的逾期定时任务
+    def _on_channel_status_changed(self, event: BaseEvent) -> None:
+        if (
+            isinstance(event, ChannelStatusChanged)
+            and not self._closed
+            and event.state in {"running", "error"}
+        ):
+            self.scheduler_service.wake()
 
     # Pipe B 故障关闭入站守卫：运行已关闭直接拒收；校验 chat_id 存在唯一授权归属通道且 channel_id 精确匹配防伪造
     def _guard_inbound_channel(self, event: InboundMessage) -> bool:
@@ -193,6 +231,7 @@ class AssistantRuntime:
         source: OutboundSource = "proactive",
         mirror_proactive: bool = True,
         correlation_id: str = "",
+        emit_state_changed: bool = True,
     ) -> DeliveryReport:
         owner = self.channels.owner_for(chat_id)
         origin_channel = owner.channel_id if owner is not None else ""
@@ -210,20 +249,27 @@ class AssistantRuntime:
         )
         if not self.bus.closed:
             await self.bus.publish(outbound)
-            await self.bus.publish(
-                StateChanged(
-                    scope="messages",
-                    chat_id=chat_id,
-                    detail=f"proactive:{source}",
+            if emit_state_changed:
+                await self.bus.publish(
+                    StateChanged(
+                        scope="messages",
+                        chat_id=chat_id,
+                        detail=f"proactive:{source}",
+                    )
                 )
-            )
         return report
 
-    # 定时调度出站投递适配器：停机后以取消态干净退出防误写失败日志，否则交由 ChannelRegistry 能力路由
+    # 定时调度出站投递适配器：停机后以取消态干净退出防误写失败日志，否则交由 ChannelRegistry 能力路由（落库后再发 messages 失效）
     async def _deliver_scheduled(self, chat_id: str, text: str) -> None:
         if self._closed:
             raise asyncio.CancelledError("AssistantRuntime 已关闭，中止定时投递。")
-        await self.deliver_proactive(chat_id, text, source="proactive", mirror_proactive=True)
+        await self.deliver_proactive(
+            chat_id,
+            text,
+            source="proactive",
+            mirror_proactive=True,
+            emit_state_changed=False,
+        )
 
     # 值班与每日复盘出站投递适配器：严格钉定起始解析的 chat_id 并复核其属主就绪态，杜绝半途切换造成跨会话投递或账本裂脑
     async def _deliver_watch(self, chat_id: str, text: str) -> None:
@@ -341,12 +387,21 @@ class AssistantRuntime:
                     source="proactive",
                     mirror_proactive=True,
                     correlation_id=event.correlation_id,
+                    emit_state_changed=False,
                 )
             except Exception as exc:  # noqa: BLE001
                 safe = self.bus.redactor.redact_text(str(exc))
                 self._log_stream.write(f"[AssistantRuntime] 推送后台命令完成摘要失败，已降级待看箱：{safe}\n")
                 self._append_mirror_fallback(target_chat, summary)
-            await self.app.state.append_proactive_message(target_chat, summary)
+            msg_id = await self.app.state.append_proactive_message(target_chat, summary)
+            if not self.bus.closed:
+                await self.bus.publish(
+                    StateChanged(
+                        scope="messages",
+                        chat_id=target_chat,
+                        detail=f"proactive:bg_task:{msg_id}",
+                    )
+                )
         else:
             self._append_mirror_fallback(event.chat_id or "background", summary)
 
