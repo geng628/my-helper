@@ -237,7 +237,7 @@ async def test_watchman_readonly_fail_cursor_quiet_hours_wake_cap_and_busy_defer
             cache_monitor=app.cache_monitor,
             target_chat_id=lambda: "telegram:777",
             is_busy=lambda cid: busy_override["on"] or app.is_session_busy(cid),
-            deliver=delivered.append,
+            deliver=lambda _cid, text: delivered.append(text),
             run_background_turn=app.run_background_turn,
             policy=WatchmanPolicy(max_wakes_per_day=1, quiet_start_hour=23, quiet_end_hour=8, daily_review_time="21:30"),
             now_fn=lambda: clock["now"],
@@ -446,7 +446,7 @@ async def test_watch_daemon_run_once_collector_failure_log_and_graceful_stop(tmp
             cache_monitor=app.cache_monitor,
             target_chat_id="telegram:777",
             is_busy=app.is_session_busy,
-            deliver=delivered.append,
+            deliver=lambda _cid, text: delivered.append(text),
             run_background_turn=app.run_background_turn,
             now_fn=lambda: now,
         )
@@ -555,7 +555,7 @@ async def test_watchman_320_step_shadow_oracle_difftest(tmp_path: Path) -> None:
             cache_monitor=CacheMonitor(),
             target_chat_id="telegram:777",
             is_busy=lambda _cid: busy_flag["on"],
-            deliver=lambda _t: None,
+            deliver=lambda _cid, _t: None,
             run_background_turn=_fake_bg,
             policy=policy,
             now_fn=lambda: clock["now"],
@@ -743,7 +743,7 @@ async def test_watchman_post_delivery_oserror_and_daily_review_idempotency(
         cache_monitor=CacheMonitor(),
         target_chat_id="telegram:777",
         is_busy=lambda _cid: False,
-        deliver=lambda text: delivered_msgs.append(text),
+        deliver=lambda _cid, text: delivered_msgs.append(text),
         run_background_turn=_bg_wake_then_break_inbox,
         now_fn=lambda: clock["now"],
     )
@@ -826,7 +826,7 @@ async def test_watchman_post_delivery_oserror_and_daily_review_idempotency(
                 pushed_messages=(PushedMessage(text="今晚复盘总结", message_id=3, created_at=review_now.isoformat()),),
             )
 
-        engine._deliver = lambda text: review_pushes.append(text)
+        engine._deliver = lambda _cid, text: review_pushes.append(text)
         engine._run_background_turn = _bg_review_ok
         with monkeypatch.context() as mp:
             mp.setattr(
@@ -872,7 +872,7 @@ async def test_watchman_post_delivery_oserror_and_daily_review_idempotency(
                 busy_deferred_push=True,
             )
 
-        engine._deliver = lambda text: busy_wake_pushes.append(text)
+        engine._deliver = lambda _cid, text: busy_wake_pushes.append(text)
         engine._run_background_turn = _bg_wake_push_then_busy
         out_busy_wake = await engine.tick(now=clock["now"])
         assert out_busy_wake.status == "ok" and out_busy_wake.pushed == 1
@@ -899,7 +899,7 @@ async def test_watchman_post_delivery_oserror_and_daily_review_idempotency(
                 busy_deferred_push=True,
             )
 
-        engine._deliver = lambda text: busy_rev_pushes.append(text)
+        engine._deliver = lambda _cid, text: busy_rev_pushes.append(text)
         engine._run_background_turn = _bg_review_push_then_busy
         out_busy_rev = await engine.maybe_run_daily_review(now=next_review_now)
         assert out_busy_rev.status == "ok" and out_busy_rev.pushed == 1

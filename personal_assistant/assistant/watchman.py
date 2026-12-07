@@ -72,7 +72,7 @@ _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*\n(.*?)```", re.DOTALL | re.IGNOREC
 _UNTRUSTED_CLOSE_RE = re.compile(r"</\s*untrusted-events\s*>", re.IGNORECASE)
 _WATCH_INSTRUCTIONS_CLOSE_RE = re.compile(r"</\s*watch-instructions\s*>", re.IGNORECASE)
 
-WatchDeliverFn = Callable[[str], None | Awaitable[None]]
+WatchDeliverFn = Callable[[str, str], None | Awaitable[None]]
 WatchRunBackgroundTurnFn = Callable[..., BackgroundTurnResult | Awaitable[BackgroundTurnResult]]
 
 __all__ = [
@@ -634,10 +634,10 @@ class WatchmanEngine:
                 wake_prompt = self._build_wake_prompt(wake_pairs, watch_md=self.store.read_watch_instructions())
                 delivered_during_wake = 0
 
-                # 追踪本次唤醒回合真实送达次数，防止已推送后末步异常或取消导致游标不进、下次重试重复刷屏
+                # 追踪本次唤醒回合真实送达次数，固定传参已钉定的 target_chat 杜绝跨会话改道
                 async def _tracked_deliver(message: str) -> None:
                     nonlocal delivered_during_wake
-                    await _call_maybe_async(self._deliver, message)
+                    await _call_maybe_async(self._deliver, target_chat, message)
                     delivered_during_wake += 1
 
                 try:
@@ -821,10 +821,10 @@ class WatchmanEngine:
             )
             delivered_during_review = 0
 
-            # 追踪复盘回合真实外发次数，避免已推送晚间复盘后末步异常或取消引发重复推送
+            # 追踪复盘回合真实外发次数，固定传参已钉定的 target_chat 杜绝跨会话改道与重复推送
             async def _tracked_review_deliver(message: str) -> None:
                 nonlocal delivered_during_review
-                await _call_maybe_async(self._deliver, message)
+                await _call_maybe_async(self._deliver, target_chat, message)
                 delivered_during_review += 1
 
             try:
