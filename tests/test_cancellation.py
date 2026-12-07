@@ -1103,80 +1103,151 @@ async def test_app_abort_turn_rolls_back_facts_telemetry_and_releases_lock_plus_
         await app.aclose()
 
 
-# 测试 8（Layer 3/CLI，待 Phase 4 迁移）：CLI _sigint_to_abort 真实 SIGINT 无死锁与二次按键回退
-def test_sigint_to_abort_real_signal_no_deadlock_and_second_sigint(tmp_path: Path) -> None:
-    from personal_assistant.ai import StreamAbortedError  # type: ignore[attr-defined]
+# 测试 8（Layer 3/CLI）：CLIChannel 原生 loop.add_signal_handler(SIGINT) -> TurnAbortRequested 零线程无死锁与二次按键回退
+async def test_sigint_to_abort_real_signal_no_deadlock_and_second_sigint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+
     from personal_assistant.assistant.app import AssistantApp
-    from personal_assistant.assistant.cli import _sigint_to_abort
+    from personal_assistant.assistant.channels import ChannelAdapter
+    from personal_assistant.assistant.channels.cli import CLIChannel
+    from personal_assistant.assistant.events import BaseEvent, TurnAbortRequested, TurnError
+    from personal_assistant.assistant.runtime import AssistantRuntime
 
-    app = AssistantApp(tmp_path / "data_sig", auto_consolidate=False)
+    started_ev = asyncio.Event()
+    second_sig_started = asyncio.Event()
+    release_swallow = asyncio.Event()
+
+    # 阻塞等待原生协程取消的异步模型替身（支持模拟忽略首次取消的场景）
+    class _BlockingAsyncCliLLM:
+        last_usage = None
+
+        # 初始化阻塞模式
+        def __init__(self, *, swallow_cancel: bool = False) -> None:
+            self._swallow_cancel = swallow_cancel
+
+        # 挂起等待取消信号或二次 SIGINT 强退
+        async def stream(
+            self,
+            context: Context,
+            options: StreamOptions | None = None,
+        ) -> AsyncIterator[AssistantMessageEvent]:
+            del context, options
+            if self._swallow_cancel:
+                second_sig_started.set()
+                try:
+                    await release_swallow.wait()
+                except asyncio.CancelledError:
+                    await release_swallow.wait()
+                    raise
+            else:
+                started_ev.set()
+                await asyncio.sleep(30.0)
+            yield StreamDone(reason="stop", message=AssistantMessage.from_text("never"))
+
+        # 兼容关闭协议
+        async def aclose(self) -> None:
+            return None
+
+    app = await AssistantApp.create(
+        data_root=tmp_path / "data_sig",
+        llm=_BlockingAsyncCliLLM(swallow_cancel=False),
+        auto_consolidate=False,
+        auto_compact=False,
+    )
+    out_buf = io.StringIO()
+    channel = CLIChannel(app=app, chat_id="cli", output_stream=out_buf)
+    assert isinstance(channel, ChannelAdapter)
+    runtime = AssistantRuntime(app, start_scheduler=False, start_watchman=False)
+    runtime.register_channel(channel)
     orig_handler = signal.getsignal(signal.SIGINT)
+
+    observed_aborts: list[TurnAbortRequested] = []
+
+    # 监听总线 TurnAbortRequested 事件验证原生信号驱动精准取消
+    def _record_abort(ev: BaseEvent) -> None:
+        if isinstance(ev, TurnAbortRequested):
+            observed_aborts.append(ev)
+
+    app.bus.subscribe(TurnAbortRequested, _record_abort)
+
     try:
-        with _sigint_to_abort(app, "sig-lock") as sig:
-            assert sig is not None
-            with app.session_runtime._abort_lock:
-                os.kill(os.getpid(), signal.SIGINT)
-                time.sleep(0.03)
-            assert sig.wait(timeout=1.0) is True
-            assert sig.aborted is True
-        assert signal.getsignal(signal.SIGINT) is orig_handler
+        await runtime.start(install_signals=False)
 
-        sse_connected = threading.Event()
-        sse_head = (
-            b"HTTP/1.1 200 OK\r\n"
-            b"Content-Type: text/event-stream\r\n"
-            b"Connection: close\r\n\r\n"
-            b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'
-        )
-        port, srv_thread, release = _start_stalling_tcp_server(
-            send_before_stall=sse_head,
-            on_connected=sse_connected,
-        )
-        t_sig = threading.Timer(0.12, lambda: os.kill(os.getpid(), signal.SIGINT))
-        t_sig.start()
+        # 1) 首次真实 SIGINT：经 loop.add_signal_handler 发射 TurnAbortRequested，毫秒级中止回合、零脏写并还原信号处理器
+        # 待模型进入流式阻塞后向本进程发送真实 SIGINT
+        async def _send_first_sigint() -> None:
+            await asyncio.wait_for(started_ev.wait(), timeout=2.0)
+            os.kill(os.getpid(), signal.SIGINT)
+
+        sig_task = asyncio.create_task(_send_first_sigint())
         t0 = time.monotonic()
+        outcome = await channel.send_user_message("执行长时间任务")
+        await sig_task
+        assert (time.monotonic() - t0) < 1.0
+        assert isinstance(outcome, TurnError)
+        assert outcome.aborted is True
+        assert len(observed_aborts) == 1
+        assert observed_aborts[0].chat_id == "cli"
+        assert observed_aborts[0].clear_pending is True
+        assert observed_aborts[0].target_correlation_id != ""
+        assert "已中断本轮回复" in out_buf.getvalue()
+        assert await app.state.count_messages("cli") == 0
+        assert signal.getsignal(signal.SIGINT) is orig_handler
+
+        # 2) 二次真实 SIGINT：立即触发 KeyboardInterrupt 打破阻塞并恢复原信号处理器
+        app.llm = _BlockingAsyncCliLLM(swallow_cancel=True)
+
+        # 连续两次发送 SIGINT 触发强制中断路径
+        async def _send_double_sigint() -> None:
+            await asyncio.wait_for(second_sig_started.wait(), timeout=2.0)
+            os.kill(os.getpid(), signal.SIGINT)
+            await asyncio.sleep(0.03)
+            os.kill(os.getpid(), signal.SIGINT)
+
+        sig2_task = asyncio.create_task(_send_double_sigint())
         try:
-            with _sigint_to_abort(app, "sig-sse") as sse_sig:
-                assert sse_sig is not None
-                with pytest.raises(StreamAbortedError, match="Ctrl\\+C"):
-                    list(
-                        http_mod.default_post_stream(  # type: ignore[attr-defined]
-                            f"http://127.0.0.1:{port}/v1/chat/completions",
-                            {"messages": []},
-                            {},
-                            max_retries=0,
-                            abort_signal=sse_sig,
-                        )
-                    )
+            with pytest.raises(KeyboardInterrupt):
+                await channel.send_user_message("忽略首次取消的任务")
+            await sig2_task
         finally:
-            t_sig.cancel()
-            release.set()
-            srv_thread.join(timeout=2.0)
-        assert (time.monotonic() - t0) < 1.5
+            release_swallow.set()
         assert signal.getsignal(signal.SIGINT) is orig_handler
 
-        with pytest.raises(KeyboardInterrupt):
-            with _sigint_to_abort(app, "sig-twice") as sig2:
-                assert sig2 is not None
-                os.kill(os.getpid(), signal.SIGINT)
-                assert sig2.wait(timeout=1.0) is True
-                os.kill(os.getpid(), signal.SIGINT)
-        assert signal.getsignal(signal.SIGINT) is orig_handler
+        # 3) 平台不支持 add_signal_handler 时优雅降级不崩退
+        loop = asyncio.get_running_loop()
 
-        worker_out: list[object] = []
+        # 模拟不支持信号注册的运行环境
+        def _unsupported_signal(*_a: object, **_kw: object) -> None:
+            raise NotImplementedError("signals unsupported")
 
-        # 子线程内验证上下文管理器直接产出 None
-        def _worker() -> None:
-            with _sigint_to_abort(app, "sig-worker") as wsig:
-                worker_out.append(wsig)
+        with monkeypatch.context() as mp:
+            mp.setattr(loop, "add_signal_handler", _unsupported_signal)
+            # 即时完成模型验证降级路径下对话仍可正常完成
+            class _QuickLLM:
+                last_usage = None
 
-        wt = threading.Thread(target=_worker, daemon=True)
-        wt.start()
-        wt.join(timeout=1.0)
-        assert worker_out == [None]
+                # 立即产出单条回复
+                async def stream(
+                    self,
+                    context: Context,
+                    options: StreamOptions | None = None,
+                ) -> AsyncIterator[AssistantMessageEvent]:
+                    del context, options
+                    yield StreamDone(reason="stop", message=AssistantMessage.from_text("ok"))
+
+                # 兼容关闭协议
+                async def aclose(self) -> None:
+                    return None
+
+            app.llm = _QuickLLM()
+            res_ok = await channel.send_user_message("降级路径测试")
+            assert getattr(res_ok, "reply", "") == "ok"
         assert signal.getsignal(signal.SIGINT) is orig_handler
     finally:
-        app.close()
+        await runtime.aclose()
 
 
 # 测试 7（Layer 3/Web，待 Phase 4 迁移）：Web 服务 POST /api/chat/abort 打断在途 SSE 流与安全守卫

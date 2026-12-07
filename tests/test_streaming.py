@@ -621,29 +621,49 @@ async def test_openai_completions_provider_subclass_extension_and_context_isolat
     assert results == {"t1": 111, "t2": 222}
 
 
-# 测试终端 _stream_printer 三态切换（idle / thinking / text）、ToolStart 实时提示与无流式文本兜底打印
+# 测试终端 CLITurnRenderer 四态切换（idle / thinking / tool_update / text）、EventBus 事件与无流式文本兜底打印
 def test_cli_stream_printer_three_state_thinking_tool_start_and_fallback(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     from personal_assistant.agent import ToolStart, ToolStep
-    from personal_assistant.assistant.cli import _stream_printer
+    from personal_assistant.assistant.channels.cli import CLITurnRenderer
+    from personal_assistant.assistant.events import (
+        StreamDelta as BusStreamDelta,
+        ThinkingDelta as BusThinkingDelta,
+        ToolStart as BusToolStart,
+        ToolStep as BusToolStep,
+        ToolUpdate as BusToolUpdate,
+    )
 
-    # 1. 完整推导 -> 工具开始 -> 工具完成 -> 再推导 -> 正文流式 -> finish
-    on_event, finish = _stream_printer()
-    on_event(ThinkingDelta(content_index=0, text=""))
-    on_event(ThinkingDelta(content_index=0, text="先分析"))
-    on_event(ThinkingDelta(content_index=0, text="条件"))
-    on_event(ToolStart(tool="calc", arguments='{"a":1}', call_id="c1"))
-    on_event(ToolStep(tool="calc", arguments='{"a":1}', observation="2", duration_ms=3.5, call_id="c1"))
-    on_event(ThinkingDelta(content_index=0, text="核对结果"))
-    on_event(TextDelta(content_index=1, text=""))
-    on_event(TextDelta(content_index=1, text="答案"))
-    on_event(TextDelta(content_index=1, text="是 2"))
-    finish("答案是 2")
+    # 1. 完整推导 -> 工具开始 -> 实时输出 -> 工具完成 -> 再推导 -> 正文流式 -> finish（覆盖 EventBus 强类型事件）
+    r1 = CLITurnRenderer()
+    r1.on_event(BusThinkingDelta(chat_id="cli", text=""))
+    r1.on_event(BusThinkingDelta(chat_id="cli", text="先分析"))
+    r1.on_event(BusThinkingDelta(chat_id="cli", text="条件"))
+    r1.on_event(BusToolStart(chat_id="cli", call_id="c1", tool="calc", label="calc", arguments='{"a":1}'))
+    r1.on_event(BusToolUpdate(chat_id="cli", call_id="c1", tool="calc", chunk="step-1"))
+    r1.on_event(
+        BusToolStep(
+            chat_id="cli",
+            call_id="c1",
+            tool="calc",
+            label="calc",
+            arguments='{"a":1}',
+            observation="2",
+            duration_ms=3.5,
+            is_error=False,
+        )
+    )
+    r1.on_event(BusThinkingDelta(chat_id="cli", text="核对结果"))
+    r1.on_event(BusStreamDelta(chat_id="cli", text=""))
+    r1.on_event(BusStreamDelta(chat_id="cli", text="答案"))
+    r1.on_event(BusStreamDelta(chat_id="cli", text="是 2"))
+    r1.finish("答案是 2")
     out1 = capsys.readouterr().out
     assert out1 == (
         "  [推导] 先分析条件\n"
         '  [调用] calc({"a":1}) ...\n'
+        "  [输出] step-1\n"
         '  [Act] calc({"a":1}) (3.5ms)\n'
         "  [Observe] 2\n"
         "  [推导] 核对结果\n"
@@ -651,30 +671,30 @@ def test_cli_stream_printer_three_state_thinking_tool_start_and_fallback(
     )
 
     # 2. 仅输出思维链后直接进入 finish（未流式产出 TextDelta）时需先换行再输出兜底答复
-    on_event2, finish2 = _stream_printer()
-    on_event2(ThinkingDelta(content_index=0, text="仅推导"))
-    finish2("兜底答复")
+    r2 = CLITurnRenderer()
+    r2.on_event(ThinkingDelta(content_index=0, text="仅推导"))
+    r2.finish("兜底答复")
     assert capsys.readouterr().out == "  [推导] 仅推导\n助手> 兜底答复\n"
 
     # 3. 无任何流式正文事件时 finish 直接打印完整回复
-    _, finish3 = _stream_printer()
-    finish3("同步答复")
+    r3 = CLITurnRenderer()
+    r3.finish("同步答复")
     assert capsys.readouterr().out == "助手> 同步答复\n"
 
     # 4. 正文与思维链交替时（text -> thinking -> text）自动补齐换行与前缀
-    on_event4, finish4 = _stream_printer()
-    on_event4(TextDelta(content_index=0, text="前"))
-    on_event4(ThinkingDelta(content_index=1, text="想"))
-    on_event4(TextDelta(content_index=2, text="后"))
-    finish4("前后")
+    r4 = CLITurnRenderer()
+    r4.on_event(TextDelta(content_index=0, text="前"))
+    r4.on_event(ThinkingDelta(content_index=1, text="想"))
+    r4.on_event(TextDelta(content_index=2, text="后"))
+    r4.finish("前后")
     assert capsys.readouterr().out == "助手> 前\n  [推导] 想\n助手> 后\n"
 
     # 5. 过渡正文后调工具再直接走 finish(reply) 时（第二步无 TextDelta），绝不能吞掉最终答复
-    on_event5, finish5 = _stream_printer()
-    on_event5(TextDelta(content_index=0, text="我先查一下"))
-    on_event5(ToolStart(tool="calc", arguments="{}", call_id="c5"))
-    on_event5(ToolStep(tool="calc", arguments="{}", observation="2", duration_ms=1.0, call_id="c5"))
-    finish5("最终答复")
+    r5 = CLITurnRenderer()
+    r5.on_event(TextDelta(content_index=0, text="我先查一下"))
+    r5.on_event(ToolStart(tool="calc", arguments="{}", call_id="c5"))
+    r5.on_event(ToolStep(tool="calc", arguments="{}", observation="2", duration_ms=1.0, call_id="c5"))
+    r5.finish("最终答复")
     assert capsys.readouterr().out == (
         "助手> 我先查一下\n"
         "  [调用] calc({}) ...\n"
@@ -920,38 +940,121 @@ async def test_http_error_body_redaction_stream_options_400_precision_and_429_re
     assert oa_mod._is_stream_options_incompat("maximum context length exceeded (too many tokens)") is False
 
 
-# 验证 cli.main(["chat"]) 退出时必调用 app.close()，且 run_repl 遇运行时异常友好提示不崩退
-def test_cli_main_closes_app_and_handles_repl_error(monkeypatch: pytest.MonkeyPatch) -> None:
+# 验证全异步 cli.main(["chat"]) 经 EventBus CLIChannel 退出必调 aclose()，且遇模型报错与快捷命令均优雅处理不崩退
+def test_cli_main_closes_app_and_handles_repl_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     from personal_assistant.assistant import cli as cli_mod
+    from personal_assistant.assistant.app import AssistantApp
 
     closed_cli: list[bool] = []
-    printed_cli: list[str] = []
 
-    # 模拟聊天报错并记录 close() 调用的假应用
-    class _FailingReplApp:
-        # 返回模拟工具注册表
-        @property
-        def tools(self):
-            # 最小工具名容器
-            class _Names:
-                names = ["read_markdown"]
+    # 首次调用抛错、第二次调用正常返回文本的纯异步测试模型
+    class _FlakyCliLLM:
+        last_usage = None
 
-            return _Names()
+        # 初始化调用计数
+        def __init__(self) -> None:
+            self.calls = 0
 
-        llm = object()
+        # 首次模拟网络超时异常，二次流式产出正常回复
+        async def stream(
+            self,
+            context: Context,
+            options: StreamOptions | None = None,
+        ) -> AsyncIterator[AssistantMessageEvent]:
+            del context, options
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("network timeout simulated")
+            msg = AssistantMessage.from_text("恢复正常答复", stop_reason="stop")
+            yield TextDelta(content_index=0, text="恢复正常答复", partial=msg)
+            yield StreamDone(reason="stop", message=msg)
 
-        # 模拟网络请求失败
-        def chat(self, text: str, *, chat_id: str = "cli", on_event=None):
-            raise RuntimeError("network timeout simulated")
+        # 兼容异步资源释放协议
+        async def aclose(self) -> None:
+            return None
 
-        # 记录资源释放
-        def close(self) -> None:
+    # 构造注入故障模型并追踪 aclose() 调用的真实异步 AssistantApp
+    async def _fake_build_app(**_kw: object) -> AssistantApp:
+        app = await AssistantApp.create(
+            data_root=tmp_path / "cli_main_data",
+            project_root=tmp_path,
+            llm=_FlakyCliLLM(),
+            auto_consolidate=False,
+            auto_compact=False,
+        )
+        orig_aclose = app.aclose
+
+        # 追踪关闭动作并透传原始异步释放
+        async def _tracked_aclose() -> None:
             closed_cli.append(True)
+            await orig_aclose()
 
-    inputs = iter(["你好", "exit"])
-    monkeypatch.setattr(cli_mod, "build_app", lambda **kw: _FailingReplApp())
+        monkeypatch.setattr(app, "aclose", _tracked_aclose)
+        return app
+
+    inputs = iter(["/status", "/refresh", "你好", "再来一次", "exit"])
+    monkeypatch.setattr(cli_mod, "build_app", _fake_build_app)
     monkeypatch.setattr("builtins.input", lambda _prompt="": next(inputs))
-    monkeypatch.setattr("builtins.print", lambda *a, **k: printed_cli.append(" ".join(str(x) for x in a)))
     cli_mod.main(["chat"])
+    captured = capsys.readouterr().out
     assert closed_cli == [True]
-    assert any("本轮请求出错" in line for line in printed_cli)
+    assert '"status": "ok"' in captured
+    assert "已清空当前会话冻结的系统提示词" in captured
+    assert "本轮请求出错：network timeout simulated" in captured
+    assert "助手> 恢复正常答复" in captured
+
+
+# 验证 CLIChannel 协议归属、主动提醒投递与未授权会话故障关闭拒收、NoopModelClient 提示及停机回收
+async def test_cli_channel_protocol_proactive_delivery_and_noop_handling(tmp_path: Path) -> None:
+    import io
+
+    from personal_assistant.assistant.app import AssistantApp
+    from personal_assistant.assistant.channels import ChannelAdapter
+    from personal_assistant.assistant.channels.cli import CLIChannel
+    from personal_assistant.assistant.events import OutboundMessage, TurnError
+    from personal_assistant.assistant.runtime import AssistantRuntime
+
+    app = await AssistantApp.create(
+        data_root=tmp_path / "cli_ch_data",
+        project_root=tmp_path,
+        auto_consolidate=False,
+        auto_compact=False,
+    )
+    out = io.StringIO()
+    ch = CLIChannel(app=app, chat_id="cli", output_stream=out)
+    assert isinstance(ch, ChannelAdapter)
+    assert ch.owns("cli") is True and ch.owns("default") is True
+    assert ch.owns("telegram:777") is False
+    assert ch.capabilities.supports_streaming is True
+    assert ch.mirrors_proactive_to_peers is True
+    assert ch.receives_proactive_mirror is False
+
+    runtime = AssistantRuntime(app, start_scheduler=False, start_watchman=False)
+    runtime.register_channel(ch)
+    try:
+        await runtime.start(install_signals=False)
+        assert ch.is_ready() is True
+        assert ch.status_snapshot() == {"state": "running", "chat_id": "cli"}
+
+        # 未配置大模型时给出友好引导，不触发未捕获异常
+        noop_res = await ch.send_user_message("你好")
+        assert isinstance(noop_res, TurnError) and noop_res.error_kind == "not_configured"
+        assert "未配置真实大模型" in out.getvalue()
+
+        # 普通 chat 出站消息不重复打印，主动提醒按 [主动提醒] 格式输出，未授权会话抛 ValueError
+        before_chat = out.getvalue()
+        await ch.deliver(OutboundMessage(chat_id="cli", text="已在流中打印", source="chat"))
+        assert out.getvalue() == before_chat
+
+        await ch.deliver(OutboundMessage(chat_id="cli", text="记得喝水", source="proactive"))
+        assert "[主动提醒] 记得喝水" in out.getvalue()
+
+        with pytest.raises(ValueError, match="未授权会话"):
+            await ch.deliver(OutboundMessage(chat_id="telegram:777", text="越权"))
+    finally:
+        await runtime.aclose()
+    assert ch.is_ready() is False
