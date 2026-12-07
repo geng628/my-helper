@@ -46,6 +46,7 @@ __all__ = [
     "is_transient_telegram_error",
     "redact_telegram_secrets",
     "redact_telegram_token",
+    "resolve_telegram_retry_delay",
     "split_telegram_message",
 ]
 
@@ -274,6 +275,13 @@ class TelegramAPIError(RuntimeError):
 def is_transient_telegram_error(exc: TelegramAPIError) -> bool:
     code = exc.status_code
     return code is None or code in {408, 429} or code >= 500
+
+
+# 计算 Telegram 瞬态错误重试等待秒数：仅当服务端提供正数 retry_after 时遵从，0 或缺失回退指数退避防止 0ms 热旋
+def resolve_telegram_retry_delay(retry_after: float | None, fallback: float) -> float:
+    if retry_after is not None and retry_after > 0.0:
+        return float(retry_after)
+    return float(fallback)
 
 
 # 纯标准库可中断 Telegram Bot HTTP 客户端（直连或显式 HTTP/HTTPS 代理，支持 AbortSignal 毫秒级关停阻塞轮询）

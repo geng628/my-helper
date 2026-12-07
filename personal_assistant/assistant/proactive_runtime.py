@@ -24,6 +24,7 @@ from personal_assistant.assistant.telegram_client import (
     is_transient_telegram_error,
     redact_telegram_secrets,
     redact_telegram_token,
+    resolve_telegram_retry_delay,
 )
 from personal_assistant.assistant.watch_store import WatchStoreError
 from personal_assistant.assistant.watchman import (
@@ -593,22 +594,39 @@ class ProactiveRuntime:
                 raise RuntimeError("ProactiveRuntime 已关闭。")
             return self._stop_epoch
 
-    # 递增重连纪元并即时发出取消/中止信号，返回待在 _op_lock 之外 join 的旧重连线程（避免锁序死锁）
-    def _cancel_reconnect_signal(self) -> threading.Thread | None:
-        with self._state_lock:
-            self._reconnect_epoch += 1
-            cancel_ev = self._reconnect_cancel
-            rec_abort = self._reconnect_abort
-            thread = self._reconnect_thread
-            self._reconnect_cancel = None
-            self._reconnect_abort = None
-            self._reconnect_thread = None
-            if thread is not None and self._last_error.endswith(_RECONNECT_NOTE_SUFFIX):
-                self._last_error = self._last_error[: -len(_RECONNECT_NOTE_SUFFIX)]
+    # 持有 _state_lock 时原子递增重连纪元、摘除重连句柄并清理重连后缀，供停机与重载单源复用
+    def _pop_reconnect_handles_locked(
+        self,
+    ) -> tuple[threading.Event | None, AbortController | None, threading.Thread | None]:
+        self._reconnect_epoch += 1
+        cancel_ev = self._reconnect_cancel
+        rec_abort = self._reconnect_abort
+        thread = self._reconnect_thread
+        self._reconnect_cancel = None
+        self._reconnect_abort = None
+        self._reconnect_thread = None
+        if thread is not None and self._last_error.endswith(_RECONNECT_NOTE_SUFFIX):
+            self._last_error = self._last_error[: -len(_RECONNECT_NOTE_SUFFIX)]
+        return cancel_ev, rec_abort, thread
+
+    # 在锁外触发重连取消事件与 AbortController（绝不在持有 _state_lock 时执行外部取消回调）
+    @staticmethod
+    def _signal_reconnect_handles(
+        cancel_ev: threading.Event | None,
+        rec_abort: AbortController | None,
+        *,
+        reason: str = "ProactiveRuntime 已停止或变更配置",
+    ) -> None:
         if cancel_ev is not None:
             cancel_ev.set()
         if rec_abort is not None:
-            rec_abort.abort("ProactiveRuntime 已停止或变更配置")
+            rec_abort.abort(reason)
+
+    # 递增重连纪元并即时发出取消/中止信号，返回待在 _op_lock 之外 join 的旧重连线程（避免锁序死锁）
+    def _cancel_reconnect_signal(self) -> threading.Thread | None:
+        with self._state_lock:
+            cancel_ev, rec_abort, thread = self._pop_reconnect_handles_locked()
+        self._signal_reconnect_handles(cancel_ev, rec_abort)
         return thread
 
     # 单人拥有者定时会话白名单：始终允许本机 web/web-*/default，Telegram 在线时同时放行授权 chat_id，严格拒收外源 telegram:*
@@ -936,7 +954,7 @@ class ProactiveRuntime:
                     )
                     return
                 backoff = min(self._reconnect_max_seconds, backoff * 2.0)
-                wait_sec = exc.retry_after if exc.retry_after is not None else backoff
+                wait_sec = resolve_telegram_retry_delay(exc.retry_after, backoff)
                 print(
                     f"[proactive] Telegram 后台重连失败，将在 {wait_sec:.1f}s 后重试：{safe_err}",
                     file=self._log_stream,
@@ -1062,10 +1080,9 @@ class ProactiveRuntime:
                     api_base=cfg.api_base,
                 )
                 transient = is_transient_telegram_error(exc)
-                initial_delay = (
-                    exc.retry_after
-                    if exc.retry_after is not None
-                    else self._reconnect_base_seconds
+                initial_delay = resolve_telegram_retry_delay(
+                    exc.retry_after,
+                    self._reconnect_base_seconds,
                 )
                 reconnect_thread: threading.Thread | None = None
                 cancelled_midflight = False
@@ -1365,24 +1382,33 @@ class ProactiveRuntime:
     def _shutdown(self, *, mark_closed: bool, timeout: float) -> None:
         if mark_closed:
             self.app.bind_proactive_status(None)
-        old_reconnect = self._cancel_reconnect_signal()
+        reason = "ProactiveRuntime 正在关闭" if mark_closed else "ProactiveRuntime 正在停止"
         with self._state_lock:
             if mark_closed:
                 self._closed = True
             self._stop_epoch += 1
+            cancel_ev, rec_abort, old_reconnect = self._pop_reconnect_handles_locked()
             active = self._active
             sched = self._scheduler_daemon
             startup_abort = self._startup_abort
-        reason = "ProactiveRuntime 正在关闭" if mark_closed else "ProactiveRuntime 正在停止"
+        self._signal_reconnect_handles(cancel_ev, rec_abort, reason=reason)
         if startup_abort is not None:
             startup_abort.abort(reason)
         if active is not None:
             active.request_stop_all()
         if sched is not None:
             sched.request_stop()
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        late_reconnect: threading.Thread | None = None
         with self._op_lock:
-            self._stop_active_locked(timeout=timeout, stop_scheduler=True)
-        _join_thread_if_other(old_reconnect, timeout=min(timeout, 2.0))
+            late_reconnect = self._cancel_reconnect_signal()
+            self._stop_active_locked(
+                timeout=max(0.0, deadline - time.monotonic()),
+                stop_scheduler=True,
+            )
+        _join_thread_if_other(old_reconnect, timeout=min(max(0.0, deadline - time.monotonic()), 2.0))
+        if late_reconnect is not old_reconnect:
+            _join_thread_if_other(late_reconnect, timeout=min(max(0.0, deadline - time.monotonic()), 2.0))
 
     # 并发广播停机信号给全部活跃守护（及启动期 getMe）后等待线程退出（允许后续重新启动）
     def stop(self, timeout: float = 5.0) -> None:
