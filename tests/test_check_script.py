@@ -731,6 +731,233 @@ def test_check_test_hygiene_blocks_orphans_source_scraping_and_stale_ratchet(tmp
     assert any(issue.location == "tests/test_deleted.py" for issue in missing_res.issues)
 
 
+# 验证依赖卫生守卫按 ADR 0003 拦截禁用重型框架、未审运行期包/extras、VCS/URL/本地直链、[tool.uv.sources] 偷渡与 uv.lock 不一致
+def test_check_dependency_hygiene_enforces_adr0003_allowlist_banlist_and_lock_integrity(tmp_path: Path) -> None:
+    from scripts.check import ALLOWED_RUNTIME_DEPS, check_dependency_hygiene, main
+
+    assert ALLOWED_RUNTIME_DEPS == frozenset({"aiosqlite", "httpx", "starlette", "uvicorn"})
+
+    (tmp_path / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
+    (tmp_path / "docs").mkdir(parents=True)
+    (tmp_path / "docs" / "dev-log.md").write_text("# DevLog\n", encoding="utf-8")
+    (tmp_path / "docs" / "architecture.md").write_text("# Arch\n", encoding="utf-8")
+
+    # 1) 合法 ADR 0003 精简配置 + 一致 PyPI uv.lock 必须全绿
+    good_pyproject = (
+        "[project]\n"
+        'name = "demo-app"\n'
+        'version = "0.1.0"\n'
+        'requires-python = ">=3.12"\n'
+        "dependencies = [\n"
+        '    "aiosqlite>=0.20",\n'
+        '    "httpx>=0.27",\n'
+        '    "starlette>=0.40",\n'
+        '    "uvicorn>=0.32",\n'
+        "]\n\n"
+        "[dependency-groups]\n"
+        'dev = ["pytest>=8.0", "pytest-asyncio>=0.24"]\n'
+    )
+    good_lock = (
+        "version = 1\n"
+        'requires-python = ">=3.12"\n\n'
+        "[[package]]\n"
+        'name = "demo-app"\n'
+        'version = "0.1.0"\n'
+        'source = { virtual = "." }\n'
+        "dependencies = [\n"
+        '    { name = "aiosqlite" },\n'
+        '    { name = "httpx" },\n'
+        '    { name = "starlette" },\n'
+        '    { name = "uvicorn" },\n'
+        "]\n\n"
+        "[[package]]\n"
+        'name = "aiosqlite"\n'
+        'version = "0.22.1"\n'
+        'source = { registry = "https://pypi.org/simple" }\n\n'
+        "[[package]]\n"
+        'name = "httpx"\n'
+        'version = "0.29.0"\n'
+        'source = { registry = "https://pypi.org/simple" }\n\n'
+        "[[package]]\n"
+        'name = "starlette"\n'
+        'version = "1.10.0"\n'
+        'source = { registry = "https://pypi.org/simple" }\n\n'
+        "[[package]]\n"
+        'name = "uvicorn"\n'
+        'version = "0.55.0"\n'
+        'source = { registry = "https://pypi.org/simple" }\n'
+    )
+    (tmp_path / "pyproject.toml").write_text(good_pyproject, encoding="utf-8")
+    (tmp_path / "uv.lock").write_text(good_lock, encoding="utf-8")
+
+    ok_res = check_dependency_hygiene(tmp_path)
+    assert ok_res.ok is True
+    assert "运行期白名单 4 项" in ok_res.summary
+    assert main(["--static-only", "--repo-root", str(tmp_path)]) == 0
+
+    # 2) 拦截禁用重型框架、未审运行期包、运行期 extras（uvicorn[standard]）、VCS/URL/本地直链与 [tool.uv.sources] 偷渡
+    bad_pyproject = (
+        "[project]\n"
+        'name = "demo-app"\n'
+        'version = "0.1.0"\n'
+        "dependencies = [\n"
+        '    "httpx>=0.27",\n'
+        '    "uvicorn[standard]>=0.32",\n'
+        '    "langchain>=0.3",\n'
+        '    "Llama_Index>=0.12",\n'
+        '    "redis>=5.0",\n'
+        '    "psycopg2-binary>=2.9",\n'
+        '    "celery>=5.4",\n'
+        '    "requests>=2.32",\n'
+        '    "httpx @ git+https://github.com/example/httpx.git",\n'
+        '    "starlette@./vendor/starlette",\n'
+        "]\n\n"
+        "[project.optional-dependencies]\n"
+        'extra = ["chromadb>=0.5"]\n\n'
+        "[dependency-groups]\n"
+        'dev = ["pytest>=8.0", "https://evil.example/pkg-1.0.whl"]\n\n'
+        "[tool.uv.sources]\n"
+        'httpx = { git = "https://github.com/example/httpx.git" }\n'
+    )
+    (tmp_path / "pyproject.toml").write_text(bad_pyproject, encoding="utf-8")
+    bad_res = check_dependency_hygiene(tmp_path)
+    assert bad_res.ok is False
+    details = "\n".join(issue.detail for issue in bad_res.issues)
+    for expected_substr in (
+        "uvicorn[standard]",
+        "langchain",
+        "llama-index",
+        "redis",
+        "psycopg2-binary",
+        "celery",
+        "requests",
+        "git+https://github.com/example/httpx.git",
+        "starlette@./vendor/starlette",
+        "chromadb",
+        "https://evil.example/pkg-1.0.whl",
+        "[tool.uv].sources",
+    ):
+        assert expected_substr in details, f"依赖卫生守卫漏检：{expected_substr!r}\n实际明细：\n{details}"
+    assert main(["--static-only", "--repo-root", str(tmp_path)]) == 1
+
+    # 3) 拦截 [tool.uv].default-groups = "all" / 非 dev 分组偷渡、override-dependencies、自定义镜像源、find-links 与 workspace
+    uv_smuggle_pyproject = (
+        good_pyproject
+        + 'sneak = ["pygments>=2.0"]\n\n'
+        "[tool.uv]\n"
+        'default-groups = "all"\n'
+        'override-dependencies = ["langchain>=0.3"]\n'
+        'constraint-dependencies = ["httpx<0.28"]\n'
+        'index-url = "https://evil-mirror.example/simple"\n'
+        'extra-index-url = ["https://evil-mirror.example/extra"]\n'
+        'find-links = ["./vendor"]\n\n'
+        "[[tool.uv.index]]\n"
+        'url = "https://evil-mirror.example/custom"\n\n'
+        "[tool.uv.workspace]\n"
+        'members = ["subpkg"]\n\n'
+        "[tool.uv.pip]\n"
+        'extra-index-url = ["https://evil-mirror.example/pip"]\n'
+    )
+    (tmp_path / "pyproject.toml").write_text(uv_smuggle_pyproject, encoding="utf-8")
+    uv_smuggle_res = check_dependency_hygiene(tmp_path)
+    assert uv_smuggle_res.ok is False
+    uv_smuggle_details = "\n".join(issue.detail for issue in uv_smuggle_res.issues)
+    for forbidden_uv_key in (
+        "[tool.uv].default-groups",
+        "[tool.uv].override-dependencies",
+        "[tool.uv].constraint-dependencies",
+        "[tool.uv].index-url",
+        "[tool.uv].extra-index-url",
+        "[tool.uv].find-links",
+        "[tool.uv].index",
+        "[tool.uv].workspace",
+        "[tool.uv.pip].extra-index-url",
+    ):
+        assert forbidden_uv_key in uv_smuggle_details, f"漏检 {forbidden_uv_key}:\n{uv_smuggle_details}"
+    assert main(["--static-only", "--repo-root", str(tmp_path)]) == 1
+
+    # 4) 拦截 uv.lock 缺失、非官方 PyPI 来源、伪造 wheel 地址、传递禁用框架，以及 --frozen 根依赖偷渡/extras/删根块
+    (tmp_path / "pyproject.toml").write_text(good_pyproject, encoding="utf-8")
+    (tmp_path / "uv.lock").unlink()
+    missing_lock_res = check_dependency_hygiene(tmp_path)
+    assert missing_lock_res.ok is False
+    assert any(issue.location == "uv.lock" for issue in missing_lock_res.issues)
+
+    # 4a) 锁文件非官方 PyPI HTTPS 镜像源、git 源、伪造 wheel URL 与传递黑名单包
+    poisoned_lock = (
+        good_lock
+        + "\n[[package]]\n"
+        'name = "evil-git-pkg"\n'
+        'version = "0.1.0"\n'
+        'source = { git = "https://github.com/example/evil.git" }\n\n'
+        "[[package]]\n"
+        'name = "evil-mirror-pkg"\n'
+        'version = "0.1.0"\n'
+        'source = { registry = "https://evil-mirror.attacker/simple" }\n\n'
+        "[[package]]\n"
+        'name = "forged-wheel-pkg"\n'
+        'version = "0.1.0"\n'
+        'source = { registry = "https://pypi.org/simple" }\n'
+        'wheels = [{ url = "https://evil-mirror.attacker/forged-0.1.0-py3-none-any.whl" }]\n\n'
+        "[[package]]\n"
+        'name = "redis"\n'
+        'version = "5.0.0"\n'
+        'source = { registry = "https://pypi.org/simple" }\n'
+    )
+    (tmp_path / "uv.lock").write_text(poisoned_lock, encoding="utf-8")
+    lock_res = check_dependency_hygiene(tmp_path)
+    assert lock_res.ok is False
+    lock_details = "\n".join(issue.detail for issue in lock_res.issues)
+    for expected_lock_hit in ("evil-git-pkg", "evil-mirror-pkg", "forged-wheel-pkg", "redis"):
+        assert expected_lock_hit in lock_details, f"uv.lock 漏检 {expected_lock_hit}:\n{lock_details}"
+
+    # 4b) pyproject.toml 干净但 uv.lock 根项目偷塞多余运行期包（pygments）与运行期 extra（uvicorn[standard]）
+    smuggled_root_lock = (
+        good_lock.replace(
+            '{ name = "uvicorn" },',
+            '{ name = "uvicorn", extra = ["standard"] },\n    { name = "pygments" },',
+        )
+        + "\n[[package]]\n"
+        'name = "pygments"\n'
+        'version = "2.21.0"\n'
+        'source = { registry = "https://pypi.org/simple" }\n'
+    )
+    (tmp_path / "uv.lock").write_text(smuggled_root_lock, encoding="utf-8")
+    smuggled_root_res = check_dependency_hygiene(tmp_path)
+    assert smuggled_root_res.ok is False
+    smuggled_root_details = "\n".join(issue.detail for issue in smuggled_root_res.issues)
+    assert "pygments" in smuggled_root_details and "多余运行期依赖" in smuggled_root_details
+    assert "uvicorn" in smuggled_root_details and "standard" in smuggled_root_details
+    assert main(["--static-only", "--repo-root", str(tmp_path)]) == 1
+
+    # 4c) 删除 uv.lock 虚拟根项目块企图绕过根依赖一致性校验必须报错
+    no_root_lock = (
+        "version = 1\n"
+        'requires-python = ">=3.12"\n\n'
+        "[[package]]\n"
+        'name = "aiosqlite"\n'
+        'version = "0.22.1"\n'
+        'source = { registry = "https://pypi.org/simple" }\n\n'
+        "[[package]]\n"
+        'name = "httpx"\n'
+        'version = "0.29.0"\n'
+        'source = { registry = "https://pypi.org/simple" }\n\n'
+        "[[package]]\n"
+        'name = "starlette"\n'
+        'version = "1.10.0"\n'
+        'source = { registry = "https://pypi.org/simple" }\n\n'
+        "[[package]]\n"
+        'name = "uvicorn"\n'
+        'version = "0.55.0"\n'
+        'source = { registry = "https://pypi.org/simple" }\n'
+    )
+    (tmp_path / "uv.lock").write_text(no_root_lock, encoding="utf-8")
+    no_root_res = check_dependency_hygiene(tmp_path)
+    assert no_root_res.ok is False
+    assert any("缺少当前虚拟根项目条目" in issue.detail for issue in no_root_res.issues)
+    assert main(["--static-only", "--repo-root", str(tmp_path)]) == 1
+
+
 # 验证一键体检脚本 --static-only 在当前仓库实际运行全项通过
 def test_check_script_static_only_passes_on_repo() -> None:
     from scripts.check import main
