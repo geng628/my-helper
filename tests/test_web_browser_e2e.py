@@ -1,0 +1,845 @@
+"""真实无头 Chrome / Chromium 浏览器端到端验证（纯标准库 asyncio WebSocket/CDP，零新增第三方依赖）。"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import contextlib
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import socket
+import struct
+import sys
+import time
+from collections.abc import AsyncIterator, Callable
+from datetime import datetime
+from pathlib import Path
+from urllib.parse import urlparse
+
+import httpx
+import pytest
+import uvicorn
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response, StreamingResponse
+from starlette.routing import Route
+
+from personal_assistant.assistant.app import build_app
+from personal_assistant.assistant.channels.web import WebChannel, _EmbeddedUvicornServer
+from personal_assistant.assistant.events import BackgroundTaskCompleted
+from personal_assistant.assistant.runtime import AssistantRuntime
+from personal_assistant.assistant.web_auth import WebAuthStore
+from personal_assistant.shared.primitives import REPO_ROOT, SHANGHAI_TZ
+
+_WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+_DEVTOOLS_WS_RE = re.compile(r"DevTools listening on (ws://[^\s]+)")
+
+
+# 自动探测宿主机可用的 Chrome / Chromium 二进制路径（支持 MY_HELPER_CHROME_BIN 显式覆盖）
+def _discover_chrome_binary() -> str | None:
+    override = os.getenv("MY_HELPER_CHROME_BIN", "").strip()
+    if override and Path(override).is_file():
+        return override
+    fixed_candidates = (
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
+        "/usr/bin/google-chrome",
+        "/usr/bin/google-chrome-stable",
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
+    )
+    for cand in fixed_candidates:
+        if Path(cand).is_file() and os.access(cand, os.X_OK):
+            return cand
+    for name in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser"):
+        found = shutil.which(name)
+        if found:
+            return found
+    return None
+
+
+# 在缺失 Chrome 时按环境门禁策略决定：CI 或 MY_HELPER_REQUIRE_BROWSER_E2E=1 强制报错，否则优雅跳过
+def _require_or_skip_chrome() -> str:
+    binary = _discover_chrome_binary()
+    if binary is not None:
+        return binary
+    require_env = os.getenv("MY_HELPER_REQUIRE_BROWSER_E2E", "").strip().lower() in {"1", "true", "yes"}
+    in_ci = os.getenv("CI", "").strip().lower() in {"1", "true", "yes"}
+    if require_env or in_ci:
+        pytest.fail("CI 或 MY_HELPER_REQUIRE_BROWSER_E2E=1 下未找到 Chrome/Chromium，禁止静默跳过真实浏览器 E2E。")
+    pytest.skip("本机未安装 Chrome/Chromium，跳过真实浏览器 CDP 端到端测试。")
+    raise AssertionError("unreachable")
+
+
+# 纯 Python 标准库 asyncio RFC 6455 极简 WebSocket + CDP 协议客户端（零第三方依赖）
+class _AsyncCDPClient:
+    # 初始化连接句柄、消息序号、响应表与页面错误/控制台错误记录表
+    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        self._reader = reader
+        self._writer = writer
+        self._next_id = 1
+        self._pending: dict[int, asyncio.Future[dict[str, object]]] = {}
+        self._reader_task: asyncio.Task[None] | None = None
+        self.runtime_exceptions: list[dict[str, object]] = []
+        self.console_errors: list[dict[str, object]] = []
+        self._closed = False
+
+    # 完成标准 RFC 6455 客户端握手并拉起异步帧读取协程
+    @classmethod
+    async def connect(cls, ws_url: str, *, timeout: float = 5.0) -> _AsyncCDPClient:
+        parsed = urlparse(ws_url)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or 80
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+
+        reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=timeout)
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        expected_accept = base64.b64encode(hashlib.sha1((key + _WS_GUID).encode("ascii")).digest()).decode("ascii")
+        handshake = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        )
+        writer.write(handshake.encode("ascii"))
+        await asyncio.wait_for(writer.drain(), timeout=timeout)
+
+        raw_hdr = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=timeout)
+        header_text = raw_hdr.decode("latin-1")
+        lines = header_text.split("\r\n")
+        if not lines or "101" not in lines[0]:
+            writer.close()
+            raise RuntimeError(f"CDP WebSocket 握手失败：{lines[0] if lines else ''}")
+        hdr_map: dict[str, str] = {}
+        for line in lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                hdr_map[k.strip().lower()] = v.strip()
+        if hdr_map.get("sec-websocket-accept") != expected_accept:
+            writer.close()
+            raise RuntimeError("CDP WebSocket Sec-WebSocket-Accept 校验不匹配。")
+
+        client = cls(reader, writer)
+        client._reader_task = asyncio.create_task(client._read_loop(), name="cdp-ws-reader")
+        return client
+
+    # 发送带 4 字节随机掩码的 RFC 6455 客户端帧（支持 7-bit / 16-bit / 64-bit 载荷长度）
+    async def _send_frame(self, opcode: int, payload: bytes) -> None:
+        mask_key = os.urandom(4)
+        length = len(payload)
+        header = bytearray()
+        header.append(0x80 | (opcode & 0x0F))
+        if length < 126:
+            header.append(0x80 | length)
+        elif length < 65536:
+            header.append(0x80 | 126)
+            header.extend(struct.pack("!H", length))
+        else:
+            header.append(0x80 | 127)
+            header.extend(struct.pack("!Q", length))
+        header.extend(mask_key)
+        masked = bytes(b ^ mask_key[idx & 3] for idx, b in enumerate(payload))
+        self._writer.write(bytes(header) + masked)
+        await self._writer.drain()
+
+    # 读取单帧 WebSocket 消息（完整支持分片续帧与服务端 Ping/Close 控制帧）
+    async def _read_message(self) -> tuple[int, bytes] | None:
+        fragments: list[bytes] = []
+        msg_opcode: int | None = None
+        while True:
+            head = await self._reader.readexactly(2)
+            b0, b1 = head[0], head[1]
+            fin = bool(b0 & 0x80)
+            opcode = b0 & 0x0F
+            masked = bool(b1 & 0x80)
+            length = b1 & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", await self._reader.readexactly(2))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", await self._reader.readexactly(8))[0]
+            mask_key = await self._reader.readexactly(4) if masked else b""
+            data = await self._reader.readexactly(length) if length > 0 else b""
+            if masked:
+                data = bytes(b ^ mask_key[idx & 3] for idx, b in enumerate(data))
+
+            if opcode == 0x8:
+                return None
+            if opcode == 0x9:
+                with contextlib.suppress(Exception):
+                    await self._send_frame(0xA, data)
+                continue
+            if opcode == 0xA:
+                continue
+
+            if msg_opcode is None:
+                msg_opcode = opcode
+            fragments.append(data)
+            if fin:
+                return msg_opcode, b"".join(fragments)
+
+    # 后台持续解析 CDP 响应与 Runtime/Console/Log 错误事件
+    async def _read_loop(self) -> None:
+        try:
+            while not self._closed:
+                frame = await self._read_message()
+                if frame is None:
+                    break
+                opcode, raw = frame
+                if opcode != 0x1:
+                    continue
+                msg = json.loads(raw.decode("utf-8"))
+                msg_id = msg.get("id")
+                if isinstance(msg_id, int):
+                    fut = self._pending.pop(msg_id, None)
+                    if fut is not None and not fut.done():
+                        fut.set_result(msg)
+                    continue
+                method = str(msg.get("method") or "")
+                params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+                if method == "Runtime.exceptionThrown":
+                    self.runtime_exceptions.append(params)
+                elif method == "Runtime.consoleAPICalled" and params.get("type") == "error":
+                    self.console_errors.append(params)
+                elif method == "Log.entryAdded":
+                    entry = params.get("entry")
+                    if isinstance(entry, dict) and entry.get("level") == "error":
+                        self.console_errors.append(entry)
+        except (asyncio.IncompleteReadError, ConnectionError, OSError, asyncio.CancelledError):
+            pass
+        finally:
+            for fut in self._pending.values():
+                if not fut.done():
+                    fut.set_exception(ConnectionError("CDP WebSocket 连接已关闭。"))
+            self._pending.clear()
+
+    # 发送一条 CDP 命令并有界等待返回结果
+    async def send(
+        self,
+        method: str,
+        params: dict[str, object] | None = None,
+        *,
+        timeout: float = 10.0,
+    ) -> dict[str, object]:
+        req_id = self._next_id
+        self._next_id += 1
+        fut: asyncio.Future[dict[str, object]] = asyncio.get_running_loop().create_future()
+        self._pending[req_id] = fut
+        body = json.dumps({"id": req_id, "method": method, "params": params or {}}, ensure_ascii=False).encode("utf-8")
+        await self._send_frame(0x1, body)
+        resp = await asyncio.wait_for(fut, timeout=timeout)
+        if "error" in resp:
+            raise RuntimeError(f"CDP {method} 失败：{resp['error']}")
+        result = resp.get("result")
+        return result if isinstance(result, dict) else {}
+
+    # 在真实浏览器页面上下文中求值 JS 表达式并回传 JSON 值
+    async def eval_js(
+        self,
+        expression: str,
+        *,
+        await_promise: bool = True,
+        timeout: float = 10.0,
+    ) -> object:
+        res = await self.send(
+            "Runtime.evaluate",
+            {
+                "expression": expression,
+                "returnByValue": True,
+                "awaitPromise": await_promise,
+            },
+            timeout=timeout,
+        )
+        if "exceptionDetails" in res:
+            raise RuntimeError(f"页面 JS 求值异常：{res['exceptionDetails']}")
+        val_obj = res.get("result")
+        if isinstance(val_obj, dict):
+            return val_obj.get("value")
+        return None
+
+    # 有界轮询页面 JS 断言直至返回真值，返回最终求值结果
+    async def wait_for_js(
+        self,
+        expression: str,
+        *,
+        timeout: float = 10.0,
+        desc: str = "",
+    ) -> object:
+        deadline = time.monotonic() + timeout
+        last_val: object = None
+        while time.monotonic() < deadline:
+            last_val = await self.eval_js(expression, await_promise=False, timeout=5.0)
+            if last_val:
+                return last_val
+            await asyncio.sleep(0.03)
+        raise TimeoutError(f"等待浏览器条件超时（{desc or expression}），最后求值：{last_val!r}")
+
+    # 关闭 WebSocket 连接与后台读取协程
+    async def aclose(self) -> None:
+        self._closed = True
+        with contextlib.suppress(Exception):
+            await self._send_frame(0x8, b"")
+        if self._reader_task is not None and not self._reader_task.done():
+            self._reader_task.cancel()
+            with contextlib.suppress(BaseException):
+                await self._reader_task
+        self._writer.close()
+        with contextlib.suppress(Exception):
+            await self._writer.wait_closed()
+
+
+# 启动并确定性回收完全隔离的无头 Chrome/Chromium 进程（返回 CDP 客户端与进程对象，退出零僵尸）
+@contextlib.asynccontextmanager
+async def _launch_headless_chrome(
+    chrome_bin: str,
+    user_data_dir: Path,
+) -> AsyncIterator[tuple[_AsyncCDPClient, asyncio.subprocess.Process]]:
+    user_data_dir.mkdir(parents=True, exist_ok=True)
+    proc = await asyncio.create_subprocess_exec(
+        chrome_bin,
+        "--headless=new",
+        "--remote-debugging-port=0",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-gpu",
+        "--no-sandbox",
+        "--disable-extensions",
+        "--disable-background-networking",
+        "--disable-sync",
+        "--window-size=1280,840",
+        f"--user-data-dir={user_data_dir}",
+        "about:blank",
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
+        start_new_session=True,
+    )
+    cdp_client: _AsyncCDPClient | None = None
+    stderr_lines: list[str] = []
+    try:
+        assert proc.stderr is not None
+        browser_ws_url = ""
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            remaining = max(0.05, deadline - time.monotonic())
+            raw_line = await asyncio.wait_for(proc.stderr.readline(), timeout=remaining)
+            if not raw_line:
+                break
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            stderr_lines.append(line)
+            match = _DEVTOOLS_WS_RE.search(line)
+            if match is not None:
+                browser_ws_url = match.group(1)
+                break
+        if not browser_ws_url:
+            raise RuntimeError(f"无头 Chrome 启动未输出 DevTools WebSocket 地址：stderr={stderr_lines}")
+
+        parsed = urlparse(browser_ws_url)
+        cdp_http_base = f"http://127.0.0.1:{parsed.port}"
+        page_ws_url = ""
+        async with httpx.AsyncClient(base_url=cdp_http_base, trust_env=False, timeout=5.0) as cdp_http:
+            for _ in range(30):
+                targets = (await cdp_http.get("/json/list")).json()
+                for item in targets:
+                    if isinstance(item, dict) and item.get("type") == "page" and item.get("webSocketDebuggerUrl"):
+                        page_ws_url = str(item["webSocketDebuggerUrl"])
+                        break
+                if page_ws_url:
+                    break
+                await asyncio.sleep(0.05)
+        if not page_ws_url:
+            raise RuntimeError(f"未能从 {cdp_http_base}/json/list 获取 page target WebSocket。")
+
+        cdp_client = await _AsyncCDPClient.connect(page_ws_url)
+        await cdp_client.send("Page.enable")
+        await cdp_client.send("Runtime.enable")
+        await cdp_client.send("Log.enable")
+        yield cdp_client, proc
+    finally:
+        if cdp_client is not None:
+            await cdp_client.aclose()
+        if proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                os.killpg(proc.pid, signal.SIGTERM)
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            except TimeoutError:
+                with contextlib.suppress(ProcessLookupError, OSError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+        else:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
+
+
+# 启动单线程回环 ASGI 模拟服务（用于托管本地回环 OpenAI SSE 服务）
+@contextlib.asynccontextmanager
+async def _run_loopback_asgi(asgi_app: Starlette, *, name: str) -> AsyncIterator[str]:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(128)
+    sock.setblocking(False)
+    port = int(sock.getsockname()[1])
+    config = uvicorn.Config(
+        app=asgi_app,
+        host="127.0.0.1",
+        port=port,
+        lifespan="off",
+        log_config=None,
+        access_log=False,
+        timeout_graceful_shutdown=1.0,
+    )
+    server = _EmbeddedUvicornServer(config)
+    task = asyncio.create_task(server.serve(sockets=[sock]), name=f"browser-e2e-{name}")
+    try:
+        await asyncio.wait_for(server.started_event.wait(), timeout=5.0)
+        yield f"http://127.0.0.1:{port}"
+    finally:
+        server.should_exit = True
+        try:
+            await asyncio.wait_for(task, timeout=3.0)
+        except TimeoutError:
+            server.force_exit = True
+            task.cancel()
+            with contextlib.suppress(BaseException):
+                await task
+        with contextlib.suppress(OSError):
+            sock.close()
+
+
+# 构造 OpenAI 兼容 SSE 文本帧载荷
+def _sse_text(text: str) -> bytes:
+    frames = [
+        {"choices": [{"index": 0, "delta": {"role": "assistant", "content": text}, "finish_reason": None}]},
+        {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+        {"choices": [], "usage": {"prompt_tokens": 32, "completion_tokens": 16}},
+    ]
+    return ("".join(f"data: {json.dumps(f, ensure_ascii=False)}\n\n" for f in frames) + "data: [DONE]\n\n").encode(
+        "utf-8"
+    )
+
+
+# 构造 OpenAI 兼容 SSE 工具调用帧载荷
+def _sse_tool_call(call_id: str, name: str, arguments: dict[str, object]) -> bytes:
+    frames = [
+        {
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {
+                        "role": "assistant",
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": call_id,
+                                "type": "function",
+                                "function": {"name": name, "arguments": json.dumps(arguments, ensure_ascii=False)},
+                            }
+                        ],
+                    },
+                    "finish_reason": None,
+                }
+            ]
+        },
+        {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
+        {"choices": [], "usage": {"prompt_tokens": 48, "completion_tokens": 20}},
+    ]
+    return ("".join(f"data: {json.dumps(f, ensure_ascii=False)}\n\n" for f in frames) + "data: [DONE]\n\n").encode(
+        "utf-8"
+    )
+
+
+# 真实无头 Chromium 端到端验收：#t= 票据登录与去 hash + HttpOnly Cookie、实时 Markdown/XSS/工具滚动流、上滚不劫持、免刷新 /api/events 与 j.last_error、0 报错与 0 僵尸进程
+async def test_real_headless_chromium_web_e2e(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    chrome_bin = _require_or_skip_chrome()
+    monkeypatch.setenv("MY_HELPER_SANDBOX_SHELL", "1")
+    for env_key in (
+        "LLM_MODE",
+        "LLM_API_KEY",
+        "TELEGRAM_BOT_TOKEN",
+        "TELEGRAM_ALLOWED_CHAT_ID",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ):
+        monkeypatch.delenv(env_key, raising=False)
+
+    clock = [datetime(2026, 12, 7, 11, 0, tzinfo=SHANGHAI_TZ)]
+    monkeypatch.setattr("personal_assistant.assistant.app.now_shanghai", lambda: clock[0])
+    monkeypatch.setattr("personal_assistant.assistant.schedule_store.now_shanghai", lambda: clock[0])
+    monkeypatch.setattr("personal_assistant.assistant.scheduler.now_shanghai", lambda: clock[0])
+    monkeypatch.setattr("personal_assistant.assistant.watch_store.now_shanghai", lambda: clock[0])
+
+    api_key = "sk-browser-e2e-secret"
+    tool_gate = tmp_path / "tool_release.gate"
+    tool_observations: list[str] = []
+    scroll_chunk1_sent = asyncio.Event()
+    scroll_release = asyncio.Event()
+
+    # 编排回环 OpenAI SSE 响应：支持带门控的多段 .tool-live-out、富 Markdown+XSS 渲染、以及用于滚动验证的分段超长流
+    async def _mock_openai_completions(request: Request) -> Response:
+        if request.headers.get("authorization", "") != f"Bearer {api_key}":
+            return JSONResponse({"error": {"message": "Unauthorized"}}, status_code=401)
+        body = json.loads((await request.body()).decode("utf-8") or "{}")
+        msgs = body.get("messages") or []
+        last_user_idx = max(i for i, m in enumerate(msgs) if m.get("role") == "user")
+        last_user = str(msgs[last_user_idx].get("content") or "")
+        turn_tools = [m for m in msgs[last_user_idx + 1 :] if m.get("role") == "tool"]
+
+        if "工具与Markdown" in last_user:
+            if not turn_tools:
+                py = "\n".join(
+                    [
+                        "import pathlib, sys, time",
+                        "sys.stdout.write('实时进度_阶段1\\n')",
+                        "sys.stdout.flush()",
+                        f"gate = pathlib.Path({str(tool_gate)!r})",
+                        "deadline = time.monotonic() + 8.0",
+                        "while not gate.exists() and time.monotonic() < deadline:",
+                        "    time.sleep(0.02)",
+                        "sys.stdout.write('实时进度_阶段2\\n')",
+                        "sys.stdout.flush()",
+                    ]
+                )
+                cmd = f"{shlex.quote(sys.executable)} -c {shlex.quote(py)}"
+                return Response(
+                    content=_sse_tool_call("call_live_tool", "run_command", {"command": cmd}),
+                    media_type="text/event-stream",
+                )
+            tool_observations.append(str(turn_tools[0].get("content") or ""))
+            md_reply = (
+                "核心结论：**单线程事件循环 `async_kernel` 已就绪**\n\n"
+                "| 模块 | 状态 |\n"
+                "| --- | --- |\n"
+                "| EventBus | 正常 |\n"
+                "| WebChannel | 正常 |\n\n"
+                "```python\n"
+                "print('browser_code_ok')\n"
+                "```\n\n"
+                "<img src=x onerror=\"window.__xss_fired=1\">"
+                "<script>window.__xss_fired=2</script>"
+                "[危险链接](javascript:window.__xss_fired=3)"
+            )
+            return Response(content=_sse_text(md_reply), media_type="text/event-stream")
+
+        if "长流滚动测试" in last_user:
+            # 先吐出超过整屏高度的前 45 行等待浏览器手动上滚，再吐出后续 25 行验证不劫持 scrollTop
+            async def _long_stream() -> AsyncIterator[bytes]:
+                head_lines = "\n\n".join(f"第 {idx} 段长文本内容：用于撑开真实浏览器滚动区域。" for idx in range(1, 46))
+                f1 = {"choices": [{"index": 0, "delta": {"role": "assistant", "content": head_lines + "\n\n"}, "finish_reason": None}]}
+                yield f"data: {json.dumps(f1, ensure_ascii=False)}\n\n".encode("utf-8")
+                scroll_chunk1_sent.set()
+                with contextlib.suppress(TimeoutError, asyncio.CancelledError):
+                    await asyncio.wait_for(scroll_release.wait(), timeout=8.0)
+                for idx in range(46, 71):
+                    delta = {"choices": [{"index": 0, "delta": {"content": f"追加行 {idx}：不应把读者拉回底部。\n\n"}, "finish_reason": None}]}
+                    yield f"data: {json.dumps(delta, ensure_ascii=False)}\n\n".encode("utf-8")
+                    await asyncio.sleep(0.005)
+                yield b'data: {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}\n\n'
+                yield b"data: [DONE]\n\n"
+
+            return StreamingResponse(_long_stream(), media_type="text/event-stream")
+
+        return Response(content=_sse_text("收到。"), media_type="text/event-stream")
+
+    openai_asgi = Starlette(routes=[Route("/v1/chat/completions", _mock_openai_completions, methods=["POST"])])
+
+    chrome_pid: int | None = None
+    async with _run_loopback_asgi(openai_asgi, name="openai") as openai_origin:
+        data_root = tmp_path / "data"
+        user_cfg_dir = data_root / "config"
+        user_cfg_dir.mkdir(parents=True, exist_ok=True)
+        (user_cfg_dir / "models.dsl").write_text(
+            f'model browser_llm {{\n'
+            f'  api       openai-completions\n'
+            f'  base_url  "{openai_origin}/v1"\n'
+            f'  model     "browser-e2e-model"\n'
+            f'  api_key   "{api_key}"\n'
+            f'}}\n'
+            f'default browser_llm\n',
+            encoding="utf-8",
+        )
+
+        app = await build_app(
+            data_root=data_root,
+            config_root=REPO_ROOT / "config",
+            user_config_dir=user_cfg_dir,
+            project_root=REPO_ROOT,
+            auto_consolidate=False,
+            auto_compact=False,
+        )
+        auth_store = WebAuthStore(app.data_root)
+        runtime = AssistantRuntime(
+            app,
+            scheduler_interval=60.0,
+            watch_interval=0.0,
+            start_scheduler=True,
+            start_watchman=False,
+        )
+        web = WebChannel(runtime, host="127.0.0.1", port=0, auth_store=auth_store, proactive_enabled=True)
+        runtime.register_channel(web)
+
+        try:
+            await runtime.start()
+            login_url = auth_store.build_login_url(web.base_url)
+            ticket = login_url.split("#t=", 1)[1]
+
+            async with _launch_headless_chrome(chrome_bin, tmp_path / "chrome-profile") as (cdp, proc):
+                chrome_pid = proc.pid
+
+                # 1) 打开 /#t=<ticket> -> 校验地址栏已清除 #t=、登录遮罩隐藏、真实 HttpOnly Cookie 生效且 JS 读不到 Cookie
+                await cdp.send("Page.navigate", {"url": login_url})
+                await cdp.wait_for_js(
+                    "Boolean(document.getElementById('loginOverlay') && "
+                    "!document.getElementById('loginOverlay').classList.contains('open') && "
+                    "document.getElementById('statusDot') && "
+                    "document.getElementById('statusDot').classList.contains('ok'))",
+                    timeout=10.0,
+                    desc="ticket 登录完成且主界面就绪",
+                )
+                # 等待实时 SSE /api/events 真正连上服务端
+                await cdp.wait_for_js(
+                    "typeof liveEventsHasConnectedOnce !== 'undefined' && liveEventsHasConnectedOnce === true",
+                    timeout=8.0,
+                    desc="/api/events 建链就绪",
+                )
+
+                href_after = str(await cdp.eval_js("window.location.href", await_promise=False))
+                assert "#t=" not in href_after and ticket not in href_after, f"地址栏未清除票据：{href_after}"
+                visible_cookie = str(await cdp.eval_js("document.cookie", await_promise=False))
+                assert "my_helper_session" not in visible_cookie, f"HttpOnly Cookie 不应暴露给 JS：{visible_cookie}"
+                api_status_code = await cdp.eval_js(
+                    "(async () => (await fetch('/api/status', {credentials:'same-origin'})).status)()",
+                    await_promise=True,
+                )
+                assert api_status_code == 200
+
+                # 2) 输入并发送消息 -> 实测工具运行中出现实时 .tool-live-out 进度，完成后渲染加粗+行内代码、.table-wrap、代码块且 0 XSS
+                await cdp.eval_js(
+                    "(() => {"
+                    "  const el = document.getElementById('input');"
+                    "  el.value = '请执行测试工具与Markdown渲染';"
+                    "  el.dispatchEvent(new Event('input', {bubbles: true}));"
+                    "  document.getElementById('btnSend').click();"
+                    "  return true;"
+                    "})()",
+                    await_promise=False,
+                )
+                live_out_text = str(
+                    await cdp.wait_for_js(
+                        "(() => {"
+                        "  const el = document.querySelector('.tool-live-out');"
+                        "  return el && el.textContent && el.textContent.includes('实时进度_阶段1') ? el.textContent : '';"
+                        "})()",
+                        timeout=10.0,
+                        desc="实时 .tool-live-out 进度渲染",
+                    )
+                )
+                assert "实时进度_阶段1" in live_out_text
+                assert "SyntaxError" not in live_out_text
+
+                # 放行工具退出并等待本轮流式回复彻底结束
+                tool_gate.write_text("go", encoding="utf-8")
+                await cdp.wait_for_js(
+                    "(() => {"
+                    "  const sendBtn = document.getElementById('btnSend');"
+                    "  const stopBtn = document.getElementById('btnStop');"
+                    "  return sendBtn && !sendBtn.disabled && stopBtn && stopBtn.classList.contains('hidden') && "
+                    "    document.querySelectorAll('.table-wrap table').length >= 1;"
+                    "})()",
+                    timeout=12.0,
+                    desc="流式 Markdown 渲染完成",
+                )
+                assert len(tool_observations) == 1
+                assert "退出码：0" in tool_observations[0]
+                assert "实时进度_阶段2" in tool_observations[0]
+                md_check = await cdp.eval_js(
+                    "(() => {"
+                    "  const chat = document.getElementById('chat');"
+                    "  const strongCode = chat.querySelector('strong code');"
+                    "  const table = chat.querySelector('.table-wrap table');"
+                    "  const codeBlock = chat.querySelector('.code-block pre code');"
+                    "  const scripts = chat.querySelectorAll('script').length;"
+                    "  const onerrors = chat.querySelectorAll('[onerror]').length;"
+                    "  const badHref = Array.from(chat.querySelectorAll('a')).some(a => /^javascript:/i.test(a.getAttribute('href') || ''));"
+                    "  return {"
+                    "    strongCodeText: strongCode ? strongCode.textContent : '',"
+                    "    tableText: table ? table.textContent : '',"
+                    "    codeText: codeBlock ? codeBlock.textContent : '',"
+                    "    scripts,"
+                    "    onerrors,"
+                    "    badHref,"
+                    "    xssFired: typeof window.__xss_fired !== 'undefined',"
+                    "  };"
+                    "})()",
+                    await_promise=False,
+                )
+                assert isinstance(md_check, dict)
+                assert md_check["strongCodeText"] == "async_kernel"
+                assert "EventBus" in str(md_check["tableText"]) and "WebChannel" in str(md_check["tableText"])
+                assert "browser_code_ok" in str(md_check["codeText"])
+                assert md_check["scripts"] == 0 and md_check["onerrors"] == 0
+                assert md_check["badHref"] is False and md_check["xssFired"] is False
+
+                # 3) 超长多块流式输出期间手动向上滚动 #chat -> 验证真实浏览器 scrollTop 绝不被劫持拉回底部
+                await cdp.eval_js(
+                    "(() => {"
+                    "  const el = document.getElementById('input');"
+                    "  el.value = '长流滚动测试';"
+                    "  el.dispatchEvent(new Event('input', {bubbles: true}));"
+                    "  document.getElementById('btnSend').click();"
+                    "  return true;"
+                    "})()",
+                    await_promise=False,
+                )
+                await asyncio.wait_for(scroll_chunk1_sent.wait(), timeout=5.0)
+                await cdp.wait_for_js(
+                    "(() => {"
+                    "  const c = document.getElementById('chat');"
+                    "  return c && (c.scrollHeight - c.clientHeight) > 300;"
+                    "})()",
+                    timeout=8.0,
+                    desc="长流首段撑开可滚动高度",
+                )
+                pinned_after_up = await cdp.eval_js(
+                    "(() => {"
+                    "  const c = document.getElementById('chat');"
+                    "  c.scrollTop = 24;"
+                    "  c.dispatchEvent(new Event('scroll'));"
+                    "  return {scrollTop: c.scrollTop, maxScroll: c.scrollHeight - c.clientHeight};"
+                    "})()",
+                    await_promise=False,
+                )
+                assert isinstance(pinned_after_up, dict)
+                assert float(pinned_after_up["scrollTop"]) <= 40.0
+                assert float(pinned_after_up["maxScroll"]) > 300.0
+
+                scroll_release.set()
+                await cdp.wait_for_js(
+                    "(() => {"
+                    "  const c = document.getElementById('chat');"
+                    "  const stopBtn = document.getElementById('btnStop');"
+                    "  return stopBtn && stopBtn.classList.contains('hidden') && c.textContent.includes('追加行 70');"
+                    "})()",
+                    timeout=10.0,
+                    desc="长流后段全部到达",
+                )
+                final_scroll = await cdp.eval_js(
+                    "(() => {"
+                    "  const c = document.getElementById('chat');"
+                    "  const btn = document.getElementById('btnScrollBottom');"
+                    "  return {"
+                    "    scrollTop: c.scrollTop,"
+                    "    maxScroll: c.scrollHeight - c.clientHeight,"
+                    "    scrollBtnVisible: Boolean(btn && !btn.classList.contains('hidden')),"
+                    "  };"
+                    "})()",
+                    await_promise=False,
+                )
+                assert isinstance(final_scroll, dict)
+                assert float(final_scroll["scrollTop"]) < 100.0, (
+                    f"流式追加时劫持了用户 scrollTop：{final_scroll}"
+                )
+                assert float(final_scroll["maxScroll"]) > 500.0
+                assert final_scroll["scrollBtnVisible"] is True
+
+                # 4) 后端触发真实定时提醒 + 带 last_error 的任务 + BackgroundTaskCompleted -> 免刷新点亮 #watchDot、弹 Toast、聊天同步并展示 j.last_error
+                err_job = app.schedule_store.add_job(
+                    chat_id="web",
+                    kind="notify",
+                    schedule_type="daily",
+                    spec="23:55",
+                    payload="带错误记录的周期任务",
+                )
+                app.schedule_store.record_error(err_job.job_id, "模拟通道投递失败 E_NET_503")
+
+                app.schedule_store.add_job(
+                    chat_id="web",
+                    kind="notify",
+                    schedule_type="once",
+                    spec="2026-12-07 11:01",
+                    payload="浏览器免刷新实时提醒",
+                )
+                clock[0] = datetime(2026, 12, 7, 11, 2, tzinfo=SHANGHAI_TZ)
+                runtime.wake_scheduler()
+
+                await runtime.bus.publish(
+                    BackgroundTaskCompleted(
+                        execution_id=88,
+                        chat_id="web",
+                        command="echo secret_ignored",
+                        status="completed",
+                        exit_code=0,
+                        duration_ms=42.0,
+                        output_tail="bg_browser_tail_ok",
+                    )
+                )
+
+                live_dom = await cdp.wait_for_js(
+                    "(() => {"
+                    "  const dot = document.getElementById('watchDot');"
+                    "  const toast = document.getElementById('toastStack');"
+                    "  const chat = document.getElementById('chat');"
+                    "  const okDot = Boolean(dot && dot.classList.contains('visible'));"
+                    "  const toastText = toast ? toast.textContent : '';"
+                    "  const chatText = chat ? chat.textContent : '';"
+                    "  if (okDot && toastText.includes('后台任务已完成') && chatText.includes('浏览器免刷新实时提醒')) {"
+                    "    return {okDot, toastText, hasReminder: true};"
+                    "  }"
+                    "  return null;"
+                    "})()",
+                    timeout=10.0,
+                    desc="免刷新 /api/events 驱动 watchDot、Toast 与提醒历史同步",
+                )
+                assert isinstance(live_dom, dict) and live_dom["okDot"] is True
+                assert "退出码 0" in str(live_dom["toastText"])
+
+                # 展开右侧值班工作台，校验 j.last_error 真实渲染在 .job-error 中
+                await cdp.eval_js("document.getElementById('btnWorkbenchWatch').click(); true;", await_promise=False)
+                job_err_text = str(
+                    await cdp.wait_for_js(
+                        "(() => {"
+                        "  const el = document.querySelector('#jobsList .job-error');"
+                        "  return el ? el.textContent : '';"
+                        "})()",
+                        timeout=8.0,
+                        desc="工作台定时任务列表渲染 j.last_error",
+                    )
+                )
+                assert "模拟通道投递失败 E_NET_503" in job_err_text
+
+                # 5) 零未捕获页面异常与零 console.error
+                assert cdp.runtime_exceptions == [], f"浏览器出现未捕获异常：{cdp.runtime_exceptions}"
+                assert cdp.console_errors == [], f"浏览器出现 console.error：{cdp.console_errors}"
+        finally:
+            scroll_release.set()
+            await runtime.aclose(timeout=5.0)
+
+    # 验证 Chrome 进程已彻底退出，零僵尸进程残留
+    assert chrome_pid is not None
+    deadline = time.monotonic() + 3.0
+    alive = True
+    while time.monotonic() < deadline:
+        try:
+            os.kill(chrome_pid, 0)
+        except (ProcessLookupError, PermissionError):
+            alive = False
+            break
+        await asyncio.sleep(0.05)
+    assert not alive, f"无头 Chrome 进程 PID={chrome_pid} 泄漏存活"
