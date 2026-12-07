@@ -871,17 +871,16 @@ async def test_shell_and_web_tools_honor_native_cancellation_and_clean_up(
     assert len(search_urls) == 1 and "duckduckgo" in search_urls[0]
 
 
-# 测试 6（Layer 3，待 Phase 3C 迁移）：AssistantApp.abort_turn 回滚 facts、零写 SQLite、清遥测、即释会话锁与 CLI 容错
-def test_app_abort_turn_rolls_back_facts_telemetry_and_releases_lock_plus_cli(tmp_path: Path) -> None:
-    from personal_assistant.ai import AbortController, StreamAbortedError  # type: ignore[attr-defined]
+# 测试 6（Layer 3，Phase 3C 纯异步）：AssistantApp.abort_turn 与任务取消回滚 facts、零写 SQLite、清遥测并即释邮箱
+async def test_app_abort_turn_rolls_back_facts_telemetry_and_releases_lock_plus_cli(tmp_path: Path) -> None:
     from personal_assistant.assistant.app import AssistantApp
-    from personal_assistant.assistant.cli import run_repl
+    from personal_assistant.assistant.mailbox import TurnAbortedError
     from personal_assistant.assistant.turn_guard import GuardedTurnLLM
 
-    round2_entered = threading.Event()
-    round2_unblocked = threading.Event()
+    round2_entered = asyncio.Event()
+    round2_cancelled = asyncio.Event()
 
-    # 第 1 轮调用 remember_fact，第 2 轮阻塞等待取消；后续新回合直接正常回答
+    # 第 1 轮调用 remember_fact，第 2 轮异步挂起等待取消；后续新回合直接正常回答
     class _BlockingAppLLM:
         last_usage = None
 
@@ -889,11 +888,10 @@ def test_app_abort_turn_rolls_back_facts_telemetry_and_releases_lock_plus_cli(tm
         def __init__(self) -> None:
             self.calls = 0
 
-        # 模拟先写暂存事实再挂起等待取消的多步流
-        def stream(self, context: Context, options: StreamOptions | None = None) -> Iterator[object]:
-            del context
+        # 异步模拟先写暂存事实再挂起等待取消的多步流
+        async def stream(self, context: Context, options: StreamOptions | None = None) -> AsyncIterator[object]:
+            del context, options
             self.calls += 1
-            sig = getattr(options, "abort_signal", None)
             if self.calls == 1:
                 msg = AssistantMessage(
                     blocks=(ToolCall(id="tc1", name="remember_fact", arguments='{"fact":"这是一条应被回滚的暂存事实"}'),),
@@ -907,15 +905,11 @@ def test_app_abort_turn_rolls_back_facts_telemetry_and_releases_lock_plus_cli(tm
                 yield TextStart(content_index=0, partial=AssistantMessage())
                 yield TextDelta(content_index=0, text="半截回复", partial=AssistantMessage.from_text("半截回复"))
                 round2_entered.set()
-                assert sig is not None
-                sig.wait(timeout=5.0)
-                round2_unblocked.set()
-                reason = sig.reason or "已取消"
-                yield StreamError(
-                    reason="aborted",
-                    message=AssistantMessage(stop_reason="aborted", error_message=reason),
-                    error_message=reason,
-                )
+                try:
+                    await asyncio.sleep(30.0)
+                except asyncio.CancelledError:
+                    round2_cancelled.set()
+                    raise
                 return
             reply = AssistantMessage.from_text("恢复后正常回复", stop_reason="stop")
             yield StreamStart(partial=AssistantMessage())
@@ -924,12 +918,16 @@ def test_app_abort_turn_rolls_back_facts_telemetry_and_releases_lock_plus_cli(tm
             yield TextEnd(content_index=0, text="恢复后正常回复", partial=reply)
             yield StreamDone(reason="stop", message=reply)
 
-        # 同步占位
-        def complete(self, context: Context, options: StreamOptions | None = None) -> AssistantMessage:
+        # 异步占位
+        async def complete(self, context: Context, options: StreamOptions | None = None) -> AssistantMessage:
             raise NotImplementedError
 
+        # 异步关闭（无资源可释放）
+        async def aclose(self) -> None:
+            return None
+
     observer = TelemetryObserver()
-    app = AssistantApp(
+    app = await AssistantApp.create(
         tmp_path / "data",
         llm=_BlockingAppLLM(),
         auto_consolidate=False,
@@ -940,39 +938,48 @@ def test_app_abort_turn_rolls_back_facts_telemetry_and_releases_lock_plus_cli(tm
 
         frames: list[dict[str, object]] = []
 
-        # 在子线程消费 stream_chat
-        def _run_stream() -> None:
-            for frame in app.stream_chat("记住这个并回答", chat_id="s1"):
+        # 异步消费 stream_chat 全部输出帧
+        async def _run_stream() -> None:
+            async for frame in app.stream_chat("记住这个并回答", chat_id="s1"):
                 frames.append(frame)
 
-        t_stream = threading.Thread(target=_run_stream, daemon=True)
-        t_stream.start()
-        assert round2_entered.wait(timeout=2.0)
+        t_stream = asyncio.create_task(_run_stream())
+        await asyncio.wait_for(round2_entered.wait(), timeout=2.0)
 
         t0 = time.monotonic()
         assert app.abort_turn("s1", reason="测试停止") is True
-        t_stream.join(timeout=2.0)
-        assert not t_stream.is_alive()
+        await asyncio.wait_for(t_stream, timeout=2.0)
         assert (time.monotonic() - t0) < 1.0
-        assert round2_unblocked.is_set()
+        assert round2_cancelled.is_set()
 
         assert frames[-1] == {"type": "aborted", "reason": "测试停止", "chat_id": "s1"}
         assert not any(f.get("type") == "done" for f in frames)
-        assert app.state.count_messages("s1") == 0
+        assert await app.state.count_messages("s1") == 0
         facts_file = tmp_path / "data" / "memory" / "facts.md"
         if facts_file.exists():
             assert "应被回滚的暂存事实" not in facts_file.read_text(encoding="utf-8")
         assert "s1" not in observer._in_flight
 
-        follow = app.chat("继续聊", chat_id="s1")
+        follow = await app.chat("继续聊", chat_id="s1")
         assert follow["reply"] == "恢复后正常回复"
-        assert app.state.count_messages("s1") == 2
+        assert await app.state.count_messages("s1") == 2
 
-        ext_ctrl = AbortController()
-        ext_ctrl.abort("外部信号取消")
-        with pytest.raises(StreamAbortedError, match="外部信号取消"):
-            app.chat("不应执行", chat_id="s1", abort_signal=ext_ctrl.signal)
+        # 外部原生 Task.cancel() 直接取消 app.chat() 应即时穿透并清理在途邮箱
+        round2_entered.clear()
+        round2_cancelled.clear()
+        app.llm = _BlockingAppLLM()
+        chat_task = asyncio.create_task(app.chat("外部取消测试", chat_id="s-ext"))
+        await asyncio.wait_for(round2_entered.wait(), timeout=2.0)
+        chat_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await chat_task
+        assert round2_cancelled.is_set()
+        assert await app.state.count_messages("s-ext") == 0
+        if facts_file.exists():
+            assert "应被回滚的暂存事实" not in facts_file.read_text(encoding="utf-8")
+        assert "s-ext" not in observer._in_flight
 
+        # GuardedTurnLLM 内部步数超限产出熔断回复，外部 Task.cancel() 穿透且绝不误判 breach
         guarded = GuardedTurnLLM(
             _BlockingAppLLM(),
             max_steps=1,
@@ -982,94 +989,118 @@ def test_app_abort_turn_rolls_back_facts_telemetry_and_releases_lock_plus_cli(tm
             clock=time.monotonic,
         )
         guarded.steps = 1
-        g_evs = list(guarded.stream(Context(messages=(UserMessage("x"),)), StreamOptions(abort_signal=ext_ctrl.signal)))
-        assert len(g_evs) == 1 and isinstance(g_evs[0], StreamError) and g_evs[0].reason == "aborted"
-        assert guarded.breach is None
+        g_evs = [ev async for ev in guarded.stream(Context(messages=(UserMessage("x"),)))]
+        assert isinstance(g_evs[-1], StreamDone) and guarded.breach is not None and guarded.breach.kind == "max_steps"
 
+        cancel_entered = asyncio.Event()
+
+        # 挂起等待原生取消的最小假模型，用于校验 GuardedTurnLLM 穿透 CancelledError 且不误记 breach
+        class _GuardCancelLLM:
+            last_usage = None
+
+            # 触发进入信号后挂起等待取消
+            async def stream(self, context: Context, options: StreamOptions | None = None) -> AsyncIterator[object]:
+                del context, options
+                yield StreamStart(partial=AssistantMessage())
+                cancel_entered.set()
+                await asyncio.sleep(30.0)
+
+            # 异步占位
+            async def complete(self, context: Context, options: StreamOptions | None = None) -> AssistantMessage:
+                raise NotImplementedError
+
+            # 异步关闭
+            async def aclose(self) -> None:
+                return None
+
+        guarded_cancel = GuardedTurnLLM(
+            _GuardCancelLLM(),
+            max_steps=5,
+            max_tokens=100,
+            max_seconds=10.0,
+            max_repeated_tool_calls=2,
+            clock=time.monotonic,
+        )
+
+        # 消费带熔断守卫的流直至被外部任务取消
+        async def _consume_guarded() -> None:
+            async for _ in guarded_cancel.stream(Context(messages=(UserMessage("y"),))):
+                pass
+
+        gtask = asyncio.create_task(_consume_guarded())
+        await asyncio.wait_for(cancel_entered.wait(), timeout=2.0)
+        gtask.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await gtask
+        assert guarded_cancel.breach is None
+
+        # 客户端中途断连关闭异步生成器时自动回滚 facts、零写 SQLite、清遥测并立即释放邮箱
         round2_entered.clear()
-        round2_unblocked.clear()
+        round2_cancelled.clear()
         app.llm = _BlockingAppLLM()
-        with closing(app.stream_chat("中途断连测试", chat_id="s-drop")) as drop_gen:
-            for frame in drop_gen:
+        async with contextlib.aclosing(app.stream_chat("中途断连测试", chat_id="s-drop")) as drop_gen:
+            async for frame in drop_gen:
                 if frame.get("type") == "text_delta":
                     break
-        assert app.state.count_messages("s-drop") == 0
+        assert await app.state.count_messages("s-drop") == 0
         if facts_file.exists():
             assert "应被回滚的暂存事实" not in facts_file.read_text(encoding="utf-8")
         assert "s-drop" not in observer._in_flight
+        next_llm = _BlockingAppLLM()
+        next_llm.calls = 2
+        app.llm = next_llm
+        assert (await app.chat("断连后继续", chat_id="s-drop"))["reply"] == "恢复后正常回复"
+
+        # abort_turn 打断 app.chat() 时应抛出强类型 TurnAbortedError
+        round2_entered.clear()
+        round2_cancelled.clear()
         app.llm = _BlockingAppLLM()
-        app.llm.calls = 2
-        assert app.chat("断连后继续", chat_id="s-drop")["reply"] == "恢复后正常回复"
+        abort_chat_task = asyncio.create_task(app.chat("主动中止测试", chat_id="s-err"))
+        await asyncio.wait_for(round2_entered.wait(), timeout=2.0)
+        assert app.abort_turn("s-err", reason="用户按下停止") is True
+        with pytest.raises(TurnAbortedError, match="用户按下停止"):
+            await abort_chat_task
+        assert await app.state.count_messages("s-err") == 0
 
-        close_entered = threading.Event()
+        # aclose() 关服时即时取消在途流并产出 aborted 帧
+        close_entered = asyncio.Event()
 
-        # 阻塞等待取消信号的关服测试模型桩
+        # 异步阻塞等待关服取消的最小模型桩
         class _CloseBlockingLLM:
             last_usage = None
 
-            # 进入后等待取消信号触发
-            def stream(self, context: Context, options: StreamOptions | None = None) -> Iterator[object]:
-                del context
-                sig = getattr(options, "abort_signal", None)
+            # 进入后挂起直至收到 CancelledError
+            async def stream(self, context: Context, options: StreamOptions | None = None) -> AsyncIterator[object]:
+                del context, options
+                yield StreamStart(partial=AssistantMessage())
                 close_entered.set()
-                assert sig is not None
-                sig.wait(timeout=5.0)
-                yield StreamError(
-                    reason="aborted",
-                    message=AssistantMessage(stop_reason="aborted", error_message=sig.reason or "关闭"),
-                    error_message=sig.reason or "关闭",
-                )
+                await asyncio.sleep(30.0)
 
-            # 同步占位
-            def complete(self, context: Context, options: StreamOptions | None = None) -> AssistantMessage:
+            # 异步占位
+            async def complete(self, context: Context, options: StreamOptions | None = None) -> AssistantMessage:
                 raise NotImplementedError
 
-        close_app = AssistantApp(tmp_path / "data_close", llm=_CloseBlockingLLM(), auto_consolidate=False)
-        close_frames: list[dict[str, object]] = []
-        t_close = threading.Thread(
-            target=lambda: close_frames.extend(close_app.stream_chat("关服测试", chat_id="s-close")),
-            daemon=True,
-        )
-        t_close.start()
-        assert close_entered.wait(timeout=2.0)
-        t0 = time.monotonic()
-        close_app.close()
-        t_close.join(timeout=2.0)
-        assert not t_close.is_alive()
-        assert (time.monotonic() - t0) < 1.0
-        assert close_frames[-1]["type"] == "aborted"
-
-        # 始终抛出 StreamAbortedError 的最小替身应用
-        class _AbortingCliApp:
-            tools = app.tools
-
-            # 模拟被 Ctrl+C 中止的对话回合
-            def chat(self, text: str, chat_id: str = "cli", **kwargs: object) -> dict[str, object]:
-                del text, chat_id, kwargs
-                raise StreamAbortedError("用户按下 Ctrl+C 中断")
-
-            # 空中止实现
-            def abort_turn(self, chat_id: str, *, reason: str = "") -> bool:
-                del chat_id, reason
-                return False
-
-            # 空关闭实现
-            def close(self) -> None:
+            # 异步关闭（无资源可释放）
+            async def aclose(self) -> None:
                 return None
 
-        inputs = iter(["hello", "quit"])
-        printed: list[str] = []
-        mp = pytest.MonkeyPatch()
-        try:
-            mp.setattr("builtins.input", lambda _prompt="": next(inputs))
-            mp.setattr("builtins.print", lambda *args, **kwargs: printed.append(" ".join(str(a) for a in args)))
-            fake_cli_app: Any = _AbortingCliApp()
-            run_repl(fake_cli_app)
-        finally:
-            mp.undo()
-        assert any("已中断本轮回复" in line for line in printed)
+        close_app = await AssistantApp.create(tmp_path / "data_close", llm=_CloseBlockingLLM(), auto_consolidate=False)
+        close_frames: list[dict[str, object]] = []
+
+        # 收集关服前在途流的帧输出
+        async def _consume_close_stream() -> None:
+            async for f in close_app.stream_chat("关服测试", chat_id="s-close"):
+                close_frames.append(f)
+
+        t_close = asyncio.create_task(_consume_close_stream())
+        await asyncio.wait_for(close_entered.wait(), timeout=2.0)
+        t0 = time.monotonic()
+        await close_app.aclose()
+        await asyncio.wait_for(t_close, timeout=2.0)
+        assert (time.monotonic() - t0) < 1.0
+        assert close_frames[-1]["type"] == "aborted"
     finally:
-        app.close()
+        await app.aclose()
 
 
 # 测试 8（Layer 3/CLI，待 Phase 4 迁移）：CLI _sigint_to_abort 真实 SIGINT 无死锁与二次按键回退

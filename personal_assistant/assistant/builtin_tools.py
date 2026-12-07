@@ -1,8 +1,9 @@
 """内核内置工具提供方（记忆读写、工作区落盘与行为规则工具集，零反向依赖 memory.py）。"""
 from __future__ import annotations
 
+import inspect
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import date
 from typing import Any
 
@@ -11,6 +12,7 @@ from personal_assistant.assistant.attachments import (
     OutboundFileCollector,
     resolve_workspace_outbound_file,
 )
+from personal_assistant.assistant.schedule_store import ScheduleStore, format_jobs_list
 from personal_assistant.shared.primitives import parse_iso_date
 from personal_assistant.assistant.tool_definitions import (
     ToolDefinition,
@@ -63,12 +65,12 @@ def _parse_optional_int(raw: object, label: str) -> int | None:
 
 # 记忆、文件与运行时自省内核工具集提供方（ToolsetProvider 子类）：以 ToolDefinition 为单一真相源构建内置工具
 class MemoryToolsetProvider(ToolsetProvider):
-    # 绑定当前实例的 MemoryStore 与可选脱敏运行时状态快照回调
+    # 绑定当前实例的 MemoryStore 与可选脱敏运行时状态快照回调（支持同步或异步）
     def __init__(
         self,
         memory: Any,
         *,
-        runtime_status: Callable[[], Mapping[str, object]] | None = None,
+        runtime_status: Callable[[], Mapping[str, object] | Awaitable[Mapping[str, object]]] | None = None,
     ) -> None:
         self.memory = memory
         self._runtime_status = runtime_status
@@ -173,8 +175,8 @@ class MemoryToolsetProvider(ToolsetProvider):
             path = ctx.memory.save_rule(statement, source="agent")
             return f"已保存行为规则：data/memory/rules/{path.name}"
 
-        # 适配 get_runtime_status 工具：只读返回脱敏运行时状态快照 JSON（绝不包含任何密钥或令牌）
-        def get_runtime_status(
+        # 适配 get_runtime_status 工具：只读返回脱敏运行时状态快照 JSON（兼容同步/异步快照提供方，绝不泄漏任何密钥或令牌）
+        async def get_runtime_status(
             *,
             ctx: ToolExtensionContext,
         ) -> str | ToolExecutionResult:
@@ -183,7 +185,8 @@ class MemoryToolsetProvider(ToolsetProvider):
                     content="错误：当前运行上下文未绑定运行时状态快照提供方。",
                     is_error=True,
                 )
-            snapshot = ctx.runtime_status()
+            raw_snapshot = ctx.runtime_status()
+            snapshot = await raw_snapshot if inspect.isawaitable(raw_snapshot) else raw_snapshot
             return json.dumps(dict(snapshot), ensure_ascii=False, indent=2)
 
         # 适配 send_file 工具：严格校验工作区普通文件并加入当前回合独立出站队列（无回传渠道时仍校验并返回提示）
@@ -366,3 +369,131 @@ class MemoryToolsetProvider(ToolsetProvider):
             wrap_tool_definition(defn, ctx_factory=lambda: ext_ctx)
             for defn in self.definitions()
         ]
+
+
+# Layer 3 定时调度工具集提供方（与 MemoryToolsetProvider 同级，chat_id 由执行期 turn_ctx 注入防越权）
+class SchedulerToolsetProvider(ToolsetProvider):
+    # 绑定当前应用实例的 ScheduleStore 及可选任务变更回调（用于唤醒调度循环并广播 StateChanged）
+    def __init__(
+        self,
+        store: ScheduleStore,
+        *,
+        on_jobs_changed: Callable[[str, str], None | Awaitable[None]] | None = None,
+    ) -> None:
+        self.store = store
+        self._on_jobs_changed = on_jobs_changed
+
+    # 绑定或替换任务列表变更通知回调（支持同步或异步）
+    def set_on_jobs_changed(
+        self,
+        callback: Callable[[str, str], None | Awaitable[None]] | None,
+    ) -> None:
+        self._on_jobs_changed = callback
+
+    # 故障开放派发任务变更通知（普通异常绝不影响已落盘任务，绝不吞 CancelledError）
+    async def _notify_jobs_changed(self, chat_id: str, detail: str) -> None:
+        cb = self._on_jobs_changed
+        if cb is None:
+            return
+        try:
+            res = cb(chat_id, detail)
+            if inspect.isawaitable(res):
+                await res
+        except Exception:  # noqa: BLE001
+            return
+
+    # 产出 schedule_job / list_jobs / cancel_job 三个完整 Layer 3 ToolDefinition
+    def definitions(self) -> list[ToolDefinition]:
+        store = self.store
+
+        # 创建一次性或周期性提醒（notify）或后台任务（run），自动绑定当前会话 chat_id
+        async def schedule_job(
+            kind: str,
+            schedule_type: str,
+            spec: str,
+            payload: str,
+            *,
+            chat_id: str = "default",
+        ) -> str | ToolExecutionResult:
+            try:
+                job = store.add_job(
+                    chat_id=chat_id,
+                    kind=kind,
+                    schedule_type=schedule_type,
+                    spec=spec,
+                    payload=payload,
+                )
+            except ValueError as exc:
+                return ToolExecutionResult(content=f"错误：{exc}", is_error=True)
+            await self._notify_jobs_changed(chat_id, f"schedule_job:{job.job_id}")
+            next_short = job.next_run_at[:16].replace("T", " ")
+            return (
+                f"已创建定时任务 `{job.job_id}`（类型：{job.kind}，规则：{job.schedule_type} `{job.spec}`，"
+                f"下次触发：{next_short}，内容：{job.payload}）。"
+            )
+
+        # 查看当前会话生效中（或全部）的定时任务列表
+        def list_jobs(include_inactive: str = "false", *, chat_id: str = "default") -> str:
+            show_all = str(include_inactive or "").strip().lower() in {"true", "1", "yes"}
+            return format_jobs_list(
+                store.list_jobs(chat_id=chat_id, active_only=not show_all),
+                include_inactive=show_all,
+            )
+
+        # 取消属于当前会话的指定定时任务
+        async def cancel_job(job_id: str, *, chat_id: str = "default") -> str | ToolExecutionResult:
+            try:
+                cancelled = store.cancel_job(job_id, chat_id=chat_id)
+            except ValueError as exc:
+                return ToolExecutionResult(content=f"错误：{exc}", is_error=True)
+            await self._notify_jobs_changed(chat_id, f"cancel_job:{cancelled.job_id}")
+            return f"已取消定时任务 `{cancelled.job_id}`（原内容：{cancelled.payload}）。"
+
+        return [
+            ToolDefinition(
+                name="schedule_job",
+                label="创建定时任务",
+                description="为用户安排一次性或周期性提醒（notify，到点直接推送原文）或后台任务（run，到点在后台查核并按需推送）。",
+                parameters={
+                    "kind": "任务类型：notify（原文提醒）或 run（后台执行一轮任务）",
+                    "schedule_type": "周期类型：once / daily / weekly / interval",
+                    "spec": "时间规则：once 填 'YYYY-MM-DD HH:MM'；daily 填 'HH:MM'；weekly 填 'fri 17:00' 或 '周五 17:00'；interval 填 '30m' 或 '2h'（>=5m）",
+                    "payload": "notify 填要推送的提醒正文；run 填到点要执行的后台任务说明",
+                },
+                param_enums={
+                    "kind": ("notify", "run"),
+                    "schedule_type": ("once", "daily", "weekly", "interval"),
+                },
+                required=("kind", "schedule_type", "spec", "payload"),
+                execute=schedule_job,
+                risk="write",
+                parallel=False,
+                prompt_snippet="用户要求在未来某时刻提醒或定期执行某任务时，调用 schedule_job（简单提醒选 notify，需查资料/整理再决定是否通知选 run）。",
+            ),
+            ToolDefinition(
+                name="list_jobs",
+                label="查看定时任务",
+                description="列出当前会话已安排的定时提醒与周期任务。",
+                parameters={"include_inactive": "是否包含已完成或已取消的历史任务：true 或 false（默认 false）"},
+                param_enums={"include_inactive": ("true", "false")},
+                required=(),
+                execute=list_jobs,
+                risk="read",
+                parallel=True,
+            ),
+            ToolDefinition(
+                name="cancel_job",
+                label="取消定时任务",
+                description="按 job_id 取消当前会话的一条生效中定时任务。",
+                parameters={"job_id": "要取消的任务编号，如 job-a1b2c3d4（可先调用 list_jobs 查询）"},
+                required=("job_id",),
+                execute=cancel_job,
+                risk="write",
+                parallel=False,
+            ),
+        ]
+
+    # 适配全部定时任务定义为纯净 Layer 2 Tool 列表
+    def build_tools(self, *, context: Mapping[str, object] | None = None) -> list[Tool]:
+        del context
+        return [wrap_tool_definition(defn) for defn in self.definitions()]

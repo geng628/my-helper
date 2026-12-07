@@ -1,20 +1,24 @@
-"""核心应用编排（AssistantApp）：串联记忆、白名单工具、SQLite 历史与 ReAct 循环。"""
+"""核心纯异步应用编排（AssistantApp）：串联记忆、白名单工具、aiosqlite 历史、事件总线、无锁邮箱与 ReAct 循环。"""
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import inspect
 import os
-import threading
 import time
 import uuid
-from collections.abc import Callable, Generator, Iterable, Mapping
-from contextlib import closing
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Mapping
+from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from personal_assistant.agent.plugins import ObserverProtocol, RuntimeEvent, TaskEvent
 from personal_assistant.agent.react import (
     AgentEvent,
-    ToolStart,
-    ToolStep,
+    ToolStart as AgentToolStart,
+    ToolStep as AgentToolStep,
+    ToolUpdate as AgentToolUpdate,
     TurnEnd,
     iter_react,
 )
@@ -24,8 +28,6 @@ from personal_assistant.agent.tools import (
     ToolRegistry,
 )
 from personal_assistant.ai import (
-    AbortController,
-    AbortSignal,
     CacheMonitor,
     Context,
     LLMNotConfigured,
@@ -34,28 +36,75 @@ from personal_assistant.ai import (
     ModelProfile,
     ModelsConfig,
     NoopModelClient,
-    StreamAbortedError,
     StreamDone,
     StreamError,
     StreamOptions,
     TextDelta,
-    ThinkingDelta,
+    ThinkingDelta as AIThinkingDelta,
     UserMessage,
     from_model_profile,
     unwrap_invoker,
 )
 from personal_assistant.assistant.attachments import OutboundFile, OutboundFileCollector
-from personal_assistant.assistant.telegram_client import redact_telegram_token
 from personal_assistant.assistant.background_turn import (
     DEFAULT_BACKGROUND_MAX_PUSHES,
     DEFAULT_BACKGROUND_MAX_SECONDS,
     DEFAULT_BACKGROUND_MAX_STEPS,
     DEFAULT_BACKGROUND_MAX_TOKENS,
     BackgroundTurnResult,
+    DeliverFn,
     run_isolated_background_turn,
 )
-from personal_assistant.assistant.builtin_tools import MemoryToolsetProvider
+from personal_assistant.assistant.builtin_tools import (
+    MemoryToolsetProvider,
+    SchedulerToolsetProvider,
+)
+from personal_assistant.assistant.channels import ChannelRegistry
 from personal_assistant.assistant.commands import ToolsConfig, validate_model_api_key
+from personal_assistant.assistant.compactor import (
+    BackgroundCompactor,
+    CompactionPolicy,
+    SessionCompactor,
+)
+from personal_assistant.assistant.consolidator import (
+    BackgroundConsolidator,
+    ConsolidationPolicy,
+    ConsolidationResult,
+    MemoryConsolidator,
+)
+from personal_assistant.assistant.context import (
+    DEFAULT_FOLD_TRIGGER_CHARS,
+    DEFAULT_PROMPT_CACHE_TTL_SECONDS,
+    ContextAssembler,
+)
+from personal_assistant.assistant.db import StateStore
+from personal_assistant.assistant.events import (
+    BackgroundTaskCompleted,
+    EventBus,
+    InboundMessage,
+    SecretRedactor,
+    StateChangeScope,
+    StateChanged,
+    StreamDelta,
+    ThinkingDelta as BusThinkingDelta,
+    ToolStart as BusToolStart,
+    ToolStep as BusToolStep,
+    ToolUpdate as BusToolUpdate,
+    TurnError,
+    TurnFinished,
+    TurnStarted,
+)
+from personal_assistant.assistant.mailbox import (
+    DEFAULT_MAX_MAILBOXES,
+    SessionMailboxManager,
+    TurnAbortedError,
+)
+from personal_assistant.assistant.memory import MemoryStore
+from personal_assistant.assistant.schedule_store import ScheduleStore
+from personal_assistant.assistant.tool_definitions import ToolPresentationCatalog
+from personal_assistant.assistant.turn_guard import GuardedTurnLLM
+from personal_assistant.assistant.watch_store import WatchStore, WatchStoreError
+from personal_assistant.shared.files_policy import FilesPolicy
 from personal_assistant.shared.primitives import (
     SHANGHAI_TZ,
     is_sandbox_shell_enabled,
@@ -66,43 +115,32 @@ from personal_assistant.shared.primitives import (
     require_positive_int,
     today_shanghai,
 )
-from personal_assistant.assistant.compactor import (
-    BackgroundCompactor,
-    CompactionPolicy,
-    SessionCompactor,
+
+if TYPE_CHECKING:
+    from personal_assistant.assistant.scheduler import SchedulerEngine
+    from personal_assistant.assistant.watch_collectors import FeedFetchFn, SourceCollectReport
+    from personal_assistant.assistant.watchman import WatchmanEngine, WatchmanPolicy
+
+_VALID_STATE_SCOPES: frozenset[str] = frozenset(
+    {"messages", "sessions", "jobs", "watch", "memory", "models", "channels", "tasks"}
 )
-from personal_assistant.assistant.consolidator import (
-    BackgroundConsolidator,
-    ConsolidationPolicy,
-    MemoryConsolidator,
-)
-from personal_assistant.assistant.context import (
-    DEFAULT_FOLD_TRIGGER_CHARS,
-    DEFAULT_PROMPT_CACHE_TTL_SECONDS,
-    ContextAssembler,
-)
-from personal_assistant.assistant.db import StateStore
-from personal_assistant.shared.files_policy import FilesPolicy
-from personal_assistant.assistant.memory import MemoryStore
-from personal_assistant.assistant.scheduler import (
-    ScheduleStore,
-    SchedulerEngine,
-    SchedulerToolsetProvider,
-)
-from personal_assistant.assistant.session_runtime import (
-    DEFAULT_MAX_SESSION_LOCKS,
-    SessionRuntime,
-)
-from personal_assistant.assistant.tool_definitions import ToolPresentationCatalog
-from personal_assistant.assistant.turn_guard import GuardedTurnLLM
-from personal_assistant.assistant.watch_collectors import (
-    DEFAULT_DEADLINE_LOOKAHEAD_DAYS,
-    FeedFetchFn,
-    SourceCollectReport,
-    collect_all_sources,
-)
-from personal_assistant.assistant.watch_store import WatchStore, WatchStoreError
-from personal_assistant.assistant.watchman import WatchmanEngine, WatchmanPolicy
+TurnEventCallback = Callable[[AgentEvent], None | Awaitable[None]]
+
+
+# 流式回合结束哨兵：用于通知 stream_chat 队列消费循环安全收尾
+class _TurnSentinel:
+    pass
+
+
+_TURN_FINISHED_SENTINEL = _TurnSentinel()
+
+
+# 单次入站回合的结构化执行结果（携带对外 done/aborted 负载与强类型出站附件列表）
+@dataclass(frozen=True, slots=True)
+class TurnExecutionOutcome:
+    payload: dict[str, object]
+    outbound_files: tuple[OutboundFile, ...] = ()
+    aborted: bool = False
 
 
 # 从前端 ModelInvoker 剥离 TrackingModelClient 监控包装并提取底层 ModelProfile（非标准客户端返回 None）
@@ -125,11 +163,32 @@ def _redacted_profile_summary(profile: ModelProfile | None) -> dict[str, object]
     }
 
 
-# 脱敏模型配置与探测报错中的通用凭据形态及原始/URL 编码形态的候选 api_key（单源复用 redact_telegram_token）
+# 通过中心 SecretRedactor 脱敏模型配置与探测报错中的通用凭据与候选 api_key（零通道耦合）
 def _redact_model_secret(text: str, secret_key: str = "") -> str:
     clean = secret_key.strip()
-    target = clean if (len(clean) >= 4 and clean.lower() != "ollama") else ""
-    return redact_telegram_token(text, target)
+    extras = (clean,) if (len(clean) >= 4 and clean.lower() != "ollama") else ()
+    return SecretRedactor(extra_secrets=extras).redact_text(text)
+
+
+# 将合法字符串作用域收窄为强类型 StateChangeScope（未知作用域返回 None 避免脏广播）
+def _narrow_state_scope(raw: str) -> StateChangeScope | None:
+    if raw == "messages":
+        return "messages"
+    if raw == "sessions":
+        return "sessions"
+    if raw == "jobs":
+        return "jobs"
+    if raw == "watch":
+        return "watch"
+    if raw == "memory":
+        return "memory"
+    if raw == "models":
+        return "models"
+    if raw == "channels":
+        return "channels"
+    if raw == "tasks":
+        return "tasks"
+    return None
 
 
 # 按结构化 StreamError 状态码/分类映射为脱敏友好中文提示（零字符串猜错）
@@ -154,20 +213,23 @@ def _format_model_probe_error(
     return f"模型连通测试失败：{detail}" if detail else "模型连通测试失败。"
 
 
-# 统一编排层：供终端 CLI 与本地 HTTP 接口共同调用
+# 单线程全异步核心应用编排层：零线程锁、事件总线驱动、能力路由通道自省与按会话有序执行
 class AssistantApp:
-    # 装配数据目录、工具白名单配置、Markdown 记忆库、SQLite 历史、大模型与双后台（沉淀写路径 + 压缩读路径）调度器
+    # 绑定已打开的异步 StateStore、工具白名单、记忆库、事件总线、通道注册表、无锁邮箱与双异步后台调度器
     def __init__(
         self,
         data_root: Path | str,
         *,
+        state: StateStore,
         config_path: Path | None = None,
         user_config_dir: Path | str | None = None,
         project_root: Path | None = None,
         tools_config: ToolsConfig | None = None,
         llm: ModelInvoker | None = None,
         memory: MemoryStore | None = None,
-        state: StateStore | None = None,
+        bus: EventBus | None = None,
+        channels: ChannelRegistry | None = None,
+        mailbox_manager: SessionMailboxManager | None = None,
         consolidation_policy: ConsolidationPolicy | None = None,
         consolidator_llm: ModelInvoker | None = None,
         auto_consolidate: bool = True,
@@ -186,7 +248,7 @@ class AssistantApp:
         max_repeated_tool_calls: int = 3,
         prompt_cache_ttl_seconds: float = DEFAULT_PROMPT_CACHE_TTL_SECONDS,
         max_turn_context_chars: int = DEFAULT_FOLD_TRIGGER_CHARS,
-        max_session_locks: int = DEFAULT_MAX_SESSION_LOCKS,
+        max_session_mailboxes: int = DEFAULT_MAX_MAILBOXES,
         clock: Callable[[], float] | None = None,
     ) -> None:
         self.max_turn_steps = require_positive_int(max_turn_steps, "max_turn_steps")
@@ -241,7 +303,31 @@ class AssistantApp:
             retriever = self.tools_config.build_retriever()
             self.memory = MemoryStore(self.data_root, policy=policy, retriever=retriever)
 
-        self.state = state or StateStore(self.data_root / "state" / "chat_history.sqlite3")
+        self.state = state
+        self.bus = bus if bus is not None else EventBus()
+        self._owns_bus = bus is None
+        self.channels = (
+            channels if channels is not None else ChannelRegistry(redactor=self.bus.redactor)
+        )
+        self._owns_mailbox = mailbox_manager is None
+        self.mailbox_manager = (
+            mailbox_manager
+            if mailbox_manager is not None
+            else SessionMailboxManager(
+                executor=self._execute_mailbox_turn,
+                max_mailboxes=max_session_mailboxes,
+                bus=self.bus,
+            )
+        )
+        self._turn_sinks: dict[
+            str,
+            tuple[
+                TurnEventCallback | None,
+                asyncio.Queue[dict[str, object] | _TurnSentinel],
+            ],
+        ] = {}
+        self._schedule_change_hook: Callable[[str, str], None | Awaitable[None]] | None = None
+
         self.schedule_store = ScheduleStore(
             self.data_root / "state" / "schedules.json",
             now_fn=self._scheduler_now,
@@ -267,6 +353,7 @@ class AssistantApp:
             self.user_config_dir = self.config_path.parent
         else:
             self.user_config_dir = None
+
         cfg_dir = self.user_config_dir
         clean_cons_model = (consolidator_model or "").strip() or None
         clean_watch_model = (watch_model or "").strip() or None
@@ -285,14 +372,14 @@ class AssistantApp:
             if llm is not None
             else self.tools_config.build_llm(cfg_dir, model_name=model_name, models_cfg=models_cfg)
         )
-        self._llm_lock = threading.RLock()
-        self._proactive_status_provider: Callable[[], Mapping[str, object]] | None = None
-        self._bg_task_notifier: Callable[[Mapping[str, object]], None] | None = None
         self._memory_provider = MemoryToolsetProvider(
             self.memory,
             runtime_status=self.runtime_status_snapshot,
         )
-        self._scheduler_provider = SchedulerToolsetProvider(self.schedule_store)
+        self._scheduler_provider = SchedulerToolsetProvider(
+            self.schedule_store,
+            on_jobs_changed=self._on_jobs_changed,
+        )
         self._tool_catalog = ToolPresentationCatalog(
             [*self._memory_provider.definitions(), *self._scheduler_provider.definitions()]
         )
@@ -304,7 +391,6 @@ class AssistantApp:
             tool_catalog=self._tool_catalog,
             runtime_identity_provider=self.runtime_identity,
         )
-        self.session_runtime = SessionRuntime(max_locks=max_session_locks)
         self.cache_monitor = CacheMonitor()
         self.observers: tuple[ObserverProtocol, ...] = (
             tuple(observers) if observers is not None else tuple(self.tools_config.build_observers())
@@ -366,6 +452,201 @@ class AssistantApp:
             clock=self._clock,
         )
         self._tool_registry = self._build_base_registry()
+        self._unregister_redactor_supplier = self.bus.redactor.register_supplier(
+            self._collect_active_model_secrets
+        )
+        self.state.set_on_change(self._on_state_change)
+        self._closed = False
+
+    # 纯异步应用工厂：打开单连接 aiosqlite StateStore 并完成完整编排，失败时自动释放连接与插件防泄漏
+    @classmethod
+    async def create(
+        cls,
+        data_root: Path | str,
+        *,
+        config_path: Path | None = None,
+        user_config_dir: Path | str | None = None,
+        project_root: Path | None = None,
+        tools_config: ToolsConfig | None = None,
+        llm: ModelInvoker | None = None,
+        memory: MemoryStore | None = None,
+        state: StateStore | None = None,
+        bus: EventBus | None = None,
+        channels: ChannelRegistry | None = None,
+        mailbox_manager: SessionMailboxManager | None = None,
+        consolidation_policy: ConsolidationPolicy | None = None,
+        consolidator_llm: ModelInvoker | None = None,
+        auto_consolidate: bool = True,
+        compaction_policy: CompactionPolicy | None = None,
+        compactor_llm: ModelInvoker | None = None,
+        auto_compact: bool = True,
+        watch_llm: ModelInvoker | None = None,
+        today_fn: Callable[[], date] | None = None,
+        model_name: str | None = None,
+        consolidator_model: str | None = None,
+        watch_model: str | None = None,
+        observers: Iterable[ObserverProtocol] | None = None,
+        max_turn_steps: int = 24,
+        max_turn_tokens: int = 250_000,
+        max_turn_seconds: float = 180.0,
+        max_repeated_tool_calls: int = 3,
+        prompt_cache_ttl_seconds: float = DEFAULT_PROMPT_CACHE_TTL_SECONDS,
+        max_turn_context_chars: int = DEFAULT_FOLD_TRIGGER_CHARS,
+        max_session_mailboxes: int = DEFAULT_MAX_MAILBOXES,
+        clock: Callable[[], float] | None = None,
+    ) -> AssistantApp:
+        resolved_root = Path(data_root).resolve()
+        resolved_root.mkdir(parents=True, exist_ok=True)
+        opened_state = state is None
+        active_state = (
+            state
+            if state is not None
+            else await StateStore.open(resolved_root / "state" / "chat_history.sqlite3")
+        )
+        try:
+            return cls(
+                resolved_root,
+                state=active_state,
+                config_path=config_path,
+                user_config_dir=user_config_dir,
+                project_root=project_root,
+                tools_config=tools_config,
+                llm=llm,
+                memory=memory,
+                bus=bus,
+                channels=channels,
+                mailbox_manager=mailbox_manager,
+                consolidation_policy=consolidation_policy,
+                consolidator_llm=consolidator_llm,
+                auto_consolidate=auto_consolidate,
+                compaction_policy=compaction_policy,
+                compactor_llm=compactor_llm,
+                auto_compact=auto_compact,
+                watch_llm=watch_llm,
+                today_fn=today_fn,
+                model_name=model_name,
+                consolidator_model=consolidator_model,
+                watch_model=watch_model,
+                observers=observers,
+                max_turn_steps=max_turn_steps,
+                max_turn_tokens=max_turn_tokens,
+                max_turn_seconds=max_turn_seconds,
+                max_repeated_tool_calls=max_repeated_tool_calls,
+                prompt_cache_ttl_seconds=prompt_cache_ttl_seconds,
+                max_turn_context_chars=max_turn_context_chars,
+                max_session_mailboxes=max_session_mailboxes,
+                clock=clock,
+            )
+        except BaseException:
+            if opened_state:
+                with contextlib.suppress(Exception):
+                    await active_state.close()
+            raise
+
+    # 支持 async with await AssistantApp.create(...) 上下文协议
+    async def __aenter__(self) -> AssistantApp:
+        return self
+
+    # 退出异步上下文时确定性回收后台任务、插件与数据库连接
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: object,
+    ) -> None:
+        del exc_type, exc, tb
+        await self.aclose()
+
+    # 收集当前运行中全部模型角色配置的真实 API Key，供中心 SecretRedactor 实时脱敏
+    def _collect_active_model_secrets(self) -> tuple[str, ...]:
+        secrets: list[str] = []
+        for invoker in (self.llm, self.consolidator.llm, self.compactor.llm, self.watch_llm):
+            profile = _resolve_model_profile(invoker)
+            if profile is None:
+                continue
+            key = profile.resolve_api_key()
+            if len(key) >= 4 and key.lower() != "ollama" and key not in secrets:
+                secrets.append(key)
+        return tuple(secrets)
+
+    # 监听 StateStore 提交后变更并将合法作用域发布为脱敏 StateChanged 失效事件
+    async def _on_state_change(self, scope: str, chat_id: str, detail: str) -> None:
+        if self.bus.closed or scope not in _VALID_STATE_SCOPES:
+            return
+        typed_scope = _narrow_state_scope(scope)
+        if typed_scope is None:
+            return
+        await self.bus.publish(StateChanged(scope=typed_scope, chat_id=chat_id, detail=detail))
+
+    # 绑定或解绑定时任务变更回调（供 AssistantRuntime 在创建/取消任务后立刻唤醒 SchedulerService）
+    def set_schedule_change_hook(
+        self,
+        callback: Callable[[str, str], None | Awaitable[None]] | None,
+    ) -> None:
+        self._schedule_change_hook = callback
+
+    # 响应 schedule_job / cancel_job 变更：广播 jobs 失效事件并通知可选调度唤醒钩子
+    async def _on_jobs_changed(self, chat_id: str, detail: str) -> None:
+        if not self.bus.closed:
+            await self.bus.publish(StateChanged(scope="jobs", chat_id=chat_id, detail=detail))
+        hook = self._schedule_change_hook
+        if hook is not None:
+            try:
+                res = hook(chat_id, detail)
+                if inspect.isawaitable(res):
+                    await res
+            except Exception:  # noqa: BLE001
+                return
+
+    # 构造绑定指定会话 chat_id 的异步后台沙箱命令完成回调，向 EventBus 统一广播 BackgroundTaskCompleted 与 tasks 失效事件
+    def _make_bg_task_complete_callback(
+        self,
+        chat_id: str,
+    ) -> Callable[[Mapping[str, object]], Awaitable[None]]:
+        bound_chat_id = str(chat_id or "").strip()
+
+        # 将沙箱进程管理器回调的完成载荷转换为强类型事件并经中心脱敏发布到 EventBus
+        async def _on_complete(payload: Mapping[str, object]) -> None:
+            if self.bus.closed:
+                return
+            raw_exec_id = payload.get("execution_id")
+            exec_id = (
+                raw_exec_id
+                if isinstance(raw_exec_id, int) and not isinstance(raw_exec_id, bool)
+                else 0
+            )
+            raw_exit = payload.get("exit_code")
+            exit_code = (
+                raw_exit
+                if isinstance(raw_exit, int) and not isinstance(raw_exit, bool)
+                else None
+            )
+            raw_dur = payload.get("duration_ms")
+            duration_ms = (
+                float(raw_dur)
+                if isinstance(raw_dur, (int, float)) and not isinstance(raw_dur, bool)
+                else None
+            )
+            resolved_chat_id = bound_chat_id or str(payload.get("chat_id") or "").strip()
+            event = BackgroundTaskCompleted(
+                execution_id=exec_id,
+                chat_id=resolved_chat_id,
+                command=str(payload.get("command") or ""),
+                status=str(payload.get("status") or "completed"),
+                exit_code=exit_code,
+                duration_ms=duration_ms,
+                output_tail=str(payload.get("output_tail") or ""),
+            )
+            await self.bus.publish(event)
+            await self.bus.publish(
+                StateChanged(
+                    scope="tasks",
+                    chat_id=resolved_chat_id,
+                    detail=f"execution#{exec_id}:{event.status}",
+                )
+            )
+
+        return _on_complete
 
     # 安全向所有已装配观测插件广播运行期事件，确保任何插件异常不拖垮微内核
     def _emit_event(self, session_key: str, event: RuntimeEvent) -> None:
@@ -375,7 +656,7 @@ class AssistantApp:
             except Exception:  # noqa: BLE001
                 continue
 
-    # 安全读取各观测插件的只读快照，故障插件记录 error 字段而不阻断 /status
+    # 安全读取各观测插件的只读快照，故障插件记录 error 字段而不阻断状态查询
     def _collect_telemetry(self, *, session_key: str | None = None) -> dict[str, object]:
         snapshots: dict[str, object] = {}
         for observer in self.observers:
@@ -385,7 +666,7 @@ class AssistantApp:
                 snapshots[observer.name] = {"error": f"{type(error).__name__}: {error}"}
         return snapshots
 
-    # 返回内置模型厂商预设目录，供零代码向导与网页设置表单展示
+    # 返回内置模型厂商预设目录，供零代码向导与设置表单展示
     def model_presets(self) -> list[dict[str, object]]:
         return self.tools_config.model_presets()
 
@@ -398,7 +679,7 @@ class AssistantApp:
             "llm_configured": not isinstance(self.llm, NoopModelClient),
         }
 
-    # 按最新 models.dsl / models.json 原子热切换当前运行中的主模型、后台沉淀与值班 ModelInvoker（单次编译，失败零污染）
+    # 按最新 models.dsl / models.json 原子热切换主模型、后台沉淀与值班 ModelInvoker（单线程无锁、单次编译、失败零污染）
     def reload_llm(
         self,
         model_name: str | None = None,
@@ -407,68 +688,67 @@ class AssistantApp:
         watch_model: str | None = None,
         models_cfg: ModelsConfig | None = None,
     ) -> None:
-        with self._llm_lock:
-            next_cons_model = (
-                self._consolidator_model
-                if consolidator_model is None
-                else (consolidator_model.strip() or None)
-            )
-            next_watch_model = (
-                self._watch_model
-                if watch_model is None
-                else (watch_model.strip() or None)
-            )
-            cfg_dir = self.user_config_dir
-            resolved_cfg = (
-                models_cfg
-                if models_cfg is not None
-                else self.tools_config.load_models_config(cfg_dir)
-            )
-            new_llm = self.tools_config.build_llm(
+        next_cons_model = (
+            self._consolidator_model
+            if consolidator_model is None
+            else (consolidator_model.strip() or None)
+        )
+        next_watch_model = (
+            self._watch_model
+            if watch_model is None
+            else (watch_model.strip() or None)
+        )
+        cfg_dir = self.user_config_dir
+        resolved_cfg = (
+            models_cfg
+            if models_cfg is not None
+            else self.tools_config.load_models_config(cfg_dir)
+        )
+        new_llm = self.tools_config.build_llm(
+            cfg_dir,
+            model_name=model_name,
+            models_cfg=resolved_cfg,
+        )
+        need_bg_llm = not self._custom_consolidator_llm or not self._custom_compactor_llm
+        resolved_bg_llm = (
+            self.tools_config.build_consolidator_llm(
                 cfg_dir,
-                model_name=model_name,
+                fallback_llm=new_llm,
+                model_name=next_cons_model,
                 models_cfg=resolved_cfg,
             )
-            need_bg_llm = not self._custom_consolidator_llm or not self._custom_compactor_llm
-            resolved_bg_llm = (
-                self.tools_config.build_consolidator_llm(
-                    cfg_dir,
-                    fallback_llm=new_llm,
-                    model_name=next_cons_model,
-                    models_cfg=resolved_cfg,
-                )
-                if need_bg_llm
-                else None
+            if need_bg_llm
+            else None
+        )
+        watch_fallback = (
+            self.consolidator.llm
+            if self._custom_consolidator_llm
+            else (resolved_bg_llm if resolved_bg_llm is not None else new_llm)
+        )
+        resolved_watch_llm = (
+            None
+            if self._custom_watch_llm
+            else self.tools_config.build_watch_llm(
+                cfg_dir,
+                fallback_llm=watch_fallback,
+                model_name=next_watch_model,
+                models_cfg=resolved_cfg,
             )
-            watch_fallback = (
-                self.consolidator.llm
-                if self._custom_consolidator_llm
-                else (resolved_bg_llm if resolved_bg_llm is not None else new_llm)
-            )
-            resolved_watch_llm = (
-                None
-                if self._custom_watch_llm
-                else self.tools_config.build_watch_llm(
-                    cfg_dir,
-                    fallback_llm=watch_fallback,
-                    model_name=next_watch_model,
-                    models_cfg=resolved_cfg,
-                )
-            )
-            self._consolidator_model = next_cons_model
-            self._watch_model = next_watch_model
-            self.llm = new_llm
-            self.compactor.set_model_profile(_resolve_model_profile(new_llm))
-            if not self._custom_consolidator_llm and resolved_bg_llm is not None:
-                self.consolidator.llm = resolved_bg_llm
-            if not self._custom_compactor_llm and resolved_bg_llm is not None:
-                self.compactor.llm = resolved_bg_llm
-            if not self._custom_watch_llm and resolved_watch_llm is not None:
-                self.watch_llm = resolved_watch_llm
-            self.context_assembler.reset_session()
+        )
+        self._consolidator_model = next_cons_model
+        self._watch_model = next_watch_model
+        self.llm = new_llm
+        self.compactor.set_model_profile(_resolve_model_profile(new_llm))
+        if not self._custom_consolidator_llm and resolved_bg_llm is not None:
+            self.consolidator.llm = resolved_bg_llm
+        if not self._custom_compactor_llm and resolved_bg_llm is not None:
+            self.compactor.llm = resolved_bg_llm
+        if not self._custom_watch_llm and resolved_watch_llm is not None:
+            self.watch_llm = resolved_watch_llm
+        self.context_assembler.reset_session()
 
-    # 非侵入模型连通性测试：复同源校验与 Layer 1 隔离客户端发极简探测，零写盘、零改动运行中 self.llm、全链路脱敏
-    def test_model_connection(
+    # 纯异步非侵入模型连通性测试：基于 asyncio.wait_for 限时探测，零线程定时器、零写盘、零改动运行中 self.llm、全链路脱敏
+    async def test_model_connection(
         self,
         *,
         preset: str,
@@ -510,30 +790,20 @@ class AssistantApp:
         if isinstance(invoker, NoopModelClient):
             raise ValueError("测试模型连通需要填写 API Key。")
         secret_key = profile.resolve_api_key()
-        controller = AbortController()
-        timed_out = threading.Event()
-
-        # 探测超时时置位结构化超时标记并通过 AbortSignal 打断底层阻塞套接字
-        def _on_timeout() -> None:
-            timed_out.set()
-            controller.abort(f"模型连接测试超时（>{clean_timeout:g}s）")
-
-        timer = threading.Timer(clean_timeout, _on_timeout)
-        timer.daemon = True
         started_at = time.perf_counter()
-        timer.start()
-        try:
+
+        # 消费单次极简探测流，早退或取消时确定性关闭底层异步流
+        async def _probe() -> dict[str, object]:
             event_iter = invoker.stream(
                 Context(messages=(UserMessage(content="hi"),)),
                 options=StreamOptions(
                     max_tokens=16,
                     reasoning="off",
                     cache_retention="none",
-                    abort_signal=controller.signal,
                 ),
             )
-            with closing(event_iter):
-                for event in event_iter:
+            try:
+                async for event in event_iter:
                     if isinstance(event, StreamError):
                         latency_ms = round((time.perf_counter() - started_at) * 1000, 1)
                         return {
@@ -544,7 +814,7 @@ class AssistantApp:
                             "latency_ms": latency_ms,
                             "error": _format_model_probe_error(
                                 event,
-                                timed_out=timed_out.is_set(),
+                                timed_out=False,
                                 timeout_seconds=clean_timeout,
                                 secret_key=secret_key,
                             ),
@@ -559,32 +829,48 @@ class AssistantApp:
                             "latency_ms": latency_ms,
                             "error": "",
                         }
-        except Exception as exc:  # noqa: BLE001
+            finally:
+                aclose_fn = getattr(event_iter, "aclose", None)
+                if callable(aclose_fn):
+                    res = aclose_fn()
+                    if inspect.isawaitable(res):
+                        await res
             latency_ms = round((time.perf_counter() - started_at) * 1000, 1)
-            if timed_out.is_set():
-                err_text = f"连接模型服务超时（>{clean_timeout:g}s），请检查网络或接口地址后重试。"
-            else:
-                detail = _redact_model_secret(f"{type(exc).__name__}: {exc}", secret_key)
-                err_text = f"模型连通测试失败：{detail}"
             return {
                 "ok": False,
                 "provider": profile.name,
                 "api": profile.api,
                 "model": profile.model,
                 "latency_ms": latency_ms,
-                "error": err_text,
+                "error": "模型流式响应异常终止，未收到完成信号。",
+            }
+
+        try:
+            return await asyncio.wait_for(_probe(), timeout=clean_timeout)
+        except TimeoutError:
+            latency_ms = round((time.perf_counter() - started_at) * 1000, 1)
+            return {
+                "ok": False,
+                "provider": profile.name,
+                "api": profile.api,
+                "model": profile.model,
+                "latency_ms": latency_ms,
+                "error": f"连接模型服务超时（>{clean_timeout:g}s），请检查网络或接口地址后重试。",
+            }
+        except Exception as exc:  # noqa: BLE001
+            latency_ms = round((time.perf_counter() - started_at) * 1000, 1)
+            detail = _redact_model_secret(f"{type(exc).__name__}: {exc}", secret_key)
+            return {
+                "ok": False,
+                "provider": profile.name,
+                "api": profile.api,
+                "model": profile.model,
+                "latency_ms": latency_ms,
+                "error": f"模型连通测试失败：{detail}",
             }
         finally:
-            timer.cancel()
-        latency_ms = round((time.perf_counter() - started_at) * 1000, 1)
-        return {
-            "ok": False,
-            "provider": profile.name,
-            "api": profile.api,
-            "model": profile.model,
-            "latency_ms": latency_ms,
-            "error": "模型流式响应异常终止，未收到完成信号。",
-        }
+            with contextlib.suppress(Exception):
+                await invoker.aclose()
 
     # 零代码自动生成 models.dsl 与 models.json（0700 目录 + 0600 文件）并立即热生效，返回脱敏摘要
     def configure_model(
@@ -599,88 +885,120 @@ class AssistantApp:
     ) -> dict[str, object]:
         if self.user_config_dir is None:
             raise ValueError("当前实例未配置用户凭据目录或 config/tools.json，无法写入模型配置。")
-        with self._llm_lock:
-            try:
-                models_cfg = self.tools_config.save_model_setup(
-                    self.user_config_dir,
-                    preset=preset,
-                    api_key=api_key,
-                    model=model,
-                    base_url=base_url,
-                    name=name,
-                    temperature=temperature,
-                )
-                self.reload_llm(
-                    model_name=models_cfg.default,
-                    consolidator_model="",
-                    watch_model="",
-                    models_cfg=models_cfg,
-                )
-            except ValueError as exc:
-                raise ValueError(_redact_model_secret(str(exc), api_key)) from None
-            return models_cfg.redacted_dict()
+        try:
+            models_cfg = self.tools_config.save_model_setup(
+                self.user_config_dir,
+                preset=preset,
+                api_key=api_key,
+                model=model,
+                base_url=base_url,
+                name=name,
+                temperature=temperature,
+            )
+            self.reload_llm(
+                model_name=models_cfg.default,
+                consolidator_model="",
+                watch_model="",
+                models_cfg=models_cfg,
+            )
+        except ValueError as exc:
+            raise ValueError(_redact_model_secret(str(exc), api_key)) from None
+        return models_cfg.redacted_dict()
 
-    # 等待所有在途后台沉淀任务完成（供退出收尾或测试调用）
-    def wait_for_consolidation(self, timeout: float = 15.0) -> None:
-        self.background_consolidator.wait(timeout=timeout)
+    # 等待所有在途后台沉淀协程完成（供退出收尾或测试调用）
+    async def wait_for_consolidation(self, timeout: float = 15.0) -> None:
+        await self.background_consolidator.wait(timeout=timeout)
 
-    # 等待所有在途后台上下文压缩任务完成（供退出收尾或测试调用）
-    def wait_for_compaction(self, timeout: float = 15.0) -> None:
-        self.background_compactor.wait(timeout=timeout)
+    # 等待所有在途后台上下文压缩协程完成（供退出收尾或测试调用）
+    async def wait_for_compaction(self, timeout: float = 15.0) -> None:
+        await self.background_compactor.wait(timeout=timeout)
 
-    # 强制调度目标会话（或所有已知会话）的未沉淀消息并阻塞等待完成
-    def flush_consolidation(
+    # 强制调度目标会话（或所有已知会话）的未沉淀消息并等待完成
+    async def flush_consolidation(
         self,
         chat_id: str | None = None,
         *,
         timeout: float = 15.0,
     ) -> list[str]:
-        return self.background_consolidator.flush(chat_id, timeout=timeout)
+        return await self.background_consolidator.flush(
+            chat_id,
+            on_complete=self._on_consolidation_complete,
+            timeout=timeout,
+        )
 
     # 扫描并调度所有空闲时长达到 idle_seconds 的会话执行记忆沉淀并等待完成
-    def flush_idle_consolidations(self, *, timeout: float = 15.0) -> list[str]:
-        triggered = self.background_consolidator.schedule_idle()
+    async def flush_idle_consolidations(self, *, timeout: float = 15.0) -> list[str]:
+        triggered = await self.background_consolidator.schedule_idle(
+            on_complete=self._on_consolidation_complete,
+        )
         if triggered:
-            self.background_consolidator.wait(timeout=timeout)
+            await self.background_consolidator.wait(timeout=timeout)
         return triggered
 
+    # 后台沉淀落地长期记忆文件后发布 memory 失效事件供实时同步面板刷新
+    async def _on_consolidation_complete(self, result: ConsolidationResult) -> None:
+        if result.saved_files and not self.bus.closed:
+            await self.bus.publish(
+                StateChanged(
+                    scope="memory",
+                    chat_id=result.chat_id,
+                    detail=f"consolidated:{len(result.saved_files)}",
+                )
+            )
+
     # 返回指定会话的双游标独立运行诊断指标（压缩游标、沉淀游标、重叠率与降级状态）
-    def cursor_diagnostics(self, chat_id: str) -> dict[str, object]:
-        return self.state.cursor_diagnostics(chat_id)
+    async def cursor_diagnostics(self, chat_id: str) -> dict[str, object]:
+        return await self.state.cursor_diagnostics(chat_id)
 
-    # 主动向指定会话正在执行的前台回合发送协同取消信号；存在在途回合并首次触发取消时返回 True
-    def abort_turn(self, chat_id: str, *, reason: str = "用户已取消当前请求") -> bool:
-        return self.session_runtime.abort(chat_id, reason=reason)
+    # 非阻塞查询指定会话是否存在在途前台回合或排队消息（委托无锁 SessionMailboxManager）
+    def is_session_busy(self, chat_id: str) -> bool:
+        return self.mailbox_manager.is_busy(chat_id)
 
-    # 绑定或解绑后台沙箱命令完成通知回调（供 ProactiveRuntime / Telegram 主动推送简报）
-    def set_background_task_notifier(
-        self, callback: Callable[[Mapping[str, object]], None] | None
-    ) -> None:
-        with self._llm_lock:
-            self._bg_task_notifier = callback
+    # 主动向指定会话发送精准取消请求（支持 clear_pending 与 target_correlation_id 过滤）
+    def abort_turn(
+        self,
+        chat_id: str,
+        *,
+        reason: str = "用户已取消当前请求",
+        clear_pending: bool = True,
+        target_correlation_id: str = "",
+    ) -> bool:
+        return self.mailbox_manager.abort(
+            chat_id,
+            reason=reason,
+            clear_pending=clear_pending,
+            target_correlation_id=target_correlation_id,
+        )
 
-    # 安全分发后台沙箱命令完成事件（任何外部回调异常绝不影响进程回收线程）
-    def _notify_background_task_complete(self, result: Mapping[str, object]) -> None:
-        with self._llm_lock:
-            notifier = self._bg_task_notifier
-        if notifier is None:
+    # 幂等优雅停机：先停邮箱与双后台协程、再清理插件与模型连接、注销脱敏供应器与总线，最后关闭 aiosqlite
+    async def aclose(self) -> None:
+        if self._closed:
             return
+        self._closed = True
+        self.state.set_on_change(None)
+        self.set_schedule_change_hook(None)
         try:
-            notifier(result)
-        except Exception:  # noqa: BLE001
-            pass
-
-    # 先中止所有在途前台回合、等待双后台线程收尾，再按所有权关闭已加载插件生命周期，最后关闭底层状态存储资源
-    def close(self) -> None:
-        self.set_background_task_notifier(None)
-        self.session_runtime.abort_all(reason="服务正在关闭")
-        try:
-            self.background_consolidator.wait(timeout=15.0)
-            self.background_compactor.wait(timeout=15.0)
+            if self._owns_mailbox:
+                await self.mailbox_manager.aclose(reason="服务正在关闭")
+            else:
+                self.mailbox_manager.abort_all(reason="服务正在关闭")
+            await self.background_consolidator.aclose(timeout=5.0)
+            await self.background_compactor.aclose(timeout=5.0)
             if self._owns_tools_config:
-                self.tools_config.plugin_manager.terminate_all()
+                await self.tools_config.plugin_manager.terminate_all()
+            seen_invokers: set[int] = set()
+            for invoker in (self.llm, self.consolidator.llm, self.compactor.llm, self.watch_llm):
+                inv_id = id(invoker)
+                if inv_id in seen_invokers:
+                    continue
+                seen_invokers.add(inv_id)
+                with contextlib.suppress(Exception):
+                    await invoker.aclose()
         finally:
-            self.state.close()
+            self._unregister_redactor_supplier()
+            if self._owns_bus:
+                await self.bus.aclose()
+            await self.state.close()
 
     # 返回当前逻辑日期（默认北京时间，评测时可通过 today_fn 注入历史日期）
     def _today(self) -> date:
@@ -696,12 +1014,16 @@ class AssistantApp:
         now = now_shanghai()
         return now.date(), now.isoformat()
 
-    # 返回调度器使用的逻辑当前时刻（评测注入 today_fn 时固定为该日 12:00 北京时间，否则取实时北京时间）
+    # 返回调度器与值班服务使用的逻辑当前北京时间
     def _scheduler_now(self) -> datetime:
         if self._today_fn is not None:
             day = self._today_fn()
             return datetime(day.year, day.month, day.day, 12, 0, 0, tzinfo=SHANGHAI_TZ)
         return now_shanghai()
+
+    # 对外暴露当前逻辑北京时间（供运行态与服务复用统一时间基准）
+    def now(self) -> datetime:
+        return self._scheduler_now()
 
     # 在应用启动时一次性构建受白名单管控的常驻工具注册表（跨轮复用，动态上下文走执行期 tool_context）
     def _build_base_registry(self) -> ToolRegistry:
@@ -710,7 +1032,7 @@ class AssistantApp:
             data_root=self.data_root,
             tool_context={
                 "history_db_path": self.state.db_path,
-                "on_task_complete": self._notify_background_task_complete,
+                "on_task_complete": self._make_bg_task_complete_callback(""),
             },
         )
 
@@ -757,39 +1079,18 @@ class AssistantApp:
         return self.context_assembler.get_session_system_prompt(chat_id, registry)
 
     # 主动重置指定会话（或全部会话）冻结的系统提示词、历史切块边界与已观测压缩 Token，并清除压缩降级锁定
-    def reset_session_prompt(self, chat_id: str | None = None) -> None:
+    async def reset_session_prompt(self, chat_id: str | None = None) -> None:
         self.context_assembler.reset_session(chat_id)
         self.compactor.clear_observed_prompt_tokens(chat_id)
         if chat_id is not None:
-            self.state.reset_compaction_degraded(chat_id)
+            await self.state.reset_compaction_degraded(chat_id)
 
-    # 处理一轮流式对话（单一主流程）：先同步校验输入与模型就绪状态，再返回支持协同取消的事件帧生成器
-    def stream_chat(
-        self,
-        text: str,
-        chat_id: str = "default",
-        *,
-        on_event: Callable[[AgentEvent], None] | None = None,
-        abort_signal: AbortSignal | None = None,
-    ) -> Generator[dict[str, object], None, None]:
-        clean_text = text.strip()
-        if not clean_text:
-            raise ValueError("消息内容不能为空。")
-        with self._llm_lock:
-            active_llm = self.llm
-        if isinstance(active_llm, NoopModelClient):
-            raise LLMNotConfigured(
-                "未配置真实大模型（LLM_MODE!=on）。请运行 `uv run python -m personal_assistant setup` 或配置 API Key。"
-            )
-        return self._run_stream_turn(
-            clean_text,
-            chat_id,
-            on_event=on_event,
-            abort_signal=abort_signal,
-        )
+    # 默认邮箱执行器：在单会话 FIFO 消费者内执行单条入站消息
+    async def _execute_mailbox_turn(self, message: InboundMessage) -> None:
+        await self.execute_inbound_message(message)
 
-    # 采样本轮逻辑时钟与上下文快照，组装模型输入 Context、独立出站文件收集器与工具执行期上下文
-    def _prepare_turn_context(
+    # 采样本轮逻辑时钟与异步上下文快照，组装模型输入 Context、出站文件收集器与工具执行期上下文
+    async def _prepare_turn_context(
         self,
         chat_id: str,
         clean_text: str,
@@ -797,10 +1098,11 @@ class AssistantApp:
     ) -> tuple[Context, dict[str, object], OutboundFileCollector, str, int]:
         turn_day, turn_created_at = self._turn_clock_stamp()
         self.context_assembler.maybe_archive_expired(turn_day)
-        compaction, active_all = self.state.get_context_snapshot(chat_id)
-        snapshot_compacted_until = int(compaction.get("compacted_until_id") or 0)
+        compaction, active_all = await self.state.get_context_snapshot(chat_id)
+        raw_until = compaction.get("compacted_until_id")
+        snapshot_compacted_until = int(raw_until) if isinstance(raw_until, int) else 0
         history, elision_notice = self.context_assembler.select_history(chat_id, active_all)
-        before_msg_id = self.state.max_message_id() + 1
+        before_msg_id = await self.state.max_message_id() + 1
 
         registry = self._tool_registry
         outbound_collector = OutboundFileCollector()
@@ -812,6 +1114,7 @@ class AssistantApp:
             "today": turn_day,
             "history_db_path": self.state.db_path,
             "outbound_collector": outbound_collector,
+            "on_task_complete": self._make_bg_task_complete_callback(chat_id),
         }
         system_prompt = self.get_session_system_prompt(chat_id, registry)
         summary_text = str(compaction.get("summary") or "").strip()
@@ -826,7 +1129,7 @@ class AssistantApp:
         )
         return context, turn_ctx, outbound_collector, turn_created_at, snapshot_compacted_until
 
-    # 构造单轮前置工具调用安全钩子：追踪网络工具污染并阻断同轮后续全局行为规则保存
+    # 构造 Pipe B 故障关闭单轮前置工具调用安全钩子：追踪网络工具污染并阻断同轮后续全局行为规则保存
     @staticmethod
     def _make_before_tool_call() -> Callable[[ToolCallContext], BeforeToolCallDecision | None]:
         untrusted_seen = False
@@ -854,10 +1157,10 @@ class AssistantApp:
         thinking_parts: list[str],
         traces: list[dict[str, object]],
     ) -> dict[str, object] | None:
-        if isinstance(event, ThinkingDelta) and event.text:
+        if isinstance(event, AIThinkingDelta) and event.text:
             thinking_parts.append(event.text)
             return {"type": "thinking_delta", "text": event.text}
-        if isinstance(event, ToolStart):
+        if isinstance(event, AgentToolStart):
             return {
                 "type": "tool_start",
                 "tool": event.tool,
@@ -865,9 +1168,21 @@ class AssistantApp:
                 "arguments": event.arguments,
                 "call_id": event.call_id,
             }
+        if isinstance(event, AgentToolUpdate):
+            frame: dict[str, object] = {
+                "type": "tool_execution_update",
+                "tool": event.tool,
+                "label": event.label,
+                "call_id": event.call_id,
+                "chunk": event.chunk,
+                "stream": event.stream,
+            }
+            if event.details is not None:
+                frame["details"] = dict(event.details)
+            return frame
         if isinstance(event, TextDelta) and event.text:
             return {"type": "text_delta", "text": event.text}
-        if isinstance(event, ToolStep):
+        if isinstance(event, AgentToolStep):
             step_dict: dict[str, object] = {
                 "tool": event.tool,
                 "label": event.label,
@@ -883,8 +1198,65 @@ class AssistantApp:
             return {"type": "tool_step", **step_dict}
         return None
 
-    # 完成已落库回合的事实标签绑定、双后台调度、观测汇总与 done 事件帧拼装
-    def _finalize_persisted_turn(
+    # 将底层 AgentEvent 映射为类型化 EventBus Pipe A 观测事件并经中心脱敏广播
+    async def _publish_agent_bus_event(
+        self,
+        event: AgentEvent,
+        *,
+        chat_id: str,
+        correlation_id: str,
+    ) -> None:
+        if self.bus.closed:
+            return
+        if isinstance(event, AIThinkingDelta) and event.text:
+            await self.bus.publish(
+                BusThinkingDelta(chat_id=chat_id, text=event.text, correlation_id=correlation_id)
+            )
+        elif isinstance(event, AgentToolStart):
+            await self.bus.publish(
+                BusToolStart(
+                    chat_id=chat_id,
+                    call_id=event.call_id,
+                    tool=event.tool,
+                    label=event.label,
+                    arguments=event.arguments,
+                    correlation_id=correlation_id,
+                )
+            )
+        elif isinstance(event, AgentToolUpdate):
+            await self.bus.publish(
+                BusToolUpdate(
+                    chat_id=chat_id,
+                    call_id=event.call_id,
+                    tool=event.tool,
+                    chunk=event.chunk,
+                    label=event.label,
+                    stream=event.stream,
+                    correlation_id=correlation_id,
+                )
+            )
+        elif isinstance(event, TextDelta) and event.text:
+            await self.bus.publish(
+                StreamDelta(chat_id=chat_id, text=event.text, correlation_id=correlation_id)
+            )
+        elif isinstance(event, AgentToolStep):
+            await self.bus.publish(
+                BusToolStep(
+                    chat_id=chat_id,
+                    call_id=event.call_id,
+                    tool=event.tool,
+                    label=event.label,
+                    arguments=event.arguments,
+                    observation=event.observation,
+                    duration_ms=event.duration_ms,
+                    is_error=event.is_error,
+                    details=dict(event.details) if event.details is not None else None,
+                    correlation_id=correlation_id,
+                )
+            )
+
+    # 完成已落库回合的事实标签绑定、异步双后台调度、观测汇总与 done 事件帧拼装
+    async def _finalize_persisted_turn(
         self,
         *,
         chat_id: str,
@@ -904,7 +1276,10 @@ class AssistantApp:
             self.memory.finalize_turn_fact(turn_tag, message_id=user_msg_id)
         self.background_consolidator.touch_session(chat_id)
         scheduled = (
-            self.background_consolidator.maybe_schedule(chat_id)
+            await self.background_consolidator.maybe_schedule(
+                chat_id,
+                on_complete=self._on_consolidation_complete,
+            )
             if self.auto_consolidate
             else False
         )
@@ -915,7 +1290,7 @@ class AssistantApp:
                 compacted_until_id=snapshot_compacted_until,
             )
         compact_scheduled = (
-            self.background_compactor.maybe_schedule(
+            await self.background_compactor.maybe_schedule(
                 chat_id,
                 on_complete=lambda res: self.context_assembler.clear_history_floor(res.chat_id),
             )
@@ -941,188 +1316,373 @@ class AssistantApp:
             done_payload["telemetry"] = telemetry
         return done_payload
 
-    # 内部生成器：同会话加锁串行执行，支持 abort_turn 与外部信号协同取消；成功后原子成对落库，取消/中断零脏写
-    def _run_stream_turn(
+    # 不可半途取消的落库与收尾临界区：保证 SQLite 写入、facts 定稿、后台触发与 done 帧严格同生共死
+    async def _commit_and_finalize_turn(
         self,
-        clean_text: str,
-        chat_id: str,
         *,
-        on_event: Callable[[AgentEvent], None] | None,
-        abort_signal: AbortSignal | None = None,
-    ) -> Generator[dict[str, object], None, None]:
-        turn_controller = AbortController()
-        unsub_external = (
-            abort_signal.subscribe(
-                lambda: turn_controller.abort(abort_signal.reason or "外部已取消当前请求")
-            )
-            if abort_signal is not None
-            else None
+        chat_id: str,
+        corr_id: str,
+        clean_text: str,
+        reply: str,
+        turn_created_at: str,
+        turn_tag: str,
+        fact_used: bool,
+        snapshot_compacted_until: int,
+        guarded_llm: GuardedTurnLLM,
+        thinking_parts: list[str],
+        traces: list[dict[str, object]],
+        outbound_files: tuple[OutboundFile, ...],
+        start_idx: int,
+        frame_queue: asyncio.Queue[dict[str, object] | _TurnSentinel] | None,
+        persisted_flag: list[bool],
+    ) -> TurnExecutionOutcome:
+        user_msg_id, assistant_msg_id = await self.state.append_turn(
+            chat_id,
+            clean_text,
+            reply,
+            created_at=turn_created_at,
         )
+        persisted_flag[0] = True
+        done_payload = await self._finalize_persisted_turn(
+            chat_id=chat_id,
+            user_msg_id=user_msg_id,
+            assistant_msg_id=assistant_msg_id,
+            reply=reply,
+            turn_tag=turn_tag,
+            fact_used=fact_used,
+            snapshot_compacted_until=snapshot_compacted_until,
+            guarded_llm=guarded_llm,
+            thinking_parts=thinking_parts,
+            traces=traces,
+            outbound_files=outbound_files,
+            start_idx=start_idx,
+        )
+        if not self.bus.closed:
+            raw_cache = done_payload.get("cache")
+            raw_telemetry = done_payload.get("telemetry")
+            await self.bus.publish(
+                TurnFinished(
+                    chat_id=chat_id,
+                    reply=reply,
+                    thinking=str(done_payload.get("thinking") or ""),
+                    message_id=assistant_msg_id,
+                    tool_calls=tuple(traces),
+                    files=outbound_files,
+                    cache=raw_cache if isinstance(raw_cache, Mapping) else {},
+                    consolidation_scheduled=bool(done_payload.get("consolidation_scheduled")),
+                    compaction_scheduled=bool(done_payload.get("compaction_scheduled")),
+                    budget_exceeded=str(done_payload.get("budget_exceeded") or ""),
+                    telemetry=raw_telemetry if isinstance(raw_telemetry, Mapping) else {},
+                    correlation_id=corr_id,
+                )
+            )
+        if frame_queue is not None:
+            frame_queue.put_nowait(done_payload)
+        return TurnExecutionOutcome(
+            payload=done_payload,
+            outbound_files=outbound_files,
+            aborted=False,
+        )
+
+    # 单一真相源回合执行器：在 SessionMailbox 串行协程内跑完 ReAct、Pipe B 守卫、事件广播与原子落库（取消零脏写）
+    async def execute_inbound_message(self, message: InboundMessage) -> TurnExecutionOutcome:
+        clean_text = message.text.strip()
+        chat_id = message.chat_id
+        corr_id = message.correlation_id or uuid.uuid4().hex
+        if not clean_text:
+            raise ValueError("消息内容不能为空。")
+        active_llm = self.llm
+        if isinstance(active_llm, NoopModelClient):
+            raise LLMNotConfigured(
+                "未配置真实大模型（LLM_MODE!=on）。请运行 `uv run python -m personal_assistant setup` 或配置 API Key。"
+            )
+
+        sink = self._turn_sinks.get(corr_id)
+        on_event = sink[0] if sink is not None else None
+        frame_queue = sink[1] if sink is not None else None
+
+        turn_persisted = [False]
+        turn_ended = False
+        fact_used = False
+        turn_tag = uuid.uuid4().hex[:12]
+
         try:
-            if turn_controller.signal.aborted:
-                yield {
+            if not self.bus.closed:
+                await self.bus.publish(
+                    TurnStarted(
+                        chat_id=chat_id,
+                        channel_id=message.channel_id,
+                        correlation_id=corr_id,
+                    )
+                )
+
+            context, turn_ctx, outbound_collector, turn_created_at, snapshot_compacted_until = (
+                await self._prepare_turn_context(chat_id, clean_text, turn_tag)
+            )
+            traces: list[dict[str, object]] = []
+            thinking_parts: list[str] = []
+            reply = ""
+            aborted_reason: str | None = None
+            start_idx = self.cache_monitor.snapshot_index()
+            guarded_llm = GuardedTurnLLM(
+                self.cache_monitor.wrap(active_llm, session_key=chat_id),
+                max_steps=self.max_turn_steps,
+                max_tokens=self.max_turn_tokens,
+                max_seconds=self.max_turn_seconds,
+                max_repeated_tool_calls=self.max_repeated_tool_calls,
+                clock=self._clock,
+            )
+
+            react_events = iter_react(
+                guarded_llm,
+                context,
+                self._tool_registry,
+                convert_to_llm=self.context_assembler.create_turn_projector(),
+                tool_context=turn_ctx,
+                before_tool_call=self._make_before_tool_call(),
+                options=StreamOptions(session_id=chat_id),
+            )
+            async with contextlib.aclosing(react_events):
+                async for event in react_events:
+                    if isinstance(event, AgentToolStart):
+                        if event.tool == "remember_fact":
+                            fact_used = True
+                        guarded_llm.observe_tool_call(event.tool, event.arguments)
+                    self._emit_event(chat_id, event)
+                    if on_event is not None:
+                        if isinstance(event, AgentToolUpdate):
+                            try:
+                                cb_res = on_event(event)
+                                if inspect.isawaitable(cb_res):
+                                    await cb_res
+                            except Exception:  # noqa: BLE001
+                                pass
+                        else:
+                            cb_res = on_event(event)
+                            if inspect.isawaitable(cb_res):
+                                await cb_res
+                    await self._publish_agent_bus_event(
+                        event,
+                        chat_id=chat_id,
+                        correlation_id=corr_id,
+                    )
+                    if isinstance(event, StreamError):
+                        if event.reason == "aborted":
+                            aborted_reason = event.error_message or "请求已取消"
+                            break
+                        raise RuntimeError(event.error_message)
+                    if isinstance(event, TurnEnd):
+                        turn_ended = True
+                        reply = event.reply
+                        continue
+                    frame = self._stream_event_to_frame(
+                        event,
+                        thinking_parts=thinking_parts,
+                        traces=traces,
+                    )
+                    if frame is not None and frame_queue is not None:
+                        frame_queue.put_nowait(frame)
+
+            if aborted_reason is not None:
+                aborted_payload: dict[str, object] = {
                     "type": "aborted",
-                    "reason": turn_controller.signal.reason or "请求已取消",
+                    "reason": aborted_reason,
                     "chat_id": chat_id,
                 }
-                return
+                if not self.bus.closed:
+                    await self.bus.publish(
+                        TurnError(
+                            chat_id=chat_id,
+                            error=aborted_reason,
+                            aborted=True,
+                            error_kind="aborted",
+                            correlation_id=corr_id,
+                        )
+                    )
+                if frame_queue is not None:
+                    frame_queue.put_nowait(aborted_payload)
+                return TurnExecutionOutcome(payload=aborted_payload, aborted=True)
 
-            done_payload: dict[str, object] | None = None
-            aborted_payload: dict[str, object] | None = None
-            with self.session_runtime.turn_lock(chat_id):
-                self.session_runtime.register_abort(chat_id, turn_controller)
-                turn_persisted = False
-                turn_ended = False
-                fact_used = False
-                turn_tag = uuid.uuid4().hex[:12]
+            current_task = asyncio.current_task()
+            if current_task is not None and current_task.cancelling() > 0:
+                raise asyncio.CancelledError
+
+            outbound_files = outbound_collector.snapshot()
+            commit_task = asyncio.create_task(
+                self._commit_and_finalize_turn(
+                    chat_id=chat_id,
+                    corr_id=corr_id,
+                    clean_text=clean_text,
+                    reply=reply,
+                    turn_created_at=turn_created_at,
+                    turn_tag=turn_tag,
+                    fact_used=fact_used,
+                    snapshot_compacted_until=snapshot_compacted_until,
+                    guarded_llm=guarded_llm,
+                    thinking_parts=thinking_parts,
+                    traces=traces,
+                    outbound_files=outbound_files,
+                    start_idx=start_idx,
+                    frame_queue=frame_queue,
+                    persisted_flag=turn_persisted,
+                ),
+                name=f"commit-turn:{chat_id}",
+            )
+            while True:
                 try:
-                    if turn_controller.signal.aborted:
-                        aborted_payload = {
-                            "type": "aborted",
-                            "reason": turn_controller.signal.reason or "请求已取消",
-                            "chat_id": chat_id,
-                        }
-                    else:
-                        context, turn_ctx, outbound_collector, turn_created_at, snapshot_compacted_until = (
-                            self._prepare_turn_context(chat_id, clean_text, turn_tag)
-                        )
-                        traces: list[dict[str, object]] = []
-                        thinking_parts: list[str] = []
-                        reply = ""
-                        aborted_reason: str | None = None
-                        start_idx = self.cache_monitor.snapshot_index()
-                        with self._llm_lock:
-                            active_llm = self.llm
-                        guarded_llm = GuardedTurnLLM(
-                            self.cache_monitor.wrap(active_llm, session_key=chat_id),
-                            max_steps=self.max_turn_steps,
-                            max_tokens=self.max_turn_tokens,
-                            max_seconds=self.max_turn_seconds,
-                            max_repeated_tool_calls=self.max_repeated_tool_calls,
-                            clock=self._clock,
-                        )
-                        with closing(
-                            iter_react(
-                                guarded_llm,
-                                context,
-                                self._tool_registry,
-                                convert_to_llm=self.context_assembler.create_turn_projector(),
-                                tool_context=turn_ctx,
-                                before_tool_call=self._make_before_tool_call(),
-                                options=StreamOptions(
-                                    session_id=chat_id,
-                                    abort_signal=turn_controller.signal,
-                                ),
-                            )
-                        ) as react_events:
-                            for event in react_events:
-                                if isinstance(event, ToolStart):
-                                    if event.tool == "remember_fact":
-                                        fact_used = True
-                                    guarded_llm.observe_tool_call(event.tool, event.arguments)
-                                self._emit_event(chat_id, event)
-                                if on_event is not None:
-                                    on_event(event)
-                                if isinstance(event, StreamError):
-                                    if event.reason == "aborted":
-                                        aborted_reason = (
-                                            event.error_message
-                                            or turn_controller.signal.reason
-                                            or "请求已取消"
-                                        )
-                                        break
-                                    raise RuntimeError(event.error_message)
-                                if isinstance(event, TurnEnd):
-                                    turn_ended = True
-                                    reply = event.reply
-                                    continue
-                                frame = self._stream_event_to_frame(
-                                    event, thinking_parts=thinking_parts, traces=traces
-                                )
-                                if frame is not None:
-                                    yield frame
-
-                        if aborted_reason is not None or turn_controller.signal.aborted:
-                            aborted_payload = {
-                                "type": "aborted",
-                                "reason": aborted_reason
-                                or turn_controller.signal.reason
-                                or "请求已取消",
-                                "chat_id": chat_id,
-                            }
-                        else:
-                            user_msg_id, assistant_msg_id = self.state.append_turn(
-                                chat_id,
-                                clean_text,
-                                reply,
-                                created_at=turn_created_at,
-                            )
-                            turn_persisted = True
-                            done_payload = self._finalize_persisted_turn(
-                                chat_id=chat_id,
-                                user_msg_id=user_msg_id,
-                                assistant_msg_id=assistant_msg_id,
-                                reply=reply,
-                                turn_tag=turn_tag,
-                                fact_used=fact_used,
-                                snapshot_compacted_until=snapshot_compacted_until,
-                                guarded_llm=guarded_llm,
-                                thinking_parts=thinking_parts,
-                                traces=traces,
-                                outbound_files=outbound_collector.snapshot(),
-                                start_idx=start_idx,
-                            )
-                finally:
-                    if not turn_ended:
-                        turn_controller.abort("连接已断开")
-                        self._emit_event(
-                            chat_id,
-                            TaskEvent(kind="turn_aborted", duration_ms=0.0, error="turn_interrupted"),
-                        )
-                    if not turn_persisted and fact_used:
-                        self.memory.finalize_turn_fact(turn_tag, message_id=None)
-                    self.session_runtime.unregister_abort(chat_id, turn_controller)
-
-            if aborted_payload is not None:
-                yield aborted_payload
-            elif done_payload is not None:
-                yield done_payload
+                    return await asyncio.shield(commit_task)
+                except asyncio.CancelledError:
+                    if commit_task.done():
+                        return commit_task.result()
+        except Exception as exc:
+            if not self.bus.closed:
+                safe_err = self.bus.redactor.redact_text(str(exc))
+                await self.bus.publish(
+                    TurnError(
+                        chat_id=chat_id,
+                        error=safe_err,
+                        aborted=False,
+                        error_kind="runtime",
+                        correlation_id=corr_id,
+                    )
+                )
+            raise
         finally:
-            if unsub_external is not None:
-                unsub_external()
+            if not turn_ended:
+                self._emit_event(
+                    chat_id,
+                    TaskEvent(kind="turn_aborted", duration_ms=0.0, error="turn_interrupted"),
+                )
+            if not turn_persisted[0] and fact_used:
+                self.memory.finalize_turn_fact(turn_tag, message_id=None)
 
-    # 处理一轮完整同步对话：直接消费 stream_chat 单一实现，被取消时抛 StreamAbortedError
-    def chat(
+    # 纯异步流式对话入口：先同步校验输入与模型就绪状态，再经 SessionMailboxManager 同会话有序排程并逐帧产出事件
+    def stream_chat(
         self,
         text: str,
         chat_id: str = "default",
         *,
-        on_event: Callable[[AgentEvent], None] | None = None,
-        abort_signal: AbortSignal | None = None,
+        on_event: TurnEventCallback | None = None,
+        channel_id: str = "",
+        correlation_id: str = "",
+    ) -> AsyncGenerator[dict[str, object], None]:
+        clean_text = text.strip()
+        if not clean_text:
+            raise ValueError("消息内容不能为空。")
+        if isinstance(self.llm, NoopModelClient):
+            raise LLMNotConfigured(
+                "未配置真实大模型（LLM_MODE!=on）。请运行 `uv run python -m personal_assistant setup` 或配置 API Key。"
+            )
+        return self._run_stream_turn(
+            clean_text,
+            chat_id,
+            on_event=on_event,
+            channel_id=channel_id,
+            correlation_id=correlation_id,
+        )
+
+    # 内部异步流式驱动器：把单回合派发进 SessionMailbox，按序吐出实时事件帧，早退/取消时精准中止当前 correlation_id
+    async def _run_stream_turn(
+        self,
+        clean_text: str,
+        chat_id: str,
+        *,
+        on_event: TurnEventCallback | None,
+        channel_id: str,
+        correlation_id: str,
+    ) -> AsyncGenerator[dict[str, object], None]:
+        corr_id = correlation_id or uuid.uuid4().hex
+        frame_queue: asyncio.Queue[dict[str, object] | _TurnSentinel] = asyncio.Queue()
+        self._turn_sinks[corr_id] = (on_event, frame_queue)
+        msg = InboundMessage(
+            chat_id=chat_id,
+            channel_id=channel_id,
+            text=clean_text,
+            correlation_id=corr_id,
+        )
+        try:
+            dispatch_fut = self.mailbox_manager.dispatch(msg)
+        except BaseException:
+            self._turn_sinks.pop(corr_id, None)
+            raise
+
+        # 邮箱工作项落定后投递哨兵唤醒消费循环
+        def _on_done(_fut: asyncio.Future[None]) -> None:
+            frame_queue.put_nowait(_TURN_FINISHED_SENTINEL)
+
+        dispatch_fut.add_done_callback(_on_done)
+        completed_normally = False
+        try:
+            while True:
+                item = await frame_queue.get()
+                if isinstance(item, _TurnSentinel):
+                    break
+                yield item
+            if dispatch_fut.cancelled():
+                yield {"type": "aborted", "reason": "请求已取消", "chat_id": chat_id}
+                completed_normally = True
+                return
+            exc = dispatch_fut.exception()
+            if isinstance(exc, TurnAbortedError):
+                yield {
+                    "type": "aborted",
+                    "reason": exc.reason or "请求已取消",
+                    "chat_id": chat_id,
+                }
+                completed_normally = True
+                return
+            if exc is not None:
+                raise exc
+            completed_normally = True
+        finally:
+            self._turn_sinks.pop(corr_id, None)
+            if not completed_normally and not dispatch_fut.done():
+                self.mailbox_manager.abort(
+                    chat_id,
+                    reason="连接已断开",
+                    clear_pending=True,
+                    target_correlation_id=corr_id,
+                )
+                with contextlib.suppress(BaseException):
+                    await asyncio.wait_for(asyncio.shield(dispatch_fut), timeout=2.0)
+
+    # 处理一轮完整纯异步对话：直接消费 stream_chat 单一实现，被中止时抛 TurnAbortedError
+    async def chat(
+        self,
+        text: str,
+        chat_id: str = "default",
+        *,
+        on_event: TurnEventCallback | None = None,
+        channel_id: str = "",
+        correlation_id: str = "",
     ) -> dict[str, object]:
         result: dict[str, object] = {}
-        with closing(
-            self.stream_chat(
-                text,
-                chat_id=chat_id,
-                on_event=on_event,
-                abort_signal=abort_signal,
-            )
-        ) as frames:
-            for frame in frames:
+        frames = self.stream_chat(
+            text,
+            chat_id=chat_id,
+            on_event=on_event,
+            channel_id=channel_id,
+            correlation_id=correlation_id,
+        )
+        async with contextlib.aclosing(frames):
+            async for frame in frames:
                 if frame.get("type") == "aborted":
-                    raise StreamAbortedError(str(frame.get("reason") or "请求已取消"))
+                    raise TurnAbortedError(
+                        str(frame.get("reason") or "请求已取消"),
+                        chat_id=chat_id,
+                        correlation_id=correlation_id,
+                    )
                 if frame.get("type") == "done":
                     result = {k: v for k, v in frame.items() if k != "type"}
         return result
 
-    # 在隔离后台会话中运行一轮受控 ReAct：显式 push_message 才送达与投影，禁止改写长期记忆并支持主对话忙时让位
-    def run_background_turn(
+    # 在隔离后台会话中运行一轮受控异步 ReAct：显式 push_message 才送达与投影，禁止改写长期记忆并支持主对话忙时让位
+    async def run_background_turn(
         self,
         prompt: str,
         *,
         target_chat_id: str,
-        deliver: Callable[[str], None],
+        deliver: DeliverFn,
         purpose: str = "background",
         llm: ModelInvoker | None = None,
         skip_if_busy: bool = True,
@@ -1130,12 +1690,10 @@ class AssistantApp:
         max_steps: int = DEFAULT_BACKGROUND_MAX_STEPS,
         max_tokens: int = DEFAULT_BACKGROUND_MAX_TOKENS,
         max_seconds: float = DEFAULT_BACKGROUND_MAX_SECONDS,
-        abort_signal: AbortSignal | None = None,
     ) -> BackgroundTurnResult:
-        with self._llm_lock:
-            active_llm = llm if llm is not None else self.llm
+        active_llm = llm if llm is not None else self.llm
         turn_day, turn_created_at = self._turn_clock_stamp()
-        return run_isolated_background_turn(
+        return await run_isolated_background_turn(
             prompt=prompt,
             target_chat_id=target_chat_id,
             deliver=deliver,
@@ -1144,7 +1702,7 @@ class AssistantApp:
             memory=self.memory,
             context_assembler=self.context_assembler,
             base_registry=self._tool_registry,
-            session_runtime=self.session_runtime,
+            is_busy=self.is_session_busy,
             cache_monitor=self.cache_monitor,
             turn_day=turn_day,
             turn_created_at=turn_created_at,
@@ -1156,45 +1714,50 @@ class AssistantApp:
             max_seconds=max_seconds,
             max_repeated_tool_calls=self.max_repeated_tool_calls,
             clock=self._clock,
-            abort_signal=abort_signal,
         )
 
-    # 构造绑定当前应用存储、忙态锁、主动投影与后台回合能力的定时调度引擎
+    # 构造绑定当前应用存储、无锁忙态检查、异步主动投影与后台回合能力的定时调度引擎
     def create_scheduler_engine(
         self,
         *,
-        deliver: Callable[[str, str], None],
+        deliver: Callable[[str, str], None | Awaitable[None]],
         chat_id: str | None = None,
         chat_filter: Callable[[str], bool] | None = None,
         now_fn: Callable[[], datetime] | None = None,
     ) -> SchedulerEngine:
+        from personal_assistant.assistant.scheduler import SchedulerEngine
+
+        # 异步向 StateStore 投影主动送达消息并返回自增编号
+        async def _append_proactive(cid: str, text: str, ts: str) -> int:
+            return await self.state.append_proactive_message(cid, text, created_at=ts)
+
         return SchedulerEngine(
             store=self.schedule_store,
-            is_busy=self.session_runtime.is_busy,
+            is_busy=self.is_session_busy,
             deliver=deliver,
-            append_proactive=lambda cid, text, ts: self.state.append_proactive_message(
-                cid, text, created_at=ts
-            ),
+            append_proactive=_append_proactive,
             run_background_turn=self.run_background_turn,
             chat_id=chat_id,
             chat_filter=chat_filter,
             now_fn=now_fn if now_fn is not None else self._scheduler_now,
+            bus=self.bus,
         )
 
-    # 线程安全读取当前生效的值班只读 ModelInvoker（支持 /model 热重载后实时生效）
+    # 读取当前生效的值班只读 ModelInvoker（支持热重载后实时生效）
     def _get_watch_llm(self) -> ModelInvoker:
-        with self._llm_lock:
-            return self.watch_llm
+        return self.watch_llm
 
-    # 构造绑定当前应用观察存储、值班模型、忙态锁与隔离后台回合能力的轻量值班引擎
+    # 构造绑定当前应用观察存储、值班模型、忙态检查与隔离后台回合能力的轻量值班引擎
     def create_watchman_engine(
         self,
         *,
-        target_chat_id: str,
-        deliver: Callable[[str], None],
+        target_chat_id: str | Callable[[], str],
+        deliver: DeliverFn,
         policy: WatchmanPolicy | None = None,
         now_fn: Callable[[], datetime] | None = None,
     ) -> WatchmanEngine:
+        from personal_assistant.assistant.watchman import WatchmanEngine
+
         return WatchmanEngine(
             store=self.watch_store,
             watch_llm=self._get_watch_llm,
@@ -1202,35 +1765,36 @@ class AssistantApp:
             state=self.state,
             cache_monitor=self.cache_monitor,
             target_chat_id=target_chat_id,
-            is_busy=self.session_runtime.is_busy,
+            is_busy=self.is_session_busy,
             deliver=deliver,
             run_background_turn=self.run_background_turn,
             policy=policy,
             now_fn=now_fn if now_fn is not None else self._scheduler_now,
+            bus=self.bus,
         )
 
-    # 运行统一观察源巡检（JSONL / 可选探针 / RSS-Atom / 本地到期扫描），并维护过期嘱托与待看保留期
-    def collect_watch_events(
+    # 纯异步运行统一观察源巡检（JSONL / 可选异步探针 / 异步安全 RSS-Atom / 本地到期扫描）
+    async def collect_watch_events(
         self,
         *,
         enable_probes: bool = False,
         fetch_fn: FeedFetchFn | None = None,
-        deadline_lookahead_days: int = DEFAULT_DEADLINE_LOOKAHEAD_DAYS,
-        abort_signal: AbortSignal | None = None,
+        deadline_lookahead_days: int = 3,
     ) -> list[SourceCollectReport]:
-        return collect_all_sources(
+        from personal_assistant.assistant.watch_collectors import collect_all_sources
+
+        return await collect_all_sources(
             self.watch_store,
             enable_probes=enable_probes,
             fetch_fn=fetch_fn,
             deadline_lookahead_days=deadline_lookahead_days,
-            abort_signal=abort_signal,
         )
 
     # 不经过模型，直接按关键词搜索本地 Markdown 文件（离线可用）
     def search(self, query: str, root: str = "data/memory", limit: int = 10) -> str:
         return self.memory.search_markdown(query, root=root, limit=limit)
 
-    # 汇总当前 MEMORY.md 索引、rules/ 规则与最近 facts.md 备忘，供 /memory 命令查看
+    # 汇总当前 MEMORY.md 索引、rules/ 规则与最近 facts.md 备忘，供记忆总览命令查看
     def memory_overview(self) -> str:
         index = self.memory.read_memory_index() or "（暂无记忆索引）"
         rules = self.memory.read_rules_summary() or "（暂无行为规则）"
@@ -1241,13 +1805,6 @@ class AssistantApp:
             f"【事实备忘 (facts.md，按需检索不注入 Prompt)】\n{facts}"
         )
 
-    # 绑定或解绑外部主动值班运行时的只读脱敏状态快照回调（供 /status 与 get_runtime_status 共享）
-    def bind_proactive_status(
-        self, provider: Callable[[], Mapping[str, object]] | None
-    ) -> None:
-        with self._llm_lock:
-            self._proactive_status_provider = provider
-
     # 返回当前 Shell 执行模式（docker-sandbox 或 host-readonly，单源复用 shared.primitives）
     def execution_mode(self) -> str:
         raw_shell = self.tools_config.raw_config.get("shell")
@@ -1256,8 +1813,7 @@ class AssistantApp:
 
     # 拼装低频静态运行身份文本（仅含激活模型、执行模式与工作区路径，热聊期随系统提示词冻结守护 KV Cache）
     def runtime_identity(self) -> str:
-        with self._llm_lock:
-            active_llm = self.llm
+        active_llm = self.llm
         profile = _resolve_model_profile(active_llm)
         if isinstance(active_llm, NoopModelClient):
             model_line = "未配置"
@@ -1280,37 +1836,11 @@ class AssistantApp:
             f"- 工作区路径：{self.memory.workspace_dir}"
         )
 
-    # 收集已绑定的主动值班运行时脱敏摘要（仅拷贝安全非机密字段，绝不暴露 Bot Token 或代理密码）
-    def _collect_proactive_status(self) -> dict[str, object]:
-        with self._llm_lock:
-            provider = self._proactive_status_provider
-        if provider is None:
-            return {"wired": False, "state": "not_wired"}
-        try:
-            raw = provider()
-        except Exception as exc:  # noqa: BLE001
-            return {
-                "wired": True,
-                "state": "error",
-                "last_error": redact_telegram_token(f"{type(exc).__name__}: {exc}"),
-            }
-        return {
-            "wired": True,
-            "state": str(raw.get("state") or "unknown"),
-            "bot_username": str(raw.get("bot_username") or ""),
-            "allowed_chat_id": str(raw.get("allowed_chat_id") or ""),
-            "proxy_configured": bool(raw.get("proxy_configured", False)),
-            "watch_interval": raw.get("watch_interval"),
-            "daily_review_time": str(raw.get("daily_review_time") or ""),
-            "last_error": redact_telegram_token(str(raw.get("last_error") or "")),
-        }
-
-    # 返回单一真相源的只读脱敏运行时状态快照（供 /status 与 get_runtime_status 共用，绝不泄漏任何密钥/令牌）
-    def runtime_status_snapshot(self) -> dict[str, object]:
-        with self._llm_lock:
-            active_llm = self.llm
-            cons_llm = self.consolidator.llm
-            watch_llm = self.watch_llm
+    # 返回单一真相源的只读脱敏运行时状态快照（泛型聚合 ChannelRegistry.status_snapshot，零通道名硬编码与零密钥泄漏）
+    async def runtime_status_snapshot(self) -> dict[str, object]:
+        active_llm = self.llm
+        cons_llm = self.consolidator.llm
+        watch_llm = self.watch_llm
         active_profile = _resolve_model_profile(active_llm)
         cons_profile = _resolve_model_profile(cons_llm)
         watch_profile = _resolve_model_profile(watch_llm)
@@ -1333,6 +1863,7 @@ class AssistantApp:
         except WatchStoreError:
             pending_inbox = 0
         mem_index = self.memory.index_stats()
+        messages_count = await self.state.count_messages()
         return {
             "llm_configured": not isinstance(active_llm, NoopModelClient),
             "active_model": _redacted_profile_summary(active_profile),
@@ -1344,20 +1875,21 @@ class AssistantApp:
             },
             "execution_mode": self.execution_mode(),
             "workspace_path": str(self.memory.workspace_dir),
-            "proactive": self._collect_proactive_status(),
+            "channels": self.channels.status_snapshot(),
             "watch": self.watch_store.status_summary(),
             "scheduled_jobs": len(self.schedule_store.list_jobs(active_only=True)),
             "pending_inbox": pending_inbox,
             "memory_files": mem_index["files"],
             "memory_index": mem_index,
-            "messages": self.state.count_messages(),
+            "messages": messages_count,
             "retriever": self.memory.retriever.name,
             "tools": self._tool_registry.names,
         }
 
-    # 返回系统运行状态摘要（复用 runtime_status_snapshot 单一信源，并补充插件、观测与双后台状态）
-    def status(self) -> dict[str, object]:
-        snapshot = self.runtime_status_snapshot()
+    # 返回系统运行状态摘要（复用 runtime_status_snapshot 单一信源，并补充插件、观测与双异步后台状态）
+    async def status(self) -> dict[str, object]:
+        snapshot = await self.runtime_status_snapshot()
+        degraded_stats = await self.state.degraded_session_stats()
         return {
             "status": "ok",
             **snapshot,
@@ -1368,13 +1900,13 @@ class AssistantApp:
             "consolidation": self.background_consolidator.status(),
             "compaction": {
                 **self.background_compactor.status(),
-                **self.state.degraded_session_stats(),
+                **degraded_stats,
             },
         }
 
 
-# 按环境变量或显式路径构建默认 AssistantApp 实例（自动优先从 user_config_dir / MY_HELPER_USER_CONFIG 加载模型配置）
-def build_app(
+# 按环境变量或显式路径异步构建默认 AssistantApp 实例（自动优先从 user_config_dir / MY_HELPER_USER_CONFIG 加载模型配置）
+async def build_app(
     data_root: Path | None = None,
     config_root: Path | None = None,
     llm: ModelInvoker | None = None,
@@ -1389,6 +1921,9 @@ def build_app(
     compaction_policy: CompactionPolicy | None = None,
     compactor_llm: ModelInvoker | None = None,
     auto_compact: bool = True,
+    bus: EventBus | None = None,
+    channels: ChannelRegistry | None = None,
+    mailbox_manager: SessionMailboxManager | None = None,
 ) -> AssistantApp:
     data_dir = (data_root or Path(os.getenv("MY_HELPER_DATA", "data"))).resolve()
     cfg_dir = (config_root or Path(os.getenv("MY_HELPER_CONFIG", "config"))).resolve()
@@ -1403,7 +1938,7 @@ def build_app(
         if project_root is not None
         else (cfg_dir.parent if tools_json.is_file() else data_dir.parent)
     )
-    return AssistantApp(
+    return await AssistantApp.create(
         data_root=data_dir,
         config_path=tools_json if tools_json.is_file() else None,
         user_config_dir=raw_user_cfg,
@@ -1417,4 +1952,7 @@ def build_app(
         compaction_policy=compaction_policy,
         compactor_llm=compactor_llm,
         auto_compact=auto_compact,
+        bus=bus,
+        channels=channels,
+        mailbox_manager=mailbox_manager,
     )

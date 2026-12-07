@@ -1,12 +1,12 @@
 """记忆与多轮端到端评测器（memory_eval）自身单元测试（TDD）。"""
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import re
 import threading
-import time
-from collections.abc import Iterator
+from collections.abc import AsyncIterator
 from pathlib import Path
 from urllib.error import URLError
 
@@ -40,8 +40,8 @@ class ScriptedMemoryEvalLLM:
         self._responses = list(responses)
         self.last_usage: TokenUsage | None = None
 
-    # 弹出下一条预设回复并更新 last_usage
-    def complete(
+    # 异步弹出下一条预设回复并更新 last_usage
+    async def complete(
         self,
         context: Context,
         options: StreamOptions | None = None,
@@ -51,17 +51,21 @@ class ScriptedMemoryEvalLLM:
         self.last_usage = usage
         return reply
 
-    # 流式弹出下一条预设回复并更新 last_usage
-    def stream(
+    # 异步流式弹出下一条预设回复并更新 last_usage
+    async def stream(
         self,
         context: Context,
         options: StreamOptions | None = None,
-    ) -> Iterator[AssistantMessageEvent]:
-        reply = self.complete(context, options)
+    ) -> AsyncIterator[AssistantMessageEvent]:
+        reply = await self.complete(context, options)
         if reply.text:
             yield TextDelta(content_index=0, text=reply.text, partial=reply)
         reason = "toolUse" if reply.tool_calls else "stop"
         yield StreamDone(reason=reason, message=reply, usage=self.last_usage)
+
+    # 异步关闭假模型（无资源可释放）
+    async def aclose(self) -> None:
+        return None
 
 
 # 测试 memory_eval 完整流程：多轮聊天 -> 沉淀冲突替换 -> 过期归档 -> 跨会话核验与缓存统计
@@ -263,8 +267,8 @@ def test_evaluate_memory_supports_seed_history_today_categories_and_llm_judge() 
 
     # 拦截 ask 阶段的用户消息日期信封以验证 today 时钟确实生效且 system_prompt 不含动态日期
     class ClockCapturingLLM(ScriptedMemoryEvalLLM):
-        # 记录带工具的前台调用用户消息信封并返回预设回复
-        def complete(
+        # 异步记录带工具的前台调用用户消息信封并返回预设回复
+        async def complete(
             self,
             context: Context,
             options: StreamOptions | None = None,
@@ -272,7 +276,7 @@ def test_evaluate_memory_supports_seed_history_today_categories_and_llm_judge() 
             if context.tools and context.messages and isinstance(context.messages[0], UserMessage):
                 assert "2023-06-01" not in context.system_prompt
                 seen_ask_user_envelopes.append(context.messages[0].content)
-            return super().complete(context, options)
+            return await super().complete(context, options)
 
     agent_llm = ClockCapturingLLM(
         [
@@ -415,8 +419,8 @@ def test_evaluate_memory_shared_group_consolidates_once_and_isolates_each_qa(tmp
         def __init__(self) -> None:
             self.last_usage: TokenUsage | None = None
 
-        # 沉淀阶段写入 pets.md；QA1 故意调 remember_fact 写入隔离标记；QA2 仅读 pets.md 验证无串台
-        def complete(
+        # 异步：沉淀阶段写入 pets.md；QA1 故意调 remember_fact 写入隔离标记；QA2 仅读 pets.md 验证无串台
+        async def complete(
             self,
             context: Context,
             options: StreamOptions | None = None,
@@ -456,17 +460,21 @@ def test_evaluate_memory_shared_group_consolidates_once_and_isolates_each_qa(tmp
                 )
             return AssistantMessage.from_text("The golden retriever is named Max.", stop_reason="stop")
 
-        # 流式接口复用 complete
-        def stream(
+        # 异步流式接口复用 complete
+        async def stream(
             self,
             context: Context,
             options: StreamOptions | None = None,
-        ) -> Iterator[AssistantMessageEvent]:
-            msg = self.complete(context, options)
+        ) -> AsyncIterator[AssistantMessageEvent]:
+            msg = await self.complete(context, options)
             if msg.text:
                 yield TextDelta(content_index=0, text=msg.text, partial=msg)
             reason = "toolUse" if msg.tool_calls else "stop"
             yield StreamDone(reason=reason, message=msg, usage=self.last_usage)
+
+        # 异步关闭假模型（无资源可释放）
+        async def aclose(self) -> None:
+            return None
 
     setup_steps = [
         {
@@ -569,15 +577,15 @@ def test_judge_answer_prompts_allow_valid_premise_correction_for_abstention() ->
 
     # 捕获传给 judge_llm 的完整 Context 并按序返回预设判决
     class CapturingJudgeLLM(ScriptedMemoryEvalLLM):
-        # 校验未传工具并记录 Context
-        def complete(
+        # 异步校验未传工具并记录 Context
+        async def complete(
             self,
             context: Context,
             options: StreamOptions | None = None,
         ) -> AssistantMessage:
             assert not context.tools
             captured_contexts.append(context)
-            return super().complete(context, options)
+            return await super().complete(context, options)
 
     question = "When did Caroline go camping?"
     expected_answer = "Not enough information / not mentioned in the conversation (do not answer 'last year')."
@@ -708,29 +716,38 @@ def test_evaluate_memory_concurrent_workers_preserves_order_isolation_and_cli_ar
         with pytest.raises(ValueError, match="workers"):
             evaluate_memory(ScriptedMemoryEvalLLM([]), [], workers=bad)  # type: ignore[arg-type]
 
-    # 1. 4 场景共享单个 ModelClient 真并发（Barrier(4) 强证）且逆序完成仍严格按原序输出
+    # 1. 4 场景共享单个 ModelClient 真并发（asyncio.Barrier(4) 强证）且逆序完成仍严格按原序输出
     scenarios = [
         {"id": f"sc-{i}", "category": "extraction", "steps": [{"action": "ask", "chat_id": f"c-{i}", "message": f"q #{i}", "must_include": ["nonexistent"] if i == 1 else [f"ok-{i}"]}]}
         for i in range(4)
     ]
-    barrier = threading.Barrier(4, timeout=5.0)
+    barrier_holder: list[asyncio.Barrier] = []
 
-    # 通过 Barrier(4) 与逆序休眠迫使 sc-3 先完、sc-0 后完
-    def concurrent_post(url: str, payload: dict[str, object], headers: dict[str, str]) -> dict[str, object]:
+    # 通过 asyncio.Barrier(4) 与逆序休眠迫使 sc-3 先完、sc-0 后完
+    async def concurrent_post(url: str, payload: dict[str, object], headers: dict[str, str]) -> dict[str, object]:
         del url, headers
+        if not barrier_holder:
+            barrier_holder.append(asyncio.Barrier(4))
         msgs = payload["messages"]
         assert isinstance(msgs, list)
         idx = int(str(msgs[-1]["content"]).split("#")[-1])
-        barrier.wait()
-        time.sleep((3 - idx) * 0.03)
+        await asyncio.wait_for(barrier_holder[0].wait(), timeout=5.0)
+        await asyncio.sleep((3 - idx) * 0.03)
         return _mock_choice_resp(f"ok-{idx}", 200 + idx, 50 + idx, 10 + idx)
 
+    # 异步 SSE 流包装器，将并发响应逐行吐给 OpenAICompletionsProvider
+    async def concurrent_post_stream(
+        url: str,
+        payload: dict[str, object],
+        headers: dict[str, str],
+        **_kw: object,
+    ) -> AsyncIterator[str]:
+        resp = await concurrent_post(url, payload, headers)
+        for line in _mock_sse_from_choice_resp(resp):
+            yield line
+
     reg1 = ApiProviderRegistry()
-    reg1.register(
-        OpenAICompletionsProvider(
-            post_stream=lambda u, p, h, **_kw: iter(_mock_sse_from_choice_resp(concurrent_post(u, p, h)))
-        )
-    )
+    reg1.register(OpenAICompletionsProvider(post_stream=concurrent_post_stream))
     shared_llm = ModelClient(
         profile=ModelProfile(
             name="demo",
@@ -761,8 +778,9 @@ def test_evaluate_memory_concurrent_workers_preserves_order_isolation_and_cli_ar
     assert all(ev[3] is main_thread for ev in progress_events)
 
     # 2. shared_group + workers=3：前置沉淀只执行 1 次且先于 QA 完成，3 路 QA 并发且文件写入互不污染
-    setup_ready, setup_lock, consolidate_calls = threading.Event(), threading.Lock(), 0
-    qa_barrier = threading.Barrier(3, timeout=5.0)
+    setup_ready_flag = False
+    consolidate_calls = 0
+    qa_barrier_holder: list[asyncio.Barrier] = []
     setup_steps = [
         {"action": "seed_history", "chat_id": "conv-s1", "messages": [{"role": "user", "content": "Alice adopted Max."}, {"role": "assistant", "content": "Nice."}]},
         {"action": "consolidate", "chat_id": "conv-s1", "today": "2023-05-01"},
@@ -791,32 +809,40 @@ def test_evaluate_memory_concurrent_workers_preserves_order_isolation_and_cli_ar
         for i in range(3)
     ]
 
-    # 处理共享前置沉淀与 3 路并发 QA 请求的模拟 POST
-    def shared_post(url: str, payload: dict[str, object], headers: dict[str, str]) -> dict[str, object]:
+    # 异步处理共享前置沉淀与 3 路并发 QA 请求的模拟 POST
+    async def shared_post(url: str, payload: dict[str, object], headers: dict[str, str]) -> dict[str, object]:
         del url, headers
-        nonlocal consolidate_calls
+        nonlocal consolidate_calls, setup_ready_flag
         msgs = payload["messages"]
         assert isinstance(msgs, list)
         if payload.get("tools") is None and "后台记忆整理器" in str(msgs[0].get("content") or ""):
-            with setup_lock:
-                consolidate_calls += 1
-            setup_ready.set()
+            consolidate_calls += 1
+            setup_ready_flag = True
             body = json.dumps({"memories": [{"topic": "pets", "title": "宠物", "index_summary": "宠物", "operations": [{"op": "add", "text": "Alice adopted Max."}]}]}, ensure_ascii=False)
             return _mock_choice_resp(body, 400, 0, 40)
         last_user = next(str(m.get("content") or "") for m in reversed(msgs) if m.get("role") == "user")
         if not any(m.get("role") == "tool" for m in msgs):
-            assert setup_ready.is_set()
-            qa_barrier.wait()
+            assert setup_ready_flag
+            if not qa_barrier_holder:
+                qa_barrier_holder.append(asyncio.Barrier(3))
+            await asyncio.wait_for(qa_barrier_holder[0].wait(), timeout=5.0)
             if "QA0_TAG" in last_user:
                 return _mock_choice_resp(None, 300, 0, 15, tool_calls=[{"id": "call-qa0", "type": "function", "function": {"name": "remember_fact", "arguments": "{}"}}])
         return _mock_choice_resp("Alice's dog is named Max.", 310, 120, 12)
 
+    # 异步 SSE 流包装器，将共享前置与并发 QA 响应逐行吐给 OpenAICompletionsProvider
+    async def shared_post_stream(
+        url: str,
+        payload: dict[str, object],
+        headers: dict[str, str],
+        **_kw: object,
+    ) -> AsyncIterator[str]:
+        resp = await shared_post(url, payload, headers)
+        for line in _mock_sse_from_choice_resp(resp):
+            yield line
+
     reg2 = ApiProviderRegistry()
-    reg2.register(
-        OpenAICompletionsProvider(
-            post_stream=lambda u, p, h, **_kw: iter(_mock_sse_from_choice_resp(shared_post(u, p, h)))
-        )
-    )
+    reg2.register(OpenAICompletionsProvider(post_stream=shared_post_stream))
     shared_report = evaluate_memory(
         ModelClient(
             profile=ModelProfile(
@@ -950,8 +976,8 @@ def test_evaluate_memory_isolates_scenario_and_shared_setup_exceptions() -> None
     class FaultyScenarioLLM:
         last_usage: TokenUsage | None = None
 
-        # 按场景内容决定返回正常答案、触发沉淀失败或抛出网络异常
-        def complete(
+        # 异步按场景内容决定返回正常答案、触发沉淀失败或抛出网络异常
+        async def complete(
             self,
             context: Context,
             options: StreamOptions | None = None,
@@ -985,16 +1011,20 @@ def test_evaluate_memory_isolates_scenario_and_shared_setup_exceptions() -> None
                 raise KeyboardInterrupt("user aborted")
             return AssistantMessage.from_text("ok-reply", stop_reason="stop")
 
-        # 流式入口复用 complete
-        def stream(
+        # 异步流式入口复用 complete
+        async def stream(
             self,
             context: Context,
             options: StreamOptions | None = None,
-        ) -> Iterator[AssistantMessageEvent]:
-            msg = self.complete(context, options)
+        ) -> AsyncIterator[AssistantMessageEvent]:
+            msg = await self.complete(context, options)
             if msg.text:
                 yield TextDelta(content_index=0, text=msg.text, partial=msg)
             yield StreamDone(reason="stop", message=msg)
+
+        # 异步关闭假模型（无资源可释放）
+        async def aclose(self) -> None:
+            return None
 
     scenarios = [
         {"id": "sc-ok-1", "category": "extraction", "steps": [{"action": "ask", "message": "hello 1", "must_include": ["ok-reply"]}]},
@@ -1152,8 +1182,8 @@ def test_memory_eval_uses_dual_model_consolidator_and_cli_loads_tools_config_onc
     class MainOnlyLLM:
         last_usage: TokenUsage | None = None
 
-        # 记录前台问答请求并返回预设答复
-        def complete(
+        # 异步记录前台问答请求并返回预设答复
+        async def complete(
             self,
             context: Context,
             options: StreamOptions | None = None,
@@ -1165,22 +1195,26 @@ def test_memory_eval_uses_dual_model_consolidator_and_cli_loads_tools_config_onc
             main_calls.append(last.content)
             return AssistantMessage.from_text("星云端口为 7788。", stop_reason="stop")
 
-        # 流式入口复用 complete
-        def stream(
+        # 异步流式入口复用 complete
+        async def stream(
             self,
             context: Context,
             options: StreamOptions | None = None,
-        ) -> Iterator[AssistantMessageEvent]:
-            msg = self.complete(context, options)
+        ) -> AsyncIterator[AssistantMessageEvent]:
+            msg = await self.complete(context, options)
             yield TextDelta(content_index=0, text=msg.text, partial=msg)
             yield StreamDone(reason="stop", message=msg)
+
+        # 异步关闭假模型（无资源可释放）
+        async def aclose(self) -> None:
+            return None
 
     # 仅处理后台记忆沉淀，验证 consolidate 步骤真正经由 app.consolidator 调用双模型
     class ConsolidatorOnlyLLM:
         last_usage: TokenUsage | None = None
 
-        # 记录沉淀请求并返回结构化 JSON 记忆操作
-        def complete(
+        # 异步记录沉淀请求并返回结构化 JSON 记忆操作
+        async def complete(
             self,
             context: Context,
             options: StreamOptions | None = None,
@@ -1205,14 +1239,18 @@ def test_memory_eval_uses_dual_model_consolidator_and_cli_loads_tools_config_onc
                 stop_reason="stop",
             )
 
-        # 流式入口复用 complete
-        def stream(
+        # 异步流式入口复用 complete
+        async def stream(
             self,
             context: Context,
             options: StreamOptions | None = None,
-        ) -> Iterator[AssistantMessageEvent]:
-            msg = self.complete(context, options)
+        ) -> AsyncIterator[AssistantMessageEvent]:
+            msg = await self.complete(context, options)
             yield StreamDone(reason="stop", message=msg)
+
+        # 异步关闭假模型（无资源可释放）
+        async def aclose(self) -> None:
+            return None
 
     scenarios = [
         {

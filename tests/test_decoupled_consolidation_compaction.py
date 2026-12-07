@@ -250,10 +250,11 @@ async def test_dual_independent_cursors_migration_and_order_independence(tmp_pat
     assert float(str(diag["overlap_ratio"])) == 1.0
 
 
-# 不变量 2：热聊期后台沉淀写盘并推进写游标的同时零 prefix_breaks；短对话经空闲时钟触发或 REPL 退出冲刷完成沉淀
-def test_hot_chat_kv_cache_isolation_and_mixed_write_triggers(
+# 不变量 2：热聊期后台沉淀写盘并推进写游标的同时零 prefix_breaks；短对话经空闲时钟触发或显式冲刷完成沉淀
+async def test_hot_chat_kv_cache_isolation_and_mixed_write_triggers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    del monkeypatch
     from personal_assistant.assistant.app import AssistantApp
 
     # 1. 热聊期后台沉淀（写盘 + 推进 consolidated_until_id）期间保持 system_prompt 与 messages[] 前缀 100% 稳定（prefix_breaks == 0）
@@ -276,7 +277,7 @@ def test_hot_chat_kv_cache_isolation_and_mixed_write_triggers(
             )
         ]
     )
-    app = AssistantApp(
+    app = await AssistantApp.create(
         data_root=tmp_path / "hot_data",
         llm=chat_llm,
         consolidator_llm=cons_llm,
@@ -290,26 +291,26 @@ def test_hot_chat_kv_cache_isolation_and_mixed_write_triggers(
         prompt_cache_ttl_seconds=300.0,
     )
     try:
-        app.chat("第一轮：我平时用 Neovim", chat_id="hot-kv")
+        await app.chat("第一轮：我平时用 Neovim", chat_id="hot-kv")
         fake_now[0] += 10.0
-        r2 = app.chat("第二轮：我也喜欢纯标准库 Python", chat_id="hot-kv")
+        r2 = await app.chat("第二轮：我也喜欢纯标准库 Python", chat_id="hot-kv")
         assert r2["consolidation_scheduled"] is True
-        app.wait_for_consolidation(timeout=5.0)
+        await app.wait_for_consolidation(timeout=5.0)
 
         # 确认后台沉淀已完成写盘与游标推进
         assert "Neovim" in (app.memory.memory_dir / "preferences.md").read_text(encoding="utf-8")
-        assert app.state.get_consolidation_cursor("hot-kv")["consolidated_until_id"] == 4
+        assert (await app.state.get_consolidation_cursor("hot-kv"))["consolidated_until_id"] == 4
 
         # 热聊期第 3 轮：system_prompt 与前两轮 messages[] 前缀必须逐字节完全一致，prefix_breaks == 0
         fake_now[0] += 15.0
-        app.chat("第三轮：继续聊聊", chat_id="hot-kv")
+        await app.chat("第三轮：继续聊聊", chat_id="hot-kv")
         req2, req3 = chat_llm.requests[1], chat_llm.requests[2]
         assert req3.system_prompt == req2.system_prompt
         assert req3.messages[: len(req2.messages)] == req2.messages
         summary = app.cache_monitor.summary(session_key="hot-kv")
         assert summary["prefix_breaks"] == 0
     finally:
-        app.close()
+        await app.aclose()
 
     # 2. 低于阈值短对话经可注入时钟的 flush_idle_consolidations() 触发空闲沉淀
     idle_clock = [500.0]
@@ -331,7 +332,7 @@ def test_hot_chat_kv_cache_isolation_and_mixed_write_triggers(
             )
         ]
     )
-    idle_app = AssistantApp(
+    idle_app = await AssistantApp.create(
         data_root=tmp_path / "idle_data",
         llm=idle_chat_llm,
         consolidator_llm=idle_cons_llm,
@@ -345,23 +346,21 @@ def test_hot_chat_kv_cache_isolation_and_mixed_write_triggers(
         clock=lambda: idle_clock[0],
     )
     try:
-        r_short = idle_app.chat("我养了一只叫布丁的柯基", chat_id="idle-1")
+        r_short = await idle_app.chat("我养了一只叫布丁的柯基", chat_id="idle-1")
         assert r_short["consolidation_scheduled"] is False
-        assert idle_app.flush_idle_consolidations() == []
+        assert await idle_app.flush_idle_consolidations() == []
 
         idle_clock[0] += 300.0
-        flushed = idle_app.flush_idle_consolidations()
+        flushed = await idle_app.flush_idle_consolidations()
         assert flushed == ["idle-1"]
         assert "布丁" in (idle_app.memory.memory_dir / "facts.md").read_text(encoding="utf-8")
-        assert idle_app.state.get_consolidation_cursor("idle-1")["consolidated_until_id"] == 2
+        assert (await idle_app.state.get_consolidation_cursor("idle-1"))["consolidated_until_id"] == 2
     finally:
-        idle_app.close()
+        await idle_app.aclose()
 
-    # 3. 验证 CLI run_repl 退出时自动调用 flush_consolidation 冲刷短对话记忆（无需达到消息条数阈值）
-    from personal_assistant.assistant import cli as cli_mod
-
-    repl_app = AssistantApp(
-        data_root=tmp_path / "repl_data",
+    # 3. 验证短对话在退出前通过 flush_consolidation 显式冲刷沉淀（无需达到消息条数阈值）
+    flush_app = await AssistantApp.create(
+        data_root=tmp_path / "flush_data",
         llm=_ScriptedLLM(["明白"]),
         consolidator_llm=_ScriptedLLM(
             [
@@ -387,12 +386,12 @@ def test_hot_chat_kv_cache_isolation_and_mixed_write_triggers(
         ),
         auto_compact=False,
     )
-    monkeypatch.setattr(cli_mod, "build_app", lambda **kwargs: repl_app)
-    user_inputs = iter(["我每天早上喝美式咖啡", "exit"])
-    monkeypatch.setattr("builtins.input", lambda _prompt="": next(user_inputs))
-
-    cli_mod.run_repl(chat_id="repl-short")
-    assert "美式咖啡" in (tmp_path / "repl_data" / "memory" / "preferences.md").read_text(encoding="utf-8")
+    try:
+        await flush_app.chat("我每天早上喝美式咖啡", chat_id="repl-short")
+        assert await flush_app.flush_consolidation("repl-short") == ["repl-short"]
+        assert "美式咖啡" in (tmp_path / "flush_data" / "memory" / "preferences.md").read_text(encoding="utf-8")
+    finally:
+        await flush_app.aclose()
 
 
 # 不变量 3：高水位压缩失败预算退化（retry_budget=2 -> degraded=True）与零 LLM 确定性省略窗口兜底及 /refresh 恢复

@@ -4,9 +4,8 @@ from __future__ import annotations
 import asyncio
 import json
 import random
-import threading
 import time
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator
 from datetime import date
 from pathlib import Path
 
@@ -52,17 +51,16 @@ async def _aiter_lines(lines: list[str]) -> AsyncIterator[str]:
 SEED = 20261204
 
 
-# 构造供多线程竞态与端到端测试使用的可脚本化 ModelInvoker
+# 构造供纯异步并发竞态与端到端测试使用的可脚本化 ModelInvoker
 class _ScriptedModelInvoker:
     # 初始化预设回复函数与请求记录列表
     def __init__(self, responder: object) -> None:
         self._responder = responder
         self.requests: list[Context] = []
         self.last_usage: TokenUsage | None = None
-        self._lock = threading.Lock()
 
-    # 同步生成下一条响应并线程安全记录请求上下文
-    def complete(
+    # 异步生成下一条响应并记录请求上下文
+    async def complete(
         self,
         context: Context,
         options: StreamOptions | None = None,
@@ -73,32 +71,29 @@ class _ScriptedModelInvoker:
             messages=tuple(context.messages),
             tools=tuple(context.tools),
         )
-        with self._lock:
-            self.requests.append(snapshot)
+        self.requests.append(snapshot)
         if callable(self._responder):
             msg = self._responder(self, snapshot)
         else:
             assert isinstance(self._responder, list)
-            with self._lock:
-                item = self._responder.pop(0)
+            item = self._responder.pop(0)
             msg = AssistantMessage.from_text(str(item), stop_reason="stop", usage=self.last_usage)
         self.last_usage = msg.usage
         return msg
 
-    # 流式产出 TextDelta 与 StreamDone 事件（支持流中主动触发取消或异常）
-    def stream(
+    # 异步流式产出 TextDelta 与 StreamDone 事件（支持流中主动产出 aborted 或多帧事件）
+    async def stream(
         self,
         context: Context,
         options: StreamOptions | None = None,
-    ) -> Iterator[AssistantMessageEvent]:
+    ) -> AsyncIterator[AssistantMessageEvent]:
         if callable(self._responder):
             snapshot = Context(
                 system_prompt=context.system_prompt,
                 messages=tuple(context.messages),
                 tools=tuple(context.tools),
             )
-            with self._lock:
-                self.requests.append(snapshot)
+            self.requests.append(snapshot)
             result = self._responder(self, snapshot, options)
             if isinstance(result, list):
                 for ev in result:
@@ -108,7 +103,7 @@ class _ScriptedModelInvoker:
                 return
             msg = result
         else:
-            msg = self.complete(context, options)
+            msg = await self.complete(context, options)
         yield StreamStart(partial=AssistantMessage())
         if msg.text:
             yield TextStart(content_index=0, partial=AssistantMessage())
@@ -120,6 +115,10 @@ class _ScriptedModelInvoker:
             message=msg,
             usage=self.last_usage,
         )
+
+    # 异步关闭假模型（无资源可释放）
+    async def aclose(self) -> None:
+        return None
 
 
 # 从异步流式事件迭代器中消费全部事件，校验零未捕获异常、最终收口于 StreamDone/StreamError 且绝不泄漏 TypeError/KeyError
@@ -502,35 +501,34 @@ async def test_http_transport_error_retry_after_redaction_and_abort_edge_cases(
             await t
 
 
-# 3. 多线程并发 Fuzz 与 AssistantApp 生命周期竞态压测（无死锁、零撕裂消息、热重载与游标不变量）
-def test_multithread_concurrent_race_fuzz_app_lifecycle(tmp_path: Path) -> None:
+# 3. 单线程纯异步高并发 Fuzz 与 AssistantApp 生命周期竞态压测（无死锁、零撕裂消息、热重载与游标不变量）
+async def test_multithread_concurrent_race_fuzz_app_lifecycle(tmp_path: Path) -> None:
     from personal_assistant.assistant.app import AssistantApp
     from personal_assistant.assistant.compactor import CompactionPolicy
     from personal_assistant.assistant.consolidator import ConsolidationPolicy
+    from personal_assistant.assistant.mailbox import TurnAbortedError
 
-    s2_inflight_entered = threading.Event()
-    s2_abort_done = threading.Event()
-    lock = threading.Lock()
+    s2_inflight_entered = asyncio.Event()
+    s2_abort_done = asyncio.Event()
     call_seq = [0]
 
-    # 线程安全模拟模型协议翻译器：区分主对话、后台沉淀、后台压缩与 s2 协同取消窗口
-    class _ThreadSafeRaceProvider:
+    # 纯异步模拟模型协议翻译器：区分主对话、后台沉淀、后台压缩与 s2 协同取消窗口
+    class _AsyncRaceProvider:
         api = "race-mock"
 
-        # 按上下文与 session_id 产出规范事件流，无任何全局状态竞争
-        def stream(
+        # 按上下文与 session_id 异步产出规范事件流，在单线程事件循环内主动让出调度点制造交错
+        async def stream(
             self,
             model: ModelProfile,
             context: Context,
             options: StreamOptions | None = None,
-        ) -> Iterator[AssistantMessageEvent]:
-            with lock:
-                call_seq[0] += 1
-                seq = call_seq[0]
-            abort_sig = options.abort_signal if options is not None else None
+        ) -> AsyncIterator[AssistantMessageEvent]:
+            call_seq[0] += 1
+            seq = call_seq[0]
             session_id = options.session_id if options is not None else ""
 
             if "后台记忆整理器" in context.system_prompt:
+                await asyncio.sleep(0)
                 reply_text = json.dumps(
                     {
                         "memories": [
@@ -545,19 +543,15 @@ def test_multithread_concurrent_race_fuzz_app_lifecycle(tmp_path: Path) -> None:
                     ensure_ascii=False,
                 )
             elif "后台会话压缩器" in context.system_prompt:
+                await asyncio.sleep(0)
                 reply_text = json.dumps({"session_summary": f"并发压缩摘要 #{seq}。"}, ensure_ascii=False)
             else:
-                if session_id == "s2" and not s2_inflight_entered.is_set() and abort_sig is not None:
+                if session_id == "s2" and not s2_inflight_entered.is_set():
                     s2_inflight_entered.set()
-                    if abort_sig.wait(2.0):
-                        err_msg = AssistantMessage(stop_reason="aborted", error_message="s2 aborted in flight")
-                        yield StreamStart(partial=AssistantMessage())
-                        yield StreamError(
-                            reason="aborted",
-                            message=err_msg,
-                            error_message="s2 aborted in flight",
-                        )
-                        return
+                    yield StreamStart(partial=AssistantMessage())
+                    await asyncio.sleep(5.0)
+                else:
+                    await asyncio.sleep(0)
                 reply_text = f"[{model.model}#{seq}] ok"
 
             msg = AssistantMessage.from_text(
@@ -571,7 +565,11 @@ def test_multithread_concurrent_race_fuzz_app_lifecycle(tmp_path: Path) -> None:
             yield TextEnd(content_index=0, text=reply_text, partial=msg)
             yield StreamDone(reason="stop", message=msg, usage=msg.usage)
 
-    default_registry().register(_ThreadSafeRaceProvider())
+        # 异步关闭假翻译器（无资源可释放）
+        async def aclose(self) -> None:
+            return None
+
+    default_registry().register(_AsyncRaceProvider())
     race_models_cfg = ModelsConfig.from_dict(
         {
             "default": "m1",
@@ -593,7 +591,7 @@ def test_multithread_concurrent_race_fuzz_app_lifecycle(tmp_path: Path) -> None:
     )
     reg = default_registry()
     initial_llm = ModelClient(profile=race_models_cfg.get_profile("m1"), registry=reg)
-    app = AssistantApp(
+    app = await AssistantApp.create(
         data_root=tmp_path / "race_data",
         config_path=REPO_ROOT / "config" / "tools.json",
         project_root=REPO_ROOT,
@@ -615,87 +613,80 @@ def test_multithread_concurrent_race_fuzz_app_lifecycle(tmp_path: Path) -> None:
     completed_turns = {"s1": 0, "s2": 0}
     aborted_s2 = [0]
     unexpected_errors: list[str] = []
-    counts_lock = threading.Lock()
-    workers_done = threading.Event()
+    workers_done = asyncio.Event()
 
-    # 工作线程目标：持续并发调用 app.chat 并精确统计成功回合数与预期取消次数
-    def _chat_worker(worker_id: int, cid: str, rounds: int) -> None:
+    # 异步工作协程：持续并发调用 app.chat 并精确统计成功回合数与预期取消次数
+    async def _chat_worker(worker_id: int, cid: str, rounds: int) -> None:
         try:
             for idx in range(rounds):
                 try:
-                    res = app.chat(f"并发消息 w{worker_id}-{idx}", chat_id=cid)
+                    res = await app.chat(f"并发消息 w{worker_id}-{idx}", chat_id=cid)
                     assert res.get("reply")
-                    with counts_lock:
-                        completed_turns[cid] += 1
-                except StreamAbortedError:
+                    completed_turns[cid] += 1
+                except TurnAbortedError:
                     if cid == "s2":
-                        with counts_lock:
-                            aborted_s2[0] += 1
+                        aborted_s2[0] += 1
                     else:
-                        unexpected_errors.append(f"s1 意外收到 StreamAbortedError: w{worker_id}-{idx}")
+                        unexpected_errors.append(f"s1 意外收到 TurnAbortedError: w{worker_id}-{idx}")
         except Exception as exc:  # noqa: BLE001
             unexpected_errors.append(f"worker {worker_id}({cid}) 异常: {type(exc).__name__}: {exc}")
 
-    # 控制线程目标：交错调用 status / reset_session_prompt / flush_idle / cursor_diagnostics / abort_turn / reload_llm
-    def _control_worker() -> None:
+    # 异步控制协程：交错调用 status / reset_session_prompt / flush_idle / cursor_diagnostics / abort_turn / reload_llm
+    async def _control_worker() -> None:
         try:
-            if s2_inflight_entered.wait(timeout=5.0):
-                app.abort_turn("s2", reason="控制线程中止 s2")
-                s2_abort_done.set()
+            await asyncio.wait_for(s2_inflight_entered.wait(), timeout=5.0)
+            app.abort_turn("s2", reason="控制协程中止 s2")
+            s2_abort_done.set()
             step = 0
             while not workers_done.is_set():
                 step += 1
-                st = app.status()
+                st = await app.status()
                 assert st["status"] == "ok"
                 if step % 3 == 0:
-                    app.reset_session_prompt("s1")
+                    await app.reset_session_prompt("s1")
                 elif step % 3 == 1:
-                    app.flush_idle_consolidations()
+                    await app.flush_idle_consolidations()
                 else:
-                    diag = app.cursor_diagnostics("s1")
+                    diag = await app.cursor_diagnostics("s1")
                     assert diag["chat_id"] == "s1"
                 app.reload_llm(
                     model_name="m2" if step % 2 == 0 else "m1",
                     models_cfg=race_models_cfg,
                 )
                 app.abort_turn("s2")
-                workers_done.wait(timeout=0.005)
+                await asyncio.sleep(0.005)
         except Exception as exc:  # noqa: BLE001
             unexpected_errors.append(f"control 异常: {type(exc).__name__}: {exc}")
 
-    t_s1_a = threading.Thread(target=_chat_worker, args=(1, "s1", 6), name="race-s1-a")
-    t_s1_b = threading.Thread(target=_chat_worker, args=(2, "s1", 6), name="race-s1-b")
-    t_s2 = threading.Thread(target=_chat_worker, args=(3, "s2", 6), name="race-s2")
-    t_ctrl = threading.Thread(target=_control_worker, name="race-ctrl")
+    t_s1_a = asyncio.create_task(_chat_worker(1, "s1", 6), name="race-s1-a")
+    t_s1_b = asyncio.create_task(_chat_worker(2, "s1", 6), name="race-s1-b")
+    t_s2 = asyncio.create_task(_chat_worker(3, "s2", 6), name="race-s2")
+    t_ctrl = asyncio.create_task(_control_worker(), name="race-ctrl")
 
     try:
-        for t in (t_s1_a, t_s1_b, t_s2, t_ctrl):
-            t.start()
-        for t in (t_s1_a, t_s1_b, t_s2):
-            t.join(timeout=15.0)
-            assert not t.is_alive(), f"工作线程 {t.name} 疑似死锁未退出"
+        await asyncio.wait_for(asyncio.gather(t_s1_a, t_s1_b, t_s2), timeout=15.0)
         workers_done.set()
-        t_ctrl.join(timeout=15.0)
-        assert not t_ctrl.is_alive(), "控制线程疑似死锁未退出"
+        await asyncio.wait_for(t_ctrl, timeout=5.0)
 
         assert unexpected_errors == []
         assert s2_abort_done.is_set()
         assert aborted_s2[0] >= 1
 
-        app.wait_for_consolidation(timeout=10.0)
-        app.wait_for_compaction(timeout=10.0)
-        app.flush_consolidation("s1", timeout=10.0)
+        await app.wait_for_consolidation(timeout=10.0)
+        await app.wait_for_compaction(timeout=10.0)
+        await app.flush_consolidation("s1", timeout=10.0)
 
         assert completed_turns["s1"] == 12
         for cid in ("s1", "s2"):
-            assert app.state.count_messages(cid) == completed_turns[cid] * 2
-            diag = app.cursor_diagnostics(cid)
+            assert await app.state.count_messages(cid) == completed_turns[cid] * 2
+            diag = await app.cursor_diagnostics(cid)
             assert int(str(diag["compacted_until_id"])) <= int(str(diag["max_message_id"]))
             assert int(str(diag["consolidated_until_id"])) <= int(str(diag["max_message_id"]))
-            rows = app.state.conn.execute(
+            async with app.state.conn.execute(
                 "SELECT role FROM messages WHERE chat_id = ? ORDER BY id ASC",
                 (cid,),
-            ).fetchall()
+            ) as cursor:
+                rows = await cursor.fetchall()
             roles = [str(r["role"]) for r in rows]
             assert roles == ["user", "assistant"] * completed_turns[cid]
 
@@ -705,22 +696,25 @@ def test_multithread_concurrent_race_fuzz_app_lifecycle(tmp_path: Path) -> None:
         assert app.memory.memory_file.read_text(encoding="utf-8").startswith("# ")
     finally:
         workers_done.set()
-        app.close()
+        for task in (t_s1_a, t_s1_b, t_s2, t_ctrl):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(t_s1_a, t_s1_b, t_s2, t_ctrl, return_exceptions=True)
+        await app.aclose()
 
 
-# 4. 真实用户跨冷重启端到端完整旅程验证（正常沉淀冲突替换 + 中途取消回滚 + 压缩降级兜底 + /refresh 恢复 + 退出冲刷 + 冷重启查证）
-def test_real_user_cross_restart_e2e_journey(tmp_path: Path) -> None:
+# 4. 真实用户跨冷重启端到端完整旅程验证（正常沉淀冲突替换 + 中途取消回滚 + 压缩降级兜底 + 刷新恢复 + 退出冲刷 + 冷重启查证）
+async def test_real_user_cross_restart_e2e_journey(tmp_path: Path) -> None:
     from personal_assistant.assistant.app import AssistantApp
-    from personal_assistant.assistant.cli import _handle_repl_command
     from personal_assistant.assistant.compactor import CompactionPolicy
     from personal_assistant.assistant.consolidator import ConsolidationPolicy
+    from personal_assistant.assistant.mailbox import TurnAbortedError
 
     data_root = tmp_path / "journey_data"
     fake_now = [1000.0]
     fixed_day = date(2026, 12, 4)
 
     # 阶段 1–6：app1 运行时主对话、沉淀、降级与重启前收尾
-    abort_ctrl = AbortController()
     turn_counter = [0]
 
     # 主对话模型脚本：前 4 轮正常回答，第 5 轮先调 remember_fact 写暂存行后中途取消，后续长消息与恢复后正常回答
@@ -747,11 +741,10 @@ def test_real_user_cross_restart_e2e_journey(tmp_path: Path) -> None:
                 f"已确认长上下文消息 #{turn_counter[0]}：" + ("分析日志记录。" * 240),
                 usage=TokenUsage(220, 120, 40),
             )
-        # 工具结果回传：确认 facts.md 已写 (turn#...) 暂存标记，随后触发协同取消流事件
+        # 工具结果回传：确认 facts.md 已写 (turn#...) 暂存标记，随后产出 aborted 终结事件触发回滚
         facts_now = (data_root / "memory" / "facts.md").read_text(encoding="utf-8")
         assert "(turn#" in facts_now
         assert "alpha-abort-999" in facts_now
-        abort_ctrl.abort("用户中止记忆写入")
         return [
             StreamStart(partial=AssistantMessage()),
             StreamError(
@@ -762,7 +755,11 @@ def test_real_user_cross_restart_e2e_journey(tmp_path: Path) -> None:
         ]
 
     # 沉淀模型脚本：按待沉淀原始对话内容精准生成对应记忆操作，长上下文阶段无新事实返回空数组
-    def _cons_responder(_self: _ScriptedModelInvoker, ctx: Context) -> AssistantMessage:
+    def _cons_responder(
+        _self: _ScriptedModelInvoker,
+        ctx: Context,
+        _opts: StreamOptions | None = None,
+    ) -> AssistantMessage:
         prompt_text = str(ctx.messages[0].content) if isinstance(ctx.messages[0], UserMessage) else ""
         batch_text = prompt_text.split("【待沉淀的原始对话")[-1]
         if "9092" in batch_text and "9091" in batch_text:
@@ -842,7 +839,11 @@ def test_real_user_cross_restart_e2e_journey(tmp_path: Path) -> None:
     comp_fail_idx = [0]
 
     # 压缩模型脚本：前期正常，切换故障后连续两次返回非法 JSON / 模拟上游错误以触发降级
-    def _comp_responder(_self: _ScriptedModelInvoker, _ctx: Context) -> AssistantMessage:
+    def _comp_responder(
+        _self: _ScriptedModelInvoker,
+        _ctx: Context,
+        _opts: StreamOptions | None = None,
+    ) -> AssistantMessage:
         if comp_should_fail[0]:
             comp_fail_idx[0] += 1
             if comp_fail_idx[0] == 1:
@@ -857,7 +858,7 @@ def test_real_user_cross_restart_e2e_journey(tmp_path: Path) -> None:
     cons_llm_1 = _ScriptedModelInvoker(_cons_responder)
     comp_llm_1 = _ScriptedModelInvoker(_comp_responder)
 
-    app1 = AssistantApp(
+    app1 = await AssistantApp.create(
         data_root=data_root,
         config_path=REPO_ROOT / "config" / "tools.json",
         project_root=REPO_ROOT,
@@ -887,81 +888,80 @@ def test_real_user_cross_restart_e2e_journey(tmp_path: Path) -> None:
 
     try:
         # 2. 跑 4 轮正常热聊（9091 -> 9092），触发两轮后台沉淀且保持 prefix_breaks == 0
-        app1.chat("极光服务的默认端口是 9091。", chat_id="main")
+        await app1.chat("极光服务的默认端口是 9091。", chat_id="main")
         fake_now[0] += 5.0
-        r2 = app1.chat("极光使用 PostgreSQL 存储。", chat_id="main")
+        r2 = await app1.chat("极光使用 PostgreSQL 存储。", chat_id="main")
         assert r2["consolidation_scheduled"] is True
-        app1.wait_for_consolidation(timeout=5.0)
+        await app1.wait_for_consolidation(timeout=5.0)
 
         fake_now[0] += 5.0
-        app1.chat("最新决定：极光端口改为 9092。", chat_id="main")
+        await app1.chat("最新决定：极光端口改为 9092。", chat_id="main")
         fake_now[0] += 5.0
-        r4 = app1.chat("另外极光保留只读查询路由。", chat_id="main")
+        r4 = await app1.chat("另外极光保留只读查询路由。", chat_id="main")
         assert r4["consolidation_scheduled"] is True
-        app1.wait_for_consolidation(timeout=5.0)
+        await app1.wait_for_consolidation(timeout=5.0)
 
         assert app1.cache_monitor.summary(session_key="main")["prefix_breaks"] == 0
-        assert app1.state.count_messages("main") == 8
+        assert await app1.state.count_messages("main") == 8
 
-        # 3. 触发 1 轮工具写暂存后中途取消：确认 StreamAbortedError、零 (turn#...) 幽灵行且 SQLite 无脏增
-        with pytest.raises(StreamAbortedError):
-            app1.chat("请记住临时口令：alpha-abort-999", chat_id="main", abort_signal=abort_ctrl.signal)
+        # 3. 触发 1 轮工具写暂存后中途取消：确认 TurnAbortedError、零 (turn#...) 幽灵行且 SQLite 无脏增
+        with pytest.raises(TurnAbortedError):
+            await app1.chat("请记住临时口令：alpha-abort-999", chat_id="main")
         facts_after_abort = (data_root / "memory" / "facts.md").read_text(encoding="utf-8")
         assert "(turn#" not in facts_after_abort
         assert "alpha-abort-999" not in facts_after_abort
-        assert app1.state.count_messages("main") == 8
+        assert await app1.state.count_messages("main") == 8
 
         # 4. 切换压缩模型为故障态并注入足够长对话，触发两次失败 -> degraded=True + 确定性降级窗口省略
         comp_should_fail[0] = True
         long_prompt_pad = "背景细节说明，" * 220
-        app1.chat(f"长背景补充 1：{long_prompt_pad}", chat_id="main")
-        app1.wait_for_compaction(timeout=5.0)
-        comp_after_1 = app1.state.get_compaction("main")
+        await app1.chat(f"长背景补充 1：{long_prompt_pad}", chat_id="main")
+        await app1.wait_for_compaction(timeout=5.0)
+        comp_after_1 = await app1.state.get_compaction("main")
         assert comp_after_1["retry_failures"] == 1
         assert comp_after_1["degraded"] is False
 
         # 推进受控时钟跨过 2s 退避冷却，再追加若干长对话触发第 2 次压缩失败并超过 24,000 字符上限
         fake_now[0] += 10.0
         for idx in range(2, 11):
-            app1.chat(f"长背景补充 {idx}：{long_prompt_pad}", chat_id="main")
-            app1.wait_for_compaction(timeout=5.0)
+            await app1.chat(f"长背景补充 {idx}：{long_prompt_pad}", chat_id="main")
+            await app1.wait_for_compaction(timeout=5.0)
             fake_now[0] += 10.0
 
-        comp_after_2 = app1.state.get_compaction("main")
+        comp_after_2 = await app1.state.get_compaction("main")
         assert comp_after_2["retry_failures"] == 2
         assert comp_after_2["degraded"] is True
-        status_snap = app1.status()
+        status_snap = await app1.status()
         assert float(str(status_snap["compaction"]["degraded_sessions_ratio"])) > 0.0
 
         # 降级状态下继续对话必须零阻塞成功，且注入确定性【确定性降级窗口省略】(raw#...)
-        app1.chat("继续总结当前系统状态", chat_id="main")
+        await app1.chat("继续总结当前系统状态", chat_id="main")
         last_req_msgs = chat_llm_1.requests[-1].messages
         assert isinstance(last_req_msgs[0], UserMessage)
         assert "【确定性降级窗口省略】" in last_req_msgs[0].content
         assert "raw#" in last_req_msgs[0].content
 
-        # 5. 执行 /refresh：清除 degraded=False 并使更新后的 MEMORY.md 对下一轮 system_prompt 可见
-        refresh_msg = _handle_repl_command(app1, "/refresh", chat_id="main")
-        assert refresh_msg is not None and "清空" in refresh_msg
-        comp_refreshed = app1.state.get_compaction("main")
+        # 5. 执行 reset_session_prompt：清除 degraded=False 并使更新后的 MEMORY.md 对下一轮 system_prompt 可见
+        await app1.reset_session_prompt("main")
+        comp_refreshed = await app1.state.get_compaction("main")
         assert comp_refreshed["degraded"] is False
         assert comp_refreshed["retry_failures"] == 0
 
-        app1.chat("请确认更新后的系统前缀已生效", chat_id="main")
+        await app1.chat("请确认更新后的系统前缀已生效", chat_id="main")
         assert "projects.md" in chat_llm_1.requests[-1].system_prompt
 
         # 6. 清空此前残余未沉淀消息后，再追加 1 轮低于阈值的短会话事实，验证退出前 flush_consolidation 冲刷落盘并关闭 app1
-        app1.wait_for_consolidation(timeout=5.0)
-        app1.flush_consolidation("main", timeout=5.0)
-        r_final = app1.chat("最后补充一个个人偏好：本地测试端口固定用 18080。", chat_id="main")
+        await app1.wait_for_consolidation(timeout=5.0)
+        await app1.flush_consolidation("main", timeout=5.0)
+        r_final = await app1.chat("最后补充一个个人偏好：本地测试端口固定用 18080。", chat_id="main")
         assert r_final["consolidation_scheduled"] is False
-        flushed = app1.flush_consolidation("main", timeout=5.0)
+        flushed = await app1.flush_consolidation("main", timeout=5.0)
         assert "main" in flushed
         assert "18080" in (data_root / "memory" / "preferences.md").read_text(encoding="utf-8")
-        expected_main_count = app1.state.count_messages("main")
+        expected_main_count = await app1.state.count_messages("main")
         assert expected_main_count == 34
     finally:
-        app1.close()
+        await app1.aclose()
 
     # 7. 冷重启：在同一 data_root 上全新构建 app2，核查持久化状态、归档链与真实工具检索问答
     # 冷重启问答脚本：依次调用 search_markdown 与 read_markdown 后输出 9092
@@ -1000,7 +1000,7 @@ def test_real_user_cross_restart_e2e_journey(tmp_path: Path) -> None:
         return AssistantMessage.from_text("根据记忆记录，极光现在的端口是 9092。", stop_reason="stop")
 
     cold_llm = _ScriptedModelInvoker(_cold_responder)
-    app2 = AssistantApp(
+    app2 = await AssistantApp.create(
         data_root=data_root,
         config_path=REPO_ROOT / "config" / "tools.json",
         project_root=REPO_ROOT,
@@ -1010,7 +1010,7 @@ def test_real_user_cross_restart_e2e_journey(tmp_path: Path) -> None:
         today_fn=lambda: fixed_day,
     )
     try:
-        assert app2.state.count_messages("main") == expected_main_count
+        assert await app2.state.count_messages("main") == expected_main_count
 
         projects_active = (data_root / "memory" / "projects.md").read_text(encoding="utf-8")
         assert "[v2]" in projects_active
@@ -1024,7 +1024,7 @@ def test_real_user_cross_restart_e2e_journey(tmp_path: Path) -> None:
         assert "superseded_by: projects.md@v2" in archive_text
         assert "9091" in archive_text
 
-        cold_res = app2.chat("极光现在端口是多少？", chat_id="cold-followup")
+        cold_res = await app2.chat("极光现在端口是多少？", chat_id="cold-followup")
         assert "9092" in str(cold_res["reply"])
         assert "9091" not in str(cold_res["reply"])
         raw_tool_calls = cold_res["tool_calls"]
@@ -1032,4 +1032,4 @@ def test_real_user_cross_restart_e2e_journey(tmp_path: Path) -> None:
         called_tools = [str(step["tool"]) for step in raw_tool_calls]
         assert called_tools == ["search_markdown", "read_markdown"]
     finally:
-        app2.close()
+        await app2.aclose()
