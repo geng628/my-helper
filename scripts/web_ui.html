@@ -404,6 +404,7 @@
       min-width: 0;
       display: flex;
       flex-direction: column;
+      position: relative;
       background: var(--ak-canvas);
     }
 
@@ -574,7 +575,7 @@
       white-space: pre-wrap;
     }
 
-    .bubble h2, .bubble h3, .bubble h4, .bubble h5 {
+    .bubble h2, .bubble h3, .bubble h4, .bubble h5, .bubble h6 {
       margin: 14px 0 6px;
       font-weight: 600;
       line-height: 1.38;
@@ -583,10 +584,13 @@
     .bubble h2 { font-size: 18px; }
     .bubble h3 { font-size: 16px; }
     .bubble h4, .bubble h5 { font-size: 15px; }
+    .bubble h6 { font-size: 14px; color: var(--ak-ink-2); }
+    .bubble del { color: var(--ak-ink-muted); text-decoration: line-through; }
     .bubble h2:first-child, .bubble h3:first-child, .bubble h4:first-child, .bubble p:first-child { margin-top: 0; }
     .bubble p { margin: 8px 0; }
     .bubble p:last-child { margin-bottom: 0; }
     .bubble ul, .bubble ol { margin: 8px 0; padding-left: 22px; }
+    .bubble li > ul, .bubble li > ol { margin: 4px 0; }
     .bubble li { margin: 4px 0; }
     .bubble blockquote {
       margin: 10px 0;
@@ -604,9 +608,14 @@
       text-decoration: underline;
       text-underline-offset: 2px;
     }
+    .table-wrap {
+      overflow-x: auto;
+      max-width: 100%;
+      margin: 10px 0;
+    }
     .bubble table {
       border-collapse: collapse;
-      margin: 10px 0;
+      margin: 0;
       width: 100%;
       font-size: 13px;
       font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
@@ -718,6 +727,89 @@
     }
     .tool-item.pending { color: var(--ak-warn); }
     .tool-name { color: var(--ak-primary); font-weight: 600; }
+    .tool-live-out {
+      margin: 6px 0 2px;
+      padding: 6px 8px;
+      border-radius: 7px;
+      background: var(--ak-sheet);
+      border: 1px solid var(--ak-rule);
+      color: var(--ak-ink-2);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 11px;
+      line-height: 1.5;
+      max-height: 180px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .scroll-bottom-btn {
+      position: absolute;
+      right: 24px;
+      bottom: 122px;
+      z-index: 20;
+      padding: 6px 12px;
+      border-radius: 999px;
+      background: var(--ak-editing);
+      border: 1px solid var(--ak-rule-strong);
+      box-shadow: var(--ak-shadow);
+      color: var(--ak-ink);
+      font-size: 12px;
+      font-weight: 500;
+      transition: background-color 0.14s ease, border-color 0.14s ease;
+    }
+    .scroll-bottom-btn:hover {
+      background: var(--ak-raised);
+      border-color: var(--ak-primary);
+    }
+    .toast-stack {
+      position: fixed;
+      right: 18px;
+      bottom: 18px;
+      z-index: 55;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      max-width: min(340px, calc(100vw - 36px));
+      pointer-events: none;
+    }
+    .toast-card {
+      pointer-events: auto;
+      padding: 10px 12px;
+      border-radius: 12px;
+      background: var(--ak-editing);
+      border: 1px solid var(--ak-rule-strong);
+      box-shadow: var(--ak-shadow);
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px;
+      font-size: 12px;
+      color: var(--ak-ink);
+    }
+    .toast-body {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      min-width: 0;
+    }
+    .toast-title {
+      font-weight: 600;
+      color: var(--ak-ink);
+      word-break: break-word;
+    }
+    .toast-detail {
+      color: var(--ak-ink-2);
+      line-height: 1.45;
+      word-break: break-word;
+    }
+    .toast-close {
+      color: var(--ak-ink-muted);
+      font-size: 14px;
+      line-height: 1;
+      padding: 0 3px;
+      flex-shrink: 0;
+    }
+    .toast-close:hover { color: var(--ak-ink); }
 
     /* 出站附件下载卡片（克制纸面风） */
     .file-cards {
@@ -1115,6 +1207,15 @@
     .job-meta {
       font-size: 11.5px;
       color: var(--ak-ink-muted);
+      line-height: 1.45;
+      word-break: break-word;
+    }
+    .job-error {
+      font-size: 11.5px;
+      color: var(--ak-err);
+      background: var(--ak-err-soft);
+      border-radius: 6px;
+      padding: 4px 7px;
       line-height: 1.45;
       word-break: break-word;
     }
@@ -1534,6 +1635,8 @@
         </div>
       </div>
 
+      <button id="btnScrollBottom" type="button" class="scroll-bottom-btn hidden" title="回到对话底部">↓ 回到底部</button>
+
       <div class="composer-dock">
         <div id="uploadStatus" class="upload-status hidden"></div>
         <div id="composerBox" class="ak-composer">
@@ -1679,6 +1782,9 @@
       </div>
     </div>
 
+    <!-- ============ 静默纸面通知气泡栈（最多 4 条） ============ -->
+    <div id="toastStack" class="toast-stack" aria-live="polite"></div>
+
     <!-- ============ 纸面登录遮罩 ============ -->
     <div id="loginOverlay" class="login-overlay" role="dialog" aria-modal="true" aria-labelledby="loginTitle">
       <div class="login-card">
@@ -1747,8 +1853,52 @@
     const loginForm = document.getElementById("loginForm");
     const loginTokenInput = document.getElementById("loginTokenInput");
     const loginMsg = document.getElementById("loginMsg");
+    const scrollBottomBtn = document.getElementById("btnScrollBottom");
+    const toastStackEl = document.getElementById("toastStack");
 
-    let chatId = localStorage.getItem("my_helper_chat_id") || "web";
+    const _memLocalStorage = Object.create(null);
+    const _memSessionStorage = Object.create(null);
+
+    function safeLocalGet(key, fallback = null) {
+      try {
+        const val = localStorage.getItem(key);
+        if (val !== null) return val;
+      } catch (_) {}
+      return Object.prototype.hasOwnProperty.call(_memLocalStorage, key) ? _memLocalStorage[key] : fallback;
+    }
+
+    function safeLocalSet(key, val) {
+      const strVal = String(val);
+      _memLocalStorage[key] = strVal;
+      try {
+        localStorage.setItem(key, strVal);
+      } catch (_) {}
+    }
+
+    function safeSessionGet(key, fallback = "") {
+      try {
+        const val = sessionStorage.getItem(key);
+        if (val !== null) return val;
+      } catch (_) {}
+      return Object.prototype.hasOwnProperty.call(_memSessionStorage, key) ? _memSessionStorage[key] : fallback;
+    }
+
+    function safeSessionSet(key, val) {
+      const strVal = String(val);
+      _memSessionStorage[key] = strVal;
+      try {
+        sessionStorage.setItem(key, strVal);
+      } catch (_) {}
+    }
+
+    function safeSessionRemove(key) {
+      delete _memSessionStorage[key];
+      try {
+        sessionStorage.removeItem(key);
+      } catch (_) {}
+    }
+
+    let chatId = safeLocalGet("my_helper_chat_id") || "web";
     let busy = false;
     let authRequired = false;
     let onboardingPrompted = false;
@@ -1756,6 +1906,7 @@
     let pendingAttachments = [];
     let knownSessions = [];
     let currentModelLabel = "";
+    let watchInstructionsDirty = false;
     const MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
 
     function escapeHtml(text) {
@@ -1767,25 +1918,226 @@
         .replace(/'/g, "&#39;");
     }
 
-    function formatBold(text) {
-      return text.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+    function applyInlineFormatting(text) {
+      let out = String(text || "");
+      out = out.replace(
+        /\*\*\*(?!\s)((?:(?!\*\*\*).)+?)(?<!\s)\*\*\*|\*\*((?:(?:\*(?!\s)[^*\n]+?(?<!\s)\*)|(?:(?!\*\*).))+?)\*\*/g,
+        (_m, triple, dbl) => (triple !== undefined ? `<strong><em>${triple}</em></strong>` : `<strong>${dbl}</strong>`)
+      );
+      out = out.replace(/~~((?:(?!~~).)+)~~/g, "<del>$1</del>");
+      out = out.replace(/(?<!\*)\*(?!\s)([^*\n]+?)(?<!\s)\*(?!\*)/g, "<em>$1</em>");
+      return out;
+    }
+
+    function extractInlineCodeSpans(escapedLine, phPrefix) {
+      const codeTokens = [];
+      let out = "";
+      let i = 0;
+      const n = escapedLine.length;
+      while (i < n) {
+        if (escapedLine[i] === "`") {
+          let tickEnd = i;
+          while (tickEnd < n && escapedLine[tickEnd] === "`") tickEnd += 1;
+          const tickLen = tickEnd - i;
+          const opener = escapedLine.slice(i, tickEnd);
+          let closeIdx = -1;
+          let scan = tickEnd;
+          while (scan < n) {
+            const pos = escapedLine.indexOf(opener, scan);
+            if (pos === -1) break;
+            const beforeOk = pos === tickEnd || escapedLine[pos - 1] !== "`";
+            const afterOk = pos + tickLen >= n || escapedLine[pos + tickLen] !== "`";
+            if (beforeOk && afterOk) {
+              closeIdx = pos;
+              break;
+            }
+            scan = pos + 1;
+          }
+          if (closeIdx !== -1 && closeIdx > tickEnd) {
+            let inner = escapedLine.slice(tickEnd, closeIdx);
+            if (tickLen > 1 && inner.length >= 2 && inner.startsWith(" ") && inner.endsWith(" ") && inner.trim()) {
+              inner = inner.slice(1, -1);
+            }
+            const idx = codeTokens.length;
+            codeTokens.push(`<code>${inner}</code>`);
+            out += `${phPrefix}C${idx}${phPrefix}`;
+            i = closeIdx + tickLen;
+            continue;
+          }
+          out += opener;
+          i = tickEnd;
+          continue;
+        }
+        out += escapedLine[i];
+        i += 1;
+      }
+      return { text: out, codeTokens };
+    }
+
+    function isSafeMarkdownHref(url, phPrefix) {
+      if (!url || !/^https?:\/\//i.test(url)) return false;
+      if (phPrefix && url.includes(phPrefix)) return false;
+      if (/[\x00-\x1f\x7f\s`"<>']/.test(url)) return false;
+      if (/&(?:quot|#39|lt|gt);/i.test(url)) return false;
+      return url.length > 8;
+    }
+
+    function extractMarkdownLinks(text, phPrefix) {
+      const linkTokens = [];
+      let out = "";
+      let i = 0;
+      const n = text.length;
+      while (i < n) {
+        if (text[i] === "[") {
+          let labelEnd = -1;
+          let bracketDepth = 1;
+          for (let j = i + 1; j < n; j += 1) {
+            if (text[j] === "[") bracketDepth += 1;
+            else if (text[j] === "]") {
+              bracketDepth -= 1;
+              if (bracketDepth === 0) {
+                labelEnd = j;
+                break;
+              }
+            }
+          }
+          if (labelEnd !== -1 && labelEnd + 1 < n && text[labelEnd + 1] === "(") {
+            const label = text.slice(i + 1, labelEnd);
+            let parenDepth = 0;
+            let urlEnd = -1;
+            let invalidChar = false;
+            for (let k = labelEnd + 2; k < n; k += 1) {
+              const ch = text[k];
+              if (/[\x00-\x1f\x7f\s]/.test(ch)) {
+                invalidChar = true;
+                break;
+              }
+              if (ch === "(") {
+                parenDepth += 1;
+              } else if (ch === ")") {
+                if (parenDepth === 0) {
+                  urlEnd = k;
+                  break;
+                }
+                parenDepth -= 1;
+              }
+            }
+            if (!invalidChar && urlEnd !== -1 && parenDepth === 0) {
+              const url = text.slice(labelEnd + 2, urlEnd);
+              if (label && isSafeMarkdownHref(url, phPrefix)) {
+                const idx = linkTokens.length;
+                linkTokens.push(
+                  `<a href="${url}" target="_blank" rel="noopener noreferrer">${applyInlineFormatting(label)}</a>`
+                );
+                out += `${phPrefix}L${idx}${phPrefix}`;
+                i = urlEnd + 1;
+                continue;
+              }
+            }
+          }
+        }
+        out += text[i];
+        i += 1;
+      }
+      return { text: out, linkTokens };
     }
 
     function renderInlineMarkdown(escapedLine) {
-      return escapedLine
-        .split(/(`[^`\n]+`|\[[^\]]+\]\(https?:\/\/[^\s)]+\))/g)
-        .map((seg) => {
-          if (seg.length >= 2 && seg.startsWith("`") && seg.endsWith("`")) return `<code>${seg.slice(1, -1)}</code>`;
-          const link = seg.match(/^\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)$/);
-          if (link) return `<a href="${link[2]}" target="_blank" rel="noopener noreferrer">${formatBold(link[1])}</a>`;
-          return formatBold(seg);
-        })
-        .join("");
+      const source = String(escapedLine || "");
+      let ph = "@@MKDPH";
+      while (source.includes(ph)) ph += "X";
+      const codeRes = extractInlineCodeSpans(source, ph);
+      const linkRes = extractMarkdownLinks(codeRes.text, ph);
+      let formatted = applyInlineFormatting(linkRes.text);
+      for (let i = 0; i < linkRes.linkTokens.length; i += 1) {
+        formatted = formatted.split(`${ph}L${i}${ph}`).join(linkRes.linkTokens[i]);
+      }
+      for (let i = 0; i < codeRes.codeTokens.length; i += 1) {
+        formatted = formatted.split(`${ph}C${i}${ph}`).join(codeRes.codeTokens[i]);
+      }
+      return formatted;
     }
 
     function splitPipeRow(line) {
-      const trimmed = line.trim().replace(/^\|/, "").replace(/\|$/, "");
-      return trimmed.split("|").map((cell) => renderInlineMarkdown(escapeHtml(cell.trim())));
+      let s = String(line || "").trim();
+      if (s.startsWith("|")) s = s.slice(1);
+      if (s.endsWith("|") && !s.endsWith("\\|")) s = s.slice(0, -1);
+      const cells = [];
+      let cur = "";
+      let codeTickLen = 0;
+      for (let i = 0; i < s.length; i += 1) {
+        const ch = s[i];
+        if (ch === "`") {
+          let end = i;
+          while (end < s.length && s[end] === "`") end += 1;
+          const runLen = end - i;
+          cur += s.slice(i, end);
+          if (codeTickLen === 0) codeTickLen = runLen;
+          else if (codeTickLen === runLen) codeTickLen = 0;
+          i = end - 1;
+          continue;
+        }
+        if (codeTickLen === 0 && ch === "\\" && i + 1 < s.length && s[i + 1] === "|") {
+          cur += "|";
+          i += 1;
+          continue;
+        }
+        if (codeTickLen === 0 && ch === "|") {
+          cells.push(renderInlineMarkdown(escapeHtml(cur.trim())));
+          cur = "";
+          continue;
+        }
+        cur += ch;
+      }
+      cells.push(renderInlineMarkdown(escapeHtml(cur.trim())));
+      return cells;
+    }
+
+    function parseListItemLine(rawLine) {
+      const m = String(rawLine || "").match(/^([ \t]*)(?:([-*+])|(\d+)\.)\s+(.*)$/);
+      if (!m) return null;
+      const indent = m[1].replace(/\t/g, "  ").length;
+      const tag = m[2] ? "ul" : "ol";
+      return { indent, tag, content: m[4] };
+    }
+
+    function renderNestedList(lines, startIdx) {
+      const html = [];
+      const stack = [];
+      let i = startIdx;
+      while (i < lines.length) {
+        const item = parseListItemLine(lines[i]);
+        if (!item) break;
+        if (stack.length === 0) {
+          html.push(`<${item.tag}><li>${renderInlineMarkdown(escapeHtml(item.content))}`);
+          stack.push({ tag: item.tag, indent: item.indent });
+        } else {
+          const top = stack[stack.length - 1];
+          if (item.indent > top.indent) {
+            html.push(`<${item.tag}><li>${renderInlineMarkdown(escapeHtml(item.content))}`);
+            stack.push({ tag: item.tag, indent: item.indent });
+          } else {
+            while (stack.length > 1 && item.indent < stack[stack.length - 1].indent) {
+              const popped = stack.pop();
+              html.push(`</li></${popped.tag}>`);
+            }
+            const cur = stack[stack.length - 1];
+            if (cur.tag !== item.tag) {
+              stack.pop();
+              html.push(`</li></${cur.tag}><${item.tag}><li>${renderInlineMarkdown(escapeHtml(item.content))}`);
+              stack.push({ tag: item.tag, indent: item.indent });
+            } else {
+              html.push(`</li><li>${renderInlineMarkdown(escapeHtml(item.content))}`);
+            }
+          }
+        }
+        i += 1;
+      }
+      while (stack.length > 0) {
+        const popped = stack.pop();
+        html.push(`</li></${popped.tag}>`);
+      }
+      return { html: html.join(""), nextIdx: i };
     }
 
     function renderMarkdownBlock(blockText) {
@@ -1807,10 +2159,10 @@
           i += 1;
           continue;
         }
-        const hMatch = trimmed.match(/^(#{1,4})\s+(.+)$/);
+        const hMatch = trimmed.match(/^(#{1,6})\s+(.+)$/);
         if (hMatch) {
           flushPara();
-          const lvl = Math.min(5, hMatch[1].length + 1);
+          const lvl = Math.min(6, hMatch[1].length + 1);
           out.push(`<h${lvl}>${renderInlineMarkdown(escapeHtml(hMatch[2]))}</h${lvl}>`);
           i += 1;
           continue;
@@ -1837,32 +2189,21 @@
           i += 2;
           const rows = [];
           while (i < lines.length && lines[i].trim().includes("|")) {
-            rows.push(splitPipeRow(lines[i]));
+            const cells = splitPipeRow(lines[i]);
+            while (cells.length < headers.length) cells.push("");
+            rows.push(cells.slice(0, headers.length));
             i += 1;
           }
           const thHtml = headers.map((h) => `<th>${h}</th>`).join("");
           const bodyHtml = rows.map((r) => `<tr>${r.map((c) => `<td>${c}</td>`).join("")}</tr>`).join("");
-          out.push(`<table><thead><tr>${thHtml}</tr></thead><tbody>${bodyHtml}</tbody></table>`);
+          out.push(`<div class="table-wrap"><table><thead><tr>${thHtml}</tr></thead><tbody>${bodyHtml}</tbody></table></div>`);
           continue;
         }
-        if (/^[-*+]\s+/.test(trimmed)) {
+        if (parseListItemLine(line)) {
           flushPara();
-          const items = [];
-          while (i < lines.length && /^[-*+]\s+/.test(lines[i].trim())) {
-            items.push(`<li>${renderInlineMarkdown(escapeHtml(lines[i].trim().replace(/^[-*+]\s+/, "")))}</li>`);
-            i += 1;
-          }
-          out.push(`<ul>${items.join("")}</ul>`);
-          continue;
-        }
-        if (/^\d+\.\s+/.test(trimmed)) {
-          flushPara();
-          const items = [];
-          while (i < lines.length && /^\d+\.\s+/.test(lines[i].trim())) {
-            items.push(`<li>${renderInlineMarkdown(escapeHtml(lines[i].trim().replace(/^\d+\.\s+/, "")))}</li>`);
-            i += 1;
-          }
-          out.push(`<ol>${items.join("")}</ol>`);
+          const listRes = renderNestedList(lines, i);
+          out.push(listRes.html);
+          i = listRes.nextIdx;
           continue;
         }
         para.push(line);
@@ -1874,22 +2215,57 @@
 
     function renderMarkdownLite(text) {
       const norm = String(text || "").replace(/\r\n/g, "\n");
-      const fenceRe = /```([^\n`]*)\n([\s\S]*?)(?:```|$)/g;
+      const lines = norm.split("\n");
       const chunks = [];
-      let cursor = 0;
-      let match;
-      while ((match = fenceRe.exec(norm)) !== null) {
-        if (match.index > cursor) chunks.push(renderMarkdownBlock(norm.slice(cursor, match.index)));
-        const lang = escapeHtml((match[1] || "").trim() || "code");
-        const codeText = escapeHtml(match[2].replace(/\n$/, ""));
+      let textBuf = [];
+      let inFence = false;
+      let fenceLen = 0;
+      let fenceLang = "code";
+      let codeBuf = [];
+
+      const flushText = () => {
+        if (textBuf.length === 0) return;
+        chunks.push(renderMarkdownBlock(textBuf.join("\n")));
+        textBuf = [];
+      };
+      const flushCode = () => {
+        const lang = escapeHtml(fenceLang || "code");
+        const codeText = escapeHtml(codeBuf.join("\n"));
         chunks.push(
           `<div class="code-block"><div class="code-head"><span class="code-lang">${lang}</span>` +
           `<button type="button" class="code-copy-btn">复制</button></div>` +
           `<pre><code>${codeText}</code></pre></div>`
         );
-        cursor = fenceRe.lastIndex;
+        codeBuf = [];
+      };
+
+      for (let i = 0; i < lines.length; i += 1) {
+        const line = lines[i];
+        if (!inFence) {
+          const openMatch = line.match(/^\s*(`{3,})([^`]*)$/);
+          if (openMatch) {
+            flushText();
+            inFence = true;
+            fenceLen = openMatch[1].length;
+            fenceLang = (openMatch[2] || "").trim() || "code";
+            codeBuf = [];
+            continue;
+          }
+          textBuf.push(line);
+        } else {
+          const closeMatch = line.match(/^\s*(`{3,})\s*$/);
+          if (closeMatch && closeMatch[1].length >= fenceLen) {
+            flushCode();
+            inFence = false;
+            fenceLen = 0;
+            fenceLang = "code";
+            continue;
+          }
+          codeBuf.push(line);
+        }
       }
-      if (cursor < norm.length) chunks.push(renderMarkdownBlock(norm.slice(cursor)));
+      if (inFence) flushCode();
+      flushText();
       return chunks.join("");
     }
 
@@ -1926,6 +2302,138 @@
       if (bytes < 1024) return `${bytes} B`;
       if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
       return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
+    }
+
+    const MAX_TOOL_LIVE_CHARS = 4000;
+    const AUTO_SCROLL_THRESHOLD_PX = 80;
+    let chatAutoScrollPinned = true;
+
+    function isChatNearBottom(el = chatEl, thresholdPx = AUTO_SCROLL_THRESHOLD_PX) {
+      if (!el) return true;
+      const sh = Number(el.scrollHeight || 0);
+      const ch = Number(el.clientHeight || 0);
+      const st = Number(el.scrollTop || 0);
+      if (sh <= ch) return true;
+      return (sh - st - ch) <= thresholdPx;
+    }
+
+    function syncScrollBottomBtn() {
+      if (typeof scrollBottomBtn === "undefined" || !scrollBottomBtn) return;
+      const show = !chatAutoScrollPinned && !isChatNearBottom(chatEl);
+      scrollBottomBtn.classList.toggle("hidden", !show);
+    }
+
+    function handleChatScroll() {
+      chatAutoScrollPinned = isChatNearBottom(chatEl);
+      syncScrollBottomBtn();
+    }
+
+    function scrollChatToBottomIfPinned({ force = false } = {}) {
+      if (!chatEl) return;
+      if (force) {
+        chatAutoScrollPinned = true;
+      }
+      if (chatAutoScrollPinned) {
+        chatEl.scrollTop = chatEl.scrollHeight;
+      }
+      syncScrollBottomBtn();
+    }
+
+    function parseSseEventBlock(block) {
+      let eventName = "";
+      const dataLines = [];
+      for (const rawLine of String(block || "").split("\n")) {
+        const line = rawLine.replace(/\r$/, "");
+        if (!line || line.startsWith(":")) continue;
+        if (line.startsWith("event:")) {
+          eventName = line.slice(6).trim();
+        } else if (line.startsWith("data:")) {
+          let val = line.slice(5);
+          if (val.startsWith(" ")) val = val.slice(1);
+          dataLines.push(val);
+        }
+      }
+      return { event: eventName, data: dataLines.join("\n") };
+    }
+
+    function showLiveToast(title, detail = "", { container = (typeof toastStackEl !== "undefined" ? toastStackEl : null), maxVisible = 4, ttlMs = 7000 } = {}) {
+      if (!container) return null;
+      const removeCard = (node) => {
+        if (!node) return;
+        if (typeof node.remove === "function") {
+          node.remove();
+        } else if (Array.isArray(container.children)) {
+          const idx = container.children.indexOf(node);
+          if (idx !== -1) container.children.splice(idx, 1);
+        }
+      };
+      while (container.children && container.children.length >= maxVisible) {
+        removeCard(container.children[0]);
+      }
+      const card = document.createElement("div");
+      card.className = "toast-card";
+
+      const body = document.createElement("div");
+      body.className = "toast-body";
+
+      const titleEl = document.createElement("div");
+      titleEl.className = "toast-title";
+      titleEl.textContent = String(title || "通知");
+      body.appendChild(titleEl);
+
+      const cleanDetail = String(detail || "").trim();
+      if (cleanDetail) {
+        const detailEl = document.createElement("div");
+        detailEl.className = "toast-detail";
+        detailEl.textContent = cleanDetail;
+        body.appendChild(detailEl);
+      }
+
+      const closeBtn = document.createElement("button");
+      closeBtn.type = "button";
+      closeBtn.className = "toast-close";
+      closeBtn.title = "关闭通知";
+      closeBtn.textContent = "×";
+      if (typeof closeBtn.addEventListener === "function") {
+        closeBtn.addEventListener("click", () => removeCard(card));
+      }
+
+      card.appendChild(body);
+      card.appendChild(closeBtn);
+      container.appendChild(card);
+
+      if (ttlMs > 0 && typeof setTimeout === "function") {
+        setTimeout(() => removeCard(card), ttlMs);
+      }
+      return card;
+    }
+
+    function isFileDragEvent(ev) {
+      const dt = ev && ev.dataTransfer;
+      if (!dt) return false;
+      const types = Array.from(dt.types || []);
+      return types.includes("Files");
+    }
+
+    function readStoredBearerToken() {
+      if (typeof safeSessionGet === "function") {
+        return safeSessionGet("my_helper_web_token", "") || "";
+      }
+      try {
+        return sessionStorage.getItem("my_helper_web_token") || "";
+      } catch (_) {
+        return "";
+      }
+    }
+
+    function clearStoredBearerToken() {
+      if (typeof safeSessionRemove === "function") {
+        safeSessionRemove("my_helper_web_token");
+        return;
+      }
+      try {
+        sessionStorage.removeItem("my_helper_web_token");
+      } catch (_) {}
     }
 
     const VALID_THEMES = [
@@ -2071,7 +2579,7 @@
         dlLink.download = safeName;
         dlLink.textContent = "下载";
         dlLink.addEventListener("click", async (ev) => {
-          const bearerToken = sessionStorage.getItem("my_helper_web_token") || "";
+          const bearerToken = readStoredBearerToken();
           if (!bearerToken) return;
           ev.preventDefault();
           try {
@@ -2225,7 +2733,47 @@
       item.setAttribute("data-call-id", callId);
       item.innerHTML = `<span class="tool-name">[调用中] ${escapeHtml(toolName)}</span>(${escapeHtml(argsText)}) …`;
       state.details.appendChild(item);
-      state.pending.push({ callId, item });
+      state.pending.push({ callId, item, liveOutEl: null, liveText: "" });
+    }
+
+    function appendToolUpdate(wrap, bubble, state, ev) {
+      const chunk = String(ev && ev.chunk !== undefined ? ev.chunk : "");
+      if (!chunk) return;
+      ensureToolsPanel(wrap, bubble, state, { openOnCreate: true });
+      const callId = String((ev && ev.call_id) || "");
+      let target = null;
+      if (state.pending && state.pending.length > 0) {
+        if (callId) {
+          target = state.pending.find((p) => p.callId === callId) || null;
+        }
+        if (!target) {
+          target = state.pending[state.pending.length - 1];
+        }
+      }
+      if (!target) {
+        startToolStep(wrap, bubble, state, {
+          tool: (ev && ev.tool) || "tool",
+          arguments: "",
+          call_id: callId,
+        });
+        target = state.pending[state.pending.length - 1];
+      }
+      if (!target.liveOutEl) {
+        const pre = document.createElement("pre");
+        pre.className = "tool-live-out tool-live-output";
+        target.item.appendChild(pre);
+        target.liveOutEl = pre;
+        target.liveText = "";
+      }
+      let nextText = (target.liveText || "") + chunk;
+      if (nextText.length > MAX_TOOL_LIVE_CHARS) {
+        nextText = nextText.slice(-MAX_TOOL_LIVE_CHARS);
+      }
+      target.liveText = nextText;
+      target.liveOutEl.textContent = nextText;
+      if (typeof target.liveOutEl.scrollHeight === "number") {
+        target.liveOutEl.scrollTop = target.liveOutEl.scrollHeight;
+      }
     }
 
     function appendToolStep(wrap, bubble, state, step, { openOnCreate = true } = {}) {
@@ -2265,15 +2813,18 @@
     function applyStreamEvent(ctx, ev) {
       if (ev.type === "thinking_delta") {
         appendThinkingDelta(ctx.wrap, ctx.bubble, ctx.thinkingState, ctx.toolState, ev.text);
-        chatEl.scrollTop = chatEl.scrollHeight;
+        scrollChatToBottomIfPinned();
       } else if (ev.type === "tool_start") {
         markStepBreak(ctx, { runningTool: true });
         startToolStep(ctx.wrap, ctx.bubble, ctx.toolState, ev);
-        chatEl.scrollTop = chatEl.scrollHeight;
+        scrollChatToBottomIfPinned();
+      } else if (ev.type === "tool_execution_update") {
+        appendToolUpdate(ctx.wrap, ctx.bubble, ctx.toolState, ev);
+        scrollChatToBottomIfPinned();
       } else if (ev.type === "tool_step") {
         markStepBreak(ctx);
         appendToolStep(ctx.wrap, ctx.bubble, ctx.toolState, ev);
-        chatEl.scrollTop = chatEl.scrollHeight;
+        scrollChatToBottomIfPinned();
       } else if (ev.type === "text_delta") {
         if (ctx.thinkingState && !ctx.thinkingState.collapsed) {
           collapseThinking(ctx.thinkingState);
@@ -2289,7 +2840,7 @@
           ctx.replyText += piece;
           ctx.bubble.innerHTML = renderMarkdownLite(ctx.replyText);
         }
-        chatEl.scrollTop = chatEl.scrollHeight;
+        scrollChatToBottomIfPinned();
       } else if (ev.type === "done") {
         if (ctx.thinkingState && !ctx.thinkingState.details && ev.thinking) {
           appendThinkingDelta(ctx.wrap, ctx.bubble, ctx.thinkingState, ctx.toolState, ev.thinking);
@@ -2304,7 +2855,7 @@
         }
         appendReplyActionsRow(ctx.wrap);
         renderMetaRow(ctx.wrap, ev.cache, ev.consolidation_scheduled, ev.compaction_scheduled, ev.telemetry);
-        chatEl.scrollTop = chatEl.scrollHeight;
+        scrollChatToBottomIfPinned();
       } else if (ev.type === "aborted") {
         collapseThinking(ctx.thinkingState);
         if (ctx.toolState && ctx.toolState.pending && ctx.toolState.pending.length > 0) {
@@ -2324,10 +2875,11 @@
         } else {
           ctx.bubble.textContent = String(ev.reason || "已停止生成");
         }
-        chatEl.scrollTop = chatEl.scrollHeight;
+        scrollChatToBottomIfPinned();
       } else if (ev.type === "error") {
         ctx.wrap.className = `${ctx.wrap.className} error`.trim();
         ctx.bubble.textContent = String(ev.error || "流式对话失败");
+        scrollChatToBottomIfPinned();
       }
     }
 
@@ -2388,7 +2940,7 @@
       renderMetaRow(wrap, extra.cache, extra.consolidationScheduled, extra.compactionScheduled, extra.telemetry);
 
       chatEl.appendChild(wrap);
-      chatEl.scrollTop = chatEl.scrollHeight;
+      scrollChatToBottomIfPinned({ force: Boolean(extra.forceScroll) });
       return wrap;
     }
 
@@ -2454,13 +3006,14 @@
 
     async function auth_fetch(url, options = {}) {
       const headers = { ...(options.headers || {}) };
-      const token = sessionStorage.getItem("my_helper_web_token") || "";
+      const token = readStoredBearerToken();
       if (token && !headers["Authorization"]) {
         headers["Authorization"] = `Bearer ${token}`;
       }
       const res = await fetch(url, { credentials: "same-origin", ...options, headers });
       if (res.status === 401) {
-        sessionStorage.removeItem("my_helper_web_token");
+        if (typeof stopLiveEvents === "function") stopLiveEvents();
+        clearStoredBearerToken();
         showLoginOverlay("会话已失效或尚未登录，请重新登录。", true);
       }
       return res;
@@ -2512,7 +3065,7 @@
     function applyTheme(themeId, { persist = true } = {}) {
       const safe = VALID_THEMES.includes(themeId) ? themeId : "paper-light";
       rootEl.setAttribute("data-theme", safe);
-      if (persist) localStorage.setItem("my_helper_theme", safe);
+      if (persist) safeLocalSet("my_helper_theme", safe);
       for (const btn of document.querySelectorAll("[data-theme-pick]")) {
         btn.classList.toggle("active", btn.getAttribute("data-theme-pick") === safe);
       }
@@ -2521,7 +3074,7 @@
     function applyReadingFont(fontId, { persist = true } = {}) {
       const safe = fontId === "sans" ? "sans" : "serif";
       rootEl.setAttribute("data-reading", safe);
-      if (persist) localStorage.setItem("my_helper_reading_font", safe);
+      if (persist) safeLocalSet("my_helper_reading_font", safe);
       for (const btn of document.querySelectorAll("[data-font-pick]")) {
         btn.classList.toggle("active", btn.getAttribute("data-font-pick") === safe);
       }
@@ -2672,23 +3225,39 @@
       }
     }
 
-    async function loadHistory() {
-      chatEl.textContent = "";
-      if (emptyGreetingEl) emptyGreetingEl.textContent = formatGreeting();
-      chatEl.appendChild(emptyEl);
-      emptyEl.style.display = "flex";
+    async function loadHistory({ preserveScroll = false } = {}) {
       const targetId = chatId;
+      const wasPinned = preserveScroll ? (chatAutoScrollPinned && isChatNearBottom(chatEl)) : true;
+      const prevScrollTop = preserveScroll ? chatEl.scrollTop : 0;
+      if (!preserveScroll) {
+        chatAutoScrollPinned = true;
+        chatEl.textContent = "";
+        if (emptyGreetingEl) emptyGreetingEl.textContent = formatGreeting();
+        chatEl.appendChild(emptyEl);
+        emptyEl.style.display = "flex";
+      }
       try {
         const res = await auth_fetch(`/api/history?chat_id=${encodeURIComponent(targetId)}`);
         if (!res.ok || chatId !== targetId) return;
         const data = await res.json();
         if (chatId !== targetId) return;
+        if (preserveScroll && busy) return;
+        chatEl.textContent = "";
+        if (emptyGreetingEl) emptyGreetingEl.textContent = formatGreeting();
+        chatEl.appendChild(emptyEl);
+        emptyEl.style.display = "flex";
+        chatAutoScrollPinned = wasPinned;
         if (data.summary) {
           appendMessage("assistant", `【前情摘要】\n${data.summary}`);
         }
         for (const msg of data.messages || []) {
           appendMessage(msg.role === "user" ? "user" : "assistant", msg.content);
         }
+        if (preserveScroll && !wasPinned) {
+          chatEl.scrollTop = Math.min(prevScrollTop, Math.max(0, chatEl.scrollHeight - chatEl.clientHeight));
+          chatAutoScrollPinned = isChatNearBottom(chatEl);
+        }
+        syncScrollBottomBtn();
       } catch (_) {}
     }
 
@@ -2710,7 +3279,7 @@
       renderPendingAttachments();
       setUploadStatus("", false);
       chatId = nextChatId;
-      localStorage.setItem("my_helper_chat_id", chatId);
+      safeLocalSet("my_helper_chat_id", chatId);
       if (window.innerWidth < 768) {
         mobileLeftOpen = false;
         syncLeftRail();
@@ -2733,7 +3302,7 @@
       const stamp = new Date().toTimeString().slice(0, 8).replace(/:/g, "");
       const rand = Math.random().toString(36).slice(2, 6);
       chatId = `web-${stamp}-${rand}`;
-      localStorage.setItem("my_helper_chat_id", chatId);
+      safeLocalSet("my_helper_chat_id", chatId);
       if (window.innerWidth < 768) {
         mobileLeftOpen = false;
         syncLeftRail();
@@ -2768,6 +3337,321 @@
       return { ok: res.ok, status: res.status, data };
     }
 
+    /* ============ 实时 SSE 事件订阅（auth_fetch + ReadableStream，同时支持 Cookie 与 Bearer） ============ */
+    const LIVE_EVENTS_MIN_BACKOFF_MS = 1000;
+    const LIVE_EVENTS_MAX_BACKOFF_MS = 30000;
+    const LIVE_EVENTS_HIDDEN_SUSPEND_MS = 60000;
+    const LIVE_REFRESH_DEBOUNCE_MS = 150;
+    let liveEventsEnabled = false;
+    let liveEventsController = null;
+    let liveEventsReconnectTimer = null;
+    let liveEventsHiddenTimer = null;
+    let liveEventsSuspendedForHidden = false;
+    let liveEventsBackoffMs = LIVE_EVENTS_MIN_BACKOFF_MS;
+    let liveEventsHasConnectedOnce = false;
+    let liveEventsGeneration = 0;
+    const _liveDebounceTimers = Object.create(null);
+
+    function scheduleDebouncedTask(key, fn, delayMs = LIVE_REFRESH_DEBOUNCE_MS) {
+      if (_liveDebounceTimers[key]) {
+        clearTimeout(_liveDebounceTimers[key]);
+      }
+      _liveDebounceTimers[key] = setTimeout(() => {
+        delete _liveDebounceTimers[key];
+        try { fn(); } catch (_) {}
+      }, delayMs);
+    }
+
+    function clearLiveDebounceTimers() {
+      for (const key of Object.keys(_liveDebounceTimers)) {
+        clearTimeout(_liveDebounceTimers[key]);
+        delete _liveDebounceTimers[key];
+      }
+    }
+
+    function formatBackgroundTaskToastDetail(payload) {
+      if (!payload || typeof payload !== "object") return "后台任务已执行完毕。";
+      const parts = [];
+      if (payload.command) parts.push(String(payload.command));
+      if (typeof payload.exit_code === "number") parts.push(`退出码 ${payload.exit_code}`);
+      if (payload.summary) parts.push(String(payload.summary));
+      else if (payload.detail) parts.push(String(payload.detail));
+      return parts.filter(Boolean).join(" · ") || "后台任务已执行完毕。";
+    }
+
+    function resyncAllAfterReconnect() {
+      refreshStatus();
+      refreshTelegramStatus();
+      refreshSessions();
+      if (!busy) {
+        loadHistory({ preserveScroll: true });
+      }
+      if (wbOpen) {
+        if (wbActiveTab === "watch") loadWorkbenchWatch();
+        else loadWorkbenchMemory();
+      }
+    }
+
+    function dispatchLiveEvent(eventName, payload = {}) {
+      const evType = String(eventName || (payload && payload.event) || "state_changed").trim();
+      const scope = String((payload && payload.scope) || "").trim();
+      const evChatId = String((payload && payload.chat_id) || "").trim();
+
+      if (evType === "auth_expired") {
+        stopLiveEvents();
+        clearStoredBearerToken();
+        showLoginOverlay("会话已过期，请重新登录。", true);
+        return;
+      }
+
+      if (
+        evType === "chat_updated" ||
+        evType === "proactive_message" ||
+        (evType === "state_changed" && (scope === "messages" || scope === "sessions"))
+      ) {
+        scheduleDebouncedTask("sessions", () => refreshSessions());
+        scheduleDebouncedTask("status", () => refreshStatus());
+        const targetsActiveChat = !evChatId || evChatId === chatId;
+        if (targetsActiveChat && !busy) {
+          scheduleDebouncedTask("history", () => {
+            if (!busy) loadHistory({ preserveScroll: true });
+          });
+        }
+        return;
+      }
+
+      if (
+        evType === "jobs_updated" ||
+        evType === "watch_updated" ||
+        (evType === "state_changed" && (scope === "jobs" || scope === "watch"))
+      ) {
+        if (watchDotEl) watchDotEl.classList.add("visible");
+        scheduleDebouncedTask("status", () => refreshStatus());
+        if (wbOpen && wbActiveTab === "watch") {
+          scheduleDebouncedTask("watch", () => loadWorkbenchWatch());
+        }
+        return;
+      }
+
+      if (
+        evType === "channel_status_changed" ||
+        (evType === "state_changed" && scope === "channels")
+      ) {
+        scheduleDebouncedTask("telegram", () => refreshTelegramStatus());
+        scheduleDebouncedTask("status", () => refreshStatus());
+        return;
+      }
+
+      if (
+        evType === "model_changed" ||
+        (evType === "state_changed" && scope === "models")
+      ) {
+        scheduleDebouncedTask("status", () => refreshStatus());
+        return;
+      }
+
+      if (
+        evType === "memory_updated" ||
+        (evType === "state_changed" && scope === "memory")
+      ) {
+        scheduleDebouncedTask("status", () => refreshStatus());
+        if (wbOpen && wbActiveTab === "memory") {
+          scheduleDebouncedTask("memory", () => loadWorkbenchMemory());
+        }
+        return;
+      }
+
+      if (
+        evType === "background_task_done" ||
+        (evType === "state_changed" && scope === "tasks")
+      ) {
+        showLiveToast("后台任务已完成", formatBackgroundTaskToastDetail(payload));
+        scheduleDebouncedTask("status", () => refreshStatus());
+        scheduleDebouncedTask("sessions", () => refreshSessions());
+        const targetsActiveChat = !evChatId || evChatId === chatId;
+        if (targetsActiveChat && !busy) {
+          scheduleDebouncedTask("history", () => {
+            if (!busy) loadHistory({ preserveScroll: true });
+          });
+        }
+        return;
+      }
+
+      scheduleDebouncedTask("status", () => refreshStatus());
+    }
+
+    function stopLiveEvents({ keepHiddenState = false } = {}) {
+      liveEventsEnabled = false;
+      liveEventsHasConnectedOnce = false;
+      liveEventsGeneration += 1;
+      if (!keepHiddenState) {
+        liveEventsSuspendedForHidden = false;
+      }
+      if (liveEventsReconnectTimer) {
+        clearTimeout(liveEventsReconnectTimer);
+        liveEventsReconnectTimer = null;
+      }
+      if (liveEventsHiddenTimer) {
+        clearTimeout(liveEventsHiddenTimer);
+        liveEventsHiddenTimer = null;
+      }
+      clearLiveDebounceTimers();
+      if (liveEventsController) {
+        try { liveEventsController.abort(); } catch (_) {}
+        liveEventsController = null;
+      }
+    }
+
+    function parseRetryAfterMs(res) {
+      try {
+        const raw = res && res.headers && res.headers.get ? res.headers.get("Retry-After") : null;
+        const sec = Number(raw);
+        if (Number.isFinite(sec) && sec > 0) {
+          return Math.min(60000, Math.max(1000, Math.round(sec * 1000)));
+        }
+      } catch (_) {}
+      return null;
+    }
+
+    function scheduleLiveEventsReconnect(gen, explicitDelayMs = null) {
+      if (!liveEventsEnabled || gen !== liveEventsGeneration || liveEventsSuspendedForHidden) return;
+      if (liveEventsReconnectTimer) clearTimeout(liveEventsReconnectTimer);
+      const delay = explicitDelayMs !== null ? explicitDelayMs : liveEventsBackoffMs;
+      if (explicitDelayMs === null) {
+        liveEventsBackoffMs = Math.min(LIVE_EVENTS_MAX_BACKOFF_MS, liveEventsBackoffMs * 2);
+      }
+      liveEventsReconnectTimer = setTimeout(() => {
+        liveEventsReconnectTimer = null;
+        connectLiveEventsLoop(gen);
+      }, delay);
+    }
+
+    async function connectLiveEventsLoop(gen) {
+      if (!liveEventsEnabled || gen !== liveEventsGeneration || liveEventsSuspendedForHidden) return;
+      const controller = new AbortController();
+      liveEventsController = controller;
+      let retryOverrideMs = null;
+
+      try {
+        const res = await auth_fetch("/api/events", {
+          method: "GET",
+          headers: { Accept: "text/event-stream" },
+          signal: controller.signal,
+        });
+        if (!liveEventsEnabled || gen !== liveEventsGeneration) return;
+        if (res.status === 401) {
+          stopLiveEvents();
+          return;
+        }
+        if (res.status === 503 || res.status === 429) {
+          retryOverrideMs = parseRetryAfterMs(res) || 5000;
+          scheduleLiveEventsReconnect(gen, retryOverrideMs);
+          return;
+        }
+        if (!res.ok || !res.body) {
+          scheduleLiveEventsReconnect(gen);
+          return;
+        }
+
+        const isReconnect = liveEventsHasConnectedOnce;
+        liveEventsHasConnectedOnce = true;
+        liveEventsBackoffMs = LIVE_EVENTS_MIN_BACKOFF_MS;
+        if (isReconnect) {
+          resyncAllAfterReconnect();
+        }
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder("utf-8");
+        let buffer = "";
+        while (liveEventsEnabled && gen === liveEventsGeneration) {
+          const { value, done } = await reader.read();
+          if (value) {
+            buffer += decoder.decode(value, { stream: !done }).replace(/\r\n/g, "\n");
+            let sep;
+            while ((sep = buffer.indexOf("\n\n")) !== -1) {
+              const block = buffer.slice(0, sep);
+              buffer = buffer.slice(sep + 2);
+              const parsed = parseSseEventBlock(block);
+              if (!parsed.data) continue;
+              let payload = {};
+              try {
+                payload = JSON.parse(parsed.data);
+              } catch (_) {
+                continue;
+              }
+              dispatchLiveEvent(parsed.event || payload.event || "state_changed", payload);
+              if (!liveEventsEnabled || gen !== liveEventsGeneration) break;
+            }
+          }
+          if (done) break;
+        }
+      } catch (err) {
+        if (err && err.name === "AbortError") {
+          return;
+        }
+      } finally {
+        if (liveEventsController === controller) {
+          liveEventsController = null;
+        }
+      }
+
+      if (liveEventsEnabled && gen === liveEventsGeneration && !liveEventsSuspendedForHidden) {
+        scheduleLiveEventsReconnect(gen, retryOverrideMs);
+      }
+    }
+
+    function startLiveEvents() {
+      stopLiveEvents();
+      liveEventsEnabled = true;
+      liveEventsSuspendedForHidden = false;
+      liveEventsBackoffMs = LIVE_EVENTS_MIN_BACKOFF_MS;
+      const gen = liveEventsGeneration;
+      connectLiveEventsLoop(gen);
+      if (typeof document !== "undefined" && document.hidden) {
+        scheduleHiddenSuspend();
+      }
+    }
+
+    function scheduleHiddenSuspend() {
+      if (liveEventsHiddenTimer) clearTimeout(liveEventsHiddenTimer);
+      liveEventsHiddenTimer = setTimeout(() => {
+        liveEventsHiddenTimer = null;
+        if (typeof document !== "undefined" && document.hidden && liveEventsEnabled) {
+          liveEventsSuspendedForHidden = true;
+          liveEventsGeneration += 1;
+          if (liveEventsReconnectTimer) {
+            clearTimeout(liveEventsReconnectTimer);
+            liveEventsReconnectTimer = null;
+          }
+          if (liveEventsController) {
+            try { liveEventsController.abort(); } catch (_) {}
+            liveEventsController = null;
+          }
+        }
+      }, LIVE_EVENTS_HIDDEN_SUSPEND_MS);
+    }
+
+    function handleVisibilityChange() {
+      if (typeof document === "undefined") return;
+      if (document.hidden) {
+        if (liveEventsEnabled) scheduleHiddenSuspend();
+        return;
+      }
+      if (liveEventsHiddenTimer) {
+        clearTimeout(liveEventsHiddenTimer);
+        liveEventsHiddenTimer = null;
+      }
+      const loginOpen = Boolean(loginOverlay && loginOverlay.classList.contains("open"));
+      if (liveEventsEnabled && !loginOpen && (liveEventsSuspendedForHidden || !liveEventsController)) {
+        liveEventsSuspendedForHidden = false;
+        liveEventsBackoffMs = LIVE_EVENTS_MIN_BACKOFF_MS;
+        liveEventsGeneration += 1;
+        liveEventsHasConnectedOnce = false;
+        resyncAllAfterReconnect();
+        connectLiveEventsLoop(liveEventsGeneration);
+      }
+    }
+
     async function enterAuthenticatedApp() {
       hideLoginOverlay();
       if (logoutBtn) logoutBtn.classList.toggle("hidden", !authRequired);
@@ -2780,6 +3664,7 @@
       if (wbOpen) {
         renderWorkbenchState({ loadData: true });
       }
+      startLiveEvents();
       if (statusData && statusData.llm_configured === false && !onboardingPrompted) {
         onboardingPrompted = true;
         openSettingsModal("models", { onboarding: true });
@@ -2789,14 +3674,14 @@
     }
 
     async function bootstrapApp() {
-      desktopLeftCollapsed = localStorage.getItem("my_helper_left_collapsed") === "1";
-      wbOpen = window.innerWidth >= 1024 && localStorage.getItem("my_helper_wb_open") === "1";
-      wbActiveTab = localStorage.getItem("my_helper_wb_tab") === "memory" ? "memory" : "watch";
-      wbWidth = clampWorkbenchWidth(localStorage.getItem("my_helper_wb_width"));
+      desktopLeftCollapsed = safeLocalGet("my_helper_left_collapsed") === "1";
+      wbOpen = window.innerWidth >= 1024 && safeLocalGet("my_helper_wb_open") === "1";
+      wbActiveTab = safeLocalGet("my_helper_wb_tab") === "memory" ? "memory" : "watch";
+      wbWidth = clampWorkbenchWidth(safeLocalGet("my_helper_wb_width"));
 
       const prefersDark = Boolean(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
-      applyTheme(resolveInitialTheme(localStorage.getItem("my_helper_theme"), prefersDark), { persist: false });
-      applyReadingFont(resolveInitialReadingFont(localStorage.getItem("my_helper_reading_font")), { persist: false });
+      applyTheme(resolveInitialTheme(safeLocalGet("my_helper_theme"), prefersDark), { persist: false });
+      applyReadingFont(resolveInitialReadingFont(safeLocalGet("my_helper_reading_font")), { persist: false });
       syncLeftRail();
       renderWorkbenchState({ loadData: false });
 
@@ -2815,7 +3700,7 @@
       }
 
       try {
-        const token = sessionStorage.getItem("my_helper_web_token") || "";
+        const token = readStoredBearerToken();
         const headers = token ? { Authorization: `Bearer ${token}` } : {};
         const statusRes = await fetch("/api/auth/status", { credentials: "same-origin", headers });
         if (!statusRes.ok) {
@@ -2937,7 +3822,7 @@
       }
 
       const targetChatId = chatId;
-      appendMessage("user", text, { attachments: attached });
+      appendMessage("user", text, { attachments: attached, forceScroll: true });
       const wrap = appendMessage("assistant", "思考与执行工具中…", { streaming: true });
       const bubble = wrap.querySelector(".bubble");
       const streamCtx = {
@@ -2956,14 +3841,20 @@
 
       function handleSseBlock(block) {
         if (chatId !== targetChatId) return;
-        for (const rawLine of block.split("\n")) {
-          const line = rawLine.trim();
-          if (!line.startsWith("data:")) continue;
-          const ev = JSON.parse(line.slice(5).trim());
-          if (ev.type === "done") turnSucceeded = true;
-          if (ev.type === "done" || ev.type === "error" || ev.type === "aborted") streamClosedCleanly = true;
-          applyStreamEvent(streamCtx, ev);
+        const parsed = parseSseEventBlock(block);
+        if (!parsed.data) return;
+        let ev;
+        try {
+          ev = JSON.parse(parsed.data);
+        } catch (_) {
+          return;
         }
+        if (parsed.event && !ev.type) {
+          ev.type = parsed.event;
+        }
+        if (ev.type === "done") turnSucceeded = true;
+        if (ev.type === "done" || ev.type === "error" || ev.type === "aborted") streamClosedCleanly = true;
+        applyStreamEvent(streamCtx, ev);
       }
 
       const payload = { message: text, chat_id: targetChatId };
@@ -3046,6 +3937,84 @@
     }
 
     /* ============ 右侧工作台：值班与提醒（WATCH.md / 定时任务 / 待看） ============ */
+    function shouldOverwriteWatchInput(
+      watchInput,
+      isDirty = watchInstructionsDirty,
+      activeEl = (typeof document !== "undefined" ? document.activeElement : null)
+    ) {
+      if (!watchInput) return false;
+      if (isDirty) return false;
+      if (activeEl && activeEl === watchInput) return false;
+      return true;
+    }
+
+    function renderJobsList(jobsListEl, jobs, { onCancel = null } = {}) {
+      if (!jobsListEl) return;
+      jobsListEl.textContent = "";
+      if (!Array.isArray(jobs) || jobs.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "setup-hint";
+        empty.textContent = "当前暂无定时提醒，可以直接在对话里让我帮你定。";
+        jobsListEl.appendChild(empty);
+        return;
+      }
+      for (const j of jobs) {
+        const row = document.createElement("div");
+        row.className = "job-row";
+
+        const info = document.createElement("div");
+        info.className = "job-info";
+
+        const titleRow = document.createElement("div");
+        titleRow.style.display = "flex";
+        titleRow.style.alignItems = "center";
+        titleRow.style.gap = "6px";
+        titleRow.style.flexWrap = "wrap";
+
+        const badge = document.createElement("span");
+        const isActive = j.status === "active";
+        const isFailed = j.status === "failed" || j.status === "error";
+        badge.className = `ak-pill${isActive ? " ok" : (isFailed ? " err" : "")}`;
+        badge.textContent = isActive ? "生效中" : String(j.status || "");
+
+        const titleSpan = document.createElement("span");
+        titleSpan.className = "job-title";
+        titleSpan.textContent = String(j.payload || "");
+
+        titleRow.appendChild(badge);
+        titleRow.appendChild(titleSpan);
+        info.appendChild(titleRow);
+
+        const meta = document.createElement("div");
+        meta.className = "job-meta";
+        const nextStr = String(j.next_run_at || "").slice(0, 16).replace("T", " ");
+        meta.textContent = `${String(j.schedule_type || "")} ${String(j.spec || "")} · ${String(j.kind || "")}${nextStr ? ` · 下次 ${nextStr}` : ""}`;
+        info.appendChild(meta);
+
+        const errText = String(j.last_error || "").trim();
+        if (errText) {
+          const errEl = document.createElement("div");
+          errEl.className = "job-error";
+          errEl.textContent = `最近错误：${errText}`;
+          info.appendChild(errEl);
+        }
+        row.appendChild(info);
+
+        if (isActive && j.job_id) {
+          const cancelBtn = document.createElement("button");
+          cancelBtn.type = "button";
+          cancelBtn.className = "btn-cancel-job";
+          cancelBtn.setAttribute("data-job-id", String(j.job_id));
+          cancelBtn.textContent = "取消";
+          if (typeof onCancel === "function") {
+            cancelBtn.addEventListener("click", () => onCancel(j, cancelBtn));
+          }
+          row.appendChild(cancelBtn);
+        }
+        jobsListEl.appendChild(row);
+      }
+    }
+
     async function loadWorkbenchWatch() {
       const metaEl = document.getElementById("wbWatchMeta");
       const watchInput = document.getElementById("watchInstructionsInput");
@@ -3083,7 +4052,9 @@
           metaEl.appendChild(pill);
         }
 
-        watchInput.value = watchData.watch_md || "";
+        if (shouldOverwriteWatchInput(watchInput)) {
+          watchInput.value = watchData.watch_md || "";
+        }
         const rawInbox = String(watchData.inbox_md || "").trim();
         inboxPre.textContent = rawInbox || "（暂无待看事项）";
         askInboxBtn.classList.toggle("hidden", !rawInbox);
@@ -3092,82 +4063,33 @@
 
         const jobs = Array.isArray(jobsData.jobs) ? jobsData.jobs : [];
         jobsHeading.textContent = `定时提醒（${jobs.length}）`;
-        jobsListEl.textContent = "";
-        if (jobs.length === 0) {
-          const empty = document.createElement("div");
-          empty.className = "setup-hint";
-          empty.textContent = "当前暂无定时提醒，可以直接在对话里让我帮你定。";
-          jobsListEl.appendChild(empty);
-        } else {
-          for (const j of jobs) {
-            const row = document.createElement("div");
-            row.className = "job-row";
-
-            const info = document.createElement("div");
-            info.className = "job-info";
-
-            const titleRow = document.createElement("div");
-            titleRow.style.display = "flex";
-            titleRow.style.alignItems = "center";
-            titleRow.style.gap = "6px";
-            titleRow.style.flexWrap = "wrap";
-
-            const badge = document.createElement("span");
-            const isActive = j.status === "active";
-            badge.className = `ak-pill${isActive ? " ok" : ""}`;
-            badge.textContent = isActive ? "生效中" : String(j.status || "");
-
-            const titleSpan = document.createElement("span");
-            titleSpan.className = "job-title";
-            titleSpan.textContent = String(j.payload || "");
-
-            titleRow.appendChild(badge);
-            titleRow.appendChild(titleSpan);
-            info.appendChild(titleRow);
-
-            const meta = document.createElement("div");
-            meta.className = "job-meta";
-            const nextStr = String(j.next_run_at || "").slice(0, 16).replace("T", " ");
-            meta.textContent = `${String(j.schedule_type || "")} ${String(j.spec || "")} · ${String(j.kind || "")}${nextStr ? ` · 下次 ${nextStr}` : ""}`;
-            info.appendChild(meta);
-            row.appendChild(info);
-
-            if (isActive && j.job_id) {
-              const cancelBtn = document.createElement("button");
-              cancelBtn.type = "button";
-              cancelBtn.className = "btn-cancel-job";
-              cancelBtn.setAttribute("data-job-id", String(j.job_id));
-              cancelBtn.textContent = "取消";
-              cancelBtn.addEventListener("click", async () => {
-                cancelBtn.disabled = true;
-                jobsMsg.className = "setup-msg";
-                jobsMsg.textContent = "";
-                try {
-                  const resp = await auth_fetch("/api/jobs/cancel", {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ job_id: String(j.job_id) }),
-                  });
-                  if (resp.ok) {
-                    await loadWorkbenchWatch();
-                    refreshStatus();
-                  } else {
-                    const out = await resp.json().catch(() => ({}));
-                    jobsMsg.className = "setup-msg err";
-                    jobsMsg.textContent = out.error || `取消任务失败（HTTP ${resp.status}）`;
-                    cancelBtn.disabled = false;
-                  }
-                } catch (err) {
-                  jobsMsg.className = "setup-msg err";
-                  jobsMsg.textContent = `取消任务请求异常：${err}`;
-                  cancelBtn.disabled = false;
-                }
+        renderJobsList(jobsListEl, jobs, {
+          onCancel: async (j, cancelBtn) => {
+            cancelBtn.disabled = true;
+            jobsMsg.className = "setup-msg";
+            jobsMsg.textContent = "";
+            try {
+              const resp = await auth_fetch("/api/jobs/cancel", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ job_id: String(j.job_id) }),
               });
-              row.appendChild(cancelBtn);
+              if (resp.ok) {
+                await loadWorkbenchWatch();
+                refreshStatus();
+              } else {
+                const out = await resp.json().catch(() => ({}));
+                jobsMsg.className = "setup-msg err";
+                jobsMsg.textContent = out.error || `取消任务失败（HTTP ${resp.status}）`;
+                cancelBtn.disabled = false;
+              }
+            } catch (err) {
+              jobsMsg.className = "setup-msg err";
+              jobsMsg.textContent = `取消任务请求异常：${err}`;
+              cancelBtn.disabled = false;
             }
-            jobsListEl.appendChild(row);
-          }
-        }
+          },
+        });
       } catch (err) {
         inboxPre.textContent = `读取值班与定时任务失败：${err}`;
       }
@@ -3771,7 +4693,7 @@
     btnCollapseLeft.addEventListener("click", () => {
       if (window.innerWidth >= 768) {
         desktopLeftCollapsed = true;
-        localStorage.setItem("my_helper_left_collapsed", "1");
+        safeLocalSet("my_helper_left_collapsed", "1");
       } else {
         mobileLeftOpen = false;
       }
@@ -3780,7 +4702,7 @@
     btnExpandLeft.addEventListener("click", () => {
       if (window.innerWidth >= 768) {
         desktopLeftCollapsed = false;
-        localStorage.setItem("my_helper_left_collapsed", "0");
+        safeLocalSet("my_helper_left_collapsed", "0");
       } else {
         mobileLeftOpen = true;
         wbOpen = false;
@@ -3798,6 +4720,16 @@
       syncLeftRail();
       renderWorkbenchState({ loadData: false });
     });
+    window.addEventListener("pagehide", () => {
+      stopLiveEvents();
+    });
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    chatEl.addEventListener("scroll", handleChatScroll);
+    if (scrollBottomBtn) {
+      scrollBottomBtn.addEventListener("click", () => {
+        scrollChatToBottomIfPinned({ force: true });
+      });
+    }
 
     for (const btn of document.querySelectorAll("[data-wb]")) {
       btn.addEventListener("click", () => {
@@ -3813,22 +4745,22 @@
           }
         }
         if (window.innerWidth >= 1024) {
-          localStorage.setItem("my_helper_wb_open", wbOpen ? "1" : "0");
+          safeLocalSet("my_helper_wb_open", wbOpen ? "1" : "0");
         }
-        localStorage.setItem("my_helper_wb_tab", wbActiveTab);
+        safeLocalSet("my_helper_wb_tab", wbActiveTab);
         renderWorkbenchState({ loadData: true });
       });
     }
     for (const tab of document.querySelectorAll("[data-wb-tab]")) {
       tab.addEventListener("click", () => {
         wbActiveTab = tab.getAttribute("data-wb-tab") === "memory" ? "memory" : "watch";
-        localStorage.setItem("my_helper_wb_tab", wbActiveTab);
+        safeLocalSet("my_helper_wb_tab", wbActiveTab);
         renderWorkbenchState({ loadData: true });
       });
     }
     document.getElementById("btnCloseWorkbench").addEventListener("click", () => {
       wbOpen = false;
-      if (window.innerWidth >= 1024) localStorage.setItem("my_helper_wb_open", "0");
+      if (window.innerWidth >= 1024) safeLocalSet("my_helper_wb_open", "0");
       renderWorkbenchState({ loadData: false });
     });
 
@@ -3850,7 +4782,7 @@
       resizingWb = false;
       wbSplitterEl.classList.remove("dragging");
       document.body.style.userSelect = "";
-      localStorage.setItem("my_helper_wb_width", String(wbWidth));
+      safeLocalSet("my_helper_wb_width", String(wbWidth));
     });
 
     // 侧栏会话点击切换（事件委托）
@@ -3886,6 +4818,9 @@
     });
 
     // 工作台表单与按钮
+    document.getElementById("watchInstructionsInput").addEventListener("input", () => {
+      watchInstructionsDirty = true;
+    });
     document.getElementById("watchForm").addEventListener("submit", async (ev) => {
       ev.preventDefault();
       const watchInput = document.getElementById("watchInstructionsInput");
@@ -3904,6 +4839,7 @@
           watchMsg.textContent = out.error || `保存失败（HTTP ${resp.status}）`;
           return;
         }
+        watchInstructionsDirty = false;
         watchInput.value = out.watch_md || "";
         watchMsg.className = "setup-msg ok";
         watchMsg.textContent = "WATCH.md 已保存。";
@@ -3995,7 +4931,7 @@
         });
         const info = await bearerCheck.json().catch(() => ({}));
         if (bearerCheck.ok && info.authenticated) {
-          sessionStorage.setItem("my_helper_web_token", raw);
+          safeSessionSet("my_helper_web_token", raw);
           await enterAuthenticatedApp();
           return;
         }
@@ -4046,16 +4982,32 @@
       }
     });
 
+    window.addEventListener("dragover", (ev) => {
+      if (isFileDragEvent(ev)) {
+        ev.preventDefault();
+      }
+    });
+    window.addEventListener("drop", (ev) => {
+      if (isFileDragEvent(ev)) {
+        ev.preventDefault();
+      }
+    });
+
+    function canAcceptComposerFileDrop(ev) {
+      const loginOpen = Boolean(loginOverlay && loginOverlay.classList.contains("open"));
+      return isFileDragEvent(ev) && !busy && !loginOpen;
+    }
+
     let composerDragDepth = 0;
     composerBoxEl.addEventListener("dragenter", (ev) => {
-      if (ev.dataTransfer && Array.from(ev.dataTransfer.types || []).includes("Files")) {
+      if (canAcceptComposerFileDrop(ev)) {
         ev.preventDefault();
         composerDragDepth += 1;
         composerBoxEl.classList.add("drag-over");
       }
     });
     composerBoxEl.addEventListener("dragover", (ev) => {
-      if (ev.dataTransfer && Array.from(ev.dataTransfer.types || []).includes("Files")) {
+      if (isFileDragEvent(ev)) {
         ev.preventDefault();
       }
     });
@@ -4064,10 +5016,11 @@
       if (composerDragDepth === 0) composerBoxEl.classList.remove("drag-over");
     });
     composerBoxEl.addEventListener("drop", async (ev) => {
-      ev.preventDefault();
+      const hasFiles = isFileDragEvent(ev);
+      if (hasFiles) ev.preventDefault();
       composerDragDepth = 0;
       composerBoxEl.classList.remove("drag-over");
-      if (busy) return;
+      if (!canAcceptComposerFileDrop(ev)) return;
       const files = ev.dataTransfer && ev.dataTransfer.files ? Array.from(ev.dataTransfer.files) : [];
       for (const file of files) {
         await uploadSingleFile(file);
@@ -4091,6 +5044,7 @@
     btnTgStatus.addEventListener("click", () => openSettingsModal("telegram", { onboarding: false }));
 
     logoutBtn.addEventListener("click", async () => {
+      stopLiveEvents();
       try {
         await fetch("/api/auth/logout", {
           method: "POST",
@@ -4099,7 +5053,7 @@
           body: JSON.stringify({}),
         });
       } catch (_) {}
-      sessionStorage.removeItem("my_helper_web_token");
+      clearStoredBearerToken();
       modal.classList.remove("open");
       showLoginOverlay("已退出登录。", false);
     });
