@@ -144,6 +144,14 @@ class ProviderHttpStatusError(RuntimeError):
         super().__init__(message)
 
 
+# 返回当前正在运行的 asyncio 事件循环；无运行中循环时返回 None
+def running_loop_or_none() -> asyncio.AbstractEventLoop | None:
+    try:
+        return asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+
+
 # 确定性异步关闭任意异步迭代器（供翻译器与 SSE 解析器 finally 复用）
 async def _aclose_async_iter(obj: object) -> None:
     aclose_fn = getattr(obj, "aclose", None)
@@ -592,6 +600,11 @@ class AsyncProviderHttpClient:
             raise
         finally:
             await resp.aclose()
+
+    # 判断底层 httpx.AsyncClient 是否已关闭
+    @property
+    def is_closed(self) -> bool:
+        return bool(self._client.is_closed)
 
     # 关闭底层 httpx.AsyncClient 连接池
     async def aclose(self) -> None:

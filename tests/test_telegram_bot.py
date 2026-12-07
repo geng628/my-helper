@@ -1014,7 +1014,13 @@ async def test_telegram_channel_reconfigure_probes_jobs_watch_and_mirror(tmp_pat
                     {"update_id": 8, "message": {"chat": {"id": 777}, "text": "/log ２０２６-１２-０５"}},
                 ]
             )
-            assert await _wait_until(lambda: len(mock.sent_messages) >= before_w + 4)
+            assert await _wait_until(
+                lambda: len(mock.sent_messages) >= before_w + 5
+                and any(
+                    "用法：/log [YYYY-MM-DD]" in str(m["text"])
+                    for m in mock.sent_messages[before_w:]
+                )
+            )
             w_joined = "\n".join(str(m["text"]) for m in mock.sent_messages[before_w:])
             assert "内核架构长文" in w_joined and "论文截稿务必提醒" in w_joined
             assert "日志较长，仅展示最近部分" in w_joined and "TAIL_MARKER" in w_joined
