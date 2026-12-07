@@ -4,7 +4,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
@@ -271,7 +270,7 @@ def _parse_event_line(raw_line: str, *, ctx: str) -> WatchEvent:
     )
 
 
-# 透明 Markdown 观察工作区与候选提交统一事件存储（线程安全、崩溃对账恢复、损坏 fail-loud、绝不静默丢事件）
+# 透明 Markdown 观察工作区与候选提交统一事件存储（单线程无锁、崩溃对账恢复、损坏 fail-loud、绝不静默丢事件）
 class WatchStore:
     # 绑定数据根目录与逻辑时钟，启动时严格校验 watch_state.json 并自动对账恢复已落盘的崩溃尾部事件
     def __init__(
@@ -298,7 +297,6 @@ class WatchStore:
         self._now_fn = now_fn if now_fn is not None else now_shanghai
         self.event_retention_days = require_positive_int(event_retention_days, "event_retention_days")
         self.inbox_retention_days = require_positive_int(inbox_retention_days, "inbox_retention_days")
-        self._lock = threading.RLock()
         self._state: _WatchState = self._load_state_from_disk()
         self._reconcile_events_tail_locked()
 
@@ -318,18 +316,17 @@ class WatchStore:
 
     # 按需初始化透明 Markdown 工作区目录与初始模板文件（绝不覆盖用户既有内容）
     def ensure_workspace(self) -> None:
-        with self._lock:
-            for directory in (self.watch_dir, self.sources_dir, self.events_dir, self.log_dir):
-                self._assert_safe_watch_path(directory)
-                directory.mkdir(parents=True, exist_ok=True)
-            for path, starter in (
-                (self.watch_file, _WATCH_STARTER),
-                (self.inbox_file, _INBOX_STARTER),
-                (self.notes_file, _NOTES_STARTER),
-            ):
-                self._assert_safe_watch_path(path)
-                if not path.exists():
-                    atomic_write_text(path, starter)
+        for directory in (self.watch_dir, self.sources_dir, self.events_dir, self.log_dir):
+            self._assert_safe_watch_path(directory)
+            directory.mkdir(parents=True, exist_ok=True)
+        for path, starter in (
+            (self.watch_file, _WATCH_STARTER),
+            (self.inbox_file, _INBOX_STARTER),
+            (self.notes_file, _NOTES_STARTER),
+        ):
+            self._assert_safe_watch_path(path)
+            if not path.exists():
+                atomic_write_text(path, starter)
 
     # 从磁盘读取并严格校验 watch_state.json；仅文件不存在返回初态，其余任何损坏或符号链接均抛 WatchStoreError
     def _load_state_from_disk(self) -> _WatchState:
@@ -515,21 +512,18 @@ class WatchStore:
     # 返回指定自然日（默认今日北京时间）已经消耗的值班唤醒次数
     def get_daily_wake_count(self, day: date | None = None) -> int:
         ref_day = _coerce_day(day, self._now_fn)
-        with self._lock:
-            return self._state.daily_wakes.get(ref_day.isoformat(), 0)
+        return self._state.daily_wakes.get(ref_day.isoformat(), 0)
 
     # 返回最近一次成功完成每日晚间复盘的自然日（YYYY-MM-DD 或空串）
     @property
     def last_daily_review_date(self) -> str:
-        with self._lock:
-            return self._state.last_daily_review_date
+        return self._state.last_daily_review_date
 
-    # 单锁预检 inbox.md 与祖先路径安全性（不含符号链接），供值班唤醒前预判防止先推送后写待看失败
+    # 预检 inbox.md 与祖先路径安全性（不含符号链接），供值班唤醒前预判防止先推送后写待看失败
     def validate_inbox_writable(self) -> None:
-        with self._lock:
-            self._assert_safe_watch_path(self.inbox_file)
+        self._assert_safe_watch_path(self.inbox_file)
 
-    # 单锁原子提交单批值班结算：同步批量追加 inbox.md、推进 event_cursor 与当日唤醒计数，状态提交失败自动回滚 inbox.md
+    # 原子提交单批值班结算：同步批量追加 inbox.md、推进 event_cursor 与当日唤醒计数，状态提交失败自动回滚 inbox.md
     def commit_watch_batch(
         self,
         *,
@@ -547,63 +541,61 @@ class WatchStore:
         ref_day = _coerce_day(wake_day, lambda: ref_now)
         day_str = ref_day.isoformat()
         formatted_lines = [_format_inbox_line(item, ref_now=ref_now) for item in inbox_items]
-        with self._lock:
-            if cursor_seq < self._state.event_cursor:
-                raise ValueError(f"event_cursor 不允许回退：{cursor_seq} < {self._state.event_cursor}")
-            if cursor_seq >= self._state.next_event_seq:
-                raise ValueError(f"event_cursor 超出已产生事件上界：{cursor_seq} >= {self._state.next_event_seq}")
-            pruned_wakes = self._prune_daily_wakes_map(self._state.daily_wakes, ref_day=ref_day)
-            new_count = pruned_wakes.get(day_str, 0) + wake_increment
-            if wake_increment > 0:
-                pruned_wakes[day_str] = new_count
-            state_changed = cursor_seq != self._state.event_cursor or pruned_wakes != self._state.daily_wakes
-            if not formatted_lines and not state_changed:
-                return cursor_seq, new_count
-
-            had_inbox = False
-            prev_inbox = ""
-            wrote_inbox = False
-            if formatted_lines:
-                self._assert_safe_watch_path(self.inbox_file)
-                had_inbox = self.inbox_file.exists()
-                prev_inbox = self.inbox_file.read_text(encoding="utf-8") if had_inbox else ""
-                base_text = prev_inbox if had_inbox else _INBOX_STARTER
-                body = base_text.rstrip("\n") + "\n" + "\n".join(formatted_lines) + "\n"
-                atomic_write_text(self.inbox_file, body)
-                wrote_inbox = True
-            try:
-                if state_changed:
-                    candidate = replace(
-                        self._state,
-                        event_cursor=cursor_seq,
-                        daily_wakes=pruned_wakes,
-                    )
-                    self._commit_state_locked(candidate)
-            except BaseException:
-                if wrote_inbox:
-                    try:
-                        self._assert_safe_watch_path(self.inbox_file)
-                        if had_inbox:
-                            atomic_write_text(self.inbox_file, prev_inbox)
-                        elif self.inbox_file.exists():
-                            self.inbox_file.unlink()
-                    except (OSError, WatchStoreError):
-                        pass
-                raise
+        if cursor_seq < self._state.event_cursor:
+            raise ValueError(f"event_cursor 不允许回退：{cursor_seq} < {self._state.event_cursor}")
+        if cursor_seq >= self._state.next_event_seq:
+            raise ValueError(f"event_cursor 超出已产生事件上界：{cursor_seq} >= {self._state.next_event_seq}")
+        pruned_wakes = self._prune_daily_wakes_map(self._state.daily_wakes, ref_day=ref_day)
+        new_count = pruned_wakes.get(day_str, 0) + wake_increment
+        if wake_increment > 0:
+            pruned_wakes[day_str] = new_count
+        state_changed = cursor_seq != self._state.event_cursor or pruned_wakes != self._state.daily_wakes
+        if not formatted_lines and not state_changed:
             return cursor_seq, new_count
+
+        had_inbox = False
+        prev_inbox = ""
+        wrote_inbox = False
+        if formatted_lines:
+            self._assert_safe_watch_path(self.inbox_file)
+            had_inbox = self.inbox_file.exists()
+            prev_inbox = self.inbox_file.read_text(encoding="utf-8") if had_inbox else ""
+            base_text = prev_inbox if had_inbox else _INBOX_STARTER
+            body = base_text.rstrip("\n") + "\n" + "\n".join(formatted_lines) + "\n"
+            atomic_write_text(self.inbox_file, body)
+            wrote_inbox = True
+        try:
+            if state_changed:
+                candidate = replace(
+                    self._state,
+                    event_cursor=cursor_seq,
+                    daily_wakes=pruned_wakes,
+                )
+                self._commit_state_locked(candidate)
+        except BaseException:
+            if wrote_inbox:
+                try:
+                    self._assert_safe_watch_path(self.inbox_file)
+                    if had_inbox:
+                        atomic_write_text(self.inbox_file, prev_inbox)
+                    elif self.inbox_file.exists():
+                        self.inbox_file.unlink()
+                except (OSError, WatchStoreError):
+                    pass
+            raise
+        return cursor_seq, new_count
 
     # 单调记录每日晚间复盘已完成日期（防止同日重复触发与跨日倒退）
     def mark_daily_review_done(self, day: date) -> str:
         day_str = _coerce_day(day, self._now_fn).isoformat()
-        with self._lock:
-            if self._state.last_daily_review_date and day_str < self._state.last_daily_review_date:
-                raise ValueError(
-                    f"last_daily_review_date 不允许回退：{day_str} < {self._state.last_daily_review_date}"
-                )
-            if self._state.last_daily_review_date == day_str:
-                return day_str
-            self._commit_state_locked(replace(self._state, last_daily_review_date=day_str))
+        if self._state.last_daily_review_date and day_str < self._state.last_daily_review_date:
+            raise ValueError(
+                f"last_daily_review_date 不允许回退：{day_str} < {self._state.last_daily_review_date}"
+            )
+        if self._state.last_daily_review_date == day_str:
             return day_str
+        self._commit_state_locked(replace(self._state, last_daily_review_date=day_str))
+        return day_str
 
     # 返回当前观察存储使用的规范化北京时间
     def now(self) -> datetime:
@@ -612,48 +604,45 @@ class WatchStore:
     # 返回当前已被值班消费的事件序列游标（只读快照）
     @property
     def event_cursor(self) -> int:
-        with self._lock:
-            return self._state.event_cursor
+        return self._state.event_cursor
 
     # 返回下一个将分配的事件序列号（只读快照）
     @property
     def next_event_seq(self) -> int:
-        with self._lock:
-            return self._state.next_event_seq
+        return self._state.next_event_seq
 
-    # 返回单锁一致的只读状态摘要（供 /status 使用；若事件日志损坏则汇报 error 字段而不拖垮服务）
+    # 返回一致的只读状态摘要（供 /status 使用；若事件日志损坏则汇报 error 字段而不拖垮服务）
     def status_summary(self) -> dict[str, object]:
         today_str = to_shanghai_datetime(self._now_fn()).date().isoformat()
-        with self._lock:
-            cursor = self._state.event_cursor
-            next_seq = self._state.next_event_seq
-            today_wakes = self._state.daily_wakes.get(today_str, 0)
-            last_review = self._state.last_daily_review_date
-            try:
-                all_events = self._scan_all_events_locked()
-            except WatchStoreError as exc:
-                return {
-                    "event_cursor": cursor,
-                    "next_event_seq": next_seq,
-                    "today_wakes": today_wakes,
-                    "last_daily_review_date": last_review,
-                    "error": str(exc),
-                }
-            unconsumed = sum(1 for _, ev in all_events if ev.seq > cursor)
+        cursor = self._state.event_cursor
+        next_seq = self._state.next_event_seq
+        today_wakes = self._state.daily_wakes.get(today_str, 0)
+        last_review = self._state.last_daily_review_date
+        try:
+            all_events = self._scan_all_events_locked()
+        except WatchStoreError as exc:
             return {
                 "event_cursor": cursor,
                 "next_event_seq": next_seq,
-                "unconsumed_events": unconsumed,
                 "today_wakes": today_wakes,
                 "last_daily_review_date": last_review,
+                "error": str(exc),
             }
+        unconsumed = sum(1 for _, ev in all_events if ev.seq > cursor)
+        return {
+            "event_cursor": cursor,
+            "next_event_seq": next_seq,
+            "unconsumed_events": unconsumed,
+            "today_wakes": today_wakes,
+            "last_daily_review_date": last_review,
+        }
 
     # 提交单条事件草稿，若被 (source, key) 去重或 state 未变抑制则返回 None
     def emit(self, draft: WatchEventDraft, *, now: datetime | None = None) -> WatchEvent | None:
         emitted = self.emit_many([draft], now=now)
         return emitted[0] if emitted else None
 
-    # 批量提交事件草稿：单锁内完成去重/状态抑制、追加当日 JSONL 并候选提交 watch_state.json（失败自动截断回滚）
+    # 批量提交事件草稿：完成去重/状态抑制、追加当日 JSONL 并候选提交 watch_state.json（失败自动截断回滚）
     def emit_many(
         self,
         drafts: Sequence[WatchEventDraft],
@@ -670,90 +659,88 @@ class WatchStore:
         ref_day = ref_now.date()
         validated = [_validate_draft(d, default_now=ref_now) for d in drafts]
 
-        with self._lock:
-            cand_seen = self._prune_seen_keys_map(self._state.seen_keys, ref_day=ref_day)
-            cand_states = dict(self._state.last_state_by_source)
-            cand_offsets = dict(self._state.jsonl_offsets)
-            if jsonl_offset is not None:
-                cand_offsets[jsonl_offset[0].strip()] = (jsonl_offset[1], jsonl_offset[2])
-            next_seq = self._state.next_event_seq
-            accepted: list[WatchEvent] = []
+        cand_seen = self._prune_seen_keys_map(self._state.seen_keys, ref_day=ref_day)
+        cand_states = dict(self._state.last_state_by_source)
+        cand_offsets = dict(self._state.jsonl_offsets)
+        if jsonl_offset is not None:
+            cand_offsets[jsonl_offset[0].strip()] = (jsonl_offset[1], jsonl_offset[2])
+        next_seq = self._state.next_event_seq
+        accepted: list[WatchEvent] = []
 
-            for item in validated:
-                src = item["source"]
-                key = item["key"]
-                state_val = item["state"]
-                if key:
-                    comp = _dedupe_key(src, key)
-                    if comp in cand_seen:
-                        continue
-                if state_val and cand_states.get(src) == state_val:
+        for item in validated:
+            src = item["source"]
+            key = item["key"]
+            state_val = item["state"]
+            if key:
+                comp = _dedupe_key(src, key)
+                if comp in cand_seen:
                     continue
-                ev = WatchEvent(
-                    seq=next_seq,
-                    id=f"evt-{next_seq:06d}",
-                    source=src,
-                    at=item["at"],
-                    title=item["title"],
-                    text=item["text"],
-                    url=item["url"],
-                    state=state_val,
-                    key=key,
-                )
-                next_seq += 1
-                if key:
-                    cand_seen[_dedupe_key(src, key)] = ref_day.isoformat()
-                if state_val:
-                    cand_states[src] = state_val
-                accepted.append(ev)
-
-            if not accepted:
-                if cand_offsets != self._state.jsonl_offsets:
-                    self._commit_state_locked(replace(self._state, jsonl_offsets=cand_offsets))
-                return []
-
-            self._assert_safe_watch_path(self.events_dir)
-            self.events_dir.mkdir(parents=True, exist_ok=True)
-            day_path = self.events_dir / f"{ref_day.isoformat()}.jsonl"
-            self._assert_safe_watch_path(day_path)
-            existed = day_path.exists()
-            prev_size = day_path.stat().st_size if existed else 0
-            blob = "".join(json.dumps(ev.to_dict(), ensure_ascii=False) + "\n" for ev in accepted)
-            candidate = replace(
-                self._state,
-                next_event_seq=next_seq,
-                last_state_by_source=cand_states,
-                seen_keys=cand_seen,
-                jsonl_offsets=cand_offsets,
+            if state_val and cand_states.get(src) == state_val:
+                continue
+            ev = WatchEvent(
+                seq=next_seq,
+                id=f"evt-{next_seq:06d}",
+                source=src,
+                at=item["at"],
+                title=item["title"],
+                text=item["text"],
+                url=item["url"],
+                state=state_val,
+                key=key,
             )
+            next_seq += 1
+            if key:
+                cand_seen[_dedupe_key(src, key)] = ref_day.isoformat()
+            if state_val:
+                cand_states[src] = state_val
+            accepted.append(ev)
+
+        if not accepted:
+            if cand_offsets != self._state.jsonl_offsets:
+                self._commit_state_locked(replace(self._state, jsonl_offsets=cand_offsets))
+            return []
+
+        self._assert_safe_watch_path(self.events_dir)
+        self.events_dir.mkdir(parents=True, exist_ok=True)
+        day_path = self.events_dir / f"{ref_day.isoformat()}.jsonl"
+        self._assert_safe_watch_path(day_path)
+        existed = day_path.exists()
+        prev_size = day_path.stat().st_size if existed else 0
+        blob = "".join(json.dumps(ev.to_dict(), ensure_ascii=False) + "\n" for ev in accepted)
+        candidate = replace(
+            self._state,
+            next_event_seq=next_seq,
+            last_state_by_source=cand_states,
+            seen_keys=cand_seen,
+            jsonl_offsets=cand_offsets,
+        )
+        try:
+            with day_path.open("a", encoding="utf-8") as fh:
+                fh.write(blob)
+                fh.flush()
+                os.fsync(fh.fileno())
+            self._commit_state_locked(candidate)
+        except BaseException:
+            # 写事件或提交状态失败时回滚当日 JSONL 尾部，避免残留孤儿事件引发游标死锁或重复 seq 丢事件
             try:
-                with day_path.open("a", encoding="utf-8") as fh:
-                    fh.write(blob)
-                    fh.flush()
-                    os.fsync(fh.fileno())
-                self._commit_state_locked(candidate)
-            except BaseException:
-                # 写事件或提交状态失败时回滚当日 JSONL 尾部，避免残留孤儿事件引发游标死锁或重复 seq 丢事件
-                try:
-                    if existed and day_path.exists():
-                        with day_path.open("r+b") as rb:
-                            rb.truncate(prev_size)
-                            rb.flush()
-                            os.fsync(rb.fileno())
-                    elif not existed and day_path.exists():
-                        day_path.unlink()
-                except OSError:
-                    pass
-                raise
-            return accepted
+                if existed and day_path.exists():
+                    with day_path.open("r+b") as rb:
+                        rb.truncate(prev_size)
+                        rb.flush()
+                        os.fsync(rb.fileno())
+                elif not existed and day_path.exists():
+                    day_path.unlink()
+            except OSError:
+                pass
+            raise
+        return accepted
 
     # 按序读取所有尚未被游标消费的事件（仅返回 seq > event_cursor，遇到损坏日志或重复 seq 立即 fail-loud）
     def read_unconsumed_events(self, *, limit: int = 100) -> list[WatchEvent]:
         max_items = require_positive_int(limit, "limit")
-        with self._lock:
-            cursor = self._state.event_cursor
-            all_events = self._scan_all_events_locked()
-            return [ev for _, ev in all_events if ev.seq > cursor][:max_items]
+        cursor = self._state.event_cursor
+        all_events = self._scan_all_events_locked()
+        return [ev for _, ev in all_events if ev.seq > cursor][:max_items]
 
     # 校验 JSONL 文件名与 (offset, inode) 参数合法性
     @staticmethod
@@ -769,32 +756,29 @@ class WatchStore:
 
     # 读取指定 sources/*.jsonl 文件的上次消费 (offset, inode) 游标
     def get_jsonl_offset(self, filename: str) -> tuple[int, int]:
-        with self._lock:
-            return self._state.jsonl_offsets.get(filename, (0, 0))
+        return self._state.jsonl_offsets.get(filename, (0, 0))
 
     # 候选提交指定 sources/*.jsonl 文件的最新 (offset, inode) 消费游标
     def set_jsonl_offset(self, filename: str, *, offset: int, inode: int) -> None:
         clean_name = self._validate_jsonl_offset_args(filename, offset, inode)
-        with self._lock:
-            if self._state.jsonl_offsets.get(clean_name) == (offset, inode):
-                return
-            next_offsets = dict(self._state.jsonl_offsets)
-            next_offsets[clean_name] = (offset, inode)
-            self._commit_state_locked(replace(self._state, jsonl_offsets=next_offsets))
+        if self._state.jsonl_offsets.get(clean_name) == (offset, inode):
+            return
+        next_offsets = dict(self._state.jsonl_offsets)
+        next_offsets[clean_name] = (offset, inode)
+        self._commit_state_locked(replace(self._state, jsonl_offsets=next_offsets))
 
     # 读取透明 Markdown 状态文件（WATCH.md / inbox.md / notes.md），先查符号链接再查存在性
     def _read_markdown_file(self, path: Path) -> str:
-        with self._lock:
-            self._assert_safe_watch_path(path)
-            if not path.exists():
-                return ""
-            return path.read_text(encoding="utf-8")
+        self._assert_safe_watch_path(path)
+        if not path.exists():
+            return ""
+        return path.read_text(encoding="utf-8")
 
     # 读取 WATCH.md 嘱托正文
     def read_watch_instructions(self) -> str:
         return self._read_markdown_file(self.watch_file)
 
-    # 单锁校验防软链与 64KB 大小上限后原子覆盖写入 WATCH.md 嘱托正文
+    # 校验防软链与 64KB 大小上限后原子覆盖写入 WATCH.md 嘱托正文
     def write_watch_instructions(self, content: str) -> str:
         if not isinstance(content, str):
             raise ValueError("WATCH.md 内容必须是字符串。")
@@ -805,13 +789,12 @@ class WatchStore:
             normalized += "\n"
         if len(normalized.encode("utf-8")) > MAX_WATCH_INSTRUCTIONS_BYTES:
             raise ValueError(f"WATCH.md 内容大小超过上限（{MAX_WATCH_INSTRUCTIONS_BYTES} 字节）。")
-        with self._lock:
-            self._assert_safe_watch_path(self.watch_dir)
-            self.watch_dir.mkdir(parents=True, exist_ok=True)
-            self._assert_safe_watch_path(self.watch_file)
-            if self.watch_file.exists() and not self.watch_file.is_file():
-                raise WatchStoreError(f"WATCH.md 不是普通文件：{self.watch_file}")
-            atomic_write_text(self.watch_file, normalized)
+        self._assert_safe_watch_path(self.watch_dir)
+        self.watch_dir.mkdir(parents=True, exist_ok=True)
+        self._assert_safe_watch_path(self.watch_file)
+        if self.watch_file.exists() and not self.watch_file.is_file():
+            raise WatchStoreError(f"WATCH.md 不是普通文件：{self.watch_file}")
+        atomic_write_text(self.watch_file, normalized)
         return normalized
 
     # 读取 inbox.md 待看正文
@@ -849,73 +832,70 @@ class WatchStore:
             InboxItemDraft(title=title, detail=detail, source=source, url=url),
             ref_now=ref_now,
         )
-        with self._lock:
-            self._assert_safe_watch_path(self.inbox_file)
-            existing = self.inbox_file.read_text(encoding="utf-8") if self.inbox_file.exists() else _INBOX_STARTER
-            body = existing.rstrip("\n") + "\n" + line + "\n"
-            atomic_write_text(self.inbox_file, body)
+        self._assert_safe_watch_path(self.inbox_file)
+        existing = self.inbox_file.read_text(encoding="utf-8") if self.inbox_file.exists() else _INBOX_STARTER
+        body = existing.rstrip("\n") + "\n" + line + "\n"
+        atomic_write_text(self.inbox_file, body)
         return line
 
     # 自动清理 inbox.md 中超过保留期（默认 14 天）的历史待看条目，返回移除条数（PRO-006）
     def prune_expired_inbox(self, *, today: date | None = None) -> int:
         ref_day = today if today is not None else to_shanghai_datetime(self._now_fn()).date()
         cutoff = ref_day - timedelta(days=self.inbox_retention_days)
-        with self._lock:
-            self._assert_safe_watch_path(self.inbox_file)
-            if not self.inbox_file.exists():
-                return 0
-            lines = _split_jsonl_lines(self.inbox_file.read_text(encoding="utf-8"))
-            kept: list[str] = []
-            removed = 0
-            for line in lines:
-                match = _INBOX_DATE_RE.match(line.strip())
-                if match is not None:
-                    item_day = parse_iso_date(match.group(1))
-                    if item_day is not None and item_day < cutoff:
-                        removed += 1
-                        continue
-                kept.append(line)
-            if removed > 0:
-                atomic_write_text(self.inbox_file, "\n".join(kept).rstrip("\n") + "\n")
-            return removed
+        self._assert_safe_watch_path(self.inbox_file)
+        if not self.inbox_file.exists():
+            return 0
+        lines = _split_jsonl_lines(self.inbox_file.read_text(encoding="utf-8"))
+        kept: list[str] = []
+        removed = 0
+        for line in lines:
+            match = _INBOX_DATE_RE.match(line.strip())
+            if match is not None:
+                item_day = parse_iso_date(match.group(1))
+                if item_day is not None and item_day < cutoff:
+                    removed += 1
+                    continue
+            kept.append(line)
+        if removed > 0:
+            atomic_write_text(self.inbox_file, "\n".join(kept).rstrip("\n") + "\n")
+        return removed
 
     # 将 WATCH.md 中已过期的列表项嘱托（跳过标题与代码块，仅处理 - / * 列表项）归档至 archive/YYYY-MM.md（PRO-006）
     def archive_expired_watches(self, *, today: date | None = None) -> int:
         ref_day = today if today is not None else to_shanghai_datetime(self._now_fn()).date()
-        with self._lock:
-            self._assert_safe_watch_path(self.watch_file)
-            if not self.watch_file.exists():
-                return 0
-            lines = _split_jsonl_lines(self.watch_file.read_text(encoding="utf-8"))
-            kept: list[str] = []
-            expired: list[str] = []
-            in_fence = False
-            for line in lines:
-                stripped = line.lstrip()
-                if stripped.startswith(("```", "~~~")):
-                    in_fence = not in_fence
-                    kept.append(line)
-                    continue
-                if not in_fence and stripped.startswith(("- ", "* ")):
-                    until_str = extract_until_date(line)
-                    until_day = parse_iso_date(until_str) if until_str else None
-                    if until_day is not None and until_day < ref_day:
-                        expired.append(line)
-                        continue
+        self._assert_safe_watch_path(self.watch_file)
+        if not self.watch_file.exists():
+            return 0
+        lines = _split_jsonl_lines(self.watch_file.read_text(encoding="utf-8"))
+        kept: list[str] = []
+        expired: list[str] = []
+        in_fence = False
+        for line in lines:
+            stripped = line.lstrip()
+            if stripped.startswith(("```", "~~~")):
+                in_fence = not in_fence
                 kept.append(line)
-            if not expired:
-                return 0
-            archive_path = self.archive_dir / f"{ref_day.strftime('%Y-%m')}.md"
-            self._assert_safe_watch_path(archive_path)
-            existing_archive = (
-                archive_path.read_text(encoding="utf-8")
-                if archive_path.exists()
-                else f"# 过期嘱托归档（{ref_day.strftime('%Y-%m')}）\n"
-            )
-            archived_block = f"\n## 归档于 {ref_day.isoformat()}\n" + "\n".join(expired) + "\n"
-            atomic_write_text(archive_path, existing_archive.rstrip("\n") + "\n" + archived_block)
-            atomic_write_text(self.watch_file, "\n".join(kept).rstrip("\n") + "\n")
-            return len(expired)
+                continue
+            if not in_fence and stripped.startswith(("- ", "* ")):
+                until_str = extract_until_date(line)
+                until_day = parse_iso_date(until_str) if until_str else None
+                if until_day is not None and until_day < ref_day:
+                    expired.append(line)
+                    continue
+            kept.append(line)
+        if not expired:
+            return 0
+        archive_path = self.archive_dir / f"{ref_day.strftime('%Y-%m')}.md"
+        self._assert_safe_watch_path(archive_path)
+        existing_archive = (
+            archive_path.read_text(encoding="utf-8")
+            if archive_path.exists()
+            else f"# 过期嘱托归档（{ref_day.strftime('%Y-%m')}）\n"
+        )
+        archived_block = f"\n## 归档于 {ref_day.isoformat()}\n" + "\n".join(expired) + "\n"
+        atomic_write_text(archive_path, existing_archive.rstrip("\n") + "\n" + archived_block)
+        atomic_write_text(self.watch_file, "\n".join(kept).rstrip("\n") + "\n")
+        return len(expired)
 
     # 向当日 watch/log/YYYY-MM-DD.md 追加一条可读值班判断记录（PRO-005）
     def append_log(self, entry: str, *, now: datetime | None = None) -> Path:
@@ -926,11 +906,10 @@ class WatchStore:
         day_str = ref_now.date().isoformat()
         hm_str = ref_now.strftime("%H:%M:%S")
         log_path = self.log_dir / f"{day_str}.md"
-        with self._lock:
-            self._assert_safe_watch_path(log_path)
-            existing = log_path.read_text(encoding="utf-8") if log_path.exists() else f"# 值班日志（{day_str}）\n"
-            block = f"\n## {hm_str}\n{clean}\n"
-            atomic_write_text(log_path, existing.rstrip("\n") + "\n" + block)
+        self._assert_safe_watch_path(log_path)
+        existing = log_path.read_text(encoding="utf-8") if log_path.exists() else f"# 值班日志（{day_str}）\n"
+        block = f"\n## {hm_str}\n{clean}\n"
+        atomic_write_text(log_path, existing.rstrip("\n") + "\n" + block)
         return log_path
 
     # 滚动清理早于保留期的按日事件日志文件与过期 seen_keys，返回删除的文件数量
@@ -938,23 +917,22 @@ class WatchStore:
         ref_day = today if today is not None else to_shanghai_datetime(self._now_fn()).date()
         cutoff = ref_day - timedelta(days=self.event_retention_days)
         removed_files = 0
-        with self._lock:
-            self._assert_safe_watch_path(self.events_dir)
-            if self.events_dir.exists():
-                if not self.events_dir.is_dir():
-                    raise WatchStoreError(f"事件目录异常（非目录）：{self.events_dir}")
-                for path in sorted(self.events_dir.iterdir()):
-                    match = _EVENT_FILE_RE.match(path.name)
-                    if match is None:
-                        continue
-                    self._assert_safe_watch_path(path)
-                    if not path.is_file():
-                        continue
-                    file_day = parse_iso_date(match.group(1))
-                    if file_day is not None and file_day < cutoff:
-                        path.unlink()
-                        removed_files += 1
-            pruned_seen = self._prune_seen_keys_map(self._state.seen_keys, ref_day=ref_day)
-            if pruned_seen != self._state.seen_keys:
-                self._commit_state_locked(replace(self._state, seen_keys=pruned_seen))
+        self._assert_safe_watch_path(self.events_dir)
+        if self.events_dir.exists():
+            if not self.events_dir.is_dir():
+                raise WatchStoreError(f"事件目录异常（非目录）：{self.events_dir}")
+            for path in sorted(self.events_dir.iterdir()):
+                match = _EVENT_FILE_RE.match(path.name)
+                if match is None:
+                    continue
+                self._assert_safe_watch_path(path)
+                if not path.is_file():
+                    continue
+                file_day = parse_iso_date(match.group(1))
+                if file_day is not None and file_day < cutoff:
+                    path.unlink()
+                    removed_files += 1
+        pruned_seen = self._prune_seen_keys_map(self._state.seen_keys, ref_day=ref_day)
+        if pruned_seen != self._state.seen_keys:
+            self._commit_state_locked(replace(self._state, seen_keys=pruned_seen))
         return removed_files

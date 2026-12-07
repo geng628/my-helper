@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import AsyncIterator
 from datetime import date
 from pathlib import Path
 
@@ -21,7 +21,6 @@ from personal_assistant.ai import (
     TokenUsage,
     UserMessage,
 )
-from personal_assistant.assistant.app import AssistantApp
 from personal_assistant.assistant.compactor import (
     BackgroundCompactor,
     CompactionPolicy,
@@ -48,7 +47,7 @@ from personal_assistant.assistant.prompts import format_compaction_summary
 from plugins.telemetry import TelemetryConfig, TelemetryObserver
 
 
-# 可录制请求并按队列或动态回调返回中立消息的测试模型（实现 ModelInvoker）
+# 可录制请求并按队列或动态回调返回中立消息的异步测试模型（实现 ModelInvoker）
 class _ScriptedLLM:
     # 初始化预设回复序列或动态回调函数
     def __init__(self, responder: list[str] | object) -> None:
@@ -56,8 +55,8 @@ class _ScriptedLLM:
         self.requests: list[Context] = []
         self.last_usage: TokenUsage | None = None
 
-    # 同步生成下一条响应并记录请求上下文
-    def complete(
+    # 异步生成下一条响应并记录请求上下文
+    async def complete(
         self,
         context: Context,
         options: StreamOptions | None = None,
@@ -76,20 +75,24 @@ class _ScriptedLLM:
         item = self._responder.pop(0)
         return AssistantMessage.from_text(str(item), stop_reason="stop", usage=self.last_usage)
 
-    # 流式入口委派 complete 并产出标准 StreamDone 事件
-    def stream(
+    # 异步流式入口委派 complete 并产出标准 StreamDone 事件
+    async def stream(
         self,
         context: Context,
         options: StreamOptions | None = None,
-    ) -> Iterator[AssistantMessageEvent]:
-        msg = self.complete(context, options)
+    ) -> AsyncIterator[AssistantMessageEvent]:
+        msg = await self.complete(context, options)
         if msg.text:
             yield TextDelta(content_index=0, text=msg.text, partial=msg)
         yield StreamDone(reason="stop", message=msg, usage=msg.usage or self.last_usage)
 
+    # 异步关闭空操作
+    async def aclose(self) -> None:
+        return None
+
 
 # 不变量 1：双独立游标（consolidated_until_id 与 compacted_until_id）、旧库自动迁移以及 [compact->consolidate] 与 [consolidate->compact] 顺序无关性
-def test_dual_independent_cursors_migration_and_order_independence(tmp_path: Path) -> None:
+async def test_dual_independent_cursors_migration_and_order_independence(tmp_path: Path) -> None:
     # 1. 验证旧版 session_compactions（缺少 retry_failures / degraded 列）初始化时幂等自动迁移
     legacy_db = tmp_path / "legacy.sqlite3"
     conn = sqlite3.connect(legacy_db)
@@ -117,43 +120,43 @@ def test_dual_independent_cursors_migration_and_order_independence(tmp_path: Pat
     finally:
         conn.close()
 
-    migrated = StateStore(legacy_db)
+    migrated = await StateStore.open(legacy_db)
     try:
-        comp_legacy = migrated.get_compaction("legacy-1")
+        comp_legacy = await migrated.get_compaction("legacy-1")
         assert comp_legacy["summary"] == "历史旧摘要"
         assert comp_legacy["compacted_until_id"] == 2
         assert comp_legacy["retry_failures"] == 0
         assert comp_legacy["degraded"] is False
     finally:
-        migrated.close()
+        await migrated.close()
 
     # 2. 验证 advance_consolidation_cursor 与 save_compaction 互不覆盖、互不阻塞且单调递增
-    store = StateStore(tmp_path / "dual.sqlite3")
+    store = await StateStore.open(tmp_path / "dual.sqlite3")
     try:
         for idx in range(3):
-            store.append_turn("s-dual", f"用户消息 {idx}", f"助手消息 {idx}")
-        store.save_compaction("s-dual", "压缩前情摘要", 2)
-        assert store.get_compaction("s-dual")["compacted_until_id"] == 2
-        assert store.get_consolidation_cursor("s-dual")["consolidated_until_id"] == 0
+            await store.append_turn("s-dual", f"用户消息 {idx}", f"助手消息 {idx}")
+        await store.save_compaction("s-dual", "压缩前情摘要", 2)
+        assert (await store.get_compaction("s-dual"))["compacted_until_id"] == 2
+        assert (await store.get_consolidation_cursor("s-dual"))["consolidated_until_id"] == 0
 
         # unconsolidated_messages 必须完全无视 compacted_until_id=2，仍返回全部 6 条原始消息
-        uncons_all = store.unconsolidated_messages("s-dual")
+        uncons_all = await store.unconsolidated_messages("s-dual")
         assert [int(str(m["id"])) for m in uncons_all] == [1, 2, 3, 4, 5, 6]
 
-        store.advance_consolidation_cursor("s-dual", 4)
-        assert store.get_consolidation_cursor("s-dual")["consolidated_until_id"] == 4
-        assert [int(str(m["id"])) for m in store.unconsolidated_messages("s-dual")] == [5, 6]
+        await store.advance_consolidation_cursor("s-dual", 4)
+        assert (await store.get_consolidation_cursor("s-dual"))["consolidated_until_id"] == 4
+        assert [int(str(m["id"])) for m in await store.unconsolidated_messages("s-dual")] == [5, 6]
         # 读路径游标与摘要纹丝不动
-        assert store.get_compaction("s-dual")["compacted_until_id"] == 2
-        assert store.get_compaction("s-dual")["summary"] == "压缩前情摘要"
+        assert (await store.get_compaction("s-dual"))["compacted_until_id"] == 2
+        assert (await store.get_compaction("s-dual"))["summary"] == "压缩前情摘要"
 
         # 单调回退保护：较小游标不会覆盖较大游标
-        store.advance_consolidation_cursor("s-dual", 1)
-        store.save_compaction("s-dual", "更旧摘要", 1)
-        assert store.get_consolidation_cursor("s-dual")["consolidated_until_id"] == 4
-        assert store.get_compaction("s-dual")["compacted_until_id"] == 2
+        await store.advance_consolidation_cursor("s-dual", 1)
+        await store.save_compaction("s-dual", "更旧摘要", 1)
+        assert (await store.get_consolidation_cursor("s-dual"))["consolidated_until_id"] == 4
+        assert (await store.get_compaction("s-dual"))["compacted_until_id"] == 2
     finally:
-        store.close()
+        await store.close()
 
     # 3. 顺序无关性与“派生不作源”验证：[compact -> consolidate] 与 [consolidate -> compact] 在同一 raw_log 上产出一致记忆与摘要
     cons_json = json.dumps(
@@ -173,14 +176,14 @@ def test_dual_independent_cursors_migration_and_order_independence(tmp_path: Pat
     ref_day = date(2026, 12, 1)
 
     # 准备两份完全同源的 raw_log 环境
-    def _run_order(subdir: str, first: str) -> dict[str, object]:
+    async def _run_order(subdir: str, first: str) -> dict[str, object]:
         root = tmp_path / subdir
-        st = StateStore(root / "data" / "state" / "chat.sqlite3")
+        st = await StateStore.open(root / "data" / "state" / "chat.sqlite3")
         mem = MemoryStore(root / "data")
         try:
-            st.append_turn("idem-1", "星河网关端口改成 8443", "已记录 8443 端口。")
-            st.append_turn("idem-1", "存储引擎继续用 SQLite", "收到。")
-            st.append_turn("idem-1", "今天先到这里", "好的。")
+            await st.append_turn("idem-1", "星河网关端口改成 8443", "已记录 8443 端口。")
+            await st.append_turn("idem-1", "存储引擎继续用 SQLite", "收到。")
+            await st.append_turn("idem-1", "今天先到这里", "好的。")
             cons_llm = _ScriptedLLM([cons_json])
             comp_llm = _ScriptedLLM([comp_json])
             consolidator = MemoryConsolidator(
@@ -203,28 +206,28 @@ def test_dual_independent_cursors_migration_and_order_independence(tmp_path: Pat
                 ),
             )
             if first == "compact":
-                compactor.compact_once("idem-1")
-                consolidator.consolidate_once("idem-1", today=ref_day)
+                await compactor.compact_once("idem-1")
+                await consolidator.consolidate_once("idem-1", today=ref_day)
             else:
-                consolidator.consolidate_once("idem-1", today=ref_day)
-                compactor.compact_once("idem-1")
+                await consolidator.consolidate_once("idem-1", today=ref_day)
+                await compactor.compact_once("idem-1")
 
             cons_msg = cons_llm.requests[0].messages[0]
             assert isinstance(cons_msg, UserMessage)
-            diag = st.cursor_diagnostics("idem-1")
+            diag = await st.cursor_diagnostics("idem-1")
             return {
                 "cons_prompt": cons_msg.content,
                 "projects_md": (mem.memory_dir / "projects.md").read_text(encoding="utf-8"),
                 "memory_md": mem.read_memory_index(),
-                "compaction": st.get_compaction("idem-1"),
-                "consolidation": st.get_consolidation_cursor("idem-1"),
+                "compaction": await st.get_compaction("idem-1"),
+                "consolidation": await st.get_consolidation_cursor("idem-1"),
                 "diag": diag,
             }
         finally:
-            st.close()
+            await st.close()
 
-    res_compact_first = _run_order("order_a", "compact")
-    res_consolidate_first = _run_order("order_b", "consolidate")
+    res_compact_first = await _run_order("order_a", "compact")
+    res_consolidate_first = await _run_order("order_b", "consolidate")
 
     # 两种执行顺序喂给 MemoryConsolidator 的原始对话转录必须逐字节一致，且绝不含压缩摘要文本
     assert res_compact_first["cons_prompt"] == res_consolidate_first["cons_prompt"]
@@ -251,6 +254,8 @@ def test_dual_independent_cursors_migration_and_order_independence(tmp_path: Pat
 def test_hot_chat_kv_cache_isolation_and_mixed_write_triggers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from personal_assistant.assistant.app import AssistantApp
+
     # 1. 热聊期后台沉淀（写盘 + 推进 consolidated_until_id）期间保持 system_prompt 与 messages[] 前缀 100% 稳定（prefix_breaks == 0）
     fake_now = [1000.0]
     chat_llm = _ScriptedLLM(["答1", "答2", "答3"])
@@ -391,69 +396,68 @@ def test_hot_chat_kv_cache_isolation_and_mixed_write_triggers(
 
 
 # 不变量 3：高水位压缩失败预算退化（retry_budget=2 -> degraded=True）与零 LLM 确定性省略窗口兜底及 /refresh 恢复
-def test_compaction_retry_budget_degradation_and_deterministic_elision_fallback(tmp_path: Path) -> None:
-    # 1. 验证 LLM 连续失败达到 retry_budget=2 时：冻结游标、degraded=True、阻止后续 select_batch，且 /refresh 清除降级状态
+async def test_compaction_retry_budget_degradation_and_deterministic_elision_fallback(tmp_path: Path) -> None:
+    # 1. 验证 LLM 连续失败达到 retry_budget=2 时：冻结游标、degraded=True、阻止后续 select_batch，且 reset_compaction_degraded 清除降级状态
     comp_calls = [0]
 
-    # 总是抛异常的故障模型（实现 ModelInvoker）
+    # 总是抛异常的故障模型（实现异步 ModelInvoker）
     def _failing_comp(_self: _ScriptedLLM, _ctx: Context) -> AssistantMessage:
         comp_calls[0] += 1
         raise RuntimeError("compactor upstream timeout")
 
-    chat_llm = _ScriptedLLM(["回复1", "回复2", "回复3"])
     fail_comp_llm = _ScriptedLLM(_failing_comp)
-    app = AssistantApp(
-        data_root=tmp_path / "degrade_data",
-        llm=chat_llm,
-        compactor_llm=fail_comp_llm,
-        compaction_policy=CompactionPolicy(
-            max_active_messages=4,
-            max_active_chars=10_000,
-            keep_recent_messages=2,
-            min_batch_messages=2,
-            retry_budget=2,
-        ),
-        auto_consolidate=False,
-        auto_compact=True,
-    )
+    state = await StateStore.open(tmp_path / "degrade_data" / "state" / "chat.sqlite3")
     try:
-        app.chat("第一句", chat_id="deg-1")
-        r2 = app.chat("第二句", chat_id="deg-1")
-        assert r2["compaction_scheduled"] is True
-        app.wait_for_compaction(timeout=5.0)
+        compactor = SessionCompactor(
+            state,
+            fail_comp_llm,
+            policy=CompactionPolicy(
+                max_active_messages=4,
+                max_active_chars=10_000,
+                keep_recent_messages=2,
+                min_batch_messages=2,
+                retry_budget=2,
+            ),
+        )
+        bg_compactor = BackgroundCompactor(compactor)
+        await state.append_turn("deg-1", "第一句", "回复1")
+        await state.append_turn("deg-1", "第二句", "回复2")
+
+        assert await bg_compactor.maybe_schedule("deg-1") is True
+        await bg_compactor.wait(timeout=5.0)
         assert comp_calls[0] == 1
-        comp_after_1 = app.state.get_compaction("deg-1")
+        comp_after_1 = await state.get_compaction("deg-1")
         assert comp_after_1["compacted_until_id"] == 0
         assert comp_after_1["retry_failures"] == 1
         assert comp_after_1["degraded"] is False
 
         # 手动重置后台退避计时后触发第 2 次失败，跨过 retry_budget=2 进入降级态
-        app.background_compactor._runner._failures.clear()  # noqa: SLF001
-        assert app.background_compactor.maybe_schedule("deg-1") is True
-        app.wait_for_compaction(timeout=5.0)
+        bg_compactor._runner._failures.clear()  # noqa: SLF001
+        assert await bg_compactor.maybe_schedule("deg-1") is True
+        await bg_compactor.wait(timeout=5.0)
         assert comp_calls[0] == 2
-        comp_after_2 = app.state.get_compaction("deg-1")
+        comp_after_2 = await state.get_compaction("deg-1")
         assert comp_after_2["compacted_until_id"] == 0
         assert comp_after_2["retry_failures"] == 2
         assert comp_after_2["degraded"] is True
 
         # 处于降级态后，select_batch 必须立即返回 None 且不再调用 compactor LLM
-        assert app.compactor.select_batch("deg-1") is None
-        assert app.background_compactor.maybe_schedule("deg-1") is False
+        assert await compactor.select_batch("deg-1") is None
+        assert await bg_compactor.maybe_schedule("deg-1") is False
         assert comp_calls[0] == 2
 
-        comp_status = app.status()["compaction"]
-        assert isinstance(comp_status, dict)
-        assert float(str(comp_status["degraded_sessions_ratio"])) == 1.0
+        stats = await state.degraded_session_stats()
+        assert float(str(stats["degraded_sessions_ratio"])) == 1.0
 
-        # reset_session_prompt(chat_id) 清除 degraded=False 与 retry_failures=0，允许重新选批
-        app.reset_session_prompt("deg-1")
-        comp_reset = app.state.get_compaction("deg-1")
+        # reset_compaction_degraded(chat_id) 清除 degraded=False 与 retry_failures=0，允许重新选批
+        await state.reset_compaction_degraded("deg-1")
+        comp_reset = await state.get_compaction("deg-1")
         assert comp_reset["degraded"] is False
         assert comp_reset["retry_failures"] == 0
-        assert app.compactor.select_batch("deg-1") is not None
+        assert await compactor.select_batch("deg-1") is not None
+        await bg_compactor.aclose()
     finally:
-        app.close()
+        await state.close()
 
     # 2. 验证确定性窗口省略仅引用持久化整数 id 消息，切块区间内逐字节稳定，并渲染进 <system-reminder>
     mixed_elided = [
@@ -625,7 +629,7 @@ def test_unified_memory_envelope_and_raw_span_roundtrip(tmp_path: Path) -> None:
 
 
 # 不变量 5：读写分离指标——CacheMonitor.uncached_tokens_per_call 与 TelemetryObserver.background.by_kind
-def test_separated_read_write_metrics_cache_and_telemetry(tmp_path: Path) -> None:
+async def test_separated_read_write_metrics_cache_and_telemetry(tmp_path: Path) -> None:
     # 1. CacheMonitor.summary() 计算 uncached_tokens_per_call（含 cache_write_tokens）
     monitor = CacheMonitor()
     assert monitor.summary()["uncached_tokens_per_call"] is None
@@ -688,51 +692,49 @@ def test_separated_read_write_metrics_cache_and_telemetry(tmp_path: Path) -> Non
     assert comp_stats["completion_tokens"] == 25
     assert comp_stats["last_error"] == "RuntimeError: bad json"
 
-    # 3. 端到端通过 AssistantApp 同时调度后台沉淀与后台压缩，验证 TelemetryObserver 分账准确
-    repo_root = Path(__file__).resolve().parent.parent
-    chat_llm = _ScriptedLLM(["答1", "答2"])
-    cons_llm = _ScriptedLLM(
-        [
-            json.dumps({"memories": []}, ensure_ascii=False),
-        ]
-    )
-    comp_llm = _ScriptedLLM(
-        [
-            json.dumps({"session_summary": "已完成两轮问答。"}, ensure_ascii=False),
-        ]
-    )
-    # 绑定 usage 以便 TelemetryObserver 统计各后台路径 Token
+    # 3. 通过纯异步 BackgroundConsolidator 与 BackgroundCompactor 同时调度，验证 TelemetryObserver 分账准确
+    from personal_assistant.assistant.consolidator import BackgroundConsolidator
+
+    cons_llm = _ScriptedLLM([json.dumps({"memories": []}, ensure_ascii=False)])
+    comp_llm = _ScriptedLLM([json.dumps({"session_summary": "已完成两轮问答。"}, ensure_ascii=False)])
     cons_llm.last_usage = TokenUsage(prompt_tokens=80, cached_tokens=20, completion_tokens=10)
     comp_llm.last_usage = TokenUsage(prompt_tokens=150, cached_tokens=50, completion_tokens=20)
-    app = AssistantApp(
-        data_root=tmp_path / "e2e_metrics",
-        config_path=repo_root / "config" / "tools.json",
-        project_root=repo_root,
-        llm=chat_llm,
-        consolidator_llm=cons_llm,
-        compactor_llm=comp_llm,
-        consolidation_policy=ConsolidationPolicy(
-            max_unconsolidated_messages=4,
-            keep_recent_messages=0,
-            min_batch_messages=2,
-        ),
-        compaction_policy=CompactionPolicy(
-            max_active_messages=4,
-            keep_recent_messages=2,
-            min_batch_messages=2,
-        ),
-    )
+    e2e_obs = TelemetryObserver(TelemetryConfig(max_sessions=8))
+    state = await StateStore.open(tmp_path / "e2e_metrics" / "state" / "chat.sqlite3")
+    memory = MemoryStore(tmp_path / "e2e_metrics")
     try:
-        app.chat("第一句", chat_id="e2e-m")
-        app.chat("第二句", chat_id="e2e-m")
-        app.wait_for_consolidation(timeout=5.0)
-        app.wait_for_compaction(timeout=5.0)
-        st = app.status()
-        telemetry_map = st["telemetry"]
-        assert isinstance(telemetry_map, dict)
-        tele_snap = telemetry_map["telemetry"]
-        assert isinstance(tele_snap, dict)
-        e2e_bg = tele_snap["background"]
+        await state.append_turn("e2e-m", "第一句", "答1")
+        await state.append_turn("e2e-m", "第二句", "答2")
+        bg_cons = BackgroundConsolidator(
+            MemoryConsolidator(
+                state,
+                memory,
+                cons_llm,
+                policy=ConsolidationPolicy(
+                    max_unconsolidated_messages=4,
+                    keep_recent_messages=0,
+                    min_batch_messages=2,
+                ),
+            ),
+            on_event=e2e_obs.on_event,
+        )
+        bg_comp = BackgroundCompactor(
+            SessionCompactor(
+                state,
+                comp_llm,
+                policy=CompactionPolicy(
+                    max_active_messages=4,
+                    keep_recent_messages=2,
+                    min_batch_messages=2,
+                ),
+            ),
+            on_event=e2e_obs.on_event,
+        )
+        assert await bg_cons.maybe_schedule("e2e-m") is True
+        assert await bg_comp.maybe_schedule("e2e-m") is True
+        await bg_cons.wait(timeout=5.0)
+        await bg_comp.wait(timeout=5.0)
+        e2e_bg = e2e_obs.snapshot()["background"]
         assert isinstance(e2e_bg, dict)
         e2e_by_kind = e2e_bg["by_kind"]
         assert isinstance(e2e_by_kind, dict)
@@ -740,22 +742,23 @@ def test_separated_read_write_metrics_cache_and_telemetry(tmp_path: Path) -> Non
         assert e2e_by_kind["consolidation"]["prompt_tokens"] == 80
         assert e2e_by_kind["compaction"]["runs"] == 1
         assert e2e_by_kind["compaction"]["prompt_tokens"] == 150
+        await bg_cons.aclose()
+        await bg_comp.aclose()
     finally:
-        app.close()
+        await state.close()
 
 
 # 回归测试：SQLite 写竞争超时后全部写入口必须立即 rollback，绝不泄漏 in_transaction 或触发永久 SQLITE_BUSY_SNAPSHOT
-def test_state_store_write_contention_rolls_back_all_mutators_without_snapshot_poisoning(tmp_path: Path) -> None:
-    import sqlite3
-
+async def test_state_store_write_contention_rolls_back_all_mutators_without_snapshot_poisoning(tmp_path: Path) -> None:
     db_path = tmp_path / "state" / "contention.db"
-    store = StateStore(db_path)
+    store = await StateStore.open(db_path)
     ext = sqlite3.connect(db_path, isolation_level=None)
     try:
         # 先写入基线行，确保 reset_compaction_degraded 等 UPDATE 路径命中真实存在记录
-        store.append_message("s1", "user", "seed")
-        store.save_compaction("s1", "基线摘要", 1)
-        store.conn.execute("PRAGMA busy_timeout=10").close()
+        await store.append_message("s1", "user", "seed")
+        await store.save_compaction("s1", "基线摘要", 1)
+        async with store.conn.execute("PRAGMA busy_timeout=10"):
+            pass
 
         mutators = [
             ("append_message", lambda: store.append_message("s1", "user", "blocked")),
@@ -772,7 +775,7 @@ def test_state_store_write_contention_rolls_back_all_mutators_without_snapshot_p
             ext.execute("BEGIN IMMEDIATE")
             try:
                 with pytest.raises(sqlite3.OperationalError):
-                    fn()
+                    await fn()
                 assert store.conn.in_transaction is False, f"{label} 写失败后泄漏 in_transaction=True"
                 ext.execute(
                     "INSERT INTO messages (chat_id, role, content, created_at, source) VALUES (?, ?, ?, ?, ?)",
@@ -786,12 +789,13 @@ def test_state_store_write_contention_rolls_back_all_mutators_without_snapshot_p
 
             # 若前一次失败泄漏悬挂事务，此处会卡在陈旧快照、WAL busy=1 且后续写永久报 SQLITE_BUSY_SNAPSHOT
             assert store.conn.in_transaction is False, f"{label} 后连接仍滞留事务"
-            assert store.count_messages("s1") == 1 + idx * 2 - 1, f"{label} 后读取被陈旧快照阻塞"
-            ckpt = store.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            assert await store.count_messages("s1") == 1 + idx * 2 - 1, f"{label} 后读取被陈旧快照阻塞"
+            async with store.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)") as cur:
+                ckpt = await cur.fetchone()
             assert ckpt is not None and int(ckpt[0]) == 0, f"{label} 后 WAL checkpoint busy={ckpt!r}"
-            new_id = store.append_message("s1", "assistant", f"after-{label}")
+            new_id = await store.append_message("s1", "assistant", f"after-{label}")
             assert new_id > 0
             assert store.conn.in_transaction is False
     finally:
         ext.close()
-        store.close()
+        await store.close()

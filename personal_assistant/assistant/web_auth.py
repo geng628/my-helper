@@ -8,7 +8,6 @@ import json
 import math
 import os
 import secrets
-import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
@@ -94,7 +93,7 @@ def _is_sha256_hex(value: object) -> bool:
     return isinstance(value, str) and len(value) == 64 and all(ch in _HEX_CHARS for ch in value)
 
 
-# 纯标准库 Web 一次性登录票据与 HMAC Cookie 会话存储（线程安全 + 跨进程目录文件锁 + 防符号链接 + 0600 原子写盘）
+# 纯标准库 Web 一次性登录票据与 HMAC Cookie 会话存储（单线程无内部锁 + POSIX 跨进程目录文件锁 + 防符号链接 + 0600 原子写盘）
 class WebAuthStore:
     # 绑定数据根目录与票据/会话有效期（启动期绝不提前写盘，构造即拒绝符号链接数据目录）
     def __init__(
@@ -115,7 +114,6 @@ class WebAuthStore:
         self.ticket_ttl_seconds = require_positive_int(ticket_ttl_seconds, "ticket_ttl_seconds")
         self.session_ttl_seconds = require_positive_int(session_ttl_seconds, "session_ttl_seconds")
         self._now_fn = now_fn if now_fn is not None else time.time
-        self._lock = threading.Lock()
         self._cached_secret: tuple[tuple[int, int, int, int], str] | None = None
 
     # 校验数据目录、state 目录与目标鉴权文件均非符号链接（先于 exists 检测，同时拦截悬空软链）
@@ -129,28 +127,27 @@ class WebAuthStore:
             if target.exists() and not target.is_file():
                 raise ValueError(f"鉴权文件不是普通文件：{target}")
 
-    # 持有进程内互斥锁并在 POSIX 上加目录级 flock 跨进程排他锁（保障 --login-url 与运行中服务端并发安全）
+    # 在 POSIX 上加目录级 fcntl.flock 跨进程排他锁（保障独立 --login-url 进程与运行中服务端并发安全）
     @contextlib.contextmanager
     def _acquire_state_lock(self, *, create_dir: bool) -> Iterator[None]:
-        with self._lock:
+        self._assert_safe_paths(self.token_path, self.tickets_path)
+        if create_dir:
+            ensure_private_dir(self.state_dir, mode=0o700, label="状态目录")
             self._assert_safe_paths(self.token_path, self.tickets_path)
-            if create_dir:
-                ensure_private_dir(self.state_dir, mode=0o700, label="状态目录")
-                self._assert_safe_paths(self.token_path, self.tickets_path)
-            dir_fd: int | None = None
-            try:
-                if _FCNTL is not None and self.state_dir.is_dir():
-                    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-                    dir_fd = os.open(self.state_dir, open_flags)
-                    _FCNTL.flock(dir_fd, _FCNTL.LOCK_EX)
-                yield
-            finally:
-                if dir_fd is not None:
-                    try:
-                        if _FCNTL is not None:
-                            _FCNTL.flock(dir_fd, _FCNTL.LOCK_UN)
-                    finally:
-                        os.close(dir_fd)
+        dir_fd: int | None = None
+        try:
+            if _FCNTL is not None and self.state_dir.is_dir():
+                open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                dir_fd = os.open(self.state_dir, open_flags)
+                _FCNTL.flock(dir_fd, _FCNTL.LOCK_EX)
+            yield
+        finally:
+            if dir_fd is not None:
+                try:
+                    if _FCNTL is not None:
+                        _FCNTL.flock(dir_fd, _FCNTL.LOCK_UN)
+                finally:
+                    os.close(dir_fd)
 
     # 读取已存在的磁盘主密钥（不存在时返回 None 且绝不写盘；基于 stat 校验防缓存陈旧，空文件直接 fail-loud）
     def _read_existing_secret_locked(self) -> str | None:
@@ -306,8 +303,7 @@ class WebAuthStore:
 
     # 解析 Cookie 请求头中的 my_helper_session 并按主密钥恒定时间校验 HMAC 签名与有效期
     def verify_session_cookie(self, cookie_header: str) -> bool:
-        with self._lock:
-            secret = self._read_existing_secret_locked()
+        secret = self._read_existing_secret_locked()
         if secret is None or not isinstance(cookie_header, str) or not cookie_header.strip():
             return False
         now = float(self._now_fn())
@@ -320,8 +316,7 @@ class WebAuthStore:
 
     # 恒定时间校验 Authorization: Bearer 请求头（支持主密钥及可选显式覆盖令牌）
     def verify_bearer(self, auth_header: str, *, extra_token: str | None = None) -> bool:
-        with self._lock:
-            secret = self._read_existing_secret_locked()
+        secret = self._read_existing_secret_locked()
         candidates: list[str] = []
         if secret is not None:
             candidates.append(secret)

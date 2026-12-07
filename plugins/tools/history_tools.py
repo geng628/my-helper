@@ -1,12 +1,15 @@
-"""只读增量 FTS5 历史对话检索插件：免改写 chat_history.sqlite3 结构，直接复用双语分词与 BM25 门控检索过往原文。"""
+"""全异步只读增量 FTS5 历史对话检索插件：基于 aiosqlite 只读连接同步源库，免改写表结构并彻底去线程锁。"""
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import sqlite3
-import threading
 from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+
+import aiosqlite
 
 from personal_assistant.agent.tools import tool
 from personal_assistant.shared.output_truncation import truncate_utf8
@@ -53,12 +56,13 @@ class HistoryHit:
     prev_matched: bool = False
 
 
-# 单个 chat_history.sqlite3 对应的内存增量 FTS5 索引容器（只读同步，零表结构侵入）
+# 单个 chat_history.sqlite3 对应的内存增量 FTS5 索引容器（aiosqlite 只读同步，零表结构侵入，零线程锁）
 class _HistoryFTSIndex:
-    # 初始化内存 SQLite FTS5 表结构、线程锁与增量同步游标
+    # 初始化内存 SQLite FTS5 表结构、协程串行锁与增量同步游标
     def __init__(self) -> None:
-        self._lock = threading.RLock()
-        self.conn = sqlite3.connect(":memory:", check_same_thread=False)
+        self._lock: asyncio.Lock | None = None
+        self._lock_loop: asyncio.AbstractEventLoop | None = None
+        self.conn = sqlite3.connect(":memory:")
         self.conn.execute(
             """
             CREATE TABLE msg_meta (
@@ -86,11 +90,22 @@ class _HistoryFTSIndex:
         self.last_tokens_by_chat: dict[str, str] = {}
         self._active_users = 0
         self._retired = False
+        self._closed = False
 
-    # 线程安全地关闭内存 FTS5 连接
+    # 按需在当前运行事件循环内获取协程串行锁（跨新事件循环自动重建，隔离多协程并发 sync 与 search）
+    def _get_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._lock is None or self._lock_loop is not loop:
+            self._lock = asyncio.Lock()
+            self._lock_loop = loop
+        return self._lock
+
+    # 幂等关闭内存 FTS5 连接
     def close(self) -> None:
-        with self._lock:
-            self.conn.close()
+        if self._closed:
+            return
+        self._closed = True
+        self.conn.close()
 
     # 清空内存索引与游标状态，用于库文件重建或切换时的干净重置
     def _reset(self) -> None:
@@ -101,8 +116,8 @@ class _HistoryFTSIndex:
         self.indexed_count = 0
         self.last_tokens_by_chat.clear()
 
-    # 以只读 URI 模式打开源库并按 id > last_indexed_id 增量同步新消息（检测到删库重建时自动重置）
-    def sync(self, db_path: Path) -> bool:
+    # 以 aiosqlite 只读 URI 模式异步打开源库并按 id > last_indexed_id 增量同步新消息（检测到删库重建时自动重置）
+    async def sync(self, db_path: Path) -> bool:
         resolved = db_path.resolve()
         try:
             st = resolved.stat()
@@ -112,13 +127,14 @@ class _HistoryFTSIndex:
             return False
 
         ro_uri = f"{resolved.as_uri()}?mode=ro"
-        ro_conn: sqlite3.Connection | None = None
+        ro_conn: aiosqlite.Connection | None = None
         try:
-            ro_conn = sqlite3.connect(ro_uri, uri=True, timeout=5.0)
+            ro_conn = await aiosqlite.connect(ro_uri, uri=True, timeout=5.0)
             try:
-                stat_row = ro_conn.execute(
+                async with ro_conn.execute(
                     "SELECT COALESCE(MAX(id), 0), COUNT(*) FROM messages"
-                ).fetchone()
+                ) as cur:
+                    stat_row = await cur.fetchone()
             except sqlite3.OperationalError:
                 self._reset()
                 self.db_ino = -1
@@ -137,7 +153,7 @@ class _HistoryFTSIndex:
             if max_id == self.last_indexed_id and total_count == self.indexed_count:
                 return True
 
-            rows = ro_conn.execute(
+            async with ro_conn.execute(
                 """
                 SELECT id, chat_id, role, content, created_at
                 FROM messages
@@ -145,14 +161,16 @@ class _HistoryFTSIndex:
                 ORDER BY id ASC
                 """,
                 (self.last_indexed_id,),
-            ).fetchall()
+            ) as cur:
+                rows = list(await cur.fetchall())
         except sqlite3.Error:
             self._reset()
             self.db_ino = -1
             return False
         finally:
             if ro_conn is not None:
-                ro_conn.close()
+                with contextlib.suppress(Exception):
+                    await asyncio.shield(ro_conn.close())
 
         if not rows:
             return True
@@ -191,8 +209,8 @@ class _HistoryFTSIndex:
         self.indexed_count = pending_count
         return True
 
-    # 同步只读快照后执行 BM25 + 词覆盖率双门控检索，并拼装同会话相邻上下文窗口
-    def search(
+    # 异步同步只读快照后执行 BM25 + 词覆盖率双门控检索，并拼装同会话相邻上下文窗口
+    async def search(
         self,
         db_path: Path,
         query: str,
@@ -216,8 +234,8 @@ class _HistoryFTSIndex:
         min_matched = 2 if len(query_set) >= 4 else 1
         candidate_limit = max(limit_val * 12, 60)
 
-        with self._lock:
-            if not self.sync(db_path):
+        async with self._get_lock():
+            if not await self.sync(db_path):
                 return []
 
             rows = self.conn.execute(
@@ -324,7 +342,11 @@ class _HistoryFTSIndex:
                 ).fetchall()
                 ctx_rows = [
                     *((int(r[0]), str(r[1]), str(r[2]), str(r[3])) for r in reversed(prev_rows)),
-                    *((int(cur_row[0]), str(cur_row[1]), str(cur_row[2]), str(cur_row[3])) for _ in (0,) if cur_row),
+                    *(
+                        (int(cur_row[0]), str(cur_row[1]), str(cur_row[2]), str(cur_row[3]))
+                        for _ in (0,)
+                        if cur_row
+                    ),
                     *((int(r[0]), str(r[1]), str(r[2]), str(r[3])) for r in next_rows),
                 ]
                 hits.append(
@@ -341,38 +363,34 @@ class _HistoryFTSIndex:
             return hits
 
 
-_CACHE_LOCK = threading.RLock()
 _HISTORY_INDICES: OrderedDict[Path, _HistoryFTSIndex] = OrderedDict()
 
 
-# 借出并钉住指定数据库路径对应的有界 LRU 增量索引（在 _CACHE_LOCK 外关闭无人使用的淘汰项）
+# 借出并钉住指定数据库路径对应的有界 LRU 增量索引（单线程无锁原子操作，淘汰项延迟至租约归零再关闭）
 def _checkout_history_index(db_path: Path) -> _HistoryFTSIndex:
     key = db_path.resolve()
     to_close: list[_HistoryFTSIndex] = []
-    with _CACHE_LOCK:
-        index = _HISTORY_INDICES.get(key)
-        if index is not None:
-            _HISTORY_INDICES.move_to_end(key)
-        else:
-            index = _HistoryFTSIndex()
-            _HISTORY_INDICES[key] = index
-        index._active_users += 1
-        while len(_HISTORY_INDICES) > MAX_CACHED_DBS:
-            _, oldest = _HISTORY_INDICES.popitem(last=False)
-            oldest._retired = True
-            if oldest._active_users == 0:
-                to_close.append(oldest)
+    index = _HISTORY_INDICES.get(key)
+    if index is not None:
+        _HISTORY_INDICES.move_to_end(key)
+    else:
+        index = _HistoryFTSIndex()
+        _HISTORY_INDICES[key] = index
+    index._active_users += 1
+    while len(_HISTORY_INDICES) > MAX_CACHED_DBS:
+        _, oldest = _HISTORY_INDICES.popitem(last=False)
+        oldest._retired = True
+        if oldest._active_users == 0:
+            to_close.append(oldest)
     for old_idx in to_close:
         old_idx.close()
     return index
 
 
-# 释放索引租约并在该索引已被 LRU 淘汰且无其他并发使用时关闭底层连接
+# 释放索引租约并在该索引已被 LRU 淘汰且无其他并发协程使用时关闭底层内存连接
 def _release_history_index(index: _HistoryFTSIndex) -> None:
-    with _CACHE_LOCK:
-        index._active_users = max(0, index._active_users - 1)
-        should_close = index._retired and index._active_users == 0
-    if should_close:
+    index._active_users = max(0, index._active_users - 1)
+    if index._retired and index._active_users == 0:
         index.close()
 
 
@@ -417,8 +435,8 @@ def format_history_hits(hits: list[HistoryHit]) -> str:
     return truncate_utf8("\n\n".join(blocks), MAX_OUTPUT_BYTES)
 
 
-# 对指定 chat_history.sqlite3 执行只读增量 FTS5 历史检索并返回格式化结果
-def execute_search_chat_history(
+# 对指定 chat_history.sqlite3 异步执行只读增量 FTS5 历史检索并返回格式化结果
+async def execute_search_chat_history(
     db_path: Path,
     query: str,
     *,
@@ -432,7 +450,7 @@ def execute_search_chat_history(
         raise ValueError("搜索关键词不能为空。")
     index = _checkout_history_index(db_path)
     try:
-        hits = index.search(
+        hits = await index.search(
             db_path,
             query,
             chat_id=chat_id,
@@ -446,7 +464,7 @@ def execute_search_chat_history(
     return format_history_hits(hits)
 
 
-# 插件工具入口：只读检索当前轮之前的历史对话原文（运行时上下文由 PluginContext 自动绑定）
+# 插件工具入口：异步只读检索当前轮之前的历史对话原文（运行时上下文由 PluginContext 自动绑定）
 @tool(
     name="search_chat_history",
     description=(
@@ -459,7 +477,7 @@ def execute_search_chat_history(
     risk="read",
     parallel=True,
 )
-def search_chat_history(
+async def search_chat_history(
     query: str,
     *,
     data_root: Path | None = None,
@@ -479,7 +497,7 @@ def search_chat_history(
         if isinstance(retrieval_config, Mapping)
         else HistorySearchConfig()
     )
-    return execute_search_chat_history(
+    return await execute_search_chat_history(
         db_path,
         query,
         before_msg_id=before_msg_id,

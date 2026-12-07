@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
+from collections.abc import AsyncIterator
 from datetime import date
 from pathlib import Path
 
@@ -18,14 +18,13 @@ from personal_assistant.ai import (
     TokenUsage,
     UserMessage,
 )
-from personal_assistant.assistant.app import AssistantApp
 from personal_assistant.assistant.consolidator import ConsolidationPolicy, MemoryConsolidator
 from personal_assistant.assistant.db import StateStore
 from personal_assistant.assistant.memory import MemoryStore
 from personal_assistant.assistant.memory_lifecycle import is_line_expired
 
 
-# 录制每次请求的预设回复模型，用于验证沉淀器传给模型的上下文内容（实现 ModelInvoker）
+# 录制每次请求的异步预设回复模型，用于验证沉淀器传给模型的上下文内容（实现异步 ModelInvoker）
 class CapturingLLM:
     # 保存预设回复并初始化请求记录
     def __init__(self, contents: list[str]) -> None:
@@ -33,8 +32,8 @@ class CapturingLLM:
         self.requests: list[Context] = []
         self.last_usage: TokenUsage | None = None
 
-    # 记录请求 Context 并弹出下一条预设回复
-    def complete(
+    # 异步记录请求 Context 并弹出下一条预设回复
+    async def complete(
         self,
         context: Context,
         options: StreamOptions | None = None,
@@ -49,16 +48,20 @@ class CapturingLLM:
         )
         return AssistantMessage.from_text(self._contents.pop(0), stop_reason="stop")
 
-    # 流式入口委派 complete
-    def stream(
+    # 异步流式入口委派 complete
+    async def stream(
         self,
         context: Context,
         options: StreamOptions | None = None,
-    ) -> Iterator[AssistantMessageEvent]:
-        msg = self.complete(context, options)
+    ) -> AsyncIterator[AssistantMessageEvent]:
+        msg = await self.complete(context, options)
         if msg.text:
             yield TextDelta(content_index=0, text=msg.text, partial=msg)
         yield StreamDone(reason="stop", message=msg)
+
+    # 异步关闭空操作
+    async def aclose(self) -> None:
+        return None
 
 
 # 测试写入期冲突消解：在极短文件上原地 replace、remove、跳过已过期新增以及拦截保留主题名
@@ -181,8 +184,8 @@ def test_expiry_boundary_filtering_and_archival(tmp_path: Path) -> None:
 
 
 # 测试沉淀器读旧改旧：喂入已有主题文件与当前日期，完成端口替换与带有效期临时事实写入
-def test_consolidator_reads_existing_topics_resolves_conflicts_and_sets_expiry(tmp_path: Path) -> None:
-    state = StateStore(tmp_path / "data" / "state" / "chat.sqlite3")
+async def test_consolidator_reads_existing_topics_resolves_conflicts_and_sets_expiry(tmp_path: Path) -> None:
+    state = await StateStore.open(tmp_path / "data" / "state" / "chat.sqlite3")
     memory = MemoryStore(tmp_path / "data")
     try:
         memory.apply_memory_operations(
@@ -197,8 +200,8 @@ def test_consolidator_reads_existing_topics_resolves_conflicts_and_sets_expiry(t
             ("另外 11 月 25 号下午三点要开架构评审会", "明白"),
             ("今天先到这里", "好的"),
         ]:
-            state.append_message("life-1", "user", u)
-            state.append_message("life-1", "assistant", a)
+            await state.append_message("life-1", "user", u)
+            await state.append_message("life-1", "assistant", a)
 
         llm = CapturingLLM(
             [
@@ -230,7 +233,7 @@ def test_consolidator_reads_existing_topics_resolves_conflicts_and_sets_expiry(t
         )
         policy = ConsolidationPolicy(max_unconsolidated_messages=6, keep_recent_messages=2, min_batch_messages=4)
         consolidator = MemoryConsolidator(state, memory, llm, policy=policy)
-        result = consolidator.consolidate_once("life-1", today=date(2026, 11, 20))
+        result = await consolidator.consolidate_once("life-1", today=date(2026, 11, 20))
         assert result is not None
 
         # 验证沉淀器确实把当前日期与已有 projects.md 正文喂给了模型，支持读旧改旧
@@ -245,11 +248,13 @@ def test_consolidator_reads_existing_topics_resolves_conflicts_and_sets_expiry(t
         assert "[v2] (supersedes: projects.md@v1) (src: raw#1-4) 极光后端端口改为 9092。" in projects_text
         assert "[v1] (until: 2026-11-26) (src: raw#1-4) 2026-11-25 下午三点极光架构评审会。" in projects_text
     finally:
-        state.close()
+        await state.close()
 
 
 # 测试 AssistantApp 对话启动时零成本自动归档已过期临时记忆，无需手动触发
 def test_assistant_app_auto_archives_expired_memories_on_new_day(tmp_path: Path) -> None:
+    from personal_assistant.assistant.app import AssistantApp
+
     data_root = tmp_path / "data"
     memory = MemoryStore(data_root)
     memory.apply_memory_operations(
@@ -278,18 +283,18 @@ def test_assistant_app_auto_archives_expired_memories_on_new_day(tmp_path: Path)
 
 
 # 测试沉淀时自动清理 facts.md 中已被规范化沉淀的原始 (msg#...) 幽灵行，同时绝不误删未沉淀的无关原话
-def test_consolidator_cleans_up_raw_remember_fact_ghost_without_losing_unrelated_facts(tmp_path: Path) -> None:
-    state = StateStore(tmp_path / "data" / "state" / "chat.sqlite3")
+async def test_consolidator_cleans_up_raw_remember_fact_ghost_without_losing_unrelated_facts(tmp_path: Path) -> None:
+    state = await StateStore.open(tmp_path / "data" / "state" / "chat.sqlite3")
     memory = MemoryStore(tmp_path / "data")
     try:
-        m1 = state.append_message("ghost-1", "user", "记住，我养了一只叫橘猫的宠物。")
+        m1 = await state.append_message("ghost-1", "user", "记住，我养了一只叫橘猫的宠物。")
         memory.remember_user_statement("记住，我养了一只叫橘猫的宠物。", message_id=m1)
-        state.append_message("ghost-1", "assistant", "好的，记下了。")
-        m3 = state.append_message("ghost-1", "user", "另外明天下午两点我要参加版本发布演练会。")
+        await state.append_message("ghost-1", "assistant", "好的，记下了。")
+        m3 = await state.append_message("ghost-1", "user", "另外明天下午两点我要参加版本发布演练会。")
         memory.remember_user_statement("另外明天下午两点我要参加版本发布演练会。", message_id=m3)
-        state.append_message("ghost-1", "assistant", "记下了。")
-        state.append_message("ghost-1", "user", "今天就先到这里。")
-        state.append_message("ghost-1", "assistant", "好的。")
+        await state.append_message("ghost-1", "assistant", "记下了。")
+        await state.append_message("ghost-1", "user", "今天就先到这里。")
+        await state.append_message("ghost-1", "assistant", "好的。")
 
         # 刻意模拟模型只输出 add（忘了 replace 旧裸行）的最坏情况，验证程序兜底清理幽灵副本
         llm = CapturingLLM(
@@ -317,7 +322,7 @@ def test_consolidator_cleans_up_raw_remember_fact_ghost_without_losing_unrelated
         )
         policy = ConsolidationPolicy(max_unconsolidated_messages=6, keep_recent_messages=2, min_batch_messages=4)
         consolidator = MemoryConsolidator(state, memory, llm, policy=policy)
-        consolidator.consolidate_once("ghost-1", today=date(2026, 11, 19))
+        await consolidator.consolidate_once("ghost-1", today=date(2026, 11, 19))
 
         facts_text = (memory.memory_dir / "facts.md").read_text(encoding="utf-8")
         # 已被规范化的 msg#3 裸原话必须被清除，不留永不过期的幽灵副本
@@ -328,7 +333,7 @@ def test_consolidator_cleans_up_raw_remember_fact_ghost_without_losing_unrelated
         # 到了过期日后，搜索“演练”必须完全为空
         assert memory.search_hits("演练", root="data/memory", today=date(2026, 11, 25)) == []
     finally:
-        state.close()
+        await state.close()
 
 
 # 测试 op=replace / op=remove 软退休至 archive/YYYY-MM.md 并记录 superseded_by 替代链（同时保持热记忆纯净与 MEMORY.md 幂等）

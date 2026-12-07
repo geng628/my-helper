@@ -1,9 +1,10 @@
 """动态上下文窗口压缩红线（context_window - reserve_tokens）TDD 单元测试与随机性质验证。"""
 from __future__ import annotations
 
+import asyncio
 import json
 import random
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 
 import pytest
@@ -28,7 +29,6 @@ from personal_assistant.ai import (
     from_env,
 )
 from personal_assistant.agent import tool
-from personal_assistant.assistant.app import AssistantApp, build_app
 from personal_assistant.assistant.commands import ToolsConfig
 from personal_assistant.assistant.compactor import (
     MAX_OBSERVED_SESSIONS,
@@ -288,7 +288,7 @@ def test_compaction_budget_exact_cases_validation_and_property_fuzz() -> None:
         assert higher_res is not None and higher_res[2] <= redline
 
 
-# 构造实现 ModelInvoker 的可控测试模型（记录上下文并在每次调用按序回复）
+# 构造实现异步 ModelInvoker 的可控测试模型（记录上下文并在每次调用按序异步回复）
 class _StaticCompactorLLM:
     # 初始化待返回的预设响应列表与调用记录
     def __init__(self, responses: list[str]) -> None:
@@ -296,8 +296,8 @@ class _StaticCompactorLLM:
         self.calls = 0
         self.last_usage: TokenUsage | None = None
 
-    # 消费一条预设响应，并记录调用次数
-    def complete(
+    # 异步消费一条预设响应，并记录调用次数
+    async def complete(
         self,
         context: Context,
         options: StreamOptions | None = None,
@@ -307,21 +307,25 @@ class _StaticCompactorLLM:
         text = self._responses.pop(0)
         return AssistantMessage.from_text(text, stop_reason="stop", usage=self.last_usage)
 
-    # 流式包装 complete 的结果供通用客户端协议消费
-    def stream(
+    # 异步流式包装 complete 的结果供通用客户端协议消费
+    async def stream(
         self,
         context: Context,
         options: StreamOptions | None = None,
-    ) -> Iterator[AssistantMessageEvent]:
-        msg = self.complete(context, options)
+    ) -> AsyncIterator[AssistantMessageEvent]:
+        msg = await self.complete(context, options)
         yield TextDelta(content_index=0, text=msg.text, partial=msg)
         yield StreamDone(reason="stop", message=msg, usage=msg.usage)
 
+    # 异步关闭空操作
+    async def aclose(self) -> None:
+        return None
 
-# 测试 3：SessionCompactor 动态红线触发、小窗口短轮次应急选批、防陈旧循环、服务端优先、无 usage 兜底与纯动态模式
-def test_session_compactor_dynamic_redline_emergency_batch_and_staleness_guards(tmp_path: Path) -> None:
+
+# 测试 3：SessionCompactor 动态红线触发、小窗口短轮次应急选批、防陈旧循环、服务端优先、无 usage 兜底、纯动态模式与无锁 ContextVar 隔离
+async def test_session_compactor_dynamic_redline_emergency_batch_and_staleness_guards(tmp_path: Path) -> None:
     kimi = ModelProfile(name="kimi", base_url="https://x/v1", model="moonshot-v1-8k", context_window=8192)
-    state = StateStore(tmp_path / "comp.sqlite3")
+    state = await StateStore.open(tmp_path / "comp.sqlite3")
     try:
         comp_llm = _StaticCompactorLLM(
             [
@@ -330,27 +334,29 @@ def test_session_compactor_dynamic_redline_emergency_batch_and_staleness_guards(
             ]
         )
         compactor = SessionCompactor(state, comp_llm, model_profile=kimi)
+        assert not hasattr(compactor, "_state_lock")
+        assert not hasattr(compactor, "_usage_local")
 
         # 1. 仅 2 条消息（1 轮）时即使超红线也绝不抽空全部消息
-        state.append_turn("s-small", "短问题1", "短回答1")
+        await state.append_turn("s-small", "短问题1", "短回答1")
         compactor.observe_prompt_tokens("s-small", 7000, compacted_until_id=0)
-        assert compactor.select_batch("s-small") is None
+        assert await compactor.select_batch("s-small") is None
 
         # 2. 追加到 4 条消息（2 轮），仍低于 max_active_messages=40 与 keep_recent(12)+min_batch(8)
-        state.append_turn("s-small", "短问题2", "短回答2")
+        await state.append_turn("s-small", "短问题2", "短回答2")
         compactor.observe_prompt_tokens("s-small", 5000, compacted_until_id=0)
-        assert compactor.select_batch("s-small") is None
+        assert await compactor.select_batch("s-small") is None
         compactor.observe_prompt_tokens("s-small", 6200, compacted_until_id=0)
-        triggered = compactor.select_batch("s-small")
+        triggered = await compactor.select_batch("s-small")
         assert triggered is not None
         _, batch_4 = triggered
         assert len(batch_4) == 2
         assert batch_4[0]["role"] == "user" and batch_4[-1]["role"] == "assistant"
 
         # 3. 追加到 6 条消息（3 轮），触发应急选批时保持完整轮次对齐并至少保留最新 1 轮（2 条）
-        state.append_turn("s-small", "短问题3", "短回答3")
+        await state.append_turn("s-small", "短问题3", "短回答3")
         compactor.observe_prompt_tokens("s-small", 6200, compacted_until_id=0)
-        triggered_6 = compactor.select_batch("s-small")
+        triggered_6 = await compactor.select_batch("s-small")
         assert triggered_6 is not None
         _, batch_6 = triggered_6
         assert len(batch_6) in {2, 4}
@@ -358,13 +364,13 @@ def test_session_compactor_dynamic_redline_emergency_batch_and_staleness_guards(
         assert 6 - len(batch_6) >= 2
 
         # 4. compact_once 成功后必须清理该会话已观测 token，立即再次 select_batch 不得重复触发
-        res = compactor.compact_once("s-small")
+        res = await compactor.compact_once("s-small")
         assert res is not None and res.compacted_messages == len(batch_6)
-        assert compactor.select_batch("s-small") is None
+        assert await compactor.select_batch("s-small") is None
 
-        # 5. 防陈旧迟到写入：数据库游标已前进 (>0)，若迟到线程以 compacted_until_id=0 报告高 token 不得误触发
+        # 5. 防陈旧迟到写入：数据库游标已前进 (>0)，若迟到任务以 compacted_until_id=0 报告高 token 不得误触发
         compactor.observe_prompt_tokens("s-small", 7500, compacted_until_id=0)
-        assert compactor.select_batch("s-small") is None
+        assert await compactor.select_batch("s-small") is None
         for bad_tok in (True, 0, -10):
             with pytest.raises(ValueError, match="prompt_tokens"):
                 compactor.observe_prompt_tokens("s-bad", bad_tok, compacted_until_id=0)  # type: ignore[arg-type]
@@ -374,22 +380,22 @@ def test_session_compactor_dynamic_redline_emergency_batch_and_staleness_guards(
 
         # 6. 服务端真实值优先 & 无 usage 本地文本估算兜底
         for i in range(4):
-            state.append_turn("s-fallback", f"中文长问题{i}：" + ("测试内容" * 800), f"中文长回答{i}：" + ("结果说明" * 800))
-        _, active_fb = state.get_context_snapshot("s-fallback")
+            await state.append_turn("s-fallback", f"中文长问题{i}：" + ("测试内容" * 800), f"中文长回答{i}：" + ("结果说明" * 800))
+        _, active_fb = await state.get_context_snapshot("s-fallback")
         assert estimate_active_tokens(active_fb) >= 6144
         # 服务端显式报 3000 < 6144 时压过本地估算不触发
         compactor.observe_prompt_tokens("s-fallback", 3000, compacted_until_id=0)
-        assert compactor.select_batch("s-fallback") is None
+        assert await compactor.select_batch("s-fallback") is None
         # 无任何观测时回退本地估算触发压缩
         compactor.clear_observed_prompt_tokens("s-fallback")
-        assert compactor.select_batch("s-fallback") is not None
+        assert await compactor.select_batch("s-fallback") is not None
 
         # 服务端上报 6500 >= 6144 时即使本地文本极短（系统提示/工具定义占满）也立刻触发
-        state.append_turn("s-sysheavy", "hi", "ok")
-        state.append_turn("s-sysheavy", "next", "done")
-        assert compactor.select_batch("s-sysheavy") is None
+        await state.append_turn("s-sysheavy", "hi", "ok")
+        await state.append_turn("s-sysheavy", "next", "done")
+        assert await compactor.select_batch("s-sysheavy") is None
         compactor.observe_prompt_tokens("s-sysheavy", 6500, compacted_until_id=0)
-        assert compactor.select_batch("s-sysheavy") is not None
+        assert await compactor.select_batch("s-sysheavy") is not None
 
         # 7. 纯动态模式（max_active_messages=None, max_active_chars=None）忽略条数和字数上限
         pure_comp = SessionCompactor(
@@ -405,29 +411,11 @@ def test_session_compactor_dynamic_redline_emergency_batch_and_staleness_guards(
             model_profile=kimi,
         )
         for i in range(50):
-            state.append_turn("s-pure", f"q{i}", f"a{i}")
+            await state.append_turn("s-pure", f"q{i}", f"a{i}")
         # 每条仅 2 字符，远低于 6144 token 红线，纵使有 100 条也不触发
-        assert pure_comp.select_batch("s-pure") is None
+        assert await pure_comp.select_batch("s-pure") is None
         pure_comp.observe_prompt_tokens("s-pure", 6200, compacted_until_id=0)
-        assert pure_comp.select_batch("s-pure") is not None
-
-        # 验证 evals._build_compaction_policy 支持 None 上限与 reserve_tokens 并拒绝布尔值
-        from evals.memory_eval import _build_compaction_policy
-
-        eval_pol = _build_compaction_policy(
-            {
-                "max_active_messages": None,
-                "max_active_chars": None,
-                "reserve_tokens": 2048,
-                "keep_recent_messages": 2,
-                "min_batch_messages": 2,
-            }
-        )
-        assert eval_pol.max_active_messages is None
-        assert eval_pol.max_active_chars is None
-        assert eval_pol.reserve_tokens == 2048
-        with pytest.raises(ValueError, match="整数"):
-            _build_compaction_policy({"reserve_tokens": True})
+        assert await pure_comp.select_batch("s-pure") is not None
 
         # 8. observe_prompt_tokens 有界 LRU 淘汰（超过 MAX_OBSERVED_SESSIONS=256）
         for idx in range(MAX_OBSERVED_SESSIONS + 20):
@@ -435,12 +423,97 @@ def test_session_compactor_dynamic_redline_emergency_batch_and_staleness_guards(
         assert len(compactor._observed_tokens) <= MAX_OBSERVED_SESSIONS  # noqa: SLF001
         assert "lru-0" not in compactor._observed_tokens  # noqa: SLF001
         assert f"lru-{MAX_OBSERVED_SESSIONS + 19}" in compactor._observed_tokens  # noqa: SLF001
+
+        # 9. ContextVar 并发隔离验证：两会话并发压缩使用不同延迟与不同 usage，互不串台
+        for cid in ("cv-a", "cv-b"):
+            await state.append_turn(cid, f"{cid}-q1", f"{cid}-a1")
+            await state.append_turn(cid, f"{cid}-q2", f"{cid}-a2")
+
+        # 按会话内容返回不同延迟与不同 TokenUsage 的异步测试模型
+        class _ConcurrentUsageLLM:
+            last_usage: TokenUsage | None = None
+
+            # 异步产出不同延迟的压缩摘要与各自 TokenUsage
+            async def stream(
+                self,
+                context: Context,
+                options: StreamOptions | None = None,
+            ) -> AsyncIterator[AssistantMessageEvent]:
+                del options
+                body = str(context.messages[0])
+                if "cv-a" in body:
+                    await asyncio.sleep(0.03)
+                    usage = TokenUsage(prompt_tokens=111, completion_tokens=11)
+                    summary = "摘要A"
+                else:
+                    await asyncio.sleep(0.005)
+                    usage = TokenUsage(prompt_tokens=222, completion_tokens=22)
+                    summary = "摘要B"
+                msg = AssistantMessage.from_text(
+                    json.dumps({"session_summary": summary}, ensure_ascii=False),
+                    stop_reason="stop",
+                    usage=usage,
+                )
+                yield StreamDone(reason="stop", message=msg, usage=usage)
+
+            # 满足 ModelInvoker 协议
+            async def complete(
+                self,
+                context: Context,
+                options: StreamOptions | None = None,
+            ) -> AssistantMessage:
+                async for ev in self.stream(context, options):
+                    if isinstance(ev, StreamDone):
+                        return ev.message
+                raise AssertionError("unreachable")
+
+            # 空关闭
+            async def aclose(self) -> None:
+                return None
+
+        cv_comp = SessionCompactor(
+            state,
+            _ConcurrentUsageLLM(),
+            policy=CompactionPolicy(max_active_messages=4, keep_recent_messages=2, min_batch_messages=2),
+        )
+
+        # 在各自独立协程上下文中压缩并立即读取 last_usage，验证零串台
+        async def _run_and_read(cid: str) -> int:
+            out = await cv_comp.compact_once(cid)
+            assert out is not None
+            assert cv_comp.last_usage is not None
+            return cv_comp.last_usage.prompt_tokens
+
+        tok_a, tok_b = await asyncio.gather(_run_and_read("cv-a"), _run_and_read("cv-b"))
+        assert (tok_a, tok_b) == (111, 222)
     finally:
-        state.close()
+        await state.close()
+
+
+# 测试 3b：evals._build_compaction_policy 支持 None 上限与 reserve_tokens 并拒绝布尔值
+def test_evals_build_compaction_policy_supports_none_limits_and_rejects_bools() -> None:
+    from evals.memory_eval import _build_compaction_policy
+
+    eval_pol = _build_compaction_policy(
+        {
+            "max_active_messages": None,
+            "max_active_chars": None,
+            "reserve_tokens": 2048,
+            "keep_recent_messages": 2,
+            "min_batch_messages": 2,
+        }
+    )
+    assert eval_pol.max_active_messages is None
+    assert eval_pol.max_active_chars is None
+    assert eval_pol.reserve_tokens == 2048
+    with pytest.raises(ValueError, match="整数"):
+        _build_compaction_policy({"reserve_tokens": True})
 
 
 # 测试 4：AssistantApp 全链路联动、双模型隔离、reload_llm 热切换、取消防污染与多步峰值观测
 def test_app_dynamic_redline_dual_model_reload_and_multistep_peak(tmp_path: Path) -> None:
+    from personal_assistant.assistant.app import AssistantApp, build_app
+
     cfg_dir = tmp_path / "config"
     cfg_dir.mkdir()
     (cfg_dir / "tools.json").write_text(

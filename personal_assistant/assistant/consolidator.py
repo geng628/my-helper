@@ -1,15 +1,18 @@
-"""后台长期记忆沉淀写路径模块：独立游标追踪原始对话，提炼主题记忆并原子落盘（不生成会话摘要）。"""
+"""后台长期记忆沉淀写路径模块：全异步独立游标追踪原始对话，提炼主题记忆并原子落盘（不生成会话摘要）。"""
 from __future__ import annotations
 
-import threading
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import date
 
 from personal_assistant.agent.plugins import TaskEvent
 from personal_assistant.ai import Context, ModelInvoker, NoopModelClient, TokenUsage, UserMessage
-from personal_assistant.assistant.bg_runner import BackgroundSessionRunner
+from personal_assistant.assistant.async_bg_runner import (
+    AsyncBackgroundRunner,
+    complete_via_stream,
+)
 from personal_assistant.assistant.common import (
     format_message_transcript,
     parse_json_object,
@@ -80,9 +83,9 @@ class ConsolidationResult:
         }
 
 
-# 纯同步记忆沉淀写路径核心（完全独立于上下文压缩读路径，仅追踪 consolidated_until_id）
+# 纯异步无锁记忆沉淀写路径核心（完全独立于上下文压缩读路径，仅追踪 consolidated_until_id，ContextVar 隔离并发用量）
 class MemoryConsolidator:
-    # 绑定状态存储、Markdown 记忆库、模型调用句柄、触发策略与可选逻辑时钟
+    # 绑定异步状态存储、Markdown 记忆库、异步模型调用句柄、触发策略与可选逻辑时钟
     def __init__(
         self,
         state: StateStore,
@@ -97,12 +100,15 @@ class MemoryConsolidator:
         self.llm = llm
         self.policy = policy or ConsolidationPolicy()
         self._today_fn = today_fn
-        self._usage_local = threading.local()
+        self._usage_var: ContextVar[TokenUsage | None] = ContextVar(
+            f"memory_consolidator_usage_{id(self)}",
+            default=None,
+        )
 
-    # 读取当前线程最近一次沉淀调用记录的 TokenUsage（隔离热重载与并发调用）
+    # 读取当前协程上下文最近一次沉淀调用记录的 TokenUsage（隔离热重载与并发会话沉淀）
     @property
     def last_usage(self) -> TokenUsage | None:
-        value = getattr(self._usage_local, "value", None)
+        value = self._usage_var.get()
         return value if isinstance(value, TokenUsage) else None
 
     # 裁剪批次末尾尚未被用户接话的主动推送，避免将主动消息与紧随其后的用户回复劈开
@@ -116,15 +122,15 @@ class MemoryConsolidator:
             return []
         return messages[: last_chat_idx + 1]
 
-    # 仅读取未沉淀原始消息，剥离尾部未接话的主动推送后按强刷/空闲或阈值选出含真实用户对话的待沉淀批次
-    def select_batch(
+    # 异步读取未沉淀原始消息，剥离尾部未接话的主动推送后按强刷/空闲或阈值选出含真实用户对话的待沉淀批次
+    async def select_batch(
         self,
         chat_id: str,
         *,
         force: bool = False,
         is_idle: bool = False,
     ) -> list[dict[str, object]] | None:
-        raw_messages = self.state.unconsolidated_messages(chat_id)
+        raw_messages = await self.state.unconsolidated_messages(chat_id)
         if not raw_messages:
             return None
         messages = self._trim_trailing_proactive(raw_messages)
@@ -175,8 +181,8 @@ class MemoryConsolidator:
             return None
         return final_batch
 
-    # 对指定会话执行一次完整沉淀：归档过期记忆、读旧改旧消冲突并落盘，最后单调推进沉淀游标
-    def consolidate_once(
+    # 异步对指定会话执行一次完整沉淀：归档过期记忆、通过异步 stream() 读旧改旧消冲突并落盘，最后单调推进沉淀游标
+    async def consolidate_once(
         self,
         chat_id: str,
         *,
@@ -185,10 +191,10 @@ class MemoryConsolidator:
         is_idle: bool = False,
     ) -> ConsolidationResult | None:
         llm = self.llm
-        self._usage_local.value = None
+        self._usage_var.set(None)
         if isinstance(llm, NoopModelClient):
             return None
-        batch = self.select_batch(chat_id, force=force, is_idle=is_idle)
+        batch = await self.select_batch(chat_id, force=force, is_idle=is_idle)
         if batch is None:
             return None
         ref_day = (
@@ -214,9 +220,8 @@ class MemoryConsolidator:
             messages=(UserMessage(content=user_payload),),
         )
 
-        reply_msg = llm.complete(context)
-        raw_usage = reply_msg.usage if isinstance(reply_msg.usage, TokenUsage) else llm.last_usage
-        self._usage_local.value = raw_usage if isinstance(raw_usage, TokenUsage) else None
+        reply_msg, usage = await complete_via_stream(llm, context)
+        self._usage_var.set(usage)
         parsed = parse_json_object(reply_msg.text)
 
         raw_memories = parsed.get("memories")
@@ -268,7 +273,7 @@ class MemoryConsolidator:
         # 只有长期记忆解析与写盘均成功后，才单调推进独立的沉淀游标
         last_id = batch[-1].get("id")
         assert isinstance(last_id, int)
-        self.state.advance_consolidation_cursor(chat_id, last_id)
+        await self.state.advance_consolidation_cursor(chat_id, last_id)
         trigger = "force" if force else ("idle" if is_idle else "cap")
         return ConsolidationResult(
             chat_id=chat_id,
@@ -280,27 +285,31 @@ class MemoryConsolidator:
         )
 
 
-# 进程内后台记忆沉淀调度器：基于 BackgroundSessionRunner 执行阈值/空闲/强刷沉淀
+# 进程内纯异步后台记忆沉淀调度器：基于 AsyncBackgroundRunner 执行阈值/空闲/强刷沉淀
 class BackgroundConsolidator:
-    # 初始化共享后台调度器、会话活跃时间追踪表与单次调度触发模式映射
+    # 初始化共享纯异步后台调度器、会话活跃时间追踪表与单次调度触发模式映射（零线程锁）
     def __init__(
         self,
         consolidator: MemoryConsolidator,
         *,
-        on_event: Callable[[str, TaskEvent], None] | None = None,
+        on_event: Callable[[str, TaskEvent], Awaitable[None] | None] | None = None,
         clock: Callable[[], float] = time.monotonic,
         base_backoff_seconds: float = 2.0,
         max_failures_tracked: int = 256,
     ) -> None:
         self.consolidator = consolidator
         self._clock = clock
-        self._activity_lock = threading.Lock()
         self._last_activity: dict[str, float] = {}
         self._pending_modes: dict[str, tuple[bool, bool]] = {}
-        self._runner: BackgroundSessionRunner[ConsolidationResult] = BackgroundSessionRunner(
+
+        # 异步检测目标会话是否存在待沉淀批次
+        async def _has_work(cid: str) -> bool:
+            return await self.consolidator.select_batch(cid) is not None
+
+        self._runner: AsyncBackgroundRunner[ConsolidationResult] = AsyncBackgroundRunner(
             kind="consolidation",
-            thread_prefix="consolidate",
-            has_work_fn=lambda cid: self.consolidator.select_batch(cid) is not None,
+            task_prefix="consolidate",
+            has_work_fn=_has_work,
             run_fn=self._run_for_session,
             result_to_dict=lambda res: res.to_dict(),
             result_details=lambda res: {
@@ -316,92 +325,87 @@ class BackgroundConsolidator:
             max_failures_tracked=max_failures_tracked,
         )
 
-    # 读取并消费本次调度携带的 (force, is_idle) 触发模式后执行单次沉淀
-    def _run_for_session(self, chat_id: str) -> ConsolidationResult | None:
-        with self._activity_lock:
-            force, is_idle = self._pending_modes.pop(chat_id, (False, False))
-        return self.consolidator.consolidate_once(chat_id, force=force, is_idle=is_idle)
+    # 读取并消费本次调度携带的 (force, is_idle) 触发模式后异步执行单次沉淀
+    async def _run_for_session(self, chat_id: str) -> ConsolidationResult | None:
+        force, is_idle = self._pending_modes.pop(chat_id, (False, False))
+        return await self.consolidator.consolidate_once(chat_id, force=force, is_idle=is_idle)
 
     # 记录指定会话最近一次对话活跃时间，供空闲沉淀扫表使用
     def touch_session(self, chat_id: str) -> None:
-        now = self._clock()
-        with self._activity_lock:
-            self._last_activity[chat_id] = now
+        self._last_activity[chat_id] = self._clock()
 
-    # 检查模型就绪状态、待沉淀批次与冷却期后按需拉起后台沉淀线程
-    def maybe_schedule(
+    # 异步检查模型就绪状态、待沉淀批次与冷却期后按需拉起后台沉淀协程
+    async def maybe_schedule(
         self,
         chat_id: str,
         *,
-        on_complete: Callable[[ConsolidationResult], None] | None = None,
+        on_complete: Callable[[ConsolidationResult], Awaitable[None] | None] | None = None,
         force: bool = False,
         is_idle: bool = False,
     ) -> bool:
         if isinstance(self.consolidator.llm, NoopModelClient):
             return False
-        if self.consolidator.select_batch(chat_id, force=force, is_idle=is_idle) is None:
+        if await self.consolidator.select_batch(chat_id, force=force, is_idle=is_idle) is None:
             return False
-        with self._activity_lock:
-            had_prev = chat_id in self._pending_modes
-            prev_mode = self._pending_modes.get(chat_id)
-            self._pending_modes[chat_id] = (force, is_idle)
-            scheduled = self._runner.maybe_schedule(
-                chat_id,
-                on_complete=on_complete,
-                skip_has_work=True,
-            )
-            if not scheduled:
-                if had_prev and prev_mode is not None:
-                    self._pending_modes[chat_id] = prev_mode
-                else:
-                    self._pending_modes.pop(chat_id, None)
-            return scheduled
+        had_prev = chat_id in self._pending_modes
+        prev_mode = self._pending_modes.get(chat_id)
+        self._pending_modes[chat_id] = (force, is_idle)
+        scheduled = await self._runner.maybe_schedule(
+            chat_id,
+            on_complete=on_complete,
+            skip_has_work=True,
+        )
+        if not scheduled:
+            if had_prev and prev_mode is not None:
+                self._pending_modes[chat_id] = prev_mode
+            else:
+                self._pending_modes.pop(chat_id, None)
+        return scheduled
 
     # 扫描所有空闲时长达到 idle_seconds 且满足空闲批大小阈值的已知会话并触发后台沉淀
-    def schedule_idle(
+    async def schedule_idle(
         self,
         *,
-        on_complete: Callable[[ConsolidationResult], None] | None = None,
+        on_complete: Callable[[ConsolidationResult], Awaitable[None] | None] | None = None,
     ) -> list[str]:
         now = self._clock()
         idle_seconds = self.consolidator.policy.idle_seconds
-        with self._activity_lock:
-            candidates = [
-                cid
-                for cid, last_ts in self._last_activity.items()
-                if (now - last_ts) >= idle_seconds
-            ]
+        candidates = [
+            cid
+            for cid, last_ts in list(self._last_activity.items())
+            if (now - last_ts) >= idle_seconds
+        ]
         triggered: list[str] = []
         for cid in candidates:
-            if self.maybe_schedule(cid, on_complete=on_complete, is_idle=True):
+            if await self.maybe_schedule(cid, on_complete=on_complete, is_idle=True):
                 triggered.append(cid)
         return triggered
 
-    # 强制调度目标会话（或所有已知会话）的未沉淀消息并阻塞等待后台任务结束
-    def flush(
+    # 强制调度目标会话（或所有已知会话）的未沉淀消息并等待后台任务结束
+    async def flush(
         self,
         chat_id: str | None = None,
         *,
-        on_complete: Callable[[ConsolidationResult], None] | None = None,
+        on_complete: Callable[[ConsolidationResult], Awaitable[None] | None] | None = None,
         timeout: float = 15.0,
     ) -> list[str]:
-        self.wait(timeout=timeout)
-        if chat_id is not None:
-            targets = [chat_id]
-        else:
-            with self._activity_lock:
-                targets = list(self._last_activity.keys())
+        await self.wait(timeout=timeout)
+        targets = [chat_id] if chat_id is not None else list(self._last_activity.keys())
         triggered: list[str] = []
         for cid in targets:
-            if self.maybe_schedule(cid, on_complete=on_complete, force=True):
+            if await self.maybe_schedule(cid, on_complete=on_complete, force=True):
                 triggered.append(cid)
         if triggered:
-            self.wait(timeout=timeout)
+            await self.wait(timeout=timeout)
         return triggered
 
-    # 等待当前所有在途后台沉淀线程结束
-    def wait(self, timeout: float = 15.0) -> None:
-        self._runner.wait(timeout=timeout)
+    # 等待当前所有在途后台沉淀协程结束
+    async def wait(self, timeout: float = 15.0) -> None:
+        await self._runner.wait(timeout=timeout)
+
+    # 有界取消并关闭全部在途后台沉淀协程
+    async def aclose(self, *, timeout: float = 5.0) -> None:
+        await self._runner.aclose(timeout=timeout)
 
     # 返回当前后台沉淀运行状态、冷却中会话数与最近一次结果/错误信息
     def status(self) -> dict[str, object]:
