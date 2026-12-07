@@ -18,7 +18,7 @@ Closes #
 - **退步与未验证项（如实填写）**：
 
 ## 合并前自检 Checklist
-- [ ] 严格遵守零第三方运行依赖与三层依赖漏斗（`tests/test_architecture.py` 通过）
+- [ ] 严格遵守 [ADR 0003](docs/decisions/0003-single-thread-async-event-driven-architecture.md) 精简异步依赖白名单与三层依赖漏斗（`tests/test_architecture.py` 与 `scripts/check.py` 通过）
 - [ ] 所有新增 `class` / `def` 上方均含简洁中文 `#` 注释
 - [ ] 未泄露 `.env`、`config/models.dsl`、`config/models.json`、`data/` 或 `evals/public/`
 - [ ] 已按 `AGENTS.md` 原地更新 `docs/dev-log.md` 状态卡（保持 `<= 6 KB`，旧历史归档 `docs/archive/`）
