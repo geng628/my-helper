@@ -1,111 +1,35 @@
-"""Layer 3 终端交互（REPL）入口，基于 AssistantApp 提供持久化对话与快捷斜杠命令。"""
+"""Layer 3 全异步终端交互（REPL）入口：基于 AssistantRuntime 与 EventBus CLIChannel 提供持久化对话、一键向导与快捷命令。"""
 from __future__ import annotations
 
 import argparse
+import asyncio
 import getpass
 import json
 import os
-import signal
-import threading
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import TextIO
 
-from personal_assistant.agent.react import AgentEvent, ToolStart, ToolStep
 from personal_assistant.ai import (
-    AbortController,
-    AbortSignal,
-    LLMNotConfigured,
     ModelInvoker,
     ModelsConfig,
     NoopModelClient,
-    StreamAbortedError,
-    TextDelta,
-    ThinkingDelta,
-    format_cache_summary,
 )
 from personal_assistant.assistant.app import AssistantApp, build_app
+from personal_assistant.assistant.channels.cli import CLIChannel
 from personal_assistant.assistant.commands import ToolsConfig
+from personal_assistant.assistant.runtime import AssistantRuntime
 from personal_assistant.shared.primitives import REPO_ROOT, load_dotenv
-from personal_assistant.assistant.tool_definitions import ToolPresentationCatalog
-
-
-# 打印单步工具执行日志、错误状态与耗时
-def _print_tool_step(
-    step: ToolStep,
-    *,
-    tool_catalog: ToolPresentationCatalog | None = None,
-) -> None:
-    catalog = tool_catalog or ToolPresentationCatalog()
-    rendered = catalog.render_result(step)
-    for line in rendered.splitlines():
-        print(line if line.startswith("  ") else f"  {line}")
-
-
-# 创建终端流式打印器：返回实时事件回调与回合收尾函数（支持工具展示目录自定义渲染）
-def _stream_printer(
-    tool_catalog: ToolPresentationCatalog | None = None,
-) -> tuple[Callable[[AgentEvent], None], Callable[[str], None]]:
-    catalog = tool_catalog or ToolPresentationCatalog()
-    mode = "idle"
-    streamed_text = False
-
-    # 实时打印单个 Agent 事件：按 idle / thinking / text 三态切换行前缀与换行
-    def on_event(ev: AgentEvent) -> None:
-        nonlocal mode, streamed_text
-        if isinstance(ev, ThinkingDelta) and ev.text:
-            if mode != "thinking":
-                if mode == "text":
-                    print()
-                print("  [推导] ", end="", flush=True)
-                mode = "thinking"
-            print(ev.text, end="", flush=True)
-        elif isinstance(ev, ToolStart):
-            if mode != "idle":
-                print()
-                mode = "idle"
-            streamed_text = False
-            rendered = catalog.render_call(ev)
-            print(rendered if rendered.startswith("  ") else f"  {rendered}", flush=True)
-        elif isinstance(ev, ToolStep):
-            if mode != "idle":
-                print()
-                mode = "idle"
-            streamed_text = False
-            _print_tool_step(ev, tool_catalog=catalog)
-        elif isinstance(ev, TextDelta) and ev.text:
-            if mode != "text":
-                if mode == "thinking":
-                    print()
-                print("助手> ", end="", flush=True)
-                mode = "text"
-                streamed_text = True
-            print(ev.text, end="", flush=True)
-
-    # 回合收尾：已流式输出过正文仅在未归零时补换行，否则补换行并整段打印最终回复
-    def finish(reply: str) -> None:
-        nonlocal mode
-        if streamed_text:
-            if mode != "idle":
-                print()
-        else:
-            if mode != "idle":
-                print()
-            print(f"助手> {reply}")
-        mode = "idle"
-
-    return on_event, finish
 
 
 # 处理终端本地快捷命令（/status、/memory、/search、/refresh），不消耗模型 Token
-def _handle_repl_command(app: AssistantApp, text: str, chat_id: str = "cli") -> str | None:
+async def _handle_repl_command(app: AssistantApp, text: str, chat_id: str = "cli") -> str | None:
     if text == "/status":
-        return json.dumps(app.status(), ensure_ascii=False, indent=2)
+        return json.dumps(await app.status(), ensure_ascii=False, indent=2)
     if text == "/memory":
         return app.memory_overview()
     if text == "/refresh":
-        app.reset_session_prompt(chat_id)
+        await app.reset_session_prompt(chat_id)
         return "已清空当前会话冻结的系统提示词，下一轮将重新加载最新规则与 MEMORY.md 索引。"
     if text.startswith("/search "):
         query = text.removeprefix("/search ").strip()
@@ -113,153 +37,85 @@ def _handle_repl_command(app: AssistantApp, text: str, chat_id: str = "cli") -> 
     return None
 
 
-# 在主线程执行单轮对话期间通过异步信号安全管道将首次 SIGINT 转交后台线程触发协同取消，避免主线程锁自死锁与流重入
-@contextmanager
-def _sigint_to_abort(app: Any, chat_id: str) -> Iterator[AbortSignal | None]:
-    if threading.current_thread() is not threading.main_thread():
-        yield None
-        return
-
-    controller = AbortController()
-    read_fd, write_fd = os.pipe()
-    prev_handler = signal.getsignal(signal.SIGINT)
-    handler_installed = False
-    triggered = False
-    helper: threading.Thread | None = None
-    read_closed_by_helper = False
-
-    # 监听管道字节：收到取消标记后在独立工作线程触发取消信号与 abort_turn，彻底规避主线程重入锁与 BufferedReader 冲突
-    def _dispatch_abort() -> None:
-        nonlocal read_closed_by_helper
-        try:
-            while True:
-                try:
-                    chunk = os.read(read_fd, 16)
-                except InterruptedError:
-                    continue
-                except OSError:
-                    break
-                if not chunk or b"Q" in chunk:
-                    break
-                if b"A" in chunk:
-                    controller.abort("用户按下 Ctrl+C 中断")
-                    abort_fn = getattr(app, "abort_turn", None)
-                    if callable(abort_fn):
-                        try:
-                            abort_fn(chat_id, reason="用户按下 Ctrl+C 中断")
-                        except Exception:  # noqa: BLE001
-                            pass
-                    break
-        finally:
-            read_closed_by_helper = True
-            try:
-                os.close(read_fd)
-            except OSError:
-                pass
-
-    # 首次 Ctrl+C 仅执行异步信号安全非阻塞管道写入唤醒后台线程；二次按下立即回退既有处理器（KeyboardInterrupt）
-    def _handle_sigint(signum: int, frame: Any) -> None:
-        nonlocal triggered
-        if not triggered:
-            triggered = True
-            try:
-                os.write(write_fd, b"A")
-                return
-            except OSError:
-                pass
-        if callable(prev_handler):
-            prev_handler(signum, frame)
-            return
-        raise KeyboardInterrupt
-
-    try:
-        os.set_blocking(write_fd, False)
-        helper = threading.Thread(target=_dispatch_abort, name=f"sigint-abort-{chat_id}", daemon=True)
-        helper.start()
-        signal.signal(signal.SIGINT, _handle_sigint)
-        handler_installed = True
-        yield controller.signal
-    finally:
-        if handler_installed:
-            signal.signal(signal.SIGINT, prev_handler)
-        try:
-            os.write(write_fd, b"Q")
-        except OSError:
-            pass
-        try:
-            os.close(write_fd)
-        except OSError:
-            pass
-        if helper is not None:
-            helper.join(timeout=2.0)
-        if not read_closed_by_helper:
-            try:
-                os.close(read_fd)
-            except OSError:
-                pass
-
-
-# 启动交互式终端对话循环：基于 AssistantApp 持久化历史与实时流式输出
-def run_repl(
+# 启动全异步交互式终端对话循环：将 CLIChannel 挂载至 AssistantRuntime 并通过 EventBus 收发回合
+async def run_repl(
     app: AssistantApp | None = None,
     *,
     llm: ModelInvoker | None = None,
     chat_id: str = "cli",
+    input_fn: Callable[[str], str] | None = None,
+    output_stream: TextIO | None = None,
 ) -> None:
     owned = app is None
-    active_app = app or build_app(llm=llm)
+    active_app = app if app is not None else await build_app(llm=llm)
+    read_line = input_fn if input_fn is not None else input
+    existing = active_app.channels.get("cli")
+    if isinstance(existing, CLIChannel):
+        channel = existing
+        registered_here = False
+    else:
+        channel = CLIChannel(app=active_app, chat_id=chat_id, output_stream=output_stream)
+        registered_here = True
+    runtime = AssistantRuntime(
+        active_app,
+        start_scheduler=False,
+        start_watchman=False,
+    )
     try:
+        if registered_here:
+            runtime.register_channel(channel)
+        await runtime.start(install_signals=False)
         tool_names = ", ".join(active_app.tools.names)
-        print(f"My Helper REPL（可用工具：{tool_names}；命令：/status /memory /search /refresh；exit 退出）")
+        banner = f"My Helper REPL（可用工具：{tool_names}；命令：/status /memory /search /refresh；exit 退出）"
+        if output_stream is not None:
+            print(banner, file=output_stream, flush=True)
+        else:
+            print(banner, flush=True)
+
         while True:
             try:
-                user_text = input("\n你> ").strip()
+                user_text = read_line("\n你> ").strip()
             except (EOFError, KeyboardInterrupt):
-                print()
+                if output_stream is not None:
+                    print(file=output_stream, flush=True)
+                else:
+                    print(flush=True)
                 break
             if not user_text:
                 continue
             if user_text.lower() in {"exit", "quit", "/quit"}:
                 break
-            cmd_reply = _handle_repl_command(active_app, user_text, chat_id=chat_id)
+            cmd_reply = await _handle_repl_command(active_app, user_text, chat_id=chat_id)
             if cmd_reply is not None:
-                print(f"助手>\n{cmd_reply}")
+                reply_line = f"助手>\n{cmd_reply}"
+                if output_stream is not None:
+                    print(reply_line, file=output_stream, flush=True)
+                else:
+                    print(reply_line, flush=True)
                 continue
-            on_event, finish = _stream_printer(
-                tool_catalog=getattr(active_app, "tool_catalog", None),
-            )
             try:
-                with _sigint_to_abort(active_app, chat_id) as abort_sig:
-                    result = active_app.chat(
-                        user_text,
-                        chat_id=chat_id,
-                        on_event=on_event,
-                        abort_signal=abort_sig,
-                    )
-            except LLMNotConfigured as error:
-                print(f"助手> {error}")
-                continue
-            except (KeyboardInterrupt, StreamAbortedError):
-                print("\n助手> 已中断本轮回复。")
-                continue
+                await channel.send_user_message(user_text)
+            except KeyboardInterrupt:
+                if output_stream is not None:
+                    print("\n助手> 已中断本轮回复。", file=output_stream, flush=True)
+                else:
+                    print("\n助手> 已中断本轮回复。", flush=True)
             except Exception as error:  # noqa: BLE001
-                print(f"\n助手> 本轮请求出错：{error}")
-                continue
-            finish(str(result.get("reply", "")))
-            cache_info = result.get("cache")
-            if isinstance(cache_info, dict) and cache_info.get("llm_calls"):
-                print(f"  [Cache] {format_cache_summary(cache_info)}")
-            if result.get("consolidation_scheduled"):
-                print("  [Memory] 后台正在自动沉淀长期记忆…")
-            if result.get("compaction_scheduled"):
-                print("  [Compaction] 上下文已达阈值，后台正在自动压缩前情摘要…")
+                err_line = f"\n助手> 本轮请求出错：{error}"
+                if output_stream is not None:
+                    print(err_line, file=output_stream, flush=True)
+                else:
+                    print(err_line, flush=True)
     finally:
+        await runtime.aclose(close_app=False)
+        if registered_here:
+            active_app.channels.unregister(channel.channel_id)
         if owned:
             try:
                 if active_app.auto_consolidate:
-                    active_app.flush_consolidation(chat_id, timeout=5.0)
+                    await active_app.flush_consolidation(chat_id, timeout=5.0)
             finally:
-                active_app.close()
+                await active_app.aclose()
 
 
 # 零代码终端交互配置向导：只需选厂商编号并粘贴 API Key，自动生成 0600 权限的 models.dsl 与 models.json
@@ -314,15 +170,34 @@ def run_setup_wizard(
                 model=model,
             )
 
-        print_fn(f"\n配置已自动生成：{cfg_dir / 'models.dsl'} 与 {cfg_dir / 'models.json'}（权限 0600，已由 .gitignore 与沙箱自动保护）")
+        print_fn(
+            f"\n配置已自动生成：{cfg_dir / 'models.dsl'} 与 {cfg_dir / 'models.json'}"
+            "（权限 0600，已由 .gitignore 与沙箱自动保护）"
+        )
         print_fn(json.dumps(saved.redacted_dict(), ensure_ascii=False, indent=2))
         print_fn("现在可以直接运行 `uv run python -m personal_assistant chat` 开始对话！")
         return saved
     finally:
-        tcfg.plugin_manager.terminate_all()
+        asyncio.run(tcfg.plugin_manager.terminate_all())
 
 
-# 命令行总入口：加载 .env 并解析子命令（支持 setup 一键向导、chat 对话与 compile-config 编译）
+# 异步执行终端 chat 子命令并在退出或异常路径确定性关闭 AssistantApp
+async def _run_chat_command(args: argparse.Namespace, cfg_dir: Path) -> None:
+    app = await build_app(
+        data_root=Path(args.data) if args.data else None,
+        config_root=cfg_dir,
+        model_name=args.model,
+        consolidator_model=args.consolidator_model,
+    )
+    try:
+        if isinstance(app.llm, NoopModelClient):
+            print("提示：当前尚未配置大模型。运行 `uv run python -m personal_assistant setup` 可 10 秒零代码一键配置。")
+        await run_repl(app)
+    finally:
+        await app.aclose()
+
+
+# 命令行总入口：加载 .env 并解析子命令（支持 setup 一键向导、chat 异步对话与 compile-config 编译）
 def main(argv: list[str] | None = None) -> None:
     load_dotenv()
     parser = argparse.ArgumentParser(prog="my-helper")
@@ -331,7 +206,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--model", default=None, help="指定 models.dsl / models.json 中定义的模型档案名称")
     parser.add_argument("--consolidator-model", default=None, help="指定后台记忆沉淀专用模型档案名称")
     subparsers = parser.add_subparsers(dest="command")
-    subparsers.add_parser("chat", help="在终端运行最小 ReAct 对话循环")
+    subparsers.add_parser("chat", help="在终端运行纯异步 EventBus 对话循环")
     subparsers.add_parser("setup", help="10 秒零代码交互式向导：选厂商 + 贴密钥，自动生成模型配置")
     subparsers.add_parser("compile-config", help="将 config/models.dsl 编译为 0600 权限的标准 config/models.json")
     args = parser.parse_args(argv)
@@ -345,23 +220,15 @@ def main(argv: list[str] | None = None) -> None:
         try:
             compiled = tcfg.load_models_config(cfg_dir, write_json=True)
             if compiled is None:
-                print(f"未在 {cfg_dir} 下找到 models.dsl 或 models.json（运行 `uv run python -m personal_assistant setup` 可 10 秒自动生成）。")
+                print(
+                    f"未在 {cfg_dir} 下找到 models.dsl 或 models.json"
+                    "（运行 `uv run python -m personal_assistant setup` 可 10 秒自动生成）。"
+                )
                 return
             print(f"已编译并写入：{cfg_dir / 'models.json'}（权限 0600，已由 .gitignore 保护）")
             print(json.dumps(compiled.redacted_dict(), ensure_ascii=False, indent=2))
             return
         finally:
-            tcfg.plugin_manager.terminate_all()
+            asyncio.run(tcfg.plugin_manager.terminate_all())
     if args.command in (None, "chat"):
-        app = build_app(
-            data_root=Path(args.data) if args.data else None,
-            config_root=cfg_dir,
-            model_name=args.model,
-            consolidator_model=args.consolidator_model,
-        )
-        try:
-            if isinstance(app.llm, NoopModelClient):
-                print("提示：当前尚未配置大模型。运行 `uv run python -m personal_assistant setup` 可 10 秒零代码一键配置。")
-            run_repl(app)
-        finally:
-            app.close()
+        asyncio.run(_run_chat_command(args, cfg_dir))
