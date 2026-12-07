@@ -838,19 +838,11 @@ def check_runtime_dependencies(
         )
 
     project = parsed.get("project")
-    if not isinstance(project, dict):
-        return CheckResult(
-            name="ADR 0003 运行依赖白名单守卫",
-            ok=True,
-            summary="pyproject.toml 未声明 [project] 表，0 项运行依赖",
-            duration_sec=time.monotonic() - started,
-        )
-
     allowed_norm = {_normalize_pkg_name(name) for name in allowed}
     allowed_label = ", ".join(sorted(allowed_norm))
     checked_pkgs: list[str] = []
 
-    # 校验一组 PEP 508 依赖声明列表中的全部条目
+    # 校验一组 PEP 508 依赖声明列表中的全部条目（拦截未批准包、extras 可选特性与直连 URL/VCS/路径依赖）
     def _validate_dep_list(raw_list: object, section_label: str) -> None:
         if not isinstance(raw_list, list):
             issues.append(
@@ -881,6 +873,15 @@ def check_runtime_dependencies(
                     )
                 )
                 continue
+            if "[" in spec or "]" in spec:
+                issues.append(
+                    CheckIssue(
+                        location="pyproject.toml",
+                        detail=f"{section_label} 禁止声明 PEP 508 extras 扩展依赖（防止偷渡重型/原生传递包）：{spec!r}",
+                        fix_hint="请移除方括号 extras（如 [crypto]），或按 docs/decisions/0003-curated-runtime-dependencies.md 走 ADR 审批。",
+                    )
+                )
+                continue
             match = _PEP508_NAME_RE.match(spec)
             if not match:
                 issues.append(
@@ -902,22 +903,72 @@ def check_runtime_dependencies(
                     )
                 )
 
-    if "dependencies" in project:
-        _validate_dep_list(project["dependencies"], "[project].dependencies")
+    if isinstance(project, dict):
+        if "dependencies" in project:
+            _validate_dep_list(project["dependencies"], "[project].dependencies")
 
-    opt_deps = project.get("optional-dependencies")
-    if opt_deps is not None:
-        if not isinstance(opt_deps, dict):
+        opt_deps = project.get("optional-dependencies")
+        if opt_deps is not None:
+            if not isinstance(opt_deps, dict):
+                issues.append(
+                    CheckIssue(
+                        location="pyproject.toml",
+                        detail="[project].optional-dependencies 必须是映射表",
+                        fix_hint="请修正 pyproject.toml 中的 [project.optional-dependencies] 结构。",
+                    )
+                )
+            else:
+                for extra_name, extra_list in sorted(opt_deps.items()):
+                    _validate_dep_list(extra_list, f"[project.optional-dependencies].{extra_name}")
+
+    # 校验 [dependency-groups] 仅允许 dev 组（防止通过非 dev 组配合 uv default-groups 绕过 --no-dev）
+    dep_groups = parsed.get("dependency-groups")
+    if dep_groups is not None:
+        if not isinstance(dep_groups, dict):
             issues.append(
                 CheckIssue(
                     location="pyproject.toml",
-                    detail="[project].optional-dependencies 必须是映射表",
-                    fix_hint="请修正 pyproject.toml 中的 [project.optional-dependencies] 结构。",
+                    detail="[dependency-groups] 必须是映射表",
+                    fix_hint="请修正 pyproject.toml 中的 [dependency-groups] 结构，仅保留 dev 测试组。",
                 )
             )
         else:
-            for extra_name, extra_list in sorted(opt_deps.items()):
-                _validate_dep_list(extra_list, f"[project.optional-dependencies].{extra_name}")
+            for group_name in sorted(dep_groups):
+                if group_name != "dev":
+                    issues.append(
+                        CheckIssue(
+                            location="pyproject.toml",
+                            detail=f"[dependency-groups] 禁止声明非 dev 依赖组：{group_name!r}（防止绕过 uv sync --no-dev）",
+                            fix_hint="请移除非 dev 依赖组；运行期依赖必须按 ADR 0003 声明在 [project].dependencies 白名单中。",
+                        )
+                    )
+
+    # 校验 [tool.uv] 禁止通过 sources 偷渡 git/url/path 源，且禁止 default-groups 引入非 dev 组或 all
+    tool_cfg = parsed.get("tool")
+    if isinstance(tool_cfg, dict) and "uv" in tool_cfg:
+        uv_cfg = tool_cfg["uv"]
+        if isinstance(uv_cfg, dict):
+            uv_sources = uv_cfg.get("sources")
+            if uv_sources:
+                issues.append(
+                    CheckIssue(
+                        location="pyproject.toml",
+                        detail="[tool.uv.sources] 禁止覆写依赖来源（防止通过 git/url/path 绕过白名单与哈希锁）",
+                        fix_hint="请移除 [tool.uv.sources]，按 docs/decisions/0003-curated-runtime-dependencies.md 仅使用 PyPI 锁定依赖。",
+                    )
+                )
+            default_groups = uv_cfg.get("default-groups")
+            if default_groups is not None:
+                if default_groups == "all" or (
+                    isinstance(default_groups, list) and any(g != "dev" for g in default_groups)
+                ) or not isinstance(default_groups, list):
+                    issues.append(
+                        CheckIssue(
+                            location="pyproject.toml",
+                            detail=f"[tool.uv].default-groups 禁止启用非 dev 依赖组：{default_groups!r}",
+                            fix_hint="请移除 [tool.uv].default-groups 或仅保留 ['dev']。",
+                        )
+                    )
 
     duration = time.monotonic() - started
     if issues:

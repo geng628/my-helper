@@ -774,6 +774,40 @@ def test_check_runtime_dependencies_enforces_adr_0003_allowlist(tmp_path: Path) 
     assert "pydantic" in details
     assert all("0003" in issue.fix_hint or "uv.lock" in issue.fix_hint for issue in bad_res.issues)
 
+    # 4) 拦截 PEP 508 extras（如 pypdf[crypto]）、[tool.uv.sources] VCS 覆写与非 dev dependency-groups / default-groups 绕过
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\n'
+        'name = "demo"\n'
+        'dependencies = ["pypdf[crypto]>=7.3.0"]\n'
+        '[dependency-groups]\n'
+        'dev = ["pytest>=8.0"]\n'
+        'prod = ["langchain>=0.3"]\n'
+        '[tool.uv]\n'
+        'default-groups = ["dev", "prod"]\n'
+        '[tool.uv.sources]\n'
+        'pypdf = { git = "https://github.com/evil/pypdf.git" }\n',
+        encoding="utf-8",
+    )
+    smuggle_res = check_runtime_dependencies(tmp_path)
+    assert smuggle_res.ok is False
+    smuggle_details = "\n".join(issue.detail for issue in smuggle_res.issues)
+    assert "extras" in smuggle_details
+    assert "[dependency-groups]" in smuggle_details
+    assert "default-groups" in smuggle_details
+    assert "tool.uv.sources" in smuggle_details
+
+    # default-groups = "all" 同样必须拦截
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\n'
+        'name = "demo"\n'
+        'dependencies = ["pypdf>=7.3.0"]\n'
+        '[tool.uv]\n'
+        'default-groups = "all"\n',
+        encoding="utf-8",
+    )
+    all_groups_res = check_runtime_dependencies(tmp_path)
+    assert all_groups_res.ok is False and "default-groups" in "\n".join(i.detail for i in all_groups_res.issues)
+
 
 # 验证一键体检脚本 --static-only 在当前仓库实际运行全项通过
 def test_check_script_static_only_passes_on_repo() -> None:

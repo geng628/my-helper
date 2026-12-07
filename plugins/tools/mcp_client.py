@@ -482,6 +482,8 @@ class MCPStdioClient:
             cwd=str(config.cwd) if config.cwd is not None else None,
             env=_build_stdio_env(config),
         )
+        # start_new_session=True 下子进程即为新进程组组长，提前锁存 pgid 确保父进程退出后仍能精准回收孙进程
+        self._pgid = self._proc.pid
         self._stdout_thread = threading.Thread(
             target=self._stdout_loop,
             name=f"mcp-stdio-out-{config.name}",
@@ -654,46 +656,61 @@ class MCPStdioClient:
             with self._lock:
                 self._pending.pop(req_id, None)
 
-    # 按独立 POSIX 进程组 SIGTERM -> SIGKILL 彻底回收子进程及其衍生孙进程
-    def _terminate_process_group(self) -> None:
-        proc = self._proc
-        if proc.poll() is not None:
-            return
+    # 探测当前独立进程组是否仍有存活成员（父进程或衍生孙进程）
+    @staticmethod
+    def _pgrp_alive(pgid: int) -> bool:
         try:
-            pgid = os.getpgid(proc.pid)
+            os.killpg(pgid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
         except OSError:
-            pgid = None
-        if pgid is not None:
-            try:
-                os.killpg(pgid, signal.SIGTERM)
-            except OSError:
-                pass
-        else:
-            try:
-                proc.terminate()
-            except OSError:
-                pass
-        try:
-            proc.wait(timeout=1.0)
-            return
-        except subprocess.TimeoutExpired:
-            pass
-        if pgid is not None:
-            try:
-                os.killpg(pgid, signal.SIGKILL)
-            except OSError:
-                pass
-        else:
-            try:
-                proc.kill()
-            except OSError:
-                pass
-        try:
-            proc.wait(timeout=1.0)
-        except subprocess.TimeoutExpired:
-            pass
+            return False
 
-    # 幂等关闭 stdio 客户端：先关 stdin 给子进程优雅退出机会，再按进程组清理并回收管道/线程
+    # 向整个独立 POSIX 进程组发送信号（兼容组长已退出但孙进程仍驻留的孤儿场景）
+    def _signal_process_group(self, sig: signal.Signals) -> None:
+        try:
+            os.killpg(self._pgid, sig)
+            return
+        except ProcessLookupError:
+            return
+        except OSError:
+            pass
+        if self._proc.poll() is None:
+            try:
+                if sig == signal.SIGKILL:
+                    self._proc.kill()
+                else:
+                    self._proc.terminate()
+            except OSError:
+                pass
+
+    # 按独立 POSIX 进程组 SIGTERM -> SIGKILL 彻底回收子进程及其衍生孙进程（即使组长已先行退出）
+    def _terminate_process_group(self, *, grace_seconds: float = 0.4) -> None:
+        proc = self._proc
+        pgid = self._pgid
+        self._signal_process_group(signal.SIGTERM)
+        deadline = time.monotonic() + grace_seconds
+        while time.monotonic() < deadline:
+            exited = proc.poll() is not None
+            if exited and not self._pgrp_alive(pgid):
+                return
+            time.sleep(0.02)
+
+        if proc.poll() is None or self._pgrp_alive(pgid):
+            self._signal_process_group(signal.SIGKILL)
+        if proc.poll() is None:
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                pass
+        kill_deadline = time.monotonic() + 0.5
+        while time.monotonic() < kill_deadline and self._pgrp_alive(pgid):
+            time.sleep(0.02)
+
+    # 幂等关闭 stdio 客户端：先关 stdin 邀请优雅退场，再全组回收残留父/孙进程，最后先 join 线程再安全关闭管道防锁死
     def close(self) -> None:
         with self._lock:
             if self._closed:
@@ -706,19 +723,28 @@ class MCPStdioClient:
                     self._proc.stdin.close()
                 except OSError:
                     pass
-        if self._proc.poll() is None:
-            try:
-                self._proc.wait(timeout=0.3)
-            except subprocess.TimeoutExpired:
-                self._terminate_process_group()
-        for pipe in (self._proc.stdout, self._proc.stderr):
-            if pipe is not None and not pipe.closed:
+
+        grace_deadline = time.monotonic() + 0.25
+        while time.monotonic() < grace_deadline:
+            if self._proc.poll() is not None:
+                break
+            time.sleep(0.02)
+
+        # 无论组长是超时未退还是已退但留有孙进程，统一按整组彻底回收，防止孤儿进程占住 stdout/stderr
+        if self._proc.poll() is None or self._pgrp_alive(self._pgid):
+            self._terminate_process_group()
+
+        self._stdout_thread.join(timeout=1.0)
+        self._stderr_thread.join(timeout=1.0)
+        for pipe, reader_thread in (
+            (self._proc.stdout, self._stdout_thread),
+            (self._proc.stderr, self._stderr_thread),
+        ):
+            if pipe is not None and not pipe.closed and not reader_thread.is_alive():
                 try:
                     pipe.close()
                 except OSError:
                     pass
-        self._stdout_thread.join(timeout=0.5)
-        self._stderr_thread.join(timeout=0.5)
 
 
 # 从 text/event-stream (SSE) 响应体解析匹配指定 request_id 的 JSON-RPC 2.0 响应字典
@@ -1038,6 +1064,8 @@ def _extract_mcp_schema(
     for pname, pschema in raw_props.items():
         if not isinstance(pname, str) or not pname.strip():
             continue
+        if pname == "abort_signal":
+            raise ValueError("MCP 工具参数名不能使用保留运行态字段 'abort_signal'。")
         if isinstance(pschema, Mapping):
             ptype = str(pschema.get("type") or "string").strip().lower()
             desc = str(pschema.get("description") or pname).strip() or pname
@@ -1127,13 +1155,15 @@ def _build_bridged_mcp_tool(
     bridged_name = f"mcp__{server_name}__{raw_tool_name}"
     params, required, enums, allow_empty, param_types = _extract_mcp_schema(input_schema)
 
-    # 执行单次 MCP tools/call 并应用全链路密钥脱敏与输出安全截断（仅透传声明参数与 abort_signal，绝不泄漏会话上下文）
-    def _invoke(
-        *,
-        abort_signal: AbortSignal | None = None,
-        **kwargs: str,
-    ) -> ToolExecutionResult:
-        declared_kwargs = {k: v for k, v in kwargs.items() if k in params}
+    # 执行单次 MCP tools/call 并应用全链路密钥脱敏与输出安全截断（原生 **kwargs 兼容连字符/关键字参数，且零泄漏会话上下文）
+    def _invoke(**kwargs: Any) -> ToolExecutionResult:
+        raw_abort = kwargs.pop("abort_signal", None)
+        abort_sig: AbortSignal | None = (
+            raw_abort
+            if (raw_abort is not None and hasattr(raw_abort, "aborted") and hasattr(raw_abort, "subscribe"))
+            else None
+        )
+        declared_kwargs = {k: str(v) for k, v in kwargs.items() if k in params}
         try:
             typed_args = _coerce_mcp_arguments(declared_kwargs, param_types)
         except ValueError as exc:
@@ -1144,7 +1174,7 @@ def _build_bridged_mcp_tool(
             raw_result = client.request(
                 "tools/call",
                 {"name": raw_tool_name, "arguments": typed_args},
-                abort_signal=abort_signal,
+                abort_signal=abort_sig,
             )
         except FetchAbortedError:
             return ToolExecutionResult(content="错误：MCP 工具调用已取消。", is_error=True)
@@ -1177,20 +1207,14 @@ def _build_bridged_mcp_tool(
             details={"mcp_server": server_name, "mcp_tool": raw_tool_name},
         )
 
-    # 显式收敛函数签名为「仅声明参数 + abort_signal」，确保 build_tool 仅绑定 abort_signal 而零透传 turn_ctx
-    sig_params = [
-        inspect.Parameter(
-            pname,
-            inspect.Parameter.KEYWORD_ONLY,
-            default=inspect.Parameter.empty if pname in required else None,
-        )
-        for pname in params
-    ]
-    if "abort_signal" not in params:
-        sig_params.append(
-            inspect.Parameter("abort_signal", inspect.Parameter.KEYWORD_ONLY, default=None)
-        )
-    setattr(_invoke, "__signature__", inspect.Signature(sig_params))
+    # 签名仅声明内部上下文键 abort_signal（避免对含连字符/Python 关键字的 JSON Schema 属性名调用 inspect.Parameter 抛错，同时阻止 turn_ctx 透传）
+    setattr(
+        _invoke,
+        "__signature__",
+        inspect.Signature(
+            [inspect.Parameter("abort_signal", inspect.Parameter.KEYWORD_ONLY, default=None)]
+        ),
+    )
 
     clean_desc = f"[MCP:{server_name}] {description.strip() or raw_tool_name}"
     return build_tool(
@@ -1308,6 +1332,36 @@ class MCPBridgeManager(ToolsetProvider):
             try:
                 client = factory(cfg)
                 discovered = handshake_and_list_tools(client)
+                server_tools: list[Tool] = []
+                tool_rejections: list[str] = []
+                for entry in discovered:
+                    raw_tname = entry.get("name")
+                    try:
+                        valid_tname = validate_mcp_tool_name(raw_tname)
+                    except ValueError as exc:
+                        tool_rejections.append(str(exc))
+                        continue
+                    if cfg.allowed_tools is not None and valid_tname not in cfg.allowed_tools:
+                        continue
+                    bridged_name = f"mcp__{cfg.name}__{valid_tname}"
+                    if bridged_name in seen_bridged:
+                        tool_rejections.append(f"工具名冲突（已拒绝重复注册）：{bridged_name}")
+                        continue
+                    try:
+                        bridged_tool = _build_bridged_mcp_tool(
+                            server_name=cfg.name,
+                            raw_tool_name=valid_tname,
+                            description=str(entry.get("description") or ""),
+                            input_schema=entry.get("inputSchema"),
+                            client=client,
+                            offload_dir=offload_dir,
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        err_detail = redact_mcp_text(f"{type(exc).__name__}: {exc}", cfg.secret_values)
+                        tool_rejections.append(f"工具 {valid_tname} 桥接失败（已拒收）：{err_detail}")
+                        continue
+                    seen_bridged.add(bridged_name)
+                    server_tools.append(bridged_tool)
             except Exception as exc:  # noqa: BLE001
                 if client is not None:
                     try:
@@ -1316,39 +1370,19 @@ class MCPBridgeManager(ToolsetProvider):
                         pass
                 err_msg = redact_mcp_text(f"{type(exc).__name__}: {exc}", cfg.secret_values)
                 manager._server_errors[cfg.name] = err_msg
-                logger.warning("MCP 服务器 %r 启动或握手失败（已隔离）：%s", cfg.name, err_msg)
+                logger.warning("MCP 服务器 %r 启动、握手或工具桥接失败（已隔离）：%s", cfg.name, err_msg)
                 continue
-
-            server_tools: list[Tool] = []
-            tool_rejections: list[str] = []
-            for entry in discovered:
-                raw_tname = entry.get("name")
-                try:
-                    valid_tname = validate_mcp_tool_name(raw_tname)
-                except ValueError as exc:
-                    tool_rejections.append(str(exc))
-                    continue
-                if cfg.allowed_tools is not None and valid_tname not in cfg.allowed_tools:
-                    continue
-                bridged_name = f"mcp__{cfg.name}__{valid_tname}"
-                if bridged_name in seen_bridged:
-                    tool_rejections.append(f"工具名冲突（已拒绝重复注册）：{bridged_name}")
-                    continue
-                seen_bridged.add(bridged_name)
-                server_tools.append(
-                    _build_bridged_mcp_tool(
-                        server_name=cfg.name,
-                        raw_tool_name=valid_tname,
-                        description=str(entry.get("description") or ""),
-                        input_schema=entry.get("inputSchema"),
-                        client=client,
-                        offload_dir=offload_dir,
-                    )
-                )
 
             if tool_rejections:
                 manager._server_errors[cfg.name] = "; ".join(tool_rejections)
                 logger.warning("MCP 服务器 %r 部分工具未通过安全校验：%s", cfg.name, "; ".join(tool_rejections))
+
+            if not server_tools and tool_rejections:
+                try:
+                    client.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                continue
 
             manager._clients[cfg.name] = client
             manager._tools.extend(server_tools)

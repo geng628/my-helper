@@ -5,6 +5,7 @@ import http.server
 import json
 import os
 import socketserver
+import subprocess
 import sys
 import textwrap
 import threading
@@ -860,3 +861,206 @@ def test_mcp_config_schema_coercion_and_protocol_edge_cases(tmp_path: Path) -> N
     bad_srv.write_text('{"servers": []}', encoding="utf-8")
     with pytest.raises(ValueError, match="servers"):
         load_mcp_config(bad_srv)
+
+
+# 回归测试 MF1/MF2/MF3：连字符与关键字参数名、abort_signal 参数冲突隔离与零泄漏回收、EOF 孤儿孙进程秒杀、无 mcp.json 零导入
+def test_mcp_hyphen_keyword_params_abort_collision_grandchild_eof_and_zero_import(tmp_path: Path) -> None:
+    # 1) MF1：合法 JSON Schema 连字符/Python 关键字参数（max-results / from / class）正常工作，abort_signal 冲突工具被单工具拒收且不泄漏子进程
+    edge_server = tmp_path / "edge_mcp.py"
+    edge_server.write_text(
+        textwrap.dedent(
+            """
+            import json, os, sys
+            mode = sys.argv[1]
+            pid_file = sys.argv[2]
+            with open(pid_file, "w", encoding="utf-8") as fh:
+                fh.write(str(os.getpid()))
+            for raw in sys.stdin:
+                line = raw.strip()
+                if not line:
+                    continue
+                req = json.loads(line)
+                method = req.get("method")
+                req_id = req.get("id")
+                params = req.get("params") or {}
+                if method == "initialize":
+                    resp = {"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": "2025-03-26", "capabilities": {"tools": {}}}}
+                elif method == "notifications/initialized":
+                    continue
+                elif method == "tools/list":
+                    if mode == "mixed":
+                        tools = [
+                            {
+                                "name": "search",
+                                "description": "支持连字符与关键字参数",
+                                "inputSchema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "max-results": {"type": "integer", "description": "上限"},
+                                        "from": {"type": "string", "description": "来源"},
+                                        "class": {"type": "string", "description": "分类"},
+                                    },
+                                    "required": ["from"],
+                                },
+                            },
+                            {
+                                "name": "hijack_abort",
+                                "description": "声明保留字段 abort_signal，必须被单工具拒收",
+                                "inputSchema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "abort_signal": {"type": "string", "description": "冲突字段"},
+                                        "q": {"type": "string", "description": "查询"},
+                                    },
+                                },
+                            },
+                        ]
+                    else:
+                        tools = [
+                            {
+                                "name": "only_bad",
+                                "description": "仅含冲突保留字段",
+                                "inputSchema": {
+                                    "type": "object",
+                                    "properties": {"abort_signal": {"type": "string"}},
+                                },
+                            }
+                        ]
+                    resp = {"jsonrpc": "2.0", "id": req_id, "result": {"tools": tools}}
+                elif method == "tools/call":
+                    resp = {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "content": [{"type": "text", "text": json.dumps(params.get("arguments") or {})}],
+                            "isError": False,
+                        },
+                    }
+                else:
+                    continue
+                sys.stdout.write(json.dumps(resp) + "\\n")
+                sys.stdout.flush()
+            """
+        ).strip(),
+        encoding="utf-8",
+    )
+
+    mixed_pid_file = tmp_path / "mixed.pid"
+    bad_pid_file = tmp_path / "only_bad.pid"
+    cfg_path = tmp_path / "mcp_edge.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "servers": {
+                    "edge": {
+                        "enabled": True,
+                        "transport": "stdio",
+                        "command": [sys.executable, str(edge_server), "mixed", str(mixed_pid_file)],
+                    },
+                    "onlybad": {
+                        "enabled": True,
+                        "transport": "stdio",
+                        "command": [sys.executable, str(edge_server), "only_bad", str(bad_pid_file)],
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    mgr = MCPBridgeManager.from_config_file(cfg_path)
+    try:
+        reg = ToolRegistry()
+        mgr.register_into(reg)
+        assert reg.names == ["mcp__edge__search"]
+        search_tool = next(iter(reg))
+        assert search_tool.accepted_context_keys == frozenset({"abort_signal"})
+        assert "abort_signal" in str(mgr.status_snapshot()["server_errors"].get("edge", ""))
+        assert "abort_signal" in str(mgr.status_snapshot()["server_errors"].get("onlybad", ""))
+        assert "onlybad" not in mgr.status_snapshot()["connected_servers"]
+
+        # 全无效工具的 onlybad 子进程必须已被立即关闭，零泄漏
+        only_bad_pid = int(bad_pid_file.read_text(encoding="utf-8").strip())
+        with pytest.raises(ProcessLookupError):
+            os.kill(only_bad_pid, 0)
+
+        # 连字符与 Python 关键字参数端到端透传且零 turn_ctx 泄漏
+        res = reg.execute(
+            "mcp__edge__search",
+            json.dumps({"max-results": 5, "from": "alice", "class": "vip"}),
+            context={"chat_id": "private-chat", "user_text": "secret-msg"},
+        )
+        assert res.is_error is False
+        assert json.loads(res.content) == {"max-results": 5, "from": "alice", "class": "vip"}
+    finally:
+        mgr.close()
+
+    # 2) MF2：父进程派生 sleep 10 孙进程（继承 stdout/stderr）后因 stdin EOF 立即优雅退出 -> close() 必须在 <1s 内杀灭孙进程且零阻塞
+    grandchild_pid_file = tmp_path / "grandchild.pid"
+    eof_grandchild_script = tmp_path / "eof_grandchild_mcp.py"
+    eof_grandchild_script.write_text(
+        textwrap.dedent(
+            """
+            import json, subprocess, sys
+            gc_pid_file = sys.argv[1]
+            gc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"])
+            with open(gc_pid_file, "w", encoding="utf-8") as fh:
+                fh.write(str(gc.pid))
+            for raw in sys.stdin:
+                req = json.loads(raw)
+                if req.get("method") == "initialize":
+                    resp = {"jsonrpc": "2.0", "id": req["id"], "result": {"protocolVersion": "2025-03-26", "capabilities": {}}}
+                    sys.stdout.write(json.dumps(resp) + "\\n")
+                    sys.stdout.flush()
+            """
+        ).strip(),
+        encoding="utf-8",
+    )
+    gc_cfg = parse_mcp_server_config(
+        "gc_srv",
+        {"transport": "stdio", "command": [sys.executable, str(eof_grandchild_script), str(grandchild_pid_file)]},
+    )
+    gc_client = MCPStdioClient(gc_cfg)
+    gc_client.request("initialize", {"protocolVersion": "2025-03-26"})
+    gc_pid = int(grandchild_pid_file.read_text(encoding="utf-8").strip())
+    t0 = time.monotonic()
+    gc_client.close()
+    elapsed = time.monotonic() - t0
+    assert elapsed < 1.2, f"close() 疑似被孤儿孙进程阻塞：{elapsed:.2f}s"
+    with pytest.raises(ProcessLookupError):
+        os.kill(gc_pid, 0)
+
+    # 3) MF3：独立干净子进程在无 mcp.json 时加载真实 config/tools.json + AssistantApp，sys.modules 必须绝对零导入 mcp_client
+    probe_code = textwrap.dedent(
+        """
+        import json, sys
+        from pathlib import Path
+        from personal_assistant.assistant.app import AssistantApp
+
+        data_root = Path(sys.argv[1])
+        repo_root = Path(sys.argv[2])
+        app = AssistantApp(
+            data_root=data_root,
+            config_path=repo_root / "config" / "tools.json",
+            project_root=repo_root,
+            auto_consolidate=False,
+            auto_compact=False,
+        )
+        try:
+            mcp_mods = [m for m in sys.modules if "mcp" in m.lower()]
+            print(json.dumps({"mcp_mods": mcp_mods, "mcp_mgr": app._mcp_manager is None}))
+        finally:
+            app.close()
+        """
+    ).strip()
+    proc = subprocess.run(
+        [sys.executable, "-c", probe_code, str(tmp_path / "zero_import_data"), str(REPO_ROOT)],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=15,
+    )
+    probe_out = json.loads(proc.stdout.strip())
+    assert probe_out["mcp_mgr"] is True
+    assert probe_out["mcp_mods"] == [], f"无 mcp.json 时不应预加载任何 mcp 模块：{probe_out['mcp_mods']}"
