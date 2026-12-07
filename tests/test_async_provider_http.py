@@ -713,3 +713,61 @@ async def test_provider_http_post_stream_retries_default_helpers_and_registry_li
     assert env_client.profile.context_window == 32000
     assert env_client.profile.reasoning == "low"
     assert env_client.profile.cache_retention == "long"
+
+
+# 验证翻译器自有 HTTP 连接池跨事件循环自愈与 ToolsConfig 应用级连接池隔离，防止 Event loop is closed 与套接字泄漏
+def test_provider_owned_http_client_recovers_across_event_loops_and_scopes_to_app(
+    tmp_path: Path,
+) -> None:
+    from personal_assistant.ai import default_registry
+    from personal_assistant.ai.providers import (
+        AnthropicMessagesProvider,
+        GoogleGenAIProvider,
+        OpenAICompletionsProvider,
+    )
+    from personal_assistant.assistant.commands import ToolsConfig
+
+    providers = (
+        OpenAICompletionsProvider(),
+        AnthropicMessagesProvider(),
+        GoogleGenAIProvider(),
+    )
+
+    # 在旧事件循环中懒创建自有 HTTP 连接池并记录实例引用
+    async def _touch_on_loop_1() -> list[AsyncProviderHttpClient]:
+        created: list[AsyncProviderHttpClient] = []
+        for prov in providers:
+            prov._resolve_post_stream()
+            assert prov._owned_http_client is not None
+            created.append(prov._owned_http_client)
+        return created
+
+    loop1_clients = asyncio.run(_touch_on_loop_1())
+
+    # 在新事件循环中复用同一翻译器实例必须自动重建新连接池并能干净关闭，不得复燃旧循环引用
+    async def _recover_on_loop_2() -> None:
+        for prov, old_client in zip(providers, loop1_clients, strict=True):
+            prov._resolve_post_stream()
+            assert prov._owned_http_client is not None
+            assert prov._owned_http_client is not old_client
+            assert not prov._owned_http_client.is_closed
+            await prov.aclose()
+            assert prov._owned_http_client is None
+
+    asyncio.run(_recover_on_loop_2())
+
+    # 验证 build_provider_registry(http_client=...) 为应用级内建翻译器绑定专属连接池且不污染全局默认注册表
+    async def _verify_scoped_registry() -> None:
+        tcfg = ToolsConfig.empty(tmp_path)
+        default_openai = default_registry().resolve("openai-completions")
+        async with AsyncProviderHttpClient() as app_http:
+            scoped = tcfg.build_provider_registry(http_client=app_http)
+            scoped_openai = scoped.resolve("openai-completions")
+            assert scoped_openai is not default_openai
+            assert isinstance(scoped_openai, OpenAICompletionsProvider)
+            assert scoped_openai.http_client is app_http
+            assert isinstance(default_openai, OpenAICompletionsProvider)
+            assert default_openai.http_client is None
+        assert app_http.is_closed is True
+
+    asyncio.run(_verify_scoped_registry())

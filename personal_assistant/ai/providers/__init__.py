@@ -23,12 +23,16 @@ from personal_assistant.ai.providers.openai_reasoning import OpenAIReasoningProv
 from personal_assistant.ai.registry import ApiProviderRegistry
 
 
-# 向目标注册表登记四大内建原生协议翻译器（openai-completions / openai-reasoning / anthropic-messages / google-generative-ai）
-def register_builtin_providers(registry: ApiProviderRegistry) -> None:
-    registry.register(OpenAICompletionsProvider())
-    registry.register(OpenAIReasoningProvider())
-    registry.register(AnthropicMessagesProvider())
-    registry.register(GoogleGenAIProvider())
+# 向目标注册表登记四大内建原生协议翻译器（支持可选注入共享 AsyncProviderHttpClient）
+def register_builtin_providers(
+    registry: ApiProviderRegistry,
+    *,
+    http_client: AsyncProviderHttpClient | None = None,
+) -> None:
+    registry.register(OpenAICompletionsProvider(http_client=http_client))
+    registry.register(OpenAIReasoningProvider(http_client=http_client))
+    registry.register(AnthropicMessagesProvider(http_client=http_client))
+    registry.register(GoogleGenAIProvider(http_client=http_client))
 
 
 __all__ = [

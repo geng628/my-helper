@@ -1,6 +1,7 @@
 """Layer 1 原生 Google Gemini API 纯异步翻译器（api = "google-generative-ai"）：支持原生思考与函数调用。"""
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from collections.abc import AsyncIterator
@@ -43,6 +44,7 @@ from personal_assistant.ai.providers.http import (
     aiter_sse_events,
     build_stream_error,
     non_negative_int,
+    running_loop_or_none,
 )
 
 
@@ -148,23 +150,37 @@ class GoogleGenAIProvider:
     http_client: AsyncProviderHttpClient | None = field(default=None, kw_only=True)
     post_stream: AsyncPostStream | None = field(default=None, kw_only=True)
     _owned_http_client: AsyncProviderHttpClient | None = field(default=None, init=False, repr=False)
+    _owned_http_loop: asyncio.AbstractEventLoop | None = field(default=None, init=False, repr=False)
 
-    # 解析实际使用的异步流式 POST 函数（优先显式注入，其次外部客户端，最后懒创建自有 httpx 连接池）
+    # 解析实际使用的异步流式 POST 函数（优先显式注入，其次外部客户端，最后按当前事件循环懒创建自有 httpx 连接池）
     def _resolve_post_stream(self) -> AsyncPostStream:
         if self.post_stream is not None:
             return self.post_stream
         if self.http_client is not None:
             return self.http_client.post_stream
-        if self._owned_http_client is None:
+        current_loop = running_loop_or_none()
+        if (
+            self._owned_http_client is None
+            or self._owned_http_client.is_closed
+            or (
+                current_loop is not None
+                and self._owned_http_loop is not None
+                and self._owned_http_loop is not current_loop
+            )
+        ):
             self._owned_http_client = AsyncProviderHttpClient()
+            self._owned_http_loop = current_loop
         return self._owned_http_client.post_stream
 
-    # 异步关闭仅由本翻译器懒创建的底层 httpx 客户端
+    # 异步关闭仅由本翻译器懒创建的底层 httpx 客户端（容忍已关闭旧事件循环）
     async def aclose(self) -> None:
         if self._owned_http_client is not None:
             client = self._owned_http_client
+            owner_loop = self._owned_http_loop
             self._owned_http_client = None
-            await client.aclose()
+            self._owned_http_loop = None
+            if owner_loop is None or not owner_loop.is_closed():
+                await client.aclose()
 
     # 组装 Gemini :streamGenerateContent?alt=sse 请求地址、JSON 载荷与 x-goog-api-key 鉴权头
     def _build_request(

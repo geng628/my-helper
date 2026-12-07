@@ -33,6 +33,13 @@ from personal_assistant.ai import (
     from_env,
     from_model_profile,
 )
+from personal_assistant.ai.providers import (
+    AnthropicMessagesProvider,
+    AsyncProviderHttpClient,
+    GoogleGenAIProvider,
+    OpenAICompletionsProvider,
+    OpenAIReasoningProvider,
+)
 from personal_assistant.shared.output_truncation import truncate_or_offload
 from personal_assistant.shared.primitives import (
     REPO_ROOT,
@@ -631,9 +638,32 @@ class ToolsConfig:
                 return preset
         return None
 
-    # 合并内建翻译器注册表与当前插件主板注册的 Slot 4 翻译器，返回独立隔离副本
-    def build_provider_registry(self) -> ApiProviderRegistry:
+    # 合并内建翻译器注册表与当前插件主板注册的 Slot 4 翻译器；若传入专属 http_client 则为内建翻译器绑定可随应用确定性关闭的连接池
+    def build_provider_registry(
+        self,
+        *,
+        http_client: AsyncProviderHttpClient | None = None,
+    ) -> ApiProviderRegistry:
         registry = default_registry().copy()
+        if http_client is not None:
+            builtin_pairs = (
+                ("openai-completions", OpenAICompletionsProvider),
+                ("openai-reasoning", OpenAIReasoningProvider),
+                ("anthropic-messages", AnthropicMessagesProvider),
+                ("google-generative-ai", GoogleGenAIProvider),
+            )
+            available = set(registry.available())
+            for api_key, builtin_cls in builtin_pairs:
+                if api_key not in available:
+                    continue
+                existing = registry.resolve(api_key)
+                if (
+                    isinstance(existing, builtin_cls)
+                    and type(existing) is builtin_cls
+                    and existing.http_client is None
+                    and existing.post_stream is None
+                ):
+                    registry.register(builtin_cls(http_client=http_client))
         for provider in self.plugin_manager.providers.values():
             registry.register(provider)
         return registry
@@ -646,10 +676,11 @@ class ToolsConfig:
         model_name: str | None = None,
         env: Mapping[str, str] | None = None,
         models_cfg: ModelsConfig | None = None,
+        registry: ApiProviderRegistry | None = None,
     ) -> ModelInvoker:
         clean_name = (model_name or "").strip() or None
         source_env = os.environ if env is None else env
-        registry = self.build_provider_registry()
+        active_registry = registry if registry is not None else self.build_provider_registry()
         resolved_cfg = models_cfg if models_cfg is not None else self.load_models_config(config_dir)
         if resolved_cfg is not None:
             target = clean_name
@@ -661,10 +692,10 @@ class ToolsConfig:
             return from_model_profile(
                 resolved_cfg.get_profile(target),
                 env=source_env,
-                registry=registry,
+                registry=active_registry,
             )
         if clean_name is None:
-            return from_env(source_env, registry=registry)
+            return from_env(source_env, registry=active_registry)
         merged = dict(source_env)
         preset = self._match_preset(clean_name)
         if preset is not None:
@@ -678,7 +709,7 @@ class ToolsConfig:
                 merged["LLM_CONTEXT_WINDOW"] = str(preset["context_window"])
         else:
             merged["LLM_MODEL"] = clean_name
-        return from_env(merged, registry=registry)
+        return from_env(merged, registry=active_registry)
 
     # 按「显式参数 > ModelsConfig.roles[role] > 环境变量 env_var > 复用 fallback_llm」构造命名角色模型
     def _build_role_llm(
@@ -691,6 +722,7 @@ class ToolsConfig:
         model_name: str | None = None,
         env: Mapping[str, str] | None = None,
         models_cfg: ModelsConfig | None = None,
+        registry: ApiProviderRegistry | None = None,
     ) -> ModelInvoker:
         clean_name = (model_name or "").strip() or None
         source_env = os.environ if env is None else env
@@ -701,6 +733,7 @@ class ToolsConfig:
                 model_name=clean_name,
                 env=source_env,
                 models_cfg=resolved_cfg,
+                registry=registry,
             )
         if resolved_cfg is not None:
             role_target = resolved_cfg.roles.get(role)
@@ -708,7 +741,7 @@ class ToolsConfig:
                 return from_model_profile(
                     resolved_cfg.get_profile(role_target),
                     env=source_env,
-                    registry=self.build_provider_registry(),
+                    registry=registry if registry is not None else self.build_provider_registry(),
                 )
             return fallback_llm
         env_val = str(source_env.get(env_var) or "").strip()
@@ -718,10 +751,11 @@ class ToolsConfig:
                 model_name=env_val,
                 env=source_env,
                 models_cfg=None,
+                registry=registry,
             )
         return fallback_llm
 
-    # 按「显式参数 > ModelsConfig.roles['consolidator'] > 纯环境变量 LLM_CONSOLIDATOR_MODEL > 复用 fallback_llm」构造后台沉淀模型
+    # 按「显式参数 > ModelsConfig.roles['consolidator'] > 环境变量 LLM_CONSOLIDATOR_MODEL > 复用 fallback_llm」构造后台沉淀模型
     def build_consolidator_llm(
         self,
         config_dir: Path | None = None,
@@ -730,6 +764,7 @@ class ToolsConfig:
         model_name: str | None = None,
         env: Mapping[str, str] | None = None,
         models_cfg: ModelsConfig | None = None,
+        registry: ApiProviderRegistry | None = None,
     ) -> ModelInvoker:
         return self._build_role_llm(
             config_dir,
@@ -739,6 +774,7 @@ class ToolsConfig:
             model_name=model_name,
             env=env,
             models_cfg=models_cfg,
+            registry=registry,
         )
 
     # 按「显式参数 > ModelsConfig.roles['watch'] > 环境变量 LLM_WATCH_MODEL > 复用 fallback_llm（默认沉淀模型）」构造值班模型
@@ -750,6 +786,7 @@ class ToolsConfig:
         model_name: str | None = None,
         env: Mapping[str, str] | None = None,
         models_cfg: ModelsConfig | None = None,
+        registry: ApiProviderRegistry | None = None,
     ) -> ModelInvoker:
         return self._build_role_llm(
             config_dir,
@@ -759,6 +796,7 @@ class ToolsConfig:
             model_name=model_name,
             env=env,
             models_cfg=models_cfg,
+            registry=registry,
         )
 
     # 根据 retrieval 配置或显式名称实例化对应的检索插件；未启用或设为 linear 时返回 None

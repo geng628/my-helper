@@ -45,6 +45,7 @@ from personal_assistant.ai import (
     from_model_profile,
     unwrap_invoker,
 )
+from personal_assistant.ai.providers import AsyncProviderHttpClient
 from personal_assistant.assistant.attachments import OutboundFile, OutboundFileCollector
 from personal_assistant.assistant.background_turn import (
     DEFAULT_BACKGROUND_MAX_PUSHES,
@@ -366,11 +367,20 @@ class AssistantApp:
             or (clean_watch_model is not None and watch_llm is None)
         )
         models_cfg = self.tools_config.load_models_config(cfg_dir) if need_models_cfg else None
+        self._provider_http_client = AsyncProviderHttpClient()
+        self._provider_registry = self.tools_config.build_provider_registry(
+            http_client=self._provider_http_client
+        )
 
         self.llm = (
             llm
             if llm is not None
-            else self.tools_config.build_llm(cfg_dir, model_name=model_name, models_cfg=models_cfg)
+            else self.tools_config.build_llm(
+                cfg_dir,
+                model_name=model_name,
+                models_cfg=models_cfg,
+                registry=self._provider_registry,
+            )
         )
         self._memory_provider = MemoryToolsetProvider(
             self.memory,
@@ -408,6 +418,7 @@ class AssistantApp:
                 fallback_llm=self.llm,
                 model_name=clean_cons_model,
                 models_cfg=models_cfg,
+                registry=self._provider_registry,
             )
         )
         resolved_consolidator_llm = (
@@ -425,6 +436,7 @@ class AssistantApp:
                     fallback_llm=resolved_consolidator_llm,
                     model_name=clean_watch_model,
                     models_cfg=models_cfg,
+                    registry=self._provider_registry,
                 )
             )
         )
@@ -697,10 +709,14 @@ class AssistantApp:
             if models_cfg is not None
             else self.tools_config.load_models_config(cfg_dir)
         )
+        self._provider_registry = self.tools_config.build_provider_registry(
+            http_client=self._provider_http_client
+        )
         new_llm = self.tools_config.build_llm(
             cfg_dir,
             model_name=model_name,
             models_cfg=resolved_cfg,
+            registry=self._provider_registry,
         )
         need_bg_llm = not self._custom_consolidator_llm or not self._custom_compactor_llm
         resolved_bg_llm = (
@@ -709,6 +725,7 @@ class AssistantApp:
                 fallback_llm=new_llm,
                 model_name=next_cons_model,
                 models_cfg=resolved_cfg,
+                registry=self._provider_registry,
             )
             if need_bg_llm
             else None
@@ -726,6 +743,7 @@ class AssistantApp:
                 fallback_llm=watch_fallback,
                 model_name=next_watch_model,
                 models_cfg=resolved_cfg,
+                registry=self._provider_registry,
             )
         )
         self._consolidator_model = next_cons_model
@@ -764,106 +782,107 @@ class AssistantApp:
                 base_url=base_url,
                 name=name,
             )
-        try:
-            _, _, models_cfg = self.tools_config.compile_model_setup(
-                preset=preset,
-                api_key=effective_key,
-                model=model,
-                base_url=base_url,
-                name=name,
-                temperature=temperature,
-            )
-            profile = models_cfg.get_profile()
-            invoker = from_model_profile(
-                profile,
-                registry=self.tools_config.build_provider_registry(),
-            )
-        except ValueError as exc:
-            raise ValueError(_redact_model_secret(str(exc), effective_key)) from None
-        if isinstance(invoker, NoopModelClient):
-            raise ValueError("测试模型连通需要填写 API Key。")
-        secret_key = profile.resolve_api_key()
-        started_at = time.perf_counter()
-
-        # 消费单次极简探测流，早退或取消时确定性关闭底层异步流
-        async def _probe() -> dict[str, object]:
-            event_iter = invoker.stream(
-                Context(messages=(UserMessage(content="hi"),)),
-                options=StreamOptions(
-                    max_tokens=16,
-                    reasoning="off",
-                    cache_retention="none",
-                ),
-            )
+        async with AsyncProviderHttpClient() as probe_http:
             try:
-                async for event in event_iter:
-                    if isinstance(event, StreamError):
-                        latency_ms = round((time.perf_counter() - started_at) * 1000, 1)
-                        return {
-                            "ok": False,
-                            "provider": profile.name,
-                            "api": profile.api,
-                            "model": profile.model,
-                            "latency_ms": latency_ms,
-                            "error": _format_model_probe_error(
-                                event,
-                                timed_out=False,
-                                timeout_seconds=clean_timeout,
-                                secret_key=secret_key,
-                            ),
-                        }
-                    if isinstance(event, StreamDone):
-                        latency_ms = round((time.perf_counter() - started_at) * 1000, 1)
-                        return {
-                            "ok": True,
-                            "provider": profile.name,
-                            "api": profile.api,
-                            "model": profile.model,
-                            "latency_ms": latency_ms,
-                            "error": "",
-                        }
-            finally:
-                aclose_fn = getattr(event_iter, "aclose", None)
-                if callable(aclose_fn):
-                    res = aclose_fn()
-                    if inspect.isawaitable(res):
-                        await res
-            latency_ms = round((time.perf_counter() - started_at) * 1000, 1)
-            return {
-                "ok": False,
-                "provider": profile.name,
-                "api": profile.api,
-                "model": profile.model,
-                "latency_ms": latency_ms,
-                "error": "模型流式响应异常终止，未收到完成信号。",
-            }
+                _, _, models_cfg = self.tools_config.compile_model_setup(
+                    preset=preset,
+                    api_key=effective_key,
+                    model=model,
+                    base_url=base_url,
+                    name=name,
+                    temperature=temperature,
+                )
+                profile = models_cfg.get_profile()
+                invoker = from_model_profile(
+                    profile,
+                    registry=self.tools_config.build_provider_registry(http_client=probe_http),
+                )
+            except ValueError as exc:
+                raise ValueError(_redact_model_secret(str(exc), effective_key)) from None
+            if isinstance(invoker, NoopModelClient):
+                raise ValueError("测试模型连通需要填写 API Key。")
+            secret_key = profile.resolve_api_key()
+            started_at = time.perf_counter()
 
-        try:
-            return await asyncio.wait_for(_probe(), timeout=clean_timeout)
-        except TimeoutError:
-            latency_ms = round((time.perf_counter() - started_at) * 1000, 1)
-            return {
-                "ok": False,
-                "provider": profile.name,
-                "api": profile.api,
-                "model": profile.model,
-                "latency_ms": latency_ms,
-                "error": f"连接模型服务超时（>{clean_timeout:g}s），请检查网络或接口地址后重试。",
-            }
-        except Exception as exc:  # noqa: BLE001
-            latency_ms = round((time.perf_counter() - started_at) * 1000, 1)
-            detail = _redact_model_secret(f"{type(exc).__name__}: {exc}", secret_key)
-            return {
-                "ok": False,
-                "provider": profile.name,
-                "api": profile.api,
-                "model": profile.model,
-                "latency_ms": latency_ms,
-                "error": f"模型连通测试失败：{detail}",
-            }
-        finally:
-            with contextlib.suppress(Exception):
-                await invoker.aclose()
+            # 消费单次极简探测流，早退或取消时确定性关闭底层异步流
+            async def _probe() -> dict[str, object]:
+                event_iter = invoker.stream(
+                    Context(messages=(UserMessage(content="hi"),)),
+                    options=StreamOptions(
+                        max_tokens=16,
+                        reasoning="off",
+                        cache_retention="none",
+                    ),
+                )
+                try:
+                    async for event in event_iter:
+                        if isinstance(event, StreamError):
+                            latency_ms = round((time.perf_counter() - started_at) * 1000, 1)
+                            return {
+                                "ok": False,
+                                "provider": profile.name,
+                                "api": profile.api,
+                                "model": profile.model,
+                                "latency_ms": latency_ms,
+                                "error": _format_model_probe_error(
+                                    event,
+                                    timed_out=False,
+                                    timeout_seconds=clean_timeout,
+                                    secret_key=secret_key,
+                                ),
+                            }
+                        if isinstance(event, StreamDone):
+                            latency_ms = round((time.perf_counter() - started_at) * 1000, 1)
+                            return {
+                                "ok": True,
+                                "provider": profile.name,
+                                "api": profile.api,
+                                "model": profile.model,
+                                "latency_ms": latency_ms,
+                                "error": "",
+                            }
+                finally:
+                    aclose_fn = getattr(event_iter, "aclose", None)
+                    if callable(aclose_fn):
+                        res = aclose_fn()
+                        if inspect.isawaitable(res):
+                            await res
+                latency_ms = round((time.perf_counter() - started_at) * 1000, 1)
+                return {
+                    "ok": False,
+                    "provider": profile.name,
+                    "api": profile.api,
+                    "model": profile.model,
+                    "latency_ms": latency_ms,
+                    "error": "模型流式响应异常终止，未收到完成信号。",
+                }
+
+            try:
+                return await asyncio.wait_for(_probe(), timeout=clean_timeout)
+            except TimeoutError:
+                latency_ms = round((time.perf_counter() - started_at) * 1000, 1)
+                return {
+                    "ok": False,
+                    "provider": profile.name,
+                    "api": profile.api,
+                    "model": profile.model,
+                    "latency_ms": latency_ms,
+                    "error": f"连接模型服务超时（>{clean_timeout:g}s），请检查网络或接口地址后重试。",
+                }
+            except Exception as exc:  # noqa: BLE001
+                latency_ms = round((time.perf_counter() - started_at) * 1000, 1)
+                detail = _redact_model_secret(f"{type(exc).__name__}: {exc}", secret_key)
+                return {
+                    "ok": False,
+                    "provider": profile.name,
+                    "api": profile.api,
+                    "model": profile.model,
+                    "latency_ms": latency_ms,
+                    "error": f"模型连通测试失败：{detail}",
+                }
+            finally:
+                with contextlib.suppress(Exception):
+                    await invoker.aclose()
 
     # 零代码自动生成 models.dsl 与 models.json（0700 目录 + 0600 文件）并立即热生效，返回脱敏摘要
     def configure_model(
@@ -987,6 +1006,8 @@ class AssistantApp:
                 seen_invokers.add(inv_id)
                 with contextlib.suppress(Exception):
                     await invoker.aclose()
+            with contextlib.suppress(Exception):
+                await self._provider_http_client.aclose()
         finally:
             self._unregister_redactor_supplier()
             if self._owns_bus:
