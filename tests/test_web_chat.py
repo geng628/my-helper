@@ -3274,6 +3274,46 @@ def test_web_chat_events_sse_auth_privacy_cap_and_heartbeat_expiry(tmp_path: Pat
             assert eof_seen, "会话 Cookie 过期后 /api/events 心跳必须主动断开 SSE 连接"
         finally:
             sock1.close()
+
+        # 6. 高频活跃事件流下的会话过期复验：即使事件间隔远小于心跳周期，过期后也必须零泄漏并立刻断开
+        ticket2 = auth_store.issue_ticket()
+        st_tkt2, hdrs2, _ = _raw_http_request_with_headers(
+            base_url,
+            "/api/auth/ticket",
+            method="POST",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"ticket": ticket2}).encode("utf-8"),
+        )
+        assert st_tkt2 == 200
+        cookie_pair2 = [v for k, v in hdrs2 if k.lower() == "set-cookie"][0].split(";", 1)[0]
+        sock_active, st_act, _h_act, buf_act = _open_sse_socket(
+            port, "/api/events", headers={"Cookie": cookie_pair2}
+        )
+        try:
+            assert st_act == 200
+            hello_act, buf_act = _read_sse_block(sock_active, buf_act)
+            assert hello_act is not None and "connected" in hello_act
+
+            # 快进时钟使会话过期，随即高频连发 6 条事件（间隔 0.02s << 心跳周期）
+            clock_box["now"] += 30.0
+            for idx in range(6):
+                app.event_bus.publish("watch_updated", {"action": f"burst_{idx}"})
+                time.sleep(0.02)
+
+            leaked_after_expiry: list[str] = []
+            deadline2 = time.monotonic() + 2.0
+            active_eof = False
+            while time.monotonic() < deadline2:
+                blk, buf_act = _read_sse_block(sock_active, buf_act, timeout=1.0)
+                if blk is None:
+                    active_eof = True
+                    break
+                if "burst_" in blk:
+                    leaked_after_expiry.append(blk)
+            assert leaked_after_expiry == [], f"过期会话在活跃流量下泄漏事件：{leaked_after_expiry}"
+            assert active_eof, "过期会话收到活跃事件前必须主动断开 SSE 连接"
+        finally:
+            sock_active.close()
     finally:
         server.shutdown()
         server.server_close()
@@ -3450,8 +3490,8 @@ def test_web_chat_stream_forwards_tool_execution_update_sse(tmp_path: Path) -> N
         app.close()
 
 
-# 行为单测：在 Node.js 真实执行 web_ui.html 的 Markdown 边界修复、智能吸底防劫持、长命令滚动输出、隐私模式容错与事件分发防覆盖守卫
-def test_web_ui_markdown_edge_cases_smart_scroll_live_tool_out_and_event_dispatch() -> None:
+# 行为单测：通过真实 GET / 拉取网页 HTML，在 Node.js 执行 Markdown 边界修复、智能吸底防劫持、长命令滚动输出、隐私模式容错与事件分发防覆盖守卫
+def test_web_ui_markdown_edge_cases_smart_scroll_live_tool_out_and_event_dispatch(tmp_path: Path) -> None:
     import re
     import shutil
     import subprocess
@@ -3459,7 +3499,24 @@ def test_web_ui_markdown_edge_cases_smart_scroll_live_tool_out_and_event_dispatc
     if shutil.which("node") is None:
         pytest.skip("本机未安装 node，跳过前端行为单测")
 
-    html = (Path(__file__).resolve().parent.parent / "scripts" / "web_ui.html").read_text(encoding="utf-8")
+    app = AssistantApp(
+        llm=WebTestLLM([]),
+        data_root=tmp_path / "ui_behavior_data",
+        auto_consolidate=False,
+        auto_compact=False,
+    )
+    server = create_web_server(app, host="127.0.0.1", port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = int(server.server_address[1])
+        st_html, html = _raw_http_request(f"http://127.0.0.1:{port}", "/", method="GET")
+        assert st_html == 200
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=3.0)
+        app.close()
     match = re.search(r"<script>([\s\S]*)</script>", html)
     assert match is not None
     full_js = match.group(1)
@@ -3660,6 +3717,8 @@ async function runAll() {{
   );
   const badScheme = renderMarkdownLite("[xss](javascript:alert(1))");
   assert(!badScheme.includes("<a "), "javascript: link must be rejected: " + badScheme);
+  const codeInUrl = renderMarkdownLite('[trick](https://example.com/`foo"onclick="alert(1)`)');
+  assert(!codeInUrl.includes("<a "), "inline code token inside URL must not form malformed href: " + codeInUrl);
 
   // 2e. 表格代码内竖线与转义竖线不误切列，并包裹 .table-wrap 横向滚动容器
   const tbl = renderMarkdownLite("| 表达式 | 说明 |\\n| --- | --- |\\n| `a | b` | foo \\\\| bar |");

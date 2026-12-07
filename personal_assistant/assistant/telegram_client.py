@@ -33,6 +33,7 @@ MAX_TELEGRAM_ERROR_BODY_BYTES = 65536
 MAX_TELEGRAM_RETRY_AFTER_SECONDS = 300.0
 _DOWNLOAD_CHUNK_BYTES = 64 * 1024
 _BOT_PATH_TOKEN_RE = re.compile(r"(/bot)[^\s/?#]+")
+_BOT_PREFIX_TOKEN_RE = re.compile(r"(?i)(?<![A-Za-z0-9])bot\d+(?::|%3[aA])[A-Za-z0-9_-]{8,}")
 _TELEGRAM_TOKEN_RE = re.compile(r"\b\d{5,}(?::|%3[aA])[A-Za-z0-9_-]{12,}\b")
 
 __all__ = [
@@ -72,6 +73,7 @@ def _extract_url_secrets(*urls: str) -> tuple[str, ...]:
 def redact_telegram_token(text: str, bot_token: str = "") -> str:
     masked = redact_error_tokens(text)
     masked = _BOT_PATH_TOKEN_RE.sub(r"\1***", masked)
+    masked = _BOT_PREFIX_TOKEN_RE.sub("bot***", masked)
     masked = _TELEGRAM_TOKEN_RE.sub("***", masked)
     if bot_token:
         masked = masked.replace(bot_token, "***")

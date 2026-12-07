@@ -592,8 +592,13 @@ class ProactiveRuntime:
             if status_snap is not None:
                 self._publish_status_event(status_snap)
 
-    # 持有 _op_lock 时停止并回收当前全部活跃守护线程，同时清理 running 状态与 bot_username 防止慢重载期间状态失真
-    def _stop_active_locked(self, *, timeout: float = 5.0, emit_event: bool = True) -> None:
+    # 持有 _op_lock 时停止并回收当前全部活跃守护线程，返回待在锁外广播的脱敏快照（绝不在持锁期发布事件）
+    def _stop_active_locked(
+        self,
+        *,
+        timeout: float = 5.0,
+        emit_event: bool = True,
+    ) -> dict[str, object] | None:
         self.app.set_background_task_notifier(None)
         status_snap: dict[str, object] | None = None
         with self._state_lock:
@@ -609,15 +614,15 @@ class ProactiveRuntime:
             startup_abort.abort("ProactiveRuntime 正在停止或重载")
         if active is not None:
             active.join_all(timeout=timeout)
-        if status_snap is not None:
-            self._publish_status_event(status_snap)
+        return status_snap
 
-    # 持有 _op_lock 时校验停机纪元与远端连通，拉起 Telegram 轮询、定时与可选值班守护，局部失败自动回滚零泄漏线程
+    # 持有 _op_lock 时校验停机纪元与远端连通，拉起三守护并记录待在 _op_lock 外广播的最终状态快照（局部失败自动回滚）
     def _start_with_config_locked(
         self,
         cfg: TelegramStoredConfig,
         *,
         entry_epoch: int,
+        pending_publish: list[dict[str, object]],
     ) -> dict[str, object]:
         startup_abort = AbortController()
         early_snap: dict[str, object] | None = None
@@ -633,7 +638,7 @@ class ProactiveRuntime:
             else:
                 self._startup_abort = startup_abort
         if early_snap is not None:
-            self._publish_status_event(early_snap)
+            pending_publish.append(early_snap)
             return early_snap
 
         bot_cfg = cfg.to_bot_config()
@@ -653,7 +658,7 @@ class ProactiveRuntime:
                     self._bot_username = ""
                     self._last_error = ""
                     snap = self._snapshot_locked()
-                self._publish_status_event(snap)
+                pending_publish.append(snap)
                 return snap
             except TelegramAPIError as exc:
                 safe_err = redact_telegram_token(str(exc), cfg.bot_token)
@@ -663,7 +668,7 @@ class ProactiveRuntime:
                     self._bot_username = ""
                     self._last_error = safe_err
                     snap = self._snapshot_locked()
-                self._publish_status_event(snap)
+                pending_publish.append(snap)
                 return snap
 
             runner: TelegramBotRunner | None = None
@@ -735,7 +740,7 @@ class ProactiveRuntime:
                         self._bot_username = username
                         self._last_error = ""
                 if aborted_snap is not None:
-                    self._publish_status_event(aborted_snap)
+                    pending_publish.append(aborted_snap)
                     return aborted_snap
 
                 scheduler_daemon.start()
@@ -758,7 +763,7 @@ class ProactiveRuntime:
 
                 self.app.set_background_task_notifier(_push_bg_task_summary)
                 running_snap = self.status()
-                self._publish_status_event(running_snap)
+                pending_publish.append(running_snap)
                 return running_snap
             except Exception as exc:  # noqa: BLE001
                 if active is not None:
@@ -784,87 +789,103 @@ class ProactiveRuntime:
                     self._bot_username = ""
                     self._last_error = safe_err
                     err_snap = self._snapshot_locked()
-                self._publish_status_event(err_snap)
+                pending_publish.append(err_snap)
                 raise
         finally:
             with self._state_lock:
                 if self._startup_abort is startup_abort:
                     self._startup_abort = None
 
-    # 优先加载持久化 telegram.json，缺省再读环境变量；未配置或已禁用时保持静默空闲，损坏文件严格 fail-loud
+    # 优先加载持久化 telegram.json，缺省再读环境变量；未配置或已禁用时保持静默空闲，损坏文件严格 fail-loud，并在释放 _op_lock 后广播状态
     def start_from_saved_or_env(self) -> dict[str, object]:
-        with self._op_lock:
-            entry_epoch = self._ensure_open_and_epoch()
-            self._stop_active_locked(emit_event=False)
-            try:
-                saved = load_telegram_config(self.config_path)
-            except ValueError as exc:
-                safe_err = redact_telegram_token(str(exc))
-                with self._state_lock:
-                    self._config = None
-                    self._state = "error"
-                    self._bot_username = ""
-                    self._last_error = safe_err
-                    err_snap = self._snapshot_locked()
-                self._publish_status_event(err_snap)
-                raise ValueError(safe_err) from None
-
-            if saved is not None:
-                if not saved.enabled:
+        pending_publish: list[dict[str, object]] = []
+        try:
+            with self._op_lock:
+                entry_epoch = self._ensure_open_and_epoch()
+                self._stop_active_locked(emit_event=False)
+                try:
+                    saved = load_telegram_config(self.config_path)
+                except ValueError as exc:
+                    safe_err = redact_telegram_token(str(exc))
                     with self._state_lock:
-                        self._config = saved
+                        self._config = None
+                        self._state = "error"
+                        self._bot_username = ""
+                        self._last_error = safe_err
+                        err_snap = self._snapshot_locked()
+                    pending_publish.append(err_snap)
+                    raise ValueError(safe_err) from None
+
+                if saved is not None:
+                    if not saved.enabled:
+                        with self._state_lock:
+                            self._config = saved
+                            self._state = "disabled"
+                            self._bot_username = ""
+                            self._last_error = ""
+                            snap = self._snapshot_locked()
+                        pending_publish.append(snap)
+                        return snap
+                    return self._start_with_config_locked(
+                        saved, entry_epoch=entry_epoch, pending_publish=pending_publish
+                    )
+
+                raw_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+                raw_chat = os.getenv("TELEGRAM_ALLOWED_CHAT_ID", "").strip()
+                if not raw_token and not raw_chat:
+                    with self._state_lock:
+                        self._config = None
+                        self._state = "not_configured"
+                        self._bot_username = ""
+                        self._last_error = ""
+                        snap = self._snapshot_locked()
+                    pending_publish.append(snap)
+                    return snap
+
+                try:
+                    env_cfg = TelegramStoredConfig.from_env()
+                except ValueError as exc:
+                    safe_err = redact_telegram_token(str(exc), raw_token)
+                    with self._state_lock:
+                        self._config = None
+                        self._state = "error"
+                        self._bot_username = ""
+                        self._last_error = safe_err
+                        snap = self._snapshot_locked()
+                    pending_publish.append(snap)
+                    return snap
+                return self._start_with_config_locked(
+                    env_cfg, entry_epoch=entry_epoch, pending_publish=pending_publish
+                )
+        finally:
+            for snap_item in pending_publish:
+                self._publish_status_event(snap_item)
+
+    # 原子持久化 0600 telegram.json 并并发热停旧守护后按新配置热启或停用，在完全释放 _op_lock 后再广播状态变更
+    def configure_and_apply(self, cfg: TelegramStoredConfig) -> dict[str, object]:
+        if not isinstance(cfg, TelegramStoredConfig):
+            raise TypeError("cfg 必须是 TelegramStoredConfig 实例。")
+        pending_publish: list[dict[str, object]] = []
+        try:
+            with self._op_lock:
+                entry_epoch = self._ensure_open_and_epoch()
+                save_telegram_config(self.config_path, cfg)
+                self._stop_active_locked(emit_event=False)
+                if not cfg.enabled:
+                    with self._state_lock:
+                        self._config = cfg
                         self._state = "disabled"
                         self._bot_username = ""
                         self._last_error = ""
                         snap = self._snapshot_locked()
-                    self._publish_status_event(snap)
+                    pending_publish.append(snap)
                     return snap
-                return self._start_with_config_locked(saved, entry_epoch=entry_epoch)
-
-            raw_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-            raw_chat = os.getenv("TELEGRAM_ALLOWED_CHAT_ID", "").strip()
-            if not raw_token and not raw_chat:
-                with self._state_lock:
-                    self._config = None
-                    self._state = "not_configured"
-                    self._bot_username = ""
-                    self._last_error = ""
-                    snap = self._snapshot_locked()
-                self._publish_status_event(snap)
-                return snap
-
-            try:
-                env_cfg = TelegramStoredConfig.from_env()
-            except ValueError as exc:
-                safe_err = redact_telegram_token(str(exc), raw_token)
-                with self._state_lock:
-                    self._config = None
-                    self._state = "error"
-                    self._bot_username = ""
-                    self._last_error = safe_err
-                    snap = self._snapshot_locked()
-                self._publish_status_event(snap)
-                return snap
-            return self._start_with_config_locked(env_cfg, entry_epoch=entry_epoch)
-
-    # 原子持久化 0600 telegram.json 并并发热停旧守护后按新配置热启或停用
-    def configure_and_apply(self, cfg: TelegramStoredConfig) -> dict[str, object]:
-        if not isinstance(cfg, TelegramStoredConfig):
-            raise TypeError("cfg 必须是 TelegramStoredConfig 实例。")
-        with self._op_lock:
-            entry_epoch = self._ensure_open_and_epoch()
-            save_telegram_config(self.config_path, cfg)
-            self._stop_active_locked(emit_event=False)
-            if not cfg.enabled:
-                with self._state_lock:
-                    self._config = cfg
-                    self._state = "disabled"
-                    self._bot_username = ""
-                    self._last_error = ""
-                    snap = self._snapshot_locked()
-                self._publish_status_event(snap)
-                return snap
-            return self._start_with_config_locked(cfg, entry_epoch=entry_epoch)
+                return self._start_with_config_locked(
+                    cfg, entry_epoch=entry_epoch, pending_publish=pending_publish
+                )
+        finally:
+            for snap_item in pending_publish:
+                self._publish_status_event(snap_item)
 
     # 非侵入连通测试：调用 getMe（可选发送测试消息），全链路异常与账密严格脱敏
     def test_connection(
@@ -1012,7 +1033,9 @@ class ProactiveRuntime:
         if active is not None:
             active.request_stop_all()
         with self._op_lock:
-            self._stop_active_locked(timeout=timeout)
+            status_snap = self._stop_active_locked(timeout=timeout)
+        if status_snap is not None:
+            self._publish_status_event(status_snap)
 
     # 并发广播停机信号给全部活跃守护（及启动期 getMe）后等待线程退出（允许后续重新启动）
     def stop(self, timeout: float = 5.0) -> None:

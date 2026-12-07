@@ -193,7 +193,7 @@ def test_event_bus_privacy_redaction_and_telegram_scrubbing() -> None:
         assert ev_tg_pro.chat_id == ""
         assert ev_tg_pro.payload == {"channel": "telegram", "source": "proactive"}
 
-        # 3. 网页端事件剔除所有敏感键并脱敏错误字符串中的 API Key、Bot Token 与代理账密
+        # 3. 网页端事件剔除所有敏感键并脱敏错误字符串中的 API Key、Bot Token（含无斜杠 bot 前缀）与代理账密
         bus.publish(
             EVENT_PROACTIVE_STATUS,
             {
@@ -204,6 +204,16 @@ def test_event_bus_privacy_redaction_and_telegram_scrubbing() -> None:
                 "allowed_chat_id": "987654321",
                 "content": "不应存在的正文",
                 "output_tail": "不应存在的输出尾部",
+                "detail": "err=bot123:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw",
+                "nested": {
+                    "arr": [
+                        "bot12345:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw",
+                        "bot999%3AAAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw",
+                        "telegram:-10098765",
+                    ],
+                    "chat_id": "telegram:12345",
+                },
+                "note": "from telegram:12345",
                 "last_error": (
                     "connect http://bob:hunter2@proxy.local:8080 failed with "
                     "sk-live12345 and Bearer tok_xyz987 and "
@@ -215,10 +225,29 @@ def test_event_bus_privacy_redaction_and_telegram_scrubbing() -> None:
         assert ev_err is not None
         for forbidden in ("bot_token", "api_key", "proxy_url", "allowed_chat_id", "content", "output_tail"):
             assert forbidden not in ev_err.payload
-        err_text = str(ev_err.payload["last_error"])
-        for leaked in ("hunter2", "sk-live12345", "tok_xyz987", "AAFakeSecretTokenValue"):
-            assert leaked not in err_text
-        assert "***" in err_text
+        nested_dict = ev_err.payload["nested"]
+        assert isinstance(nested_dict, dict)
+        assert "chat_id" not in nested_dict
+        assert nested_dict.get("channel") == "telegram"
+        serialized_err = str(ev_err.to_dict())
+        for leaked in (
+            "hunter2",
+            "sk-live12345",
+            "tok_xyz987",
+            "AAFakeSecretTokenValue",
+            "AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw",
+            "12345",
+            "-10098765",
+        ):
+            assert leaked not in serialized_err
+        assert "***" in str(ev_err.payload["last_error"])
+
+        # 4. 非 telegram 前缀的 chat_id 中若混入内嵌 telegram:<id>，同样须脱敏
+        bus.publish(EVENT_CHAT_UPDATED, {"source": "chat"}, chat_id="web:ref-telegram:54321")
+        ev_inline_chat = sub.get(timeout=0.5)
+        assert ev_inline_chat is not None
+        assert "54321" not in ev_inline_chat.chat_id
+        assert "telegram:***" in ev_inline_chat.chat_id
     bus.close()
 
 
@@ -448,12 +477,24 @@ def test_proactive_runtime_status_transitions_publish_lock_free_and_redacted(
     runtime = ProactiveRuntime(app, config_path=tmp_path / "data" / "config" / "telegram.json")
     seen_states: list[str] = []
 
-    # 同步观察者在同一线程直接调用 runtime.status()；若 _state_lock 未释放将立即死锁
+    # 同步观察者在同一线程直接调用 runtime.status() 与 runtime.stop() 并跨线程验证 _op_lock 已释放；若持锁将立即死锁
+    reentered_stop = {"done": False}
+    observer_errors: list[BaseException] = []
+
+    # 在广播回调中校验 _state_lock 与 _op_lock 均已释放并实测同线程重入 stop() 零死锁
     def _observer(ev: BusEvent) -> None:
         if ev.kind == EVENT_PROACTIVE_STATUS:
-            live = runtime.status()
-            assert live["state"] == ev.payload["state"]
-            seen_states.append(str(ev.payload["state"]))
+            try:
+                _assert_lock_free_cross_thread(runtime._op_lock)
+                live = runtime.status()
+                assert live["state"] == ev.payload["state"]
+                seen_states.append(str(ev.payload["state"]))
+                if ev.payload["state"] == "disabled" and not reentered_stop["done"]:
+                    reentered_stop["done"] = True
+                    runtime.stop(timeout=0.5)
+            except BaseException as exc:  # noqa: BLE001
+                observer_errors.append(exc)
+                raise
 
     app.event_bus.add_observer(_observer)
     try:
@@ -465,7 +506,7 @@ def test_proactive_runtime_status_transitions_publish_lock_free_and_redacted(
             assert ev1.payload["state"] == "not_configured"
             assert ev1.payload["available"] is True
 
-            # 2. 保存禁用配置 -> disabled
+            # 2. 保存禁用配置 -> disabled（同步观察者直接重入 runtime.stop(0.5) 绝不死锁）
             secret_token = "123456789:AAFakeProactiveSecretToken"
             disabled_cfg = TelegramStoredConfig(
                 bot_token=secret_token,
@@ -474,12 +515,19 @@ def test_proactive_runtime_status_transitions_publish_lock_free_and_redacted(
                 enabled=False,
             )
             runtime.configure_and_apply(disabled_cfg)
+            assert reentered_stop["done"] is True
             ev2 = sub.get(timeout=0.5)
             assert ev2 is not None and ev2.kind == EVENT_PROACTIVE_STATUS
             assert ev2.payload["state"] == "disabled"
             assert "99887766" not in str(ev2.to_dict())
             assert "proxy_pass_123" not in str(ev2.to_dict())
             assert secret_token not in str(ev2.to_dict())
+
+            # 2b. 从已落盘禁用配置启动 -> disabled（同样不得持有 _op_lock）
+            runtime.start_from_saved_or_env()
+            ev2b = sub.get(timeout=0.5)
+            assert ev2b is not None and ev2b.kind == EVENT_PROACTIVE_STATUS
+            assert ev2b.payload["state"] == "disabled"
 
             # 3. 模拟 getMe 报错 -> error（脱敏错误与零凭据泄漏）
             # 模拟 Telegram getMe 抛出包含敏感令牌的异常
@@ -504,7 +552,42 @@ def test_proactive_runtime_status_transitions_publish_lock_free_and_redacted(
             assert "proxy_pass_123" not in str(ev3.to_dict())
             assert "99887766" not in str(ev3.to_dict())
 
-        assert seen_states == ["not_configured", "disabled", "error"]
+            # 4. 模拟正常启动进入 running 并调用 stop() 停机 -> 两次广播均必须在 _op_lock 之外发布
+            # 模拟 Telegram getMe 返回合法 Bot 信息
+            def _ok_get_me(self: TelegramClient, *, abort_signal: object = None) -> dict[str, object]:
+                del self, abort_signal
+                return {"id": 123, "username": "lockfree_bot"}
+
+            # 模拟长轮询循环仅阻塞等待停机信号，零真实网络访问
+            def _quiet_serve_forever(self: object) -> None:
+                stop_ev = getattr(self, "_stop_event", None)
+                if isinstance(stop_ev, threading.Event):
+                    stop_ev.wait(timeout=5.0)
+
+            from personal_assistant.assistant.telegram_bot import TelegramBotRunner
+
+            monkeypatch.setattr(TelegramClient, "get_me", _ok_get_me)
+            monkeypatch.setattr(TelegramBotRunner, "serve_forever", _quiet_serve_forever)
+            running_cfg = TelegramStoredConfig(
+                bot_token=secret_token,
+                allowed_chat_id="99887766",
+                enabled=True,
+                scheduler_interval=5.0,
+                watch_interval=0.0,
+            )
+            runtime.configure_and_apply(running_cfg)
+            ev4 = sub.get(timeout=1.0)
+            assert ev4 is not None and ev4.kind == EVENT_PROACTIVE_STATUS
+            assert ev4.payload["state"] == "running"
+            assert ev4.payload["bot_username"] == "lockfree_bot"
+
+            runtime.stop(timeout=2.0)
+            ev5 = sub.get(timeout=1.0)
+            assert ev5 is not None and ev5.kind == EVENT_PROACTIVE_STATUS
+            assert ev5.payload["state"] == "disabled"
+
+        assert observer_errors == []
+        assert seen_states == ["not_configured", "disabled", "disabled", "error", "running", "disabled"]
     finally:
         runtime.close()
         app.close()

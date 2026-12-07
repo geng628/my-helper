@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import contextlib
 import queue
+import re
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -50,6 +51,7 @@ _FORBIDDEN_PAYLOAD_KEYS = frozenset(
     }
 )
 _MAX_SANITIZE_DEPTH = 6
+_INLINE_TELEGRAM_CHAT_RE = re.compile(r"(?i)(?<![A-Za-z0-9_])telegram:-?\d+\b")
 
 __all__ = [
     "BusEvent",
@@ -100,25 +102,37 @@ def _is_telegram_chat_id(chat_id: str) -> bool:
     return chat_id.strip().lower().startswith("telegram:")
 
 
-# 递归脱敏事件负载值：剔除敏感/正文键名并对所有字符串执行统一凭据与代理账密脱敏
+# 脱敏单个字符串中的凭据与内嵌 telegram:<id> 标识（防止嵌套字段或日志文本泄露 Telegram 会话号）
+def _sanitize_string(text: str) -> str:
+    masked = redact_telegram_token(text)
+    if _is_telegram_chat_id(masked):
+        return "telegram:***"
+    return _INLINE_TELEGRAM_CHAT_RE.sub("telegram:***", masked)
+
+
+# 递归脱敏事件负载值：剔除敏感/正文键名与嵌套 telegram:* chat_id，并对所有字符串执行统一凭据与会话号脱敏
 def _sanitize_value(value: object, *, depth: int = 0) -> object:
     if depth >= _MAX_SANITIZE_DEPTH:
         return ""
     if value is None or isinstance(value, (bool, int, float)):
         return value
     if isinstance(value, str):
-        return redact_telegram_token(value)
+        return _sanitize_string(value)
     if isinstance(value, Mapping):
         cleaned: dict[str, object] = {}
         for raw_key, raw_val in value.items():
             key = str(raw_key)
-            if key.lower() in _FORBIDDEN_PAYLOAD_KEYS:
+            key_lower = key.lower()
+            if key_lower in _FORBIDDEN_PAYLOAD_KEYS:
+                continue
+            if key_lower == "chat_id" and isinstance(raw_val, str) and _is_telegram_chat_id(raw_val):
+                cleaned.setdefault("channel", "telegram")
                 continue
             cleaned[key] = _sanitize_value(raw_val, depth=depth + 1)
         return cleaned
     if isinstance(value, (list, tuple)):
         return [_sanitize_value(item, depth=depth + 1) for item in value]
-    return redact_telegram_token(str(value))
+    return _sanitize_string(str(value))
 
 
 # 集中隐私门禁：确保全局广播只携带失效元数据与脱敏摘要，强制收敛 telegram:* 负载为粗粒度渠道标记
@@ -146,7 +160,7 @@ def sanitize_event_for_broadcast(
 
     sanitized = _sanitize_value(raw_payload)
     clean_map = sanitized if isinstance(sanitized, dict) else {}
-    safe_chat = redact_telegram_token(effective_chat) if effective_chat else ""
+    safe_chat = _sanitize_string(effective_chat) if effective_chat else ""
     if "chat_id" in clean_map and isinstance(clean_map["chat_id"], str):
         if _is_telegram_chat_id(clean_map["chat_id"]):
             clean_map.pop("chat_id", None)

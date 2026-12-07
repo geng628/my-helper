@@ -568,18 +568,22 @@ def create_web_server(
                 self.wfile.write(f"retry: 3000\nevent: connected\ndata: {hello}\n\n".encode("utf-8"))
                 self.wfile.flush()
 
+                # 在每次心跳与每条实时事件下发前 O(1) 复验鉴权态，彻底杜绝高频活跃流绕过 Cookie 过期断开
+                def _still_authenticated() -> bool:
+                    if not auth_required:
+                        return True
+                    try:
+                        return self._is_authenticated()
+                    except ValueError:
+                        return False
+
                 while not web_srv._sse_stop.is_set() and not sub.closed:
                     ev = sub.get(timeout=heartbeat_seconds)
                     if web_srv._sse_stop.is_set() or sub.closed:
                         break
+                    if not _still_authenticated():
+                        break
                     if ev is None:
-                        if auth_required:
-                            try:
-                                still_authed = self._is_authenticated()
-                            except ValueError:
-                                still_authed = False
-                            if not still_authed:
-                                break
                         self.wfile.write(b": keepalive\n\n")
                         self.wfile.flush()
                         continue

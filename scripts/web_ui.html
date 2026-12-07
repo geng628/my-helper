@@ -1895,7 +1895,7 @@
       let j = urlStart;
       while (j < text.length) {
         const ch = text[j];
-        if (/\s/.test(ch)) return null;
+        if (/\s/.test(ch) || ch === "\u0000") return null;
         if (ch === "(") {
           depth += 1;
         } else if (ch === ")") {
