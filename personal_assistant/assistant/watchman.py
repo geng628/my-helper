@@ -1,25 +1,24 @@
-"""Layer 3 轻量只读值班员（wake/inbox/log）、每日 21:30 复盘与非阻塞 WatchDaemon（PRO-003 / PRO-005 / PRO-006）。"""
+"""Layer 3 纯异步轻量只读值班员（wake/inbox/log）、每日 21:30 复盘与周期巡检服务（WatchmanService）。"""
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import inspect
 import json
 import re
 import sys
-import threading
-from collections.abc import Callable, Sequence
-from contextlib import closing
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Literal, TextIO
 
 from personal_assistant.ai import (
-    AbortSignal,
     CacheMonitor,
     Context,
     LLMNotConfigured,
     ModelClient,
     ModelInvoker,
     NoopModelClient,
-    StreamAbortedError,
     StreamDone,
     StreamError,
     StreamOptions,
@@ -27,14 +26,15 @@ from personal_assistant.ai import (
     unwrap_invoker,
 )
 from personal_assistant.ai.providers.http import redact_error_tokens
+from personal_assistant.assistant.async_bg_runner import AsyncPeriodicLoop
 from personal_assistant.assistant.background_turn import (
     DEFAULT_PROACTIVE_LOOKBACK_DAYS,
     BackgroundTurnResult,
     format_passive_section,
     format_proactive_section,
 )
-from personal_assistant.assistant.bg_runner import PeriodicDaemon
 from personal_assistant.assistant.db import StateStore
+from personal_assistant.assistant.events import EventBus, StateChanged, WatchSignal
 from personal_assistant.assistant.memory import MemoryStore
 from personal_assistant.assistant.schedule_store import to_shanghai_datetime
 from personal_assistant.assistant.watch_collectors import (
@@ -48,6 +48,7 @@ from personal_assistant.assistant.watch_store import (
     WatchStore,
     WatchStoreError,
 )
+from personal_assistant.shared.net_http import AsyncSafeHttpClient
 from personal_assistant.shared.primitives import (
     SHANGHAI_TZ,
     format_date_with_weekday,
@@ -71,6 +72,9 @@ _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*\n(.*?)```", re.DOTALL | re.IGNOREC
 _UNTRUSTED_CLOSE_RE = re.compile(r"</\s*untrusted-events\s*>", re.IGNORECASE)
 _WATCH_INSTRUCTIONS_CLOSE_RE = re.compile(r"</\s*watch-instructions\s*>", re.IGNORECASE)
 
+WatchDeliverFn = Callable[[str], None | Awaitable[None]]
+WatchRunBackgroundTurnFn = Callable[..., BackgroundTurnResult | Awaitable[BackgroundTurnResult]]
+
 __all__ = [
     "DEFAULT_DAILY_REVIEW_TIME",
     "DEFAULT_MAX_EVENTS_PER_TICK",
@@ -80,14 +84,22 @@ __all__ = [
     "DEFAULT_WATCH_INTERVAL_SECONDS",
     "DailyReviewOutcome",
     "WatchAction",
-    "WatchDaemon",
     "WatchDecision",
     "WatchTickOutcome",
     "WatchmanEngine",
     "WatchmanPolicy",
+    "WatchmanService",
     "is_quiet_hour",
     "parse_watchman_decisions",
 ]
+
+
+# 兼容调用同步或异步外部回调并返回最终结果
+async def _call_maybe_async(func: Callable[..., object], *args: object, **kwargs: object) -> object:
+    result = func(*args, **kwargs)
+    if inspect.isawaitable(result):
+        return await result
+    return result
 
 
 # 校验 HH:MM 时刻字符串并返回 (hour, minute, 规范化串)
@@ -232,43 +244,40 @@ def parse_watchman_decisions(raw_text: str, expected_ids: Sequence[str]) -> list
     return [by_id[eid] for eid in expected_ids]
 
 
-# 同步消费单次无工具值班模型流，返回完整文本并在中断/异常/提前截断时严格抛错
-def _invoke_readonly_watch_llm(
+# 纯异步消费单次无工具值班模型流，原生取消直接传播并在异常或提前截断时严格抛错
+async def _invoke_readonly_watch_llm(
     llm: ModelInvoker,
     context: Context,
     *,
     cache_monitor: CacheMonitor,
-    abort_signal: AbortSignal | None,
 ) -> str:
     if isinstance(unwrap_invoker(llm), NoopModelClient):
         raise LLMNotConfigured("未配置可用值班模型（LLM_MODE!=on）。")
     wrapped = cache_monitor.wrap(llm, session_key="bg:watchman")
     reply_text = ""
     done_seen = False
-    with closing(
+    async with contextlib.aclosing(
         wrapped.stream(
             context,
-            options=StreamOptions(session_id="bg:watchman", abort_signal=abort_signal),
+            options=StreamOptions(session_id="bg:watchman"),
         )
     ) as stream:
-        for ev in stream:
+        async for ev in stream:
             if isinstance(ev, StreamError):
                 if ev.reason == "aborted":
-                    raise StreamAbortedError(ev.error_message or "值班判断已取消")
+                    raise asyncio.CancelledError(ev.error_message or "值班判断已取消")
                 raise RuntimeError(ev.error_message)
             if isinstance(ev, StreamDone):
                 done_seen = True
                 reply_text = ev.message.text
-    if abort_signal is not None and abort_signal.aborted:
-        raise StreamAbortedError(abort_signal.reason or "值班判断已取消")
     if not done_seen:
         raise RuntimeError("值班模型流提前结束，未收到 StreamDone。")
     return reply_text
 
 
-# 轻量只读值班与每日复盘引擎（零评分池、严格只读评判、静默与唤醒上限硬门禁、失败不前进游标）
+# 纯异步轻量只读值班与每日复盘引擎（零评分池、严格只读评判、静默与唤醒上限硬门禁、投递后容错防刷屏）
 class WatchmanEngine:
-    # 绑定观察存储、只读值班模型、记忆/对话状态、忙态检查与隔离后台回合入口
+    # 绑定观察存储、只读值班模型、记忆/异步对话状态、忙态检查、隔离后台回合与可选事件总线（零硬编码通道名）
     def __init__(
         self,
         *,
@@ -277,35 +286,49 @@ class WatchmanEngine:
         memory: MemoryStore,
         state: StateStore,
         cache_monitor: CacheMonitor,
-        target_chat_id: str,
+        target_chat_id: str | Callable[[], str],
         is_busy: Callable[[str], bool],
-        deliver: Callable[[str], None],
-        run_background_turn: Callable[..., BackgroundTurnResult],
+        deliver: WatchDeliverFn,
+        run_background_turn: WatchRunBackgroundTurnFn,
         policy: WatchmanPolicy | None = None,
         now_fn: Callable[[], datetime] | None = None,
+        bus: EventBus | None = None,
         log_stream: TextIO | None = None,
     ) -> None:
-        clean_chat = str(target_chat_id or "").strip()
-        if not clean_chat:
-            raise ValueError("target_chat_id 不能为空。")
+        if isinstance(target_chat_id, str):
+            clean_chat = target_chat_id.strip()
+            if not clean_chat:
+                raise ValueError("target_chat_id 不能为空。")
+            self._target_chat_source: str | Callable[[], str] = clean_chat
+        elif callable(target_chat_id):
+            self._target_chat_source = target_chat_id
+        else:
+            raise ValueError("target_chat_id 必须为非空字符串或可调用解析器。")
         self.store = store
         self._watch_llm_source = watch_llm
         self.memory = memory
         self.state = state
         self.cache_monitor = cache_monitor
-        self.target_chat_id = clean_chat
         self._is_busy = is_busy
         self._deliver = deliver
         self._run_background_turn = run_background_turn
         self.policy = policy if policy is not None else WatchmanPolicy()
         self._now_fn = now_fn if now_fn is not None else store.now
+        self._bus = bus
         self._log_stream = log_stream if log_stream is not None else sys.stderr
-        self._tick_lock = threading.Lock()
-        # 投递后落盘失败的内存保底待提交态，防止磁盘恢复前无限重试刷屏 Telegram
+        self._tick_lock = asyncio.Lock()
+        # 投递后落盘失败的内存保底待提交态，防止磁盘恢复前无限重试刷屏目标通道
         self._pending_wake_commit: tuple[int, date, int] | None = None
         self._pending_review_day: date | None = None
 
-    # 返回当前值班引擎使用的规范化北京时间（供 WatchDaemon 统一采集故障日志时间戳）
+    # 返回当前解析出的主动推送目标 chat_id（支持静态字符串或通过 ChannelRegistry 动态解析）
+    @property
+    def target_chat_id(self) -> str:
+        if callable(self._target_chat_source):
+            return str(self._target_chat_source() or "").strip()
+        return self._target_chat_source
+
+    # 返回当前值班引擎使用的规范化北京时间（供 WatchmanService 统一采集故障日志时间戳）
     def now(self) -> datetime:
         return to_shanghai_datetime(self._now_fn())
 
@@ -315,17 +338,23 @@ class WatchmanEngine:
             return self._watch_llm_source()
         return self._watch_llm_source
 
-    # 拼装严格只读（tools=()）值班评判 Context：新鲜查询记忆、嘱托与近期被动/主动对话
-    def _build_watchman_context(self, events: Sequence[WatchEvent], *, ref_now: datetime) -> Context:
+    # 异步拼装严格只读（tools=()）值班评判 Context：新鲜查询记忆、嘱托与近期被动/主动对话
+    async def _build_watchman_context(
+        self,
+        events: Sequence[WatchEvent],
+        *,
+        target_chat_id: str,
+        ref_now: datetime,
+    ) -> Context:
         ref_day = ref_now.date()
         watch_md = _sanitize_watch_instructions(self.store.read_watch_instructions().strip() or "（暂无嘱托）")
         index_md = self.memory.read_memory_index() or "（暂无记忆索引）"
         rules_md = self.memory.read_rules_summary() or "（暂无行为规则）"
-        passive_msgs = self.state.recent_passive_messages(self.target_chat_id, limit=16)
+        passive_msgs = await self.state.recent_passive_messages(target_chat_id, limit=16)
         since_day = ref_day - timedelta(days=DEFAULT_PROACTIVE_LOOKBACK_DAYS)
         since_iso = datetime(since_day.year, since_day.month, since_day.day, tzinfo=SHANGHAI_TZ).isoformat()
-        proactive_msgs = self.state.recent_proactive_messages(
-            self.target_chat_id, limit=20, since_iso=since_iso
+        proactive_msgs = await self.state.recent_proactive_messages(
+            target_chat_id, limit=20, since_iso=since_iso
         )
         event_blocks: list[str] = []
         for ev in events:
@@ -421,6 +450,43 @@ class WatchmanEngine:
         except (OSError, WatchStoreError):
             pass
 
+    # 若已绑定未关闭 EventBus，广播值班高信号 WatchSignal 与极简 watch 状态变更通知
+    async def _publish_watch_events(
+        self,
+        *,
+        target_chat_id: str,
+        wake_pairs: Sequence[tuple[WatchEvent, WatchDecision]],
+        inbox_pairs: Sequence[tuple[WatchEvent, WatchDecision]],
+        detail: str,
+    ) -> None:
+        if self._bus is None or self._bus.closed:
+            return
+        if wake_pairs:
+            await self._bus.publish(
+                WatchSignal(
+                    event_ids=tuple(ev.id for ev, _ in wake_pairs),
+                    source=wake_pairs[0][0].source,
+                    action="wake",
+                    summary=f"唤醒处理 {len(wake_pairs)} 条高优观察事件",
+                )
+            )
+        if inbox_pairs:
+            await self._bus.publish(
+                WatchSignal(
+                    event_ids=tuple(ev.id for ev, _ in inbox_pairs),
+                    source=inbox_pairs[0][0].source,
+                    action="inbox",
+                    summary=f"归入待看 {len(inbox_pairs)} 条观察事件",
+                )
+            )
+        await self._bus.publish(
+            StateChanged(
+                scope="watch",
+                chat_id=target_chat_id,
+                detail=detail,
+            )
+        )
+
     # 尝试补提交上轮唤醒已外发但状态盘落盘失败的游标与唤醒配额；若仍失败则返回 failed 阻断重复唤醒
     def _flush_pending_wake_commit(self, *, ref_now: datetime) -> WatchTickOutcome | None:
         pending = self._pending_wake_commit
@@ -480,19 +546,9 @@ class WatchmanEngine:
             self._safe_append_log(extra_log, now=ref_now)
         return DailyReviewOutcome(status="ok", pushed=pushed, detail=detail)
 
-    # 执行单次值班评判与分发：忙时零调用让位、失败不前进游标、静默/超限降级 inbox、单锁原子提交待看与游标
-    def tick(
-        self,
-        *,
-        now: datetime | None = None,
-        abort_signal: AbortSignal | None = None,
-    ) -> WatchTickOutcome:
-        if abort_signal is not None and abort_signal.aborted:
-            return WatchTickOutcome(status="aborted", detail="值班巡检开始前已取消")
-
-        with self._tick_lock:
-            if abort_signal is not None and abort_signal.aborted:
-                return WatchTickOutcome(status="aborted", detail=abort_signal.reason or "值班巡检等待锁期间已取消")
+    # 执行单次纯异步值班评判与分发：忙时零调用让位、失败不前进游标、静默/超限降级 inbox、原子提交待看与游标
+    async def tick(self, *, now: datetime | None = None) -> WatchTickOutcome:
+        async with self._tick_lock:
             ref_now = to_shanghai_datetime(now if now is not None else self._now_fn())
             ref_day = ref_now.date()
             pending_fail = self._flush_pending_wake_commit(ref_now=ref_now)
@@ -501,22 +557,24 @@ class WatchmanEngine:
             batch = self.store.read_unconsumed_events(limit=self.policy.max_events_per_tick)
             if not batch:
                 return WatchTickOutcome(status="empty", detail="无未消费观察事件")
-            if self._is_busy(self.target_chat_id):
+            target_chat = self.target_chat_id
+            if not target_chat:
+                return WatchTickOutcome(status="deferred_busy", detail="当前暂无可用主动投递目标通道")
+            if self._is_busy(target_chat):
                 return WatchTickOutcome(status="deferred_busy", detail="主会话忙碌，暂缓本轮值班判断")
 
             llm = self._resolve_watch_llm()
             model_name = _model_label(llm)
-            context = self._build_watchman_context(batch, ref_now=ref_now)
+            context = await self._build_watchman_context(batch, target_chat_id=target_chat, ref_now=ref_now)
             try:
-                raw_reply = _invoke_readonly_watch_llm(
+                raw_reply = await _invoke_readonly_watch_llm(
                     llm,
                     context,
                     cache_monitor=self.cache_monitor,
-                    abort_signal=abort_signal,
                 )
                 decisions = parse_watchman_decisions(raw_reply, [ev.id for ev in batch])
-            except StreamAbortedError as exc:
-                return WatchTickOutcome(status="aborted", detail=str(exc))
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:  # noqa: BLE001
                 safe_err = redact_error_tokens(f"{type(exc).__name__}: {exc}")
                 self._safe_append_log(
@@ -564,7 +622,7 @@ class WatchmanEngine:
                 else:
                     log_count += 1
 
-            # 若同时存在 wake 与 inbox 项，唤醒前先校验 inbox.md 路径安全性，防止先发 Telegram 再因软链接写待看失败
+            # 若同时存在 wake 与 inbox 项，唤醒前先校验 inbox.md 路径安全性，防止先外发推送再因软链接写待看失败
             if wake_pairs and inbox_pairs:
                 self.store.validate_inbox_writable()
 
@@ -576,21 +634,27 @@ class WatchmanEngine:
                 wake_prompt = self._build_wake_prompt(wake_pairs, watch_md=self.store.read_watch_instructions())
                 delivered_during_wake = 0
 
-                # 追踪本次唤醒回合真实送达次数，防止已推送后末步流异常导致游标不进、下次重试重复刷屏
-                def _tracked_deliver(message: str) -> None:
+                # 追踪本次唤醒回合真实送达次数，防止已推送后末步异常或取消导致游标不进、下次重试重复刷屏
+                async def _tracked_deliver(message: str) -> None:
                     nonlocal delivered_during_wake
-                    self._deliver(message)
+                    await _call_maybe_async(self._deliver, message)
                     delivered_during_wake += 1
 
                 try:
-                    bg_res = self._run_background_turn(
+                    raw_bg_res = await _call_maybe_async(
+                        self._run_background_turn,
                         wake_prompt,
-                        target_chat_id=self.target_chat_id,
+                        target_chat_id=target_chat,
                         deliver=_tracked_deliver,
                         purpose="watch_wake",
                         skip_if_busy=True,
-                        abort_signal=abort_signal,
                     )
+                    assert isinstance(raw_bg_res, BackgroundTurnResult)
+                    bg_res = raw_bg_res
+                except asyncio.CancelledError:
+                    if delivered_during_wake > 0:
+                        self._pending_wake_commit = (batch[-1].seq, ref_day, 1)
+                    raise
                 except Exception as exc:  # noqa: BLE001
                     safe_err = redact_error_tokens(f"{type(exc).__name__}: {exc}")
                     if delivered_during_wake > 0:
@@ -682,6 +746,12 @@ class WatchmanEngine:
                 self._format_ledger(model_name=model_name, decisions=final_pairs, wake_summary=wake_summary),
                 now=ref_now,
             )
+            await self._publish_watch_events(
+                target_chat_id=target_chat,
+                wake_pairs=wake_pairs,
+                inbox_pairs=inbox_pairs,
+                detail=f"tick:processed={len(batch)}:waked={len(wake_pairs)}:inboxed={len(inbox_pairs)}",
+            )
             return WatchTickOutcome(
                 status="ok",
                 processed=len(batch),
@@ -692,21 +762,12 @@ class WatchmanEngine:
             )
 
     # 检查并在每日约定晚间时刻（默认 21:30，避开静默时段与主会话忙碌）执行一次隔离晚间复盘
-    def maybe_run_daily_review(
-        self,
-        *,
-        now: datetime | None = None,
-        abort_signal: AbortSignal | None = None,
-    ) -> DailyReviewOutcome:
+    async def maybe_run_daily_review(self, *, now: datetime | None = None) -> DailyReviewOutcome:
         parsed_time = _parse_hhmm_or_empty(self.policy.daily_review_time)
         if parsed_time is None:
             return DailyReviewOutcome(status="disabled", detail="已关闭每日复盘")
-        if abort_signal is not None and abort_signal.aborted:
-            return DailyReviewOutcome(status="aborted", detail="每日复盘开始前已取消")
 
-        with self._tick_lock:
-            if abort_signal is not None and abort_signal.aborted:
-                return DailyReviewOutcome(status="aborted", detail=abort_signal.reason or "每日复盘等待锁期间已取消")
+        async with self._tick_lock:
             ref_now = to_shanghai_datetime(now if now is not None else self._now_fn())
             ref_day = ref_now.date()
             review_hour, review_min, _ = parsed_time
@@ -735,7 +796,10 @@ class WatchmanEngine:
                 quiet_end_hour=self.policy.quiet_end_hour,
             ):
                 return DailyReviewOutcome(status="quiet_hours", detail="已进入静默时段，跳过晚间复盘推送")
-            if self._is_busy(self.target_chat_id):
+            target_chat = self.target_chat_id
+            if not target_chat:
+                return DailyReviewOutcome(status="deferred_busy", detail="当前暂无可用主动投递目标通道")
+            if self._is_busy(target_chat):
                 return DailyReviewOutcome(status="deferred_busy", detail="主会话忙碌，暂缓每日复盘")
 
             inbox_md = _sanitize_untrusted(self.store.read_inbox().strip() or "（今日待看为空）")
@@ -757,21 +821,28 @@ class WatchmanEngine:
             )
             delivered_during_review = 0
 
-            # 追踪复盘回合真实外发次数，避免已推送晚间复盘后末步异常引发重复推送
-            def _tracked_review_deliver(message: str) -> None:
+            # 追踪复盘回合真实外发次数，避免已推送晚间复盘后末步异常或取消引发重复推送
+            async def _tracked_review_deliver(message: str) -> None:
                 nonlocal delivered_during_review
-                self._deliver(message)
+                await _call_maybe_async(self._deliver, message)
                 delivered_during_review += 1
 
             try:
-                res = self._run_background_turn(
+                raw_res = await _call_maybe_async(
+                    self._run_background_turn,
                     review_prompt,
-                    target_chat_id=self.target_chat_id,
+                    target_chat_id=target_chat,
                     deliver=_tracked_review_deliver,
                     purpose="daily_review",
                     skip_if_busy=True,
-                    abort_signal=abort_signal,
                 )
+                assert isinstance(raw_res, BackgroundTurnResult)
+                res = raw_res
+            except asyncio.CancelledError:
+                if delivered_during_review > 0:
+                    if self._pending_review_day is None or ref_day > self._pending_review_day:
+                        self._pending_review_day = ref_day
+                raise
             except Exception as exc:  # noqa: BLE001
                 safe_err = redact_error_tokens(f"{type(exc).__name__}: {exc}")
                 if delivered_during_review > 0:
@@ -796,17 +867,26 @@ class WatchmanEngine:
                 return DailyReviewOutcome(status="aborted", detail=res.abort_reason or "每日复盘已中止")
 
             pushed = max(len(res.pushed_messages), delivered_during_review)
-            return self._commit_daily_review_done_safe(
+            outcome = self._commit_daily_review_done_safe(
                 ref_day,
                 ref_now=ref_now,
                 pushed=pushed,
                 extra_log=f"- 完成每日晚间复盘（实际推送 {pushed} 条）",
             )
+            if self._bus is not None and not self._bus.closed:
+                await self._bus.publish(
+                    StateChanged(
+                        scope="watch",
+                        chat_id=target_chat,
+                        detail=f"daily_review:{ref_day.isoformat()}",
+                    )
+                )
+            return outcome
 
 
-# 独立非阻塞值班守护线程：周期执行观察源采集、只读值班判断与晚间复盘，支持毫秒级停机协同取消
-class WatchDaemon(PeriodicDaemon):
-    # 绑定 WatchmanEngine、巡检间隔秒数、可选脚本探针开关与日志流
+# 纯异步周期值班巡检服务：基于 AsyncPeriodicLoop 驱动采源 -> 值班判断 -> 晚间复盘，支持毫秒级原生任务取消停机
+class WatchmanService(AsyncPeriodicLoop):
+    # 绑定 WatchmanEngine、巡检间隔秒数、可选脚本探针开关、可选安全 HTTP 客户端与日志流
     def __init__(
         self,
         engine: WatchmanEngine,
@@ -814,30 +894,31 @@ class WatchDaemon(PeriodicDaemon):
         poll_interval: float = DEFAULT_WATCH_INTERVAL_SECONDS,
         enable_probes: bool = False,
         fetch_fn: FeedFetchFn | None = None,
+        http_client: AsyncSafeHttpClient | None = None,
         deadline_lookahead_days: int = DEFAULT_DEADLINE_LOOKAHEAD_DAYS,
         log_stream: TextIO | None = None,
     ) -> None:
         self.engine = engine
         self._enable_probes = bool(enable_probes)
         self._fetch_fn = fetch_fn
+        self._http_client = http_client
         self._deadline_lookahead_days = deadline_lookahead_days
         super().__init__(
             poll_interval=poll_interval,
-            thread_name="my-helper-watch-daemon",
+            task_name="my-helper-watchman-service",
             log_prefix="watch",
-            stop_reason="值班守护进程正在关闭",
             log_stream=log_stream,
         )
 
-    # 执行单轮「采集观察源 -> 记录采集故障 -> 值班员评判 -> 每日晚间复盘」流水线（便于确定性测试与守护复用）
-    def run_once(self, *, now: datetime | None = None) -> tuple[WatchTickOutcome, DailyReviewOutcome]:
-        reports = collect_all_sources(
+    # 执行单轮纯异步「采集观察源 -> 记录采集故障 -> 值班员评判 -> 每日晚间复盘」流水线
+    async def run_once(self, *, now: datetime | None = None) -> tuple[WatchTickOutcome, DailyReviewOutcome]:
+        reports = await collect_all_sources(
             self.engine.store,
             enable_probes=self._enable_probes,
             fetch_fn=self._fetch_fn,
+            http_client=self._http_client,
             deadline_lookahead_days=self._deadline_lookahead_days,
             now=now,
-            abort_signal=self._abort.signal,
         )
         failed_reports = [r for r in reports if r.status == "failed"]
         if failed_reports:
@@ -847,10 +928,10 @@ class WatchDaemon(PeriodicDaemon):
                 safe_detail = redact_error_tokens(rep.detail)
                 lines.append(f"  - `{rep.source}`：{safe_detail}")
             self.engine._safe_append_log("\n".join(lines), now=ref_now)
-        tick_res = self.engine.tick(now=now, abort_signal=self._abort.signal)
-        review_res = self.engine.maybe_run_daily_review(now=now, abort_signal=self._abort.signal)
+        tick_res = await self.engine.tick(now=now)
+        review_res = await self.engine.maybe_run_daily_review(now=now)
         return tick_res, review_res
 
-    # 单轮守护循环入口：转发至完整采源 + 值班 + 复盘流水线
-    def _run_iteration(self) -> None:
-        self.run_once()
+    # 单轮周期服务循环入口：转发至完整采源 + 值班 + 复盘流水线
+    async def _run_iteration(self) -> None:
+        await self.run_once()

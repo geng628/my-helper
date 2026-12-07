@@ -330,7 +330,7 @@ def test_ci_docker_sandbox_workflow_script_ast_and_contracts() -> None:
 
 
 # 模拟容器内 /app/config:ro（0555 只读目录 + 0400 models.dsl），验证 build_app 与值班/定时全链路零写配置目录
-def test_app_runs_cleanly_with_readonly_config_dir(tmp_path: Path) -> None:
+async def test_app_runs_cleanly_with_readonly_config_dir(tmp_path: Path) -> None:
     cfg_dir = tmp_path / "config"
     data_dir = tmp_path / "data"
     cfg_dir.mkdir()
@@ -346,7 +346,7 @@ def test_app_runs_cleanly_with_readonly_config_dir(tmp_path: Path) -> None:
     os.chmod(dsl_path, 0o400)
     os.chmod(cfg_dir, 0o555)
     try:
-        app = build_app(
+        app = await build_app(
             data_root=data_dir,
             config_root=cfg_dir,
             project_root=REPO_ROOT,
@@ -358,16 +358,16 @@ def test_app_runs_cleanly_with_readonly_config_dir(tmp_path: Path) -> None:
             assert isinstance(app.watch_llm, ModelClient) and app.watch_llm.profile.model == "deepseek-chat"
             # 确认纯内存编译 models.dsl，绝不向只读配置目录写入 models.json
             assert not (cfg_dir / "models.json").exists()
-            st = app.status()
+            st = await app.status()
             assert st["status"] == "ok" and st["llm_configured"] is True
             app.reload_llm(model_name="deepseek")
             assert isinstance(app.llm, ModelClient) and app.llm.profile.model == "deepseek-chat"
             engine = app.create_watchman_engine(target_chat_id="telegram:1", deliver=lambda _t: None)
-            assert engine.tick().status == "empty"
+            assert (await engine.tick()).status == "empty"
             sched = app.create_scheduler_engine(deliver=lambda _c, _t: None)
-            assert sched.tick() == []
+            assert await sched.tick() == []
         finally:
-            app.close()
+            await app.aclose()
     finally:
         # 恢复目录与文件可写权限，确保 pytest tmp_path 清理顺利
         os.chmod(cfg_dir, stat.S_IRWXU)
