@@ -1,7 +1,7 @@
 """全链路 KV Cache 架构升级与生产加固单元测试（Issues #95 / #113）：失配归因、选项透传、动静分离、热聊 TTL 保活与三元观测。"""
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator
 from datetime import date
 from pathlib import Path
 
@@ -65,46 +65,6 @@ class _AsyncOptionsRecordingLLM:
     # 异步关闭句柄
     async def aclose(self) -> None:
         return None
-
-
-# 录制型测试模型：保存每轮收到的 Context 与 StreamOptions，并按剧本回放流式响应
-class _OptionsRecordingLLM:
-    # 初始化预设回复序列并记录每次请求上下文与选项
-    def __init__(self, replies: list[AssistantMessage]) -> None:
-        self._replies = list(replies)
-        self.requests: list[Context] = []
-        self.options_seen: list[StreamOptions | None] = []
-        self.last_usage: TokenUsage | None = None
-
-    # 弹出下一条预设回复（列表耗尽时返回简单兜底文本）
-    def _next_reply(self) -> AssistantMessage:
-        if self._replies:
-            return self._replies.pop(0)
-        return AssistantMessage.from_text("收到", stop_reason="stop")
-
-    # 记录上下文与选项并以流式 StreamDone 返回
-    def stream(
-        self,
-        context: Context,
-        options: StreamOptions | None = None,
-    ) -> Iterator[AssistantMessageEvent]:
-        self.requests.append(context)
-        self.options_seen.append(options)
-        msg = self._next_reply()
-        self.last_usage = msg.usage
-        reason = "toolUse" if msg.tool_calls else "stop"
-        yield StreamDone(reason=reason, message=msg, usage=msg.usage)
-
-    # 同步调用封装
-    def complete(
-        self,
-        context: Context,
-        options: StreamOptions | None = None,
-    ) -> AssistantMessage:
-        for ev in self.stream(context, options):
-            if isinstance(ev, StreamDone):
-                return ev.message
-        raise AssertionError("未收到 StreamDone")
 
 
 # 验收 1：CacheMonitor 精准归因 tools / system / message[0]:user 失配、统计上下文构成，且 TrackingModelClient 优先遵循 options.session_id
@@ -214,19 +174,19 @@ async def test_iter_react_and_run_react_forward_stream_options() -> None:
 
 
 # 验收 3：动静彻底分离——日期移出 system_prompt 进入用户消息信封，跨自然日（无过期归档）零击穿缓存
-def test_static_system_prompt_and_cross_midnight_append_cache_hit(tmp_path: Path) -> None:
+async def test_static_system_prompt_and_cross_midnight_append_cache_hit(tmp_path: Path) -> None:
     from personal_assistant.assistant.app import AssistantApp
     from personal_assistant.assistant.prompts import format_system_prompt, format_user_envelope
 
     current_day = date(2026, 11, 26)
     fake_now = [100.0]
-    llm = _OptionsRecordingLLM(
+    llm = _AsyncOptionsRecordingLLM(
         [
             AssistantMessage.from_text("第一天回复", stop_reason="stop"),
             AssistantMessage.from_text("第二天回复", stop_reason="stop"),
         ]
     )
-    app = AssistantApp(
+    app = await AssistantApp.create(
         data_root=tmp_path / "data",
         llm=llm,
         today_fn=lambda: current_day,
@@ -239,13 +199,11 @@ def test_static_system_prompt_and_cross_midnight_append_cache_hit(tmp_path: Path
         assert "2026-11-26" not in sys_text
         assert "2026-11-26（星期四，北京时间）" in format_user_envelope("你好", today=current_day)
 
-        r1 = app.chat("第一天提问", chat_id="cross-day")
+        r1 = await app.chat("第一天提问", chat_id="cross-day")
         assert r1["reply"] == "第一天回复"
         opt0 = llm.options_seen[0]
         assert opt0 is not None
         assert opt0.session_id == "cross-day"
-        assert opt0.abort_signal is not None
-        assert opt0.abort_signal.aborted is False
         req1 = llm.requests[0]
         assert "2026-11-26" not in req1.system_prompt
         assert isinstance(req1.messages[-1], UserMessage)
@@ -253,13 +211,13 @@ def test_static_system_prompt_and_cross_midnight_append_cache_hit(tmp_path: Path
         assert "第一天提问" in req1.messages[-1].content
 
         # 数据库中保存的仍是干净原话，不带日期信封外壳
-        saved = app.state.active_messages("cross-day")
+        saved = await app.state.active_messages("cross-day")
         assert saved[0]["content"] == "第一天提问"
 
         # 跨自然日且仍在热缓存窗口内（+60s）、无过期记忆需归档：system_prompt 零变化且历史用户消息逐字节一致！
         current_day = date(2026, 11, 27)
         fake_now[0] += 60.0
-        r2 = app.chat("第二天追问", chat_id="cross-day")
+        r2 = await app.chat("第二天追问", chat_id="cross-day")
         assert r2["reply"] == "第二天回复"
         req2 = llm.requests[1]
         assert req2.system_prompt == req1.system_prompt
@@ -273,15 +231,15 @@ def test_static_system_prompt_and_cross_midnight_append_cache_hit(tmp_path: Path
         assert cache2["prefix_breaks"] == 0
         assert float(cache2["mean_prefix_reuse_rate"]) > 0.75  # type: ignore[arg-type]
     finally:
-        app.close()
+        await app.aclose()
 
 
 # 验收 4：前情摘要迁出 system_prompt（压缩变更摘要不伤 system 缓存）+ 5 分钟空闲 TTL 自动免费刷新
-def test_compaction_summary_kept_out_of_system_prompt_and_idle_ttl_refresh(tmp_path: Path) -> None:
+async def test_compaction_summary_kept_out_of_system_prompt_and_idle_ttl_refresh(tmp_path: Path) -> None:
     from personal_assistant.assistant.app import AssistantApp
 
     fake_now = [1000.0]
-    llm = _OptionsRecordingLLM(
+    llm = _AsyncOptionsRecordingLLM(
         [
             AssistantMessage.from_text("答1", stop_reason="stop"),
             AssistantMessage.from_text("答2", stop_reason="stop"),
@@ -289,7 +247,7 @@ def test_compaction_summary_kept_out_of_system_prompt_and_idle_ttl_refresh(tmp_p
             AssistantMessage.from_text("答4", stop_reason="stop"),
         ]
     )
-    app = AssistantApp(
+    app = await AssistantApp.create(
         data_root=tmp_path / "data",
         llm=llm,
         clock=lambda: fake_now[0],
@@ -297,13 +255,13 @@ def test_compaction_summary_kept_out_of_system_prompt_and_idle_ttl_refresh(tmp_p
         auto_consolidate=False,
     )
     try:
-        app.chat("第一句", chat_id="ttl-chat")
+        await app.chat("第一句", chat_id="ttl-chat")
         sys_turn1 = llm.requests[0].system_prompt
 
         # 手动写入会话摘要：摘要应位于 messages 头部，system_prompt 必须 100% 保持原样！
-        app.state.save_compaction("ttl-chat", "旧对话已总结：用户在学分布式系统。", compacted_until_id=0)
+        await app.state.save_compaction("ttl-chat", "旧对话已总结：用户在学分布式系统。", compacted_until_id=0)
         fake_now[0] += 60.0
-        app.chat("第二句", chat_id="ttl-chat")
+        await app.chat("第二句", chat_id="ttl-chat")
         req2 = llm.requests[1]
         assert req2.system_prompt == sys_turn1
         assert "【本会话已压缩前情摘要】" not in req2.system_prompt
@@ -316,20 +274,20 @@ def test_compaction_summary_kept_out_of_system_prompt_and_idle_ttl_refresh(tmp_p
         # 热聊期内（+200s < 300s）记忆文件有更新：仍死锁 system_prompt 保护热缓存
         app.memory.remember_user_statement("新增一条偏好事实", message_id=999)
         fake_now[0] += 200.0
-        app.chat("第三句（热聊期）", chat_id="ttl-chat")
+        await app.chat("第三句（热聊期）", chat_id="ttl-chat")
         assert llm.requests[2].system_prompt == sys_turn1
         assert "data/memory/facts.md" not in llm.requests[2].system_prompt
 
         # 空闲超过 300s（服务端缓存已自然过期）：自动免费刷新最新 MEMORY.md 索引
         fake_now[0] += 301.0
-        app.chat("第四句（空闲归来）", chat_id="ttl-chat")
+        await app.chat("第四句（空闲归来）", chat_id="ttl-chat")
         assert "data/memory/facts.md" in llm.requests[3].system_prompt
     finally:
-        app.close()
+        await app.aclose()
 
 
 # 验收 5：按块粘性边界裁剪彻底消灭超窗后“每轮滑窗 0% 历史命中”
-def test_chunked_history_eliminates_per_turn_head_slide_cache_miss(tmp_path: Path) -> None:
+async def test_chunked_history_eliminates_per_turn_head_slide_cache_miss(tmp_path: Path) -> None:
     from personal_assistant.assistant.app import AssistantApp
     from personal_assistant.assistant.consolidator import ConsolidationPolicy
     from personal_assistant.assistant.context import select_chunked_history
@@ -352,10 +310,9 @@ def test_chunked_history_eliminates_per_turn_head_slide_cache_miss(tmp_path: Pat
     assert kept3[: len(kept2)] == kept2
 
     # 端到端连聊 40 轮（关闭后台沉淀，强行撞穿 MAX_ADAPTIVE_HISTORY_MESSAGES=60 上限）：
-    # 绝大部分轮次必须维持 append 高命中，断档次数极少（<= 2 次切块，而不是每次撞上限后每轮都断）
     fake_now = [0.0]
-    llm = _OptionsRecordingLLM([AssistantMessage.from_text(f"回复{i}", stop_reason="stop") for i in range(40)])
-    app = AssistantApp(
+    llm = _AsyncOptionsRecordingLLM([AssistantMessage.from_text(f"回复{i}", stop_reason="stop") for i in range(40)])
+    app = await AssistantApp.create(
         data_root=tmp_path / "long_data",
         llm=llm,
         clock=lambda: fake_now[0],
@@ -366,19 +323,20 @@ def test_chunked_history_eliminates_per_turn_head_slide_cache_miss(tmp_path: Pat
     try:
         for i in range(40):
             fake_now[0] += 5.0
-            app.chat(f"第{i+1}轮问题", chat_id="long-chunk")
+            await app.chat(f"第{i+1}轮问题", chat_id="long-chunk")
         summary = app.cache_monitor.summary(session_key="long-chunk")
         assert summary["llm_calls"] == 40
         assert int(summary["prefix_breaks"]) <= 2  # type: ignore[arg-type]
         assert float(summary["mean_prefix_reuse_rate"]) > 0.85  # type: ignore[arg-type]
     finally:
-        app.close()
+        await app.aclose()
 
 
 # 验收 6：激活 convert_to_llm 粘性高水位非破坏性投影——低水位 0 改动，超水位折叠旧大输出并锁定边界，原文完整保留在 TurnEnd.messages
-def test_sticky_high_water_turn_projector_folds_nondestructively_and_recovers_append(tmp_path: Path) -> None:
+async def test_sticky_high_water_turn_projector_folds_nondestructively_and_recovers_append(tmp_path: Path) -> None:
     from personal_assistant.agent import Tool, TurnEnd
     from personal_assistant.assistant.app import AssistantApp
+
     offload_hint = (
         '…（输出已截断：以上为第 1-20 行预览，完整共 500 行，已保存至 data/workspace/tool_outputs/demo.txt；'
         '可用 read_markdown(path="data/workspace/tool_outputs/demo.txt", start_line=21, end_line=220) 续读）'
@@ -395,7 +353,7 @@ def test_sticky_high_water_turn_projector_folds_nondestructively_and_recovers_ap
     def dump_log(batch: str) -> str:
         return big_payloads[batch]
 
-    llm = _OptionsRecordingLLM(
+    llm = _AsyncOptionsRecordingLLM(
         [
             AssistantMessage(blocks=(ToolCall("c1", "dump_log", '{"batch":"1"}'),), stop_reason="toolUse"),
             AssistantMessage(blocks=(ToolCall("c2", "dump_log", '{"batch":"2"}'),), stop_reason="toolUse"),
@@ -405,7 +363,7 @@ def test_sticky_high_water_turn_projector_folds_nondestructively_and_recovers_ap
             AssistantMessage.from_text("五步排查完毕", stop_reason="stop"),
         ]
     )
-    app = AssistantApp(
+    app = await AssistantApp.create(
         data_root=tmp_path / "fold_data",
         llm=llm,
         auto_consolidate=False,
@@ -416,7 +374,7 @@ def test_sticky_high_water_turn_projector_folds_nondestructively_and_recovers_ap
     )
     observed_turn_end: list[TurnEnd] = []
     try:
-        res = app.chat(
+        res = await app.chat(
             "帮我连续查 5 批日志",
             chat_id="fold-sess",
             on_event=lambda ev: observed_turn_end.append(ev) if isinstance(ev, TurnEnd) else None,
@@ -449,7 +407,7 @@ def test_sticky_high_water_turn_projector_folds_nondestructively_and_recovers_ap
         assert "A" * 2000 in raw_trs[0].content
         assert "B" * 2000 in raw_trs[1].content
     finally:
-        app.close()
+        await app.aclose()
 
 
 # 回归测试 7（Reviewer Blocker 1）：超长不可折叠用户输入 + 连续等长工具输出不触发每步抖动，且超长 read_markdown 行绝不反向放大输出
@@ -495,23 +453,22 @@ def test_turn_projector_hysteresis_no_thrashing_and_never_expands() -> None:
     assert short_proj._folded_until == 0
 
 
-# 回归测试 8（Reviewer Blocker 2 + Nits）：跨午夜并发归档不丢清理、ttl=0 实时刷新、空保存沉淀保住 system_prompt 且仅清 floor
-def test_concurrent_midnight_archive_ttl_zero_and_empty_consolidation_callback(tmp_path: Path) -> None:
+# 回归测试 8（Reviewer Blocker 2 + Nits）：跨午夜无锁幂等归档不丢清理、ttl=0 实时刷新、空保存沉淀保住 system_prompt 且仅清 floor
+async def test_concurrent_midnight_archive_ttl_zero_and_empty_consolidation_callback(tmp_path: Path) -> None:
     import json
 
     from personal_assistant.assistant.app import AssistantApp
-    from personal_assistant.assistant.consolidator import ConsolidationPolicy
 
     fake_now = [500.0]
     current_day = date(2026, 11, 26)
-    llm = _OptionsRecordingLLM(
+    llm = _AsyncOptionsRecordingLLM(
         [
             AssistantMessage.from_text("r1", stop_reason="stop"),
             AssistantMessage.from_text("r2", stop_reason="stop"),
             AssistantMessage.from_text("r3", stop_reason="stop"),
         ]
     )
-    app = AssistantApp(
+    app = await AssistantApp.create(
         data_root=tmp_path / "race_data",
         llm=llm,
         today_fn=lambda: current_day,
@@ -526,61 +483,38 @@ def test_concurrent_midnight_archive_ttl_zero_and_empty_consolidation_callback(t
             [{"op": "add", "text": "2026-11-26 技术评审", "until": "2026-11-26"}],
             today=current_day,
         )
-        app.chat("第一天", chat_id="c1")
+        await app.chat("第一天", chat_id="c1")
         assert "c1" in app.context_assembler._session_prompts
         stale_prompt = app.context_assembler._session_prompts["c1"][0]
         assert "schedule.md" in stale_prompt
 
-        # 真实多线程并发跨午夜：线程 A 归档耗时期间，线程 B 必须等待归档并清缓存完成后再取提示词，绝不能读到过期旧前缀
-        import threading
-
+        # 单线程跨午夜幂等归档：重复调用仅执行一次归档并清除旧提示词，绝不读到过期前缀
         current_day = date(2026, 11, 27)
         orig_archive = app.memory.archive_expired_memories
-        archive_entered = threading.Event()
-        release_archive = threading.Event()
         archive_calls = [0]
 
-        # 模拟较慢的午夜归档磁盘操作以暴露锁外竞态窗口
-        def slow_archive(today: date | None = None) -> dict[str, int]:
+        # 统计午夜归档调用次数
+        def counted_archive(today: date | None = None) -> dict[str, int]:
             archive_calls[0] += 1
-            archive_entered.set()
-            release_archive.wait(timeout=3.0)
             return orig_archive(today=today)
 
-        app.memory.archive_expired_memories = slow_archive  # type: ignore[method-assign]
-        b_prompts: list[str] = []
-
-        # 线程 A 执行午夜归档
-        def worker_a() -> None:
-            app.context_assembler.maybe_archive_expired(current_day)
-
-        # 线程 B 并发跨午夜后立即读取 c1 的系统提示词
-        def worker_b() -> None:
-            app.context_assembler.maybe_archive_expired(current_day)
-            b_prompts.append(app.get_session_system_prompt("c1", app.tools))
-
-        ta = threading.Thread(target=worker_a)
-        tb = threading.Thread(target=worker_b)
-        ta.start()
-        assert archive_entered.wait(timeout=2.0)
-        tb.start()
-        release_archive.set()
-        ta.join(timeout=3.0)
-        tb.join(timeout=3.0)
+        app.memory.archive_expired_memories = counted_archive  # type: ignore[method-assign]
+        app.context_assembler.maybe_archive_expired(current_day)
+        app.context_assembler.maybe_archive_expired(current_day)
+        refreshed_prompt = app.get_session_system_prompt("c1", app.tools)
         assert archive_calls[0] == 1
-        assert len(b_prompts) == 1
-        assert b_prompts[0] != stale_prompt
+        assert refreshed_prompt != stale_prompt
 
-        # 迟到的前一天线程（2026-11-26）不得把 _last_archive_day 倒退回旧日期
+        # 迟到的前一天调用（2026-11-26）不得把 _last_archive_day 倒退回旧日期
         app.context_assembler.maybe_archive_expired(date(2026, 11, 26))
         assert app.context_assembler._last_archive_day == "2026-11-27"
     finally:
-        app.close()
+        await app.aclose()
 
     # prompt_cache_ttl_seconds 属性实时代理到 ContextAssembler：置为 0.0 后立即刷新最新 MEMORY.md
-    app_ttl0 = AssistantApp(
+    app_ttl0 = await AssistantApp.create(
         data_root=tmp_path / "ttl0_data",
-        llm=_OptionsRecordingLLM(
+        llm=_AsyncOptionsRecordingLLM(
             [
                 AssistantMessage.from_text("a1", stop_reason="stop"),
                 AssistantMessage.from_text("a2", stop_reason="stop"),
@@ -590,23 +524,23 @@ def test_concurrent_midnight_archive_ttl_zero_and_empty_consolidation_callback(t
         auto_consolidate=False,
     )
     try:
-        app_ttl0.chat("首问", chat_id="t0")
+        await app_ttl0.chat("首问", chat_id="t0")
         app_ttl0.memory.remember_user_statement("立刻可见的事实", message_id=1)
         app_ttl0.prompt_cache_ttl_seconds = 0.0
         assert app_ttl0.context_assembler.prompt_cache_ttl_seconds == 0.0
         p_next = app_ttl0.get_session_system_prompt("t0", app_ttl0.tools)
         assert "data/memory/facts.md" in p_next
     finally:
-        app_ttl0.close()
+        await app_ttl0.aclose()
 
     # 后台上下文压缩完成后：保留热 system_prompt，同时清空历史切块 floor_id
     from personal_assistant.assistant.compactor import CompactionPolicy
 
-    comp_llm = _OptionsRecordingLLM(
+    comp_llm = _AsyncOptionsRecordingLLM(
         [AssistantMessage.from_text(json.dumps({"session_summary": "仅更新摘要"}), stop_reason="stop")]
     )
-    chat_llm = _OptionsRecordingLLM([AssistantMessage.from_text(f"ok-{i}", stop_reason="stop") for i in range(4)])
-    app_comp = AssistantApp(
+    chat_llm = _AsyncOptionsRecordingLLM([AssistantMessage.from_text(f"ok-{i}", stop_reason="stop") for i in range(4)])
+    app_comp = await AssistantApp.create(
         data_root=tmp_path / "comp_preserve_data",
         llm=chat_llm,
         compactor_llm=comp_llm,
@@ -615,15 +549,15 @@ def test_concurrent_midnight_archive_ttl_zero_and_empty_consolidation_callback(t
         auto_compact=True,
     )
     try:
-        app_comp.chat("第1句", chat_id="keep-sys")
+        await app_comp.chat("第1句", chat_id="keep-sys")
         app_comp.context_assembler._history_trim_floors["keep-sys"] = 99
         frozen_before = app_comp.context_assembler._session_prompts["keep-sys"][0]
-        app_comp.chat("第2句", chat_id="keep-sys")
-        app_comp.wait_for_compaction(timeout=5.0)
+        await app_comp.chat("第2句", chat_id="keep-sys")
+        await app_comp.wait_for_compaction(timeout=5.0)
         assert app_comp.context_assembler._session_prompts["keep-sys"][0] == frozen_before
         assert "keep-sys" not in app_comp.context_assembler._history_trim_floors
     finally:
-        app_comp.close()
+        await app_comp.aclose()
 
 
 # 回归测试 9（Reviewer CacheMonitor Nits）：有界/无界一致、system 增删/列表缩短定位、空白 session_id 回退与字典隔离
@@ -786,16 +720,15 @@ def test_context_assembler_standalone_and_summary_reminder_isolation(tmp_path: P
     assert isinstance(assembler.create_turn_projector(), TurnContextProjector)
 
 
-# 验收 11（Issue #113）：热聊期后台沉淀写入新记忆后保持 system_prompt 与 history_floor 逐字节不变，并在 TTL 到期或 /refresh 后可见新索引，同时静态提示词自带滞后优先声明
-def test_hot_chat_background_consolidation_preserves_system_prompt_and_refreshes_on_ttl_or_refresh(
+# 验收 11（Issue #113）：热聊期后台沉淀写入新记忆后保持 system_prompt 与 history_floor 逐字节不变，并在 TTL 到期或 reset_session_prompt 后可见新索引，同时静态提示词自带滞后优先声明
+async def test_hot_chat_background_consolidation_preserves_system_prompt_and_refreshes_on_ttl_or_refresh(
     tmp_path: Path,
 ) -> None:
+    import json
+
     from personal_assistant.assistant.app import AssistantApp
     from personal_assistant.assistant.consolidator import ConsolidationPolicy
     from personal_assistant.assistant.prompts import format_system_prompt
-    import json
-
-    from personal_assistant.assistant.cli import _handle_repl_command
 
     fake_now = [2000.0]
     current_day = date(2026, 11, 29)
@@ -812,9 +745,9 @@ def test_hot_chat_background_consolidation_preserves_system_prompt_and_refreshes
         },
         ensure_ascii=False,
     )
-    cons_llm = _OptionsRecordingLLM([AssistantMessage.from_text(cons_payload, stop_reason="stop")])
-    chat_llm = _OptionsRecordingLLM([AssistantMessage.from_text(f"回复{i}", stop_reason="stop") for i in range(6)])
-    app = AssistantApp(
+    cons_llm = _AsyncOptionsRecordingLLM([AssistantMessage.from_text(cons_payload, stop_reason="stop")])
+    chat_llm = _AsyncOptionsRecordingLLM([AssistantMessage.from_text(f"回复{i}", stop_reason="stop") for i in range(6)])
+    app = await AssistantApp.create(
         data_root=tmp_path / "hot_cons_data",
         llm=chat_llm,
         consolidator_llm=cons_llm,
@@ -836,23 +769,22 @@ def test_hot_chat_background_consolidation_preserves_system_prompt_and_refreshes
         assert date.today().isoformat() not in static_sys
 
         # 2. 第 1 轮热聊建立冻结系统提示词，并人为设好切块 floor_id 验证写路径绝不扰动热聊读窗口
-        app.chat("第一轮：我平时喜欢用 Rust", chat_id="hot-ttl")
+        await app.chat("第一轮：我平时喜欢用 Rust", chat_id="hot-ttl")
         sys_turn1 = chat_llm.requests[0].system_prompt
         assert "data/memory/preferences.md" not in sys_turn1
         app.context_assembler._history_trim_floors["hot-ttl"] = 42
 
         # 3. 第 2 轮触发后台沉淀并真正写入 preferences.md 与更新 MEMORY.md
         fake_now[0] += 30.0
-        r2 = app.chat("第二轮：帮我继续推进架构加固", chat_id="hot-ttl")
+        r2 = await app.chat("第二轮：帮我继续推进架构加固", chat_id="hot-ttl")
         assert r2["consolidation_scheduled"] is True
-        app.wait_for_consolidation(timeout=5.0)
+        await app.wait_for_consolidation(timeout=5.0)
         assert "data/memory/preferences.md" in app.memory.read_memory_index()
-        # 后台写路径与读路径完全解耦：绝不重置冻结中的 system_prompt 或清掉 history_floor
         assert app.context_assembler._history_trim_floors["hot-ttl"] == 42
 
         # 4. 仍在 5 分钟热聊 TTL 窗口内（+60s < 300s）：第 3 轮 system_prompt 必须逐字节一致，零 "system" 级前缀失配
         fake_now[0] += 60.0
-        app.chat("第三轮：热聊追问", chat_id="hot-ttl")
+        await app.chat("第三轮：热聊追问", chat_id="hot-ttl")
         req3 = chat_llm.requests[2]
         assert req3.system_prompt == sys_turn1
         assert "data/memory/preferences.md" not in req3.system_prompt
@@ -861,23 +793,22 @@ def test_hot_chat_background_consolidation_preserves_system_prompt_and_refreshes
 
         # 5. 空闲超过 300s 后（服务端缓存已自然过期）：第 4 轮零代价刷新出最新 MEMORY.md 索引
         fake_now[0] += 301.0
-        app.chat("第四轮：空闲归来", chat_id="hot-ttl")
+        await app.chat("第四轮：空闲归来", chat_id="hot-ttl")
         req4 = chat_llm.requests[3]
         assert "data/memory/preferences.md" in req4.system_prompt
         assert req4.system_prompt != sys_turn1
 
-        # 6. 再次热聊期内写入新主题并用 /refresh（调用 reset_session_prompt）显式立即刷新
+        # 6. 再次热聊期内写入新主题并用 reset_session_prompt 显式立即刷新
         app.memory.remember_user_statement("显式刷新验证事实", message_id=888)
         fake_now[0] += 10.0
-        app.chat("第五轮：热聊冻结态", chat_id="hot-ttl")
+        await app.chat("第五轮：热聊冻结态", chat_id="hot-ttl")
         assert "data/memory/facts.md" not in chat_llm.requests[4].system_prompt
-        refresh_msg = _handle_repl_command(app, "/refresh", chat_id="hot-ttl")
-        assert refresh_msg is not None and "MEMORY.md" in refresh_msg
+        await app.reset_session_prompt("hot-ttl")
         fake_now[0] += 5.0
-        app.chat("第六轮：/refresh 后立即生效", chat_id="hot-ttl")
+        await app.chat("第六轮：刷新后立即生效", chat_id="hot-ttl")
         assert "data/memory/facts.md" in chat_llm.requests[5].system_prompt
     finally:
-        app.close()
+        await app.aclose()
 
 
 # 验收 12（Issue #113）：TokenUsage 三元守恒（cache_read / cache_write / uncached_input）与 Anthropic 缓存写入解析及边界夹紧

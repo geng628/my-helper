@@ -1,13 +1,13 @@
 """多轮记忆与生命周期端到端评测：验证跨会话沉淀、冲突替换、过期归档、公开基准与 KV 缓存。"""
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import re
 import shutil
 import tempfile
-from collections.abc import Callable
-from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from collections.abc import Awaitable, Callable
 from datetime import UTC, date, datetime
 from pathlib import Path
 from statistics import mean
@@ -179,8 +179,8 @@ def _normalize_tokens(text: str) -> set[str]:
     return {t for t in tokens if t not in stopwords}
 
 
-# 使用独立 LLM-as-a-Judge（或离线词面兜底）评判开放式问答的事实正确性与拒答表现
-def judge_answer(
+# 纯异步使用独立 LLM-as-a-Judge（或离线词面兜底）评判开放式问答的事实正确性与拒答表现
+async def judge_answer_async(
     judge_llm: ModelInvoker | None,
     question: str,
     expected_answer: str,
@@ -195,7 +195,7 @@ def judge_answer(
             f"is_abstention: {str(is_abstention).lower()}\n"
             f"Assistant Reply: {reply}"
         )
-        msg = judge_llm.complete(
+        msg = await judge_llm.complete(
             Context(
                 system_prompt=JUDGE_SYSTEM_PROMPT,
                 messages=(UserMessage(content=payload),),
@@ -236,6 +236,26 @@ def judge_answer(
     }
 
 
+# 同步便捷入口：使用独立 LLM-as-a-Judge（或离线词面兜底）评判开放式问答
+def judge_answer(
+    judge_llm: ModelInvoker | None,
+    question: str,
+    expected_answer: str,
+    reply: str,
+    *,
+    is_abstention: bool = False,
+) -> dict[str, object]:
+    return asyncio.run(
+        judge_answer_async(
+            judge_llm,
+            question,
+            expected_answer,
+            reply,
+            is_abstention=is_abstention,
+        )
+    )
+
+
 # 判断文本是否包含目标词条：纯 ASCII 词/数字关键字使用同类 ASCII 字符边界匹配，含中文或标点时执行规范子串匹配
 def _contains_keyword(text: str, keyword: str) -> bool:
     if not keyword:
@@ -251,8 +271,8 @@ def _contains_keyword(text: str, keyword: str) -> bool:
     return keyword.lower() in text.lower()
 
 
-# 校验单步 ask 的回复内容、工具调用、磁盘记忆文件、缓存命中阈值与可选 Judge 评判
-def _check_ask_assertions(
+# 异步校验单步 ask 的回复内容、工具调用、磁盘记忆文件、缓存命中阈值与可选 Judge 评判
+async def _check_ask_assertions(
     app: AssistantApp,
     step: dict[str, object],
     result: dict[str, object],
@@ -321,7 +341,7 @@ def _check_ask_assertions(
     expected_answer = str(step.get("expected_answer") or "").strip()
     if expected_answer:
         is_abstention = bool(step.get("is_abstention", False))
-        judge_detail = judge_answer(
+        judge_detail = await judge_answer_async(
             judge_llm,
             str(step.get("message") or ""),
             expected_answer,
@@ -355,8 +375,8 @@ def _split_shared_setup(
     return None, None, steps
 
 
-# 在指定 AssistantApp 实例上顺序执行一组评测步骤（直接复用 app.consolidator 确保双模型生效）
-def _execute_steps(
+# 在指定 AssistantApp 实例上异步顺序执行一组评测步骤（直接复用 app.consolidator 确保双模型生效）
+async def _execute_steps(
     app: AssistantApp,
     steps: list[dict[str, object]],
     clock_day: list[date | None],
@@ -375,7 +395,7 @@ def _execute_steps(
         step_day = parse_optional_date(raw_step.get("today"))
         if step_day is not None and step_day != clock_day[0]:
             clock_day[0] = step_day
-            app.reset_session_prompt(chat_id)
+            await app.reset_session_prompt(chat_id)
 
         if action == "seed_history":
             seeded = 0
@@ -387,7 +407,7 @@ def _execute_steps(
                 role = str(msg.get("role") or "").strip().lower()
                 content = str(msg.get("content") or "").strip()
                 if role in {"user", "assistant"} and content:
-                    app.state.append_message(chat_id, role, content, created_at=seed_created_at)
+                    await app.state.append_message(chat_id, role, content, created_at=seed_created_at)
                     seeded += 1
             step_logs.append(
                 {
@@ -398,7 +418,7 @@ def _execute_steps(
                 }
             )
         elif action == "chat":
-            res = app.chat(str(raw_step.get("message") or ""), chat_id=chat_id)
+            res = await app.chat(str(raw_step.get("message") or ""), chat_id=chat_id)
             step_logs.append(
                 {
                     "step": idx,
@@ -415,10 +435,10 @@ def _execute_steps(
                 orig_cons_llm, session_key=f"consolidate-{chat_id}"
             )
             try:
-                c_res = app.consolidator.consolidate_once(chat_id, today=ref_day)
+                c_res = await app.consolidator.consolidate_once(chat_id, today=ref_day)
             finally:
                 app.consolidator.llm = orig_cons_llm
-            app.reset_session_prompt(chat_id)
+            await app.reset_session_prompt(chat_id)
             if c_res is None:
                 reasons.append(f"step#{idx} consolidate 未触发（请检查消息数与 policy 阈值）")
             step_logs.append(
@@ -435,7 +455,7 @@ def _execute_steps(
                 orig_comp_llm, session_key=f"compact-{chat_id}"
             )
             try:
-                cmp_res = app.compactor.compact_once(chat_id)
+                cmp_res = await app.compactor.compact_once(chat_id)
             finally:
                 app.compactor.llm = orig_comp_llm
             app.context_assembler.clear_history_floor(chat_id)
@@ -450,12 +470,12 @@ def _execute_steps(
                 }
             )
         elif action == "wait_consolidation":
-            app.wait_for_consolidation(timeout=30.0)
+            await app.wait_for_consolidation(timeout=30.0)
             step_logs.append({"step": idx, "action": "wait_consolidation"})
         elif action == "archive":
             ref_day = step_day or current_today()
             archived = app.memory.archive_expired_memories(today=ref_day)
-            app.reset_session_prompt()
+            await app.reset_session_prompt()
             step_logs.append({"step": idx, "action": "archive", "archived": archived})
         elif action == "check_search":
             ref_day = step_day or current_today()
@@ -479,8 +499,8 @@ def _execute_steps(
                 }
             )
         elif action == "ask":
-            res = app.chat(str(raw_step.get("message") or ""), chat_id=chat_id)
-            step_reasons, judge_detail = _check_ask_assertions(
+            res = await app.chat(str(raw_step.get("message") or ""), chat_id=chat_id)
+            step_reasons, judge_detail = await _check_ask_assertions(
                 app, raw_step, res, judge_llm=judge_llm
             )
             reasons.extend(f"step#{idx} {r}" for r in step_reasons)
@@ -502,8 +522,8 @@ def _execute_steps(
     return step_logs, reasons
 
 
-# 公共沙箱会话构造与执行辅助函数：统一基于 AssistantApp(auto_consolidate=False) 执行步骤并回收资源
-def _run_eval_session(
+# 公共纯异步沙箱会话构造与执行辅助函数：统一基于 AssistantApp.create 执行步骤并回收资源
+async def _run_eval_session(
     *,
     data_root: Path,
     llm: ModelInvoker,
@@ -533,7 +553,7 @@ def _run_eval_session(
     try:
         if base_data_dir is not None:
             _copy_data_snapshot(base_data_dir, data_root)
-        app = AssistantApp(
+        app = await AssistantApp.create(
             data_root=data_root,
             config_path=cfg_path if (cfg_path and cfg_path.is_file()) else None,
             project_root=project_root,
@@ -558,7 +578,7 @@ def _run_eval_session(
                     list(seed.get("operations") or []),
                     today=parse_optional_date(seed.get("today")),
                 )
-        step_logs, reasons = _execute_steps(
+        step_logs, reasons = await _execute_steps(
             app, steps, clock_day, current_today, judge_llm=judge_llm
         )
         records = list(app.cache_monitor.records)
@@ -570,12 +590,12 @@ def _run_eval_session(
             cache_summary = app.cache_monitor.summary()
     finally:
         if app is not None:
-            app.close()
+            await app.aclose()
     return step_logs, reasons, records, cache_summary, exc_text
 
 
-# 为共享长记忆组执行一次前置历史注入与沉淀，产出可供多道 QA 并发拷贝复用的基准目录快照
-def _build_shared_setup(
+# 为共享长记忆组异步执行一次前置历史注入与沉淀，产出可供多道 QA 并发拷贝复用的基准目录快照
+async def _build_shared_setup(
     llm: ModelInvoker,
     group_id: str,
     setup_spec: dict[str, object],
@@ -588,7 +608,7 @@ def _build_shared_setup(
 ) -> tuple[dict[str, object], list[CallCacheRecord]]:
     steps = list(setup_spec.get("steps") or [])
     t0 = perf_counter()
-    step_logs, reasons, records, cache_summary, setup_exception = _run_eval_session(
+    step_logs, reasons, records, cache_summary, setup_exception = await _run_eval_session(
         data_root=base_data_dir,
         llm=llm,
         consolidator_llm=consolidator_llm,
@@ -614,8 +634,8 @@ def _build_shared_setup(
     return summary, records
 
 
-# 在完全隔离的临时目录中执行单个端到端记忆场景（支持从共享沉淀快照拷贝初始状态，并隔离单题运行时异常）
-def _run_single_scenario(
+# 在完全隔离的临时目录中异步执行单个端到端记忆场景（支持从共享沉淀快照拷贝初始状态，并隔离单题运行时异常）
+async def _run_single_scenario(
     llm: ModelInvoker,
     scenario: dict[str, object],
     cfg_path: Path | None,
@@ -650,7 +670,7 @@ def _run_single_scenario(
     t0 = perf_counter()
     safe_sc_id = re.sub(r"[^a-zA-Z0-9_-]+", "_", sc_id) or "scenario"
     with tempfile.TemporaryDirectory(prefix=f"my-helper-memeval-{safe_sc_id}-") as tmp:
-        step_logs, reasons, records, cache_summary, exc_text = _run_eval_session(
+        step_logs, reasons, records, cache_summary, exc_text = await _run_eval_session(
             data_root=Path(tmp) / "data",
             llm=llm,
             consolidator_llm=consolidator_llm,
@@ -697,10 +717,10 @@ _T = TypeVar("_T")
 _R = TypeVar("_R")
 
 
-# 按输入顺序或线程池并发执行独立作业：workers>1 时主线程依次回调 on_done，并严格按原序返回
-def _run_ordered_jobs(
+# 按输入顺序或纯异步信号量并发执行独立作业：单事件循环有界并发，依次回调 on_done 并严格按原序返回
+async def _run_ordered_jobs(
     items: list[_T],
-    worker_fn: Callable[[_T], _R],
+    worker_fn: Callable[[_T], Awaitable[_R]],
     *,
     workers: int,
     on_done: Callable[[int, int, _R], None] | None = None,
@@ -711,35 +731,40 @@ def _run_ordered_jobs(
     if workers == 1 or total == 1:
         seq_results: list[_R] = []
         for idx, item in enumerate(items, start=1):
-            res = worker_fn(item)
+            res = await worker_fn(item)
             seq_results.append(res)
             if on_done is not None:
                 on_done(idx, total, res)
         return seq_results
 
     results: list[_R | None] = [None] * total
-    with ThreadPoolExecutor(max_workers=min(workers, total)) as pool:
-        future_to_idx: dict[Future[_R], int] = {
-            pool.submit(worker_fn, item): idx for idx, item in enumerate(items)
-        }
-        try:
-            done = 0
-            for fut in as_completed(future_to_idx):
-                idx = future_to_idx[fut]
-                res = fut.result()
-                results[idx] = res
-                done += 1
-                if on_done is not None:
-                    on_done(done, total, res)
-        except Exception:
-            for pending in future_to_idx:
-                pending.cancel()
-            raise
+    sem = asyncio.Semaphore(min(workers, total))
+    done = 0
+
+    # 在信号量上限内执行单个异步作业并按完成顺序触发进度回调
+    async def _run_one(idx: int, item: _T) -> None:
+        nonlocal done
+        async with sem:
+            res = await worker_fn(item)
+        results[idx] = res
+        done += 1
+        if on_done is not None:
+            on_done(done, total, res)
+
+    tasks = [asyncio.create_task(_run_one(idx, item)) for idx, item in enumerate(items)]
+    try:
+        await asyncio.gather(*tasks)
+    except BaseException:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
     return cast(list[_R], results)
 
 
-# 批量运行端到端记忆与生命周期评测（默认 workers=1 串行；workers>1 使用线程池并发独立场景并按输入序汇总）
-def evaluate_memory(
+# 纯异步批量运行端到端记忆与生命周期评测（默认 workers=1 串行；workers>1 通过 asyncio.Semaphore 并发独立场景并按输入序汇总）
+async def _evaluate_memory_async(
     llm: ModelInvoker,
     scenarios: list[dict[str, object]],
     *,
@@ -759,7 +784,6 @@ def evaluate_memory(
         config_path, tools_config
     )
 
-    # 识别本轮所有待构建的共享长记忆组，并保留每个场景对应的独立执行步骤
     shared_specs: dict[str, dict[str, object]] = {}
     prepared_items: list[tuple[dict[str, object], str | None, list[dict[str, object]]]] = []
     for scenario in scenarios:
@@ -785,7 +809,7 @@ def evaluate_memory(
                 shared_dirs[gid] = Path(shared_tmp) / f"{idx:03d}_{safe_dir}"
 
             # Phase 1：先构建全部共享长记忆只读快照（workers>1 且存在多组时并发）
-            setup_results = _run_ordered_jobs(
+            setup_results = await _run_ordered_jobs(
                 setup_items,
                 lambda item: _build_shared_setup(
                     llm,
@@ -821,7 +845,7 @@ def evaluate_memory(
                 )
                 for scenario, gid, qa_steps in prepared_items
             ]
-            scenario_results = _run_ordered_jobs(
+            scenario_results = await _run_ordered_jobs(
                 run_jobs,
                 lambda job: _run_single_scenario(
                     llm,
@@ -859,7 +883,7 @@ def evaluate_memory(
                     )
     finally:
         if owns_cfg and loaded_cfg is not None:
-            loaded_cfg.plugin_manager.terminate_all()
+            await loaded_cfg.plugin_manager.terminate_all()
 
     effective_judge = judge_llm
     use_judge = effective_judge is not None and not isinstance(effective_judge, NoopModelClient)
@@ -892,3 +916,33 @@ def evaluate_memory(
     if shared_setups_report:
         report["shared_setups"] = shared_setups_report
     return report
+
+
+# 同步便捷入口：在独立事件循环上驱动纯异步记忆与生命周期评测
+def evaluate_memory(
+    llm: ModelInvoker,
+    scenarios: list[dict[str, object]],
+    *,
+    config_path: Path | None = None,
+    tools_config: ToolsConfig | None = None,
+    consolidator_llm: ModelInvoker | None = None,
+    judge_llm: ModelInvoker | None = None,
+    git_commit: str | None = None,
+    workers: int = 1,
+    on_progress: ProgressCallback | None = None,
+    on_setup_done: SetupDoneCallback | None = None,
+) -> dict[str, object]:
+    return asyncio.run(
+        _evaluate_memory_async(
+            llm,
+            scenarios,
+            config_path=config_path,
+            tools_config=tools_config,
+            consolidator_llm=consolidator_llm,
+            judge_llm=judge_llm,
+            git_commit=git_commit,
+            workers=workers,
+            on_progress=on_progress,
+            on_setup_done=on_setup_done,
+        )
+    )

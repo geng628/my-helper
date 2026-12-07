@@ -135,74 +135,77 @@ def test_core_memory_rules_and_workspace_backup(tmp_path: Path) -> None:
 
 # 测试内置记忆/文件工具在 ReAct 循环中的完整检索、读取、记忆与写入联动
 async def test_memory_tools_and_react_integration(tmp_path: Path) -> None:
-    from personal_assistant.assistant.scheduler import SchedulerToolsetProvider
+    from personal_assistant.assistant.builtin_tools import SchedulerToolsetProvider
 
     repo_root = Path(__file__).resolve().parent.parent
     cfg = ToolsConfig.load(repo_root / "config" / "tools.json", project_root=repo_root)
-    data_root = tmp_path / "data"
-    policy = FilesPolicy.from_dict(cfg.files, project_root=tmp_path, data_root=data_root)
-    memory = MemoryStore(data_root, policy=policy)
-    (memory.memory_dir / "guide.md").write_text(
-        "# 安全规范\n\n## 命令执行\n外部命令必须使用固定 argv 数组并设置 shell=False。\n第五行内容。\n",
-        encoding="utf-8",
-    )
+    try:
+        data_root = tmp_path / "data"
+        policy = FilesPolicy.from_dict(cfg.files, project_root=tmp_path, data_root=data_root)
+        memory = MemoryStore(data_root, policy=policy)
+        (memory.memory_dir / "guide.md").write_text(
+            "# 安全规范\n\n## 命令执行\n外部命令必须使用固定 argv 数组并设置 shell=False。\n第五行内容。\n",
+            encoding="utf-8",
+        )
 
-    registry = cfg.build_registry(
-        providers=[
-            MemoryToolsetProvider(memory),
-            SchedulerToolsetProvider(ScheduleStore(data_root / "state" / "schedules.json")),
-        ]
-    )
-    assert set(cfg.enabled_tools).issubset(set(registry.names))
+        registry = cfg.build_registry(
+            providers=[
+                MemoryToolsetProvider(memory),
+                SchedulerToolsetProvider(ScheduleStore(data_root / "state" / "schedules.json")),
+            ]
+        )
+        assert set(cfg.enabled_tools).issubset(set(registry.names))
 
-    llm = ScriptedLLM(
-        [
-            AssistantMessage(
-                blocks=(
-                    ToolCall(
-                        id="c1",
-                        name="search_markdown",
-                        arguments='{"query": "固定 argv shell=False", "root": "data/memory"}',
+        llm = ScriptedLLM(
+            [
+                AssistantMessage(
+                    blocks=(
+                        ToolCall(
+                            id="c1",
+                            name="search_markdown",
+                            arguments='{"query": "固定 argv shell=False", "root": "data/memory"}',
+                        ),
                     ),
+                    stop_reason="toolUse",
                 ),
-                stop_reason="toolUse",
-            ),
-            AssistantMessage(
-                blocks=(
-                    ToolCall(
-                        id="c2",
-                        name="read_markdown",
-                        arguments='{"path": "data/memory/guide.md", "start_line": "1", "end_line": "5"}',
+                AssistantMessage(
+                    blocks=(
+                        ToolCall(
+                            id="c2",
+                            name="read_markdown",
+                            arguments='{"path": "data/memory/guide.md", "start_line": "1", "end_line": "5"}',
+                        ),
+                        ToolCall(id="c3", name="remember_fact", arguments="{}"),
+                        ToolCall(id="c4", name="save_rule", arguments='{"statement": "回答前先查证已有记录"}'),
+                        ToolCall(
+                            id="c5",
+                            name="write_file",
+                            arguments='{"path": "summary.md", "content": "命令必须设置 shell=False", "mode": "create"}',
+                        ),
                     ),
-                    ToolCall(id="c3", name="remember_fact", arguments="{}"),
-                    ToolCall(id="c4", name="save_rule", arguments='{"statement": "回答前先查证已有记录"}'),
-                    ToolCall(
-                        id="c5",
-                        name="write_file",
-                        arguments='{"path": "summary.md", "content": "命令必须设置 shell=False", "mode": "create"}',
-                    ),
+                    stop_reason="toolUse",
                 ),
-                stop_reason="toolUse",
-            ),
-            AssistantMessage.from_text(
-                "规范要求外部命令使用固定 argv 并设置 shell=False；我也已记下你的偏好与规则并写入 summary.md。",
-                stop_reason="stop",
-            ),
-        ]
-    )
-    reply = await run_react(
-        llm,
-        Context(messages=(UserMessage("外部命令执行有什么安全要求？"),)),
-        registry,
-        tool_context={"user_text": "记住，回复优先给 Python 标准库示例", "turn_tag": "t99"},
-    )
+                AssistantMessage.from_text(
+                    "规范要求外部命令使用固定 argv 并设置 shell=False；我也已记下你的偏好与规则并写入 summary.md。",
+                    stop_reason="stop",
+                ),
+            ]
+        )
+        reply = await run_react(
+            llm,
+            Context(messages=(UserMessage("外部命令执行有什么安全要求？"),)),
+            registry,
+            tool_context={"user_text": "记住，回复优先给 Python 标准库示例", "turn_tag": "t99"},
+        )
 
-    assert "shell=False" in reply
-    assert "Python 标准库示例" in memory.read_recent_facts()
-    assert "data/memory/facts.md" in memory.read_memory_index()
-    assert "回答前先查证已有记录" in memory.read_rules_summary()
-    assert (memory.workspace_dir / "summary.md").read_text(encoding="utf-8") == "命令必须设置 shell=False"
-    assert len(memory.audit_entries()) == 3
+        assert "shell=False" in reply
+        assert "Python 标准库示例" in memory.read_recent_facts()
+        assert "data/memory/facts.md" in memory.read_memory_index()
+        assert "回答前先查证已有记录" in memory.read_rules_summary()
+        assert (memory.workspace_dir / "summary.md").read_text(encoding="utf-8") == "命令必须设置 shell=False"
+        assert len(memory.audit_entries()) == 3
+    finally:
+        await cfg.plugin_manager.terminate_all()
 
 
 # 测试单线程无锁 MemoryStore 在多协程交错调用 remember_user_statement、apply_memory_operations、save_rule、record_audit 与 async_search_hits 下零丢更新

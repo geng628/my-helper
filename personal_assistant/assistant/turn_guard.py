@@ -1,16 +1,16 @@
-"""Layer 3 回合预算护栏：在零改动 Layer 2 微内核的前提下提供步数、Token、耗时、重复调用与截断熔断。"""
+"""Layer 3 纯异步回合预算护栏：在零改动 Layer 2 微内核的前提下提供步数、Token、耗时、重复调用与截断熔断。"""
 from __future__ import annotations
 
+import inspect
 import json
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import AsyncIterator, Callable
 
 from personal_assistant.ai import (
     AssistantMessage,
     AssistantMessageEvent,
     Context,
     ModelInvoker,
-    StreamAbortedError,
     StreamDone,
     StreamError,
     StreamOptions,
@@ -26,6 +26,15 @@ from personal_assistant.shared.primitives import (
 )
 
 __all__ = ["GuardedTurnLLM", "TurnBudgetExceeded", "canonical_tool_args"]
+
+
+# 确定性异步关闭支持 aclose() 的流式事件迭代器，防止早退或原生任务取消泄漏底层流
+async def _aclose_event_iter(iterator: AsyncIterator[AssistantMessageEvent]) -> None:
+    aclose_fn = getattr(iterator, "aclose", None)
+    if callable(aclose_fn):
+        result = aclose_fn()
+        if inspect.isawaitable(result):
+            await result
 
 
 # 单轮推理或工具调用超出运行期安全预算时构造的结构化异常
@@ -47,9 +56,9 @@ def canonical_tool_args(raw_arguments: str) -> str:
     return json.dumps(parsed, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
-# 外层回合预算护栏包装器（实现 ModelInvoker）：在零改动 Layer 2 微内核的前提下执行步数/Token/墙钟/重复/截断熔断
+# 外层纯异步回合预算护栏包装器（实现 ModelInvoker）：在零改动 Layer 2 微内核的前提下执行步数/Token/墙钟/重复/截断熔断
 class GuardedTurnLLM:
-    # 绑定底层 ModelInvoker、校验预算上限并初始化运行时计数不变式与单调时钟
+    # 绑定底层异步 ModelInvoker、校验预算上限并初始化运行时计数不变式与单调时钟
     def __init__(
         self,
         inner: ModelInvoker,
@@ -110,7 +119,7 @@ class GuardedTurnLLM:
             )
         return None
 
-    # 构造不带工具调用的优雅降级收束 AssistantMessage，使 iter_react 自然退出并释放会话锁
+    # 构造不带工具调用的优雅降级收束 AssistantMessage，使 iter_react 自然退出
     @staticmethod
     def _fallback_message(
         breach: TurnBudgetExceeded,
@@ -140,24 +149,12 @@ class GuardedTurnLLM:
         else:
             self.last_usage = None
 
-    # 流式调用前优先响应协同取消再执行预算核查；检测到 length 截断且含破损工具 JSON 时立即就地熔断收束
-    def stream(
+    # 纯异步流式调用：核查预算护栏、实时响应原生 asyncio 取消并检测 length 截断破损工具 JSON 就地熔断收束
+    async def stream(
         self,
         context: Context,
         options: StreamOptions | None = None,
-    ) -> Iterator[AssistantMessageEvent]:
-        abort_signal = options.abort_signal if options is not None else None
-        if abort_signal is not None and abort_signal.aborted:
-            self.last_usage = None
-            reason = abort_signal.reason or "请求已取消"
-            yield StreamError(
-                reason="aborted",
-                message=AssistantMessage(stop_reason="aborted", error_message=reason),
-                error_message=reason,
-                latency_ms=0.0,
-            )
-            return
-
+    ) -> AsyncIterator[AssistantMessageEvent]:
         breach = self._check_budget()
         if breach is not None:
             self.breach = breach
@@ -181,20 +178,10 @@ class GuardedTurnLLM:
         self.last_usage = None
         raw_iter = self._inner.stream(context, options)
         try:
-            for event in raw_iter:
+            async for event in raw_iter:
                 if isinstance(event, StreamError):
                     self.last_usage = None
                     yield event
-                    return
-                if abort_signal is not None and abort_signal.aborted:
-                    self.last_usage = None
-                    reason = abort_signal.reason or "请求已取消"
-                    yield StreamError(
-                        reason="aborted",
-                        message=AssistantMessage(stop_reason="aborted", error_message=reason),
-                        error_message=reason,
-                        latency_ms=0.0,
-                    )
                     return
                 if isinstance(event, StreamDone):
                     usage = (
@@ -234,27 +221,25 @@ class GuardedTurnLLM:
                         return
                 yield event
         finally:
-            close_fn = getattr(raw_iter, "close", None)
-            if callable(close_fn):
-                close_fn()
+            await _aclose_event_iter(raw_iter)
 
-    # 同步调用入口：确定性消费 self.stream() 并返回最终 AssistantMessage
-    def complete(
+    # 纯异步完成入口：确定性消费 self.stream() 并返回最终 AssistantMessage
+    async def complete(
         self,
         context: Context,
         options: StreamOptions | None = None,
     ) -> AssistantMessage:
         event_iter = self.stream(context, options)
         try:
-            for event in event_iter:
+            async for event in event_iter:
                 if isinstance(event, StreamError):
-                    if event.reason == "aborted":
-                        raise StreamAbortedError(event.error_message or "请求已取消")
                     raise RuntimeError(event.error_message)
                 if isinstance(event, StreamDone):
                     return event.message
         finally:
-            close_fn = getattr(event_iter, "close", None)
-            if callable(close_fn):
-                close_fn()
+            await _aclose_event_iter(event_iter)
         raise RuntimeError("模型流式响应异常终止，未收到 StreamDone 事件。")
+
+    # 透传释放底层被包装句柄资源
+    async def aclose(self) -> None:
+        await self._inner.aclose()

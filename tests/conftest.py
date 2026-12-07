@@ -45,8 +45,12 @@ _HOST_ENV_VARS = (
     "TELEGRAM_PROXY",
     "HTTPS_PROXY",
     "HTTP_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
     "https_proxy",
     "http_proxy",
+    "all_proxy",
+    "no_proxy",
 )
 
 _ORIG_LOAD_DOTENV = primitives_mod.load_dotenv
@@ -64,6 +68,8 @@ def isolate_host_environment(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 
     for var in _HOST_ENV_VARS:
         monkeypatch.delenv(var, raising=False)
+    # 屏蔽宿主机系统代理对本地回环测试服务器的劫持（macOS SCDynamicStore 下 httpx 仍会读取系统代理）
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost,::1")
 
     # 跳过仓库根目录真实 .env 防止宿主配置污染测试；测试临时目录中的 .env 正常执行原加载逻辑
     def _guarded_load_dotenv(dotenv_path: Path | None = None) -> None:

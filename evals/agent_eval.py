@@ -1,6 +1,7 @@
 """端到端 Agent 评测：在逐题隔离临时副本上直接复用 AssistantApp 运行单轮对话，记录工具链与回答供人工复核。"""
 from __future__ import annotations
 
+import asyncio
 import re
 import shutil
 import tempfile
@@ -39,8 +40,8 @@ def _make_today_fn(ref_day: date) -> Callable[[], date]:
     return _fixed_today
 
 
-# 批量运行端到端 Agent 评测（逐题复用 AssistantApp 沙箱、逻辑日期与安全护栏），保存工具调用轨迹与回答
-def evaluate_agent(
+# 纯异步批量运行端到端 Agent 评测（逐题复用 AssistantApp 沙箱、逻辑日期与安全护栏），保存工具调用轨迹与回答
+async def _evaluate_agent_async(
     llm: ModelInvoker,
     data_dir: Path,
     cases: list[dict[str, object]],
@@ -74,7 +75,7 @@ def evaluate_agent(
             with tempfile.TemporaryDirectory(prefix=f"my-helper-eval-{safe_id}-") as tmp:
                 isolated_data = Path(tmp) / "data"
                 _copy_isolated_data(data_dir, isolated_data)
-                app = AssistantApp(
+                app = await AssistantApp.create(
                     data_root=isolated_data,
                     config_path=cfg_path if loaded_cfg is not None else None,
                     project_root=project_root,
@@ -86,11 +87,11 @@ def evaluate_agent(
                 try:
                     expected = normalize_expected_sources(app.memory, case.get("expected_sources"))
                     t0 = perf_counter()
-                    result = app.chat(query, chat_id=f"agent-eval-{case_id}")
+                    result = await app.chat(query, chat_id=f"agent-eval-{case_id}")
                     elapsed_ms = round((perf_counter() - t0) * 1000, 3)
                     all_cache_records.extend(app.cache_monitor.records)
                 finally:
-                    app.close()
+                    await app.aclose()
 
             raw_calls = result.get("tool_calls")
             tool_calls = raw_calls if isinstance(raw_calls, list) else []
@@ -135,7 +136,7 @@ def evaluate_agent(
             )
     finally:
         if owns_cfg and loaded_cfg is not None:
-            loaded_cfg.plugin_manager.terminate_all()
+            await loaded_cfg.plugin_manager.terminate_all()
 
     summary = {
         "total_cases": len(cases),
@@ -156,3 +157,25 @@ def evaluate_agent(
         "failures": failures,
         "cases": per_case,
     }
+
+
+# 同步便捷入口：在独立事件循环上驱动纯异步 Agent 评测
+def evaluate_agent(
+    llm: ModelInvoker,
+    data_dir: Path,
+    cases: list[dict[str, object]],
+    *,
+    config_path: Path | None = None,
+    tools_config: ToolsConfig | None = None,
+    git_commit: str | None = None,
+) -> dict[str, object]:
+    return asyncio.run(
+        _evaluate_agent_async(
+            llm,
+            data_dir,
+            cases,
+            config_path=config_path,
+            tools_config=tools_config,
+            git_commit=git_commit,
+        )
+    )

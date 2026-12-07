@@ -347,10 +347,12 @@ class OpenAICompletionsProvider:
         yield StreamStart(partial=snapshot())
 
         line_iter: AsyncIterator[str] | None = None
+        sse_iter: AsyncIterator[tuple[str, str]] | None = None
         try:
             url, payload, headers = self._build_request(model, context, options)
             line_iter = self._open_stream(url, model.model, payload, headers)
-            async for _, data_str in aiter_sse_events(line_iter):
+            sse_iter = aiter_sse_events(line_iter)
+            async for _, data_str in sse_iter:
                 if data_str == "[DONE]":
                     break
                 chunk = json.loads(data_str)
@@ -511,5 +513,7 @@ class OpenAICompletionsProvider:
                 started_at=t0,
             )
         finally:
+            if sse_iter is not None:
+                await _aclose_async_iter(sse_iter)
             if line_iter is not None:
                 await _aclose_async_iter(line_iter)

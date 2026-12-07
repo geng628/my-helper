@@ -15,7 +15,7 @@ from personal_assistant.shared.primitives import REPO_ROOT
 
 
 # 测试 edit_file 精确替换、批量 replace_all、删除空串 new_text、自动备份与审计日志
-def test_edit_file_exact_replace_all_delete_and_backup(tmp_path: Path) -> None:
+async def test_edit_file_exact_replace_all_delete_and_backup(tmp_path: Path) -> None:
     data_root = tmp_path / "data"
     memory = MemoryStore(data_root)
     memory.write_workspace_file(
@@ -28,7 +28,7 @@ def test_edit_file_exact_replace_all_delete_and_backup(tmp_path: Path) -> None:
     registry_tools = {t.name: t for t in provider.build_tools()}
     assert "edit_file" in registry_tools
 
-    app = AssistantApp(
+    app = await AssistantApp.create(
         data_root=data_root,
         config_path=REPO_ROOT / "config" / "tools.json",
         project_root=REPO_ROOT,
@@ -39,7 +39,7 @@ def test_edit_file_exact_replace_all_delete_and_backup(tmp_path: Path) -> None:
         assert "edit_file" in app.tools.names
 
         # 1. 精确单处替换
-        res1 = app.tools.execute(
+        res1 = await app.tools.execute(
             "edit_file",
             json.dumps(
                 {
@@ -59,7 +59,7 @@ def test_edit_file_exact_replace_all_delete_and_backup(tmp_path: Path) -> None:
         assert "msg = 'hello ' + name" in backups[0].read_text(encoding="utf-8")
 
         # 2. new_text 为空字符串时可精确删除目标片段（必须通过 ToolRegistry 参数校验）
-        res_del = app.tools.execute(
+        res_del = await app.tools.execute(
             "edit_file",
             json.dumps(
                 {
@@ -75,7 +75,7 @@ def test_edit_file_exact_replace_all_delete_and_backup(tmp_path: Path) -> None:
 
         # 3. 出现多处匹配：默认拒绝并报告准确次数且不修改文件；传 replace_all=true 批量替换
         memory.write_workspace_file("multi.txt", "alpha beta alpha gamma alpha\n", mode="create")
-        amb = app.tools.execute(
+        amb = await app.tools.execute(
             "edit_file",
             json.dumps({"path": "multi.txt", "old_text": "alpha", "new_text": "ALPHA"}),
         )
@@ -83,7 +83,7 @@ def test_edit_file_exact_replace_all_delete_and_backup(tmp_path: Path) -> None:
         assert "3" in amb.content
         assert (memory.workspace_dir / "multi.txt").read_text(encoding="utf-8") == "alpha beta alpha gamma alpha\n"
 
-        rep_all = app.tools.execute(
+        rep_all = await app.tools.execute(
             "edit_file",
             json.dumps(
                 {
@@ -98,11 +98,11 @@ def test_edit_file_exact_replace_all_delete_and_backup(tmp_path: Path) -> None:
         assert "3 处" in rep_all.content
         assert (memory.workspace_dir / "multi.txt").read_text(encoding="utf-8") == "ALPHA beta ALPHA gamma ALPHA\n"
     finally:
-        app.close()
+        await app.aclose()
 
 
 # 测试 edit_file 严格错误拦截与 FilesPolicy 安全边界（空 old_text、未命中、不存在、软链接、data/config 与路径逃逸）
-def test_edit_file_errors_and_security_boundaries(tmp_path: Path) -> None:
+async def test_edit_file_errors_and_security_boundaries(tmp_path: Path) -> None:
     data_root = tmp_path / "data"
     policy = FilesPolicy(
         project_root=tmp_path,
@@ -124,23 +124,23 @@ def test_edit_file_errors_and_security_boundaries(tmp_path: Path) -> None:
     registry.register_provider(provider)
 
     # 1. 空 old_text、未匹配文本、文件不存在、超出写入字节上限均报错且不改文件
-    res_empty = registry.execute(
+    res_empty = await registry.execute(
         "edit_file", json.dumps({"path": "target.txt", "old_text": "", "new_text": "x"})
     )
     assert res_empty.is_error is True
 
-    res_missing = registry.execute(
+    res_missing = await registry.execute(
         "edit_file", json.dumps({"path": "target.txt", "old_text": "not-here", "new_text": "x"})
     )
     assert res_missing.is_error is True
     assert (memory.workspace_dir / "target.txt").read_text(encoding="utf-8") == "hello world\n"
 
-    res_nofile = registry.execute(
+    res_nofile = await registry.execute(
         "edit_file", json.dumps({"path": "missing.txt", "old_text": "a", "new_text": "b"})
     )
     assert res_nofile.is_error is True and "不存在" in res_nofile.content
 
-    res_huge = registry.execute(
+    res_huge = await registry.execute(
         "edit_file", json.dumps({"path": "target.txt", "old_text": "hello", "new_text": "X" * 200})
     )
     assert res_huge.is_error is True and "上限" in res_huge.content
@@ -155,7 +155,7 @@ def test_edit_file_errors_and_security_boundaries(tmp_path: Path) -> None:
         "../outside.txt",
         "/etc/passwd",
     ):
-        res_bad = registry.execute(
+        res_bad = await registry.execute(
             "edit_file", json.dumps({"path": bad_path, "old_text": "a", "new_text": "b"})
         )
         assert res_bad.is_error is True, f"应拦截越权编辑路径：{bad_path}"
@@ -163,7 +163,7 @@ def test_edit_file_errors_and_security_boundaries(tmp_path: Path) -> None:
 
 
 # 测试 read_markdown 对 >64KB 大文件执行流式 offset/limit 分页与 N→ 行号输出，且保持旧 start_line/end_line 兼容
-def test_read_markdown_large_file_streaming_offset_limit_and_arrow_numbers(tmp_path: Path) -> None:
+async def test_read_markdown_large_file_streaming_offset_limit_and_arrow_numbers(tmp_path: Path) -> None:
     data_root = tmp_path / "data"
     policy = FilesPolicy(
         project_root=tmp_path,
@@ -191,7 +191,7 @@ def test_read_markdown_large_file_streaming_offset_limit_and_arrow_numbers(tmp_p
     registry.register_provider(provider)
 
     # 1. offset/limit 模式按 Akashic 风格输出 '     N→内容'，可精准定位大文件头中尾
-    chunk1 = registry.execute(
+    chunk1 = await registry.execute(
         "read_markdown",
         json.dumps({"path": "data/workspace/big_log.txt", "offset": 0, "limit": 5}),
     )
@@ -201,7 +201,7 @@ def test_read_markdown_large_file_streaming_offset_limit_and_arrow_numbers(tmp_p
     assert "row-0006" not in chunk1.content
     assert "offset=5" in chunk1.content
 
-    chunk_tail = registry.execute(
+    chunk_tail = await registry.execute(
         "read_markdown",
         json.dumps({"path": "data/workspace/big_log.txt", "offset": 1495, "limit": 10}),
     )
@@ -211,7 +211,7 @@ def test_read_markdown_large_file_streaming_offset_limit_and_arrow_numbers(tmp_p
     assert f"共 {total_lines} 行" in chunk_tail.content
 
     # 2. 旧版 start_line/end_line 调用对大文件同样可用，并保持原有 'N: 内容' 格式
-    legacy_chunk = registry.execute(
+    legacy_chunk = await registry.execute(
         "read_markdown",
         json.dumps({"path": "data/workspace/big_log.txt", "start_line": 10, "end_line": 12}),
     )
@@ -227,7 +227,7 @@ def test_read_markdown_large_file_streaming_offset_limit_and_arrow_numbers(tmp_p
         {"path": "data/workspace/big_log.txt", "offset": 0, "limit": 999},
         {"path": "data/workspace/big_log.txt", "offset": 2000, "limit": 5},
     ):
-        err_res = registry.execute("read_markdown", json.dumps(bad_args))
+        err_res = await registry.execute("read_markdown", json.dumps(bad_args))
         assert err_res.is_error is True, f"应拦截非法分页参数：{bad_args}"
 
     # 4. 窄字节上限下 offset/limit 截断应产出 offset 续读指针；二进制非 UTF-8 文件与目录编辑明确报错

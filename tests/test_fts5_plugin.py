@@ -355,17 +355,22 @@ def test_app_and_eval_cli_integrate_fts5_plugin(tmp_path: Path) -> None:
     from personal_assistant.assistant.app import AssistantApp
 
     repo_root = Path(__file__).resolve().parent.parent
-    app = AssistantApp(
-        data_root=tmp_path / "app_data",
-        config_path=repo_root / "config" / "tools.json",
-        project_root=repo_root,
-        llm=NoopModelClient(),
-    )
-    try:
-        status = app.status()
-        assert status["retriever"] == "fts5_bm25"
-    finally:
-        app.close()
+
+    # 校验 AssistantApp 默认启用配置中的 fts5_bm25 检索器
+    async def _check_app() -> None:
+        app = await AssistantApp.create(
+            data_root=tmp_path / "app_data",
+            config_path=repo_root / "config" / "tools.json",
+            project_root=repo_root,
+            llm=NoopModelClient(),
+        )
+        try:
+            status = await app.status()
+            assert status["retriever"] == "fts5_bm25"
+        finally:
+            await app.aclose()
+
+    asyncio.run(_check_app())
 
     out_linear = tmp_path / "linear.json"
     out_fts5 = tmp_path / "fts5.json"

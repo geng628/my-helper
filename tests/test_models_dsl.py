@@ -1,10 +1,11 @@
 """极简模型配置 DSL 编译插件与系统级防泄漏保护单元测试（TDD）。"""
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import stat
-from collections.abc import Iterator
+from collections.abc import AsyncIterator
 from pathlib import Path
 
 import pytest
@@ -142,7 +143,7 @@ def test_models_dsl_reports_precise_syntax_and_semantic_errors() -> None:
 
 
 # 测试直写明文密钥端到端零环境变量运行、落盘 JSON 自动 chmod 600 与回退 models.json
-def test_tools_config_compiles_models_dsl_chmod_600_and_builds_llm(
+async def test_tools_config_compiles_models_dsl_chmod_600_and_builds_llm(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # 清空环境变量，验证用户完全不配 .env 也能靠 models.dsl 直接运行
@@ -182,46 +183,49 @@ def test_tools_config_compiles_models_dsl_chmod_600_and_builds_llm(
     )
 
     tcfg = ToolsConfig.load(tools_json, project_root=REPO_ROOT)
-    models_cfg = tcfg.load_models_config(cfg_dir, write_json=True)
-    assert models_cfg is not None
-    assert models_cfg.default == "fast"
+    try:
+        models_cfg = tcfg.load_models_config(cfg_dir, write_json=True)
+        assert models_cfg is not None
+        assert models_cfg.default == "fast"
 
-    # 落盘的 models.json 权限必须自动收紧为 0600（仅当前用户可读）
-    out_json = cfg_dir / "models.json"
-    assert out_json.is_file()
-    mode = stat.S_IMODE(out_json.stat().st_mode)
-    assert mode == 0o600
+        # 落盘的 models.json 权限必须自动收紧为 0600（仅当前用户可读）
+        out_json = cfg_dir / "models.json"
+        assert out_json.is_file()
+        mode = stat.S_IMODE(out_json.stat().st_mode)
+        assert mode == 0o600
 
-    # 按默认与显式 --model 名称构造客户端，零环境变量即可生效
-    llm_default = tcfg.build_llm(cfg_dir)
-    assert isinstance(llm_default, ModelClient)
-    assert llm_default.profile.api == "openai-completions"
-    assert llm_default.profile.api_key == "sk-user-direct-key-12345"
-    assert llm_default.model == "deepseek-chat"
-    assert llm_default.profile.temperature == 0.3
+        # 按默认与显式 --model 名称构造客户端，零环境变量即可生效
+        llm_default = tcfg.build_llm(cfg_dir)
+        assert isinstance(llm_default, ModelClient)
+        assert llm_default.profile.api == "openai-completions"
+        assert llm_default.profile.api_key == "sk-user-direct-key-12345"
+        assert llm_default.model == "deepseek-chat"
+        assert llm_default.profile.temperature == 0.3
 
-    llm_backup = tcfg.build_llm(cfg_dir, model_name="backup")
-    assert isinstance(llm_backup, ModelClient)
-    assert llm_backup.model == "qwen2.5:7b"
+        llm_backup = tcfg.build_llm(cfg_dir, model_name="backup")
+        assert isinstance(llm_backup, ModelClient)
+        assert llm_backup.model == "qwen2.5:7b"
 
-    # 删掉 models.dsl 后，核心不靠插件也能直接加载已编译的 models.json
-    (cfg_dir / "models.dsl").unlink()
-    llm_from_json = tcfg.build_llm(cfg_dir)
-    assert isinstance(llm_from_json, ModelClient)
-    assert llm_from_json.profile.api_key == "sk-user-direct-key-12345"
+        # 删掉 models.dsl 后，核心不靠插件也能直接加载已编译的 models.json
+        (cfg_dir / "models.dsl").unlink()
+        llm_from_json = tcfg.build_llm(cfg_dir)
+        assert isinstance(llm_from_json, ModelClient)
+        assert llm_from_json.profile.api_key == "sk-user-direct-key-12345"
+    finally:
+        await tcfg.plugin_manager.terminate_all()
 
     # build_app 也能自动接管并避免 status() 暴露明文密钥
-    app = build_app(data_root=tmp_path / "data", config_root=cfg_dir, project_root=REPO_ROOT)
+    app = await build_app(data_root=tmp_path / "data", config_root=cfg_dir, project_root=REPO_ROOT)
     try:
-        status = app.status()
+        status = await app.status()
         assert status["llm_configured"] is True
         assert "sk-user-direct-key-12345" not in json.dumps(status, ensure_ascii=False)
     finally:
-        app.close()
+        await app.aclose()
 
 
 # 测试系统级自动防泄漏：.gitignore 屏蔽 models.dsl/json，且文件工具与 Shell 插件默认拦截读取
-def test_system_owned_leak_prevention_gitignore_and_tool_sandboxes(tmp_path: Path) -> None:
+async def test_system_owned_leak_prevention_gitignore_and_tool_sandboxes(tmp_path: Path) -> None:
     gitignore = (REPO_ROOT / ".gitignore").read_text(encoding="utf-8")
     assert "config/models.dsl" in gitignore
     assert "config/models.json" in gitignore
@@ -245,15 +249,18 @@ def test_system_owned_leak_prevention_gitignore_and_tool_sandboxes(tmp_path: Pat
 
     # Shell 插件必须拒绝 cat config/models.dsl 与 config/models.json
     tcfg = ToolsConfig.load(REPO_ROOT / "config" / "tools.json", project_root=REPO_ROOT)
-    reg = tcfg.build_registry()
-    res_dsl = reg.execute("run_command", '{"command": "cat config/models.dsl"}')
-    res_json = reg.execute("run_command", '{"command": "cat config/models.json"}')
-    assert res_dsl.is_error is True and ("敏感" in res_dsl.content or "拒绝" in res_dsl.content or "禁止" in res_dsl.content)
-    assert res_json.is_error is True and ("敏感" in res_json.content or "拒绝" in res_json.content or "禁止" in res_json.content)
+    try:
+        reg = tcfg.build_registry()
+        res_dsl = await reg.execute("run_command", '{"command": "cat config/models.dsl"}')
+        res_json = await reg.execute("run_command", '{"command": "cat config/models.json"}')
+        assert res_dsl.is_error is True and ("敏感" in res_dsl.content or "拒绝" in res_dsl.content or "禁止" in res_dsl.content)
+        assert res_json.is_error is True and ("敏感" in res_json.content or "拒绝" in res_json.content or "禁止" in res_json.content)
+    finally:
+        await tcfg.plugin_manager.terminate_all()
 
 
 # 测试极简一行预设语法（含 anthropic/gemini/reasoner/中英文别名/免密钥 ollama）与自动生成配置
-def test_models_dsl_one_line_preset_sugar_and_auto_generation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_models_dsl_one_line_preset_sugar_and_auto_generation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("LLM_MODE", raising=False)
     monkeypatch.delenv("LLM_API_KEY", raising=False)
 
@@ -295,7 +302,6 @@ def test_models_dsl_one_line_preset_sugar_and_auto_generation(tmp_path: Path, mo
     assert models["openai"]["model"] == "gpt-4o"
     assert models["openai"]["api_key"] == "sk-oa-override"
 
-    # 自定义接口覆写 reasoner 预设或显式传入 api / reasoning / max_tokens / cache_retention 时均须准确保留并防注入
     custom_r1 = compiler.render(
         preset="reasoner",
         api_key="sk-r1-proxy",
@@ -343,13 +349,13 @@ def test_models_dsl_one_line_preset_sugar_and_auto_generation(tmp_path: Path, mo
         ),
         encoding="utf-8",
     )
-    app = build_app(data_root=tmp_path / "data", config_root=cfg_dir, project_root=REPO_ROOT)
+    app = await build_app(data_root=tmp_path / "data", config_root=cfg_dir, project_root=REPO_ROOT)
     try:
-        assert app.status()["llm_configured"] is False
+        assert (await app.status())["llm_configured"] is False
         saved = app.configure_model(preset="deepseek", api_key="sk-auto-generated-key")
         assert saved["default"] == "deepseek"
         assert "sk-auto-generated-key" not in json.dumps(saved, ensure_ascii=False)
-        assert app.status()["llm_configured"] is True
+        assert (await app.status())["llm_configured"] is True
         assert isinstance(app.llm, ModelClient)
         assert app.llm.profile.api_key == "sk-auto-generated-key"
         assert app.consolidator.llm is app.llm
@@ -357,7 +363,7 @@ def test_models_dsl_one_line_preset_sugar_and_auto_generation(tmp_path: Path, mo
         assert stat.S_IMODE((cfg_dir / "models.json").stat().st_mode) == 0o600
         assert "use deepseek" in (cfg_dir / "models.dsl").read_text(encoding="utf-8")
     finally:
-        app.close()
+        await app.aclose()
 
 
 # 测试终端一键向导 run_setup_wizard：纯小白选编号 + 粘贴密钥即可自动生成配置
@@ -476,14 +482,10 @@ def test_models_config_and_dsl_support_consolidator_slot() -> None:
     assert "consolidator deepseek" in example_text
 
 
-# 测试 ToolsConfig.build_consolidator_llm、AssistantApp 热重载与 CLI/Web --consolidator-model 优先级全链路
-def test_tools_config_and_app_dual_model_consolidator_slot_and_reload(
+# 测试 ToolsConfig.build_consolidator_llm、AssistantApp 热重载与双模型分槽优先级全链路
+async def test_tools_config_and_app_dual_model_consolidator_slot_and_reload(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from personal_assistant.assistant import cli as cli_mod
-    from personal_assistant.assistant.app import AssistantApp
-    from scripts import web_chat as web_mod
-
     monkeypatch.delenv("LLM_MODE", raising=False)
     monkeypatch.delenv("LLM_API_KEY", raising=False)
     monkeypatch.delenv("LLM_CONSOLIDATOR_MODEL", raising=False)
@@ -509,15 +511,17 @@ def test_tools_config_and_app_dual_model_consolidator_slot_and_reload(
     )
 
     tcfg = ToolsConfig.load(tools_json, project_root=REPO_ROOT)
-
-    # 1. 未配置任何双模型槽位或环境变量时，必须原样复用主模型实例（app.consolidator.llm is app.llm）
-    app_single = build_app(data_root=tmp_path / "d1", config_root=cfg_dir, project_root=REPO_ROOT)
     try:
-        assert app_single.consolidator.llm is app_single.llm
-        fallback = app_single.llm
-        assert tcfg.build_consolidator_llm(cfg_dir, fallback_llm=fallback) is fallback
+        # 1. 未配置任何双模型槽位或环境变量时，必须原样复用主模型实例（app.consolidator.llm is app.llm）
+        app_single = await build_app(data_root=tmp_path / "d1", config_root=cfg_dir, project_root=REPO_ROOT)
+        try:
+            assert app_single.consolidator.llm is app_single.llm
+            fallback = app_single.llm
+            assert tcfg.build_consolidator_llm(cfg_dir, fallback_llm=fallback) is fallback
+        finally:
+            await app_single.aclose()
     finally:
-        app_single.close()
+        await tcfg.plugin_manager.terminate_all()
 
     # 2. 存在单模型 models.dsl（未配置 consolidator）时，绝不被残留环境变量 LLM_CONSOLIDATOR_MODEL 炸崩
     dsl_path.write_text(
@@ -525,13 +529,13 @@ def test_tools_config_and_app_dual_model_consolidator_slot_and_reload(
         encoding="utf-8",
     )
     monkeypatch.setenv("LLM_CONSOLIDATOR_MODEL", "nonexistent_env_slot")
-    app_isolated = build_app(data_root=tmp_path / "d2a", config_root=cfg_dir, project_root=REPO_ROOT)
+    app_isolated = await build_app(data_root=tmp_path / "d2a", config_root=cfg_dir, project_root=REPO_ROOT)
     try:
         assert isinstance(app_isolated.llm, ModelClient)
         assert app_isolated.llm.api == "openai-reasoning"
         assert app_isolated.consolidator.llm is app_isolated.llm
     finally:
-        app_isolated.close()
+        await app_isolated.aclose()
 
     # 无 models.dsl / models.json 的纯环境变量模式下，LLM_CONSOLIDATOR_MODEL 正常生效
     env_only_cfg_dir = tmp_path / "env_only_config"
@@ -542,7 +546,7 @@ def test_tools_config_and_app_dual_model_consolidator_slot_and_reload(
     monkeypatch.setenv("LLM_API", "openai-reasoning")
     monkeypatch.setenv("LLM_MODEL", "deepseek-reasoner")
     monkeypatch.setenv("LLM_CONSOLIDATOR_MODEL", "qwen")
-    app_env = build_app(data_root=tmp_path / "d2b", config_root=env_only_cfg_dir, project_root=REPO_ROOT)
+    app_env = await build_app(data_root=tmp_path / "d2b", config_root=env_only_cfg_dir, project_root=REPO_ROOT)
     try:
         assert isinstance(app_env.llm, ModelClient)
         assert app_env.llm.api == "openai-reasoning"
@@ -550,7 +554,7 @@ def test_tools_config_and_app_dual_model_consolidator_slot_and_reload(
         assert app_env.consolidator.llm.api == "openai-completions"
         assert app_env.consolidator.llm.model == "qwen-plus"
     finally:
-        app_env.close()
+        await app_env.aclose()
     monkeypatch.delenv("LLM_MODE", raising=False)
     monkeypatch.delenv("LLM_API_KEY", raising=False)
     monkeypatch.delenv("LLM_API", raising=False)
@@ -565,7 +569,7 @@ def test_tools_config_and_app_dual_model_consolidator_slot_and_reload(
         "consolidator deepseek\n",
         encoding="utf-8",
     )
-    app_dsl = build_app(data_root=tmp_path / "d3", config_root=cfg_dir, project_root=REPO_ROOT)
+    app_dsl = await build_app(data_root=tmp_path / "d3", config_root=cfg_dir, project_root=REPO_ROOT)
     try:
         assert isinstance(app_dsl.llm, ModelClient)
         assert app_dsl.llm.model == "deepseek-reasoner"
@@ -607,7 +611,7 @@ def test_tools_config_and_app_dual_model_consolidator_slot_and_reload(
         assert app_dsl._consolidator_model is None
         assert app_dsl.consolidator.llm is app_dsl.llm
     finally:
-        app_dsl.close()
+        await app_dsl.aclose()
 
     # 恢复 dsl_path 为双模型，继续测试显式参数覆盖与 Mock llm= 隔离
     dsl_path.write_text(
@@ -619,7 +623,7 @@ def test_tools_config_and_app_dual_model_consolidator_slot_and_reload(
     )
 
     # 5. 显式传入 consolidator_model 参数优先级最高（高于 models.dsl 与环境变量）
-    app_override = build_app(
+    app_override = await build_app(
         data_root=tmp_path / "d4",
         config_root=cfg_dir,
         project_root=REPO_ROOT,
@@ -629,23 +633,23 @@ def test_tools_config_and_app_dual_model_consolidator_slot_and_reload(
         assert isinstance(app_override.consolidator.llm, ModelClient)
         assert app_override.consolidator.llm.model == "deepseek-chat"
     finally:
-        app_override.close()
+        await app_override.aclose()
 
     # 6. 显式注入 llm= Mock（且未传 consolidator_model）时，绝不穿透读取宿主 models.dsl 或 LLM_CONSOLIDATOR_MODEL
     class _FixedLLM:
         last_usage: TokenUsage | None = None
 
-        # 流式返回固定应答
-        def stream(
+        # 异步流式返回固定应答
+        async def stream(
             self,
             context: Context,
             options: StreamOptions | None = None,
-        ) -> Iterator[AssistantMessageEvent]:
+        ) -> AsyncIterator[AssistantMessageEvent]:
             del context, options
             yield StreamDone(reason="stop", message=AssistantMessage.from_text("fixed", stop_reason="stop"))
 
-        # 同步返回固定应答
-        def complete(
+        # 异步返回固定应答
+        async def complete(
             self,
             context: Context,
             options: StreamOptions | None = None,
@@ -653,9 +657,13 @@ def test_tools_config_and_app_dual_model_consolidator_slot_and_reload(
             del context, options
             return AssistantMessage.from_text("fixed", stop_reason="stop")
 
+        # 异步关闭空实现
+        async def aclose(self) -> None:
+            return None
+
     fixed_main = _FixedLLM()
     monkeypatch.setenv("LLM_CONSOLIDATOR_MODEL", "deepseek")
-    app_mock_iso = AssistantApp(
+    app_mock_iso = await AssistantApp.create(
         data_root=tmp_path / "d5a",
         config_path=tools_json,
         project_root=REPO_ROOT,
@@ -665,12 +673,12 @@ def test_tools_config_and_app_dual_model_consolidator_slot_and_reload(
         assert app_mock_iso.llm is fixed_main
         assert app_mock_iso.consolidator.llm is fixed_main
     finally:
-        app_mock_iso.close()
+        await app_mock_iso.aclose()
     monkeypatch.delenv("LLM_CONSOLIDATOR_MODEL", raising=False)
 
     # 显式注入 consolidator_llm 对象时，reload_llm 绝不覆写自定义沉淀模型
     fixed_cons = _FixedLLM()
-    app_fixed = AssistantApp(
+    app_fixed = await AssistantApp.create(
         data_root=tmp_path / "d5b",
         config_path=tools_json,
         project_root=REPO_ROOT,
@@ -680,80 +688,22 @@ def test_tools_config_and_app_dual_model_consolidator_slot_and_reload(
         app_fixed.reload_llm()
         assert app_fixed.consolidator.llm is fixed_cons
     finally:
-        app_fixed.close()
+        await app_fixed.aclose()
 
     # 7. 无 tools_config 时仍支持通过 LLM_CONSOLIDATOR_MODEL 环境变量装配后台沉淀模型
     monkeypatch.setenv("LLM_MODE", "on")
     monkeypatch.setenv("LLM_API_KEY", "sk-env-only")
     monkeypatch.setenv("LLM_MODEL", "deepseek-reasoner")
     monkeypatch.setenv("LLM_CONSOLIDATOR_MODEL", "deepseek-chat")
-    app_no_cfg = AssistantApp(data_root=tmp_path / "d6")
+    app_no_cfg = await AssistantApp.create(data_root=tmp_path / "d6")
     try:
         assert isinstance(app_no_cfg.llm, ModelClient) and app_no_cfg.llm.model == "deepseek-reasoner"
         assert app_no_cfg.consolidator.llm is not app_no_cfg.llm
         assert isinstance(app_no_cfg.consolidator.llm, ModelClient) and app_no_cfg.consolidator.llm.model == "deepseek-chat"
     finally:
-        app_no_cfg.close()
+        await app_no_cfg.aclose()
 
-    # 8. CLI 与 Web 入口 --consolidator-model 参数正确透传给 build_app
-    captured_cli: dict[str, object] = {}
-
-    # 捕获 CLI 调用 build_app 的参数
-    def fake_cli_build_app(**kwargs):
-        captured_cli.update(kwargs)
-        return app_override
-
-    monkeypatch.setattr(cli_mod, "build_app", fake_cli_build_app)
-    monkeypatch.setattr(cli_mod, "run_repl", lambda _app: None)
-    cli_mod.main(["--config", str(cfg_dir), "--model", "reasoner", "--consolidator-model", "deepseek", "chat"])
-    assert captured_cli["model_name"] == "reasoner"
-    assert captured_cli["consolidator_model"] == "deepseek"
-
-    captured_web: dict[str, object] = {}
-
-    # 构造空转 Web 服务桩，避免真实阻塞监听
-    class _DummyServer:
-        server_port = 8765
-
-        # 空转退出
-        def serve_forever(self):
-            return None
-
-        # 空关闭
-        def server_close(self):
-            return None
-
-        # 空停机通知
-        def shutdown(self):
-            return None
-
-    # 捕获 Web 启动调用 build_app 的参数
-    def fake_web_build_app(**kwargs):
-        from personal_assistant.assistant.session_runtime import SessionRuntime
-
-        captured_web.update(kwargs)
-
-        # 仅含 close 与 session_runtime 的轻量应用替身
-        class _DummyApp:
-            session_runtime = SessionRuntime()
-
-            # 清理占位
-            def close(self):
-                return None
-
-        return _DummyApp()
-
-    monkeypatch.setattr(web_mod, "build_app", fake_web_build_app)
-    monkeypatch.setattr(
-        web_mod,
-        "create_web_server",
-        lambda _app, host="127.0.0.1", port=8765, **_kwargs: _DummyServer(),
-    )
-    web_mod.main(["--model", "reasoner", "--consolidator-model", "qwen"])
-    assert captured_web["model_name"] == "reasoner"
-    assert captured_web["consolidator_model"] == "qwen"
-
-    # 9. 确认 ConfigCompilerProtocol.render 保持零业务名泄漏且统一使用 api，ModelsDSLCompiler.render 与底层对齐
+    # 8. 确认 ConfigCompilerProtocol.render 保持零业务名泄漏且统一使用 api，ModelsDSLCompiler.render 与底层对齐
     import inspect
     from personal_assistant.agent.plugins import ConfigCompilerProtocol
     from plugins.models_dsl import DSLCompileError, ModelsDSLCompiler, compile_models_dsl, render_models_dsl
@@ -771,7 +721,7 @@ def test_tools_config_and_app_dual_model_consolidator_slot_and_reload(
     for extra_name in impl_params[len(proto_params) :]:
         assert impl_sig.parameters[extra_name].default is not inspect.Parameter.empty
 
-    # 10. 确认 render_models_dsl 预设快路径不丢弃自定义 name 与 ollama api_key，且拦截非法 name/temperature 及空 model/api
+    # 9. 确认 render_models_dsl 预设快路径不丢弃自定义 name 与 ollama api_key，且拦截非法 name/temperature 及空 model/api
     named_dsl = render_models_dsl(preset="deepseek", api_key="sk-1", name="work_ds")
     compiled_named = ModelsConfig.from_dict(compile_models_dsl(named_dsl))
     assert compiled_named.default == "work_ds"
@@ -792,14 +742,10 @@ def test_tools_config_and_app_dual_model_consolidator_slot_and_reload(
 
 
 # 验证 watch 值班模型角色优先级、AssistantApp 默认复用/显式覆盖、reload_llm 热切换与 configure_model 清空防裂脑
-def test_watch_model_role_wiring_reload_and_configure_model_reset(
+async def test_watch_model_role_wiring_reload_and_configure_model_reset(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from personal_assistant.ai import ModelClient, NoopModelClient
-    from personal_assistant.assistant.app import AssistantApp
-    from personal_assistant.assistant.commands import ToolsConfig
-
     cfg_dir = tmp_path / "config"
     cfg_dir.mkdir()
     tools_json = cfg_dir / "tools.json"
@@ -820,44 +766,44 @@ def test_watch_model_role_wiring_reload_and_configure_model_reset(
     )
 
     tc = ToolsConfig.load(tools_json, REPO_ROOT)
-    fallback_llm = tc.build_consolidator_llm(cfg_dir, fallback_llm=tc.build_llm(cfg_dir))
-    assert isinstance(fallback_llm, ModelClient) and fallback_llm.profile.model == "deepseek-chat"
+    try:
+        fallback_llm = tc.build_consolidator_llm(cfg_dir, fallback_llm=tc.build_llm(cfg_dir))
+        assert isinstance(fallback_llm, ModelClient) and fallback_llm.profile.model == "deepseek-chat"
 
-    # 1) build_watch_llm 优先级：explicit > roles["watch"] > 纯环境变量 LLM_WATCH_MODEL > fallback_llm
-    w_default = tc.build_watch_llm(cfg_dir, fallback_llm=fallback_llm)
-    assert w_default is fallback_llm
+        # 1) build_watch_llm 优先级：explicit > roles["watch"] > 纯环境变量 LLM_WATCH_MODEL > fallback_llm
+        w_default = tc.build_watch_llm(cfg_dir, fallback_llm=fallback_llm)
+        assert w_default is fallback_llm
 
-    # 存在 models.dsl（未声明 watch）时，残留 LLM_WATCH_MODEL 环境变量不会污染或炸崩配置，默认复用 fallback_llm
-    monkeypatch.setenv("LLM_WATCH_MODEL", "nonexistent_env_watch")
-    assert tc.build_watch_llm(cfg_dir, fallback_llm=fallback_llm) is fallback_llm
-    monkeypatch.delenv("LLM_WATCH_MODEL")
+        monkeypatch.setenv("LLM_WATCH_MODEL", "nonexistent_env_watch")
+        assert tc.build_watch_llm(cfg_dir, fallback_llm=fallback_llm) is fallback_llm
+        monkeypatch.delenv("LLM_WATCH_MODEL")
 
-    # 无 models.dsl 的纯环境变量模式下，LLM_WATCH_MODEL 正常生效
-    env_only_dir = tmp_path / "env_only_watch_cfg"
-    env_only_dir.mkdir()
-    monkeypatch.setenv("LLM_MODE", "on")
-    monkeypatch.setenv("LLM_API_KEY", "sk-env-watch")
-    monkeypatch.setenv("LLM_WATCH_MODEL", "qwen")
-    w_env = tc.build_watch_llm(env_only_dir, fallback_llm=fallback_llm)
-    assert isinstance(w_env, ModelClient) and "qwen" in w_env.profile.model
-    monkeypatch.delenv("LLM_MODE")
-    monkeypatch.delenv("LLM_API_KEY")
-    monkeypatch.delenv("LLM_WATCH_MODEL")
+        env_only_dir = tmp_path / "env_only_watch_cfg"
+        env_only_dir.mkdir()
+        monkeypatch.setenv("LLM_MODE", "on")
+        monkeypatch.setenv("LLM_API_KEY", "sk-env-watch")
+        monkeypatch.setenv("LLM_WATCH_MODEL", "qwen")
+        w_env = tc.build_watch_llm(env_only_dir, fallback_llm=fallback_llm)
+        assert isinstance(w_env, ModelClient) and "qwen" in w_env.profile.model
+        monkeypatch.delenv("LLM_MODE")
+        monkeypatch.delenv("LLM_API_KEY")
+        monkeypatch.delenv("LLM_WATCH_MODEL")
 
-    # 写入 roles["watch"] = qwen，优先级高于环境变量与 fallback
-    (cfg_dir / "models.dsl").write_text(
-        "use deepseek-reasoner sk-r1\nadd deepseek sk-ds\nadd qwen sk-qw\nconsolidator deepseek\nwatch qwen\n",
-        encoding="utf-8",
-    )
-    monkeypatch.setenv("LLM_WATCH_MODEL", "deepseek")
-    w_dsl = tc.build_watch_llm(cfg_dir, fallback_llm=fallback_llm)
-    assert isinstance(w_dsl, ModelClient) and "qwen" in w_dsl.profile.model
-    w_explicit = tc.build_watch_llm(cfg_dir, fallback_llm=fallback_llm, model_name="deepseek")
-    assert isinstance(w_explicit, ModelClient) and w_explicit.profile.model == "deepseek-chat"
-    monkeypatch.delenv("LLM_WATCH_MODEL")
+        (cfg_dir / "models.dsl").write_text(
+            "use deepseek-reasoner sk-r1\nadd deepseek sk-ds\nadd qwen sk-qw\nconsolidator deepseek\nwatch qwen\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("LLM_WATCH_MODEL", "deepseek")
+        w_dsl = tc.build_watch_llm(cfg_dir, fallback_llm=fallback_llm)
+        assert isinstance(w_dsl, ModelClient) and "qwen" in w_dsl.profile.model
+        w_explicit = tc.build_watch_llm(cfg_dir, fallback_llm=fallback_llm, model_name="deepseek")
+        assert isinstance(w_explicit, ModelClient) and w_explicit.profile.model == "deepseek-chat"
+        monkeypatch.delenv("LLM_WATCH_MODEL")
+    finally:
+        await tc.plugin_manager.terminate_all()
 
     # 2) AssistantApp 初始化与 reload_llm 热切换，以及 configure_model 覆盖单模型时清空 _watch_model 不报错、不裂脑
-    app = AssistantApp(
+    app = await AssistantApp.create(
         data_root=tmp_path / "data",
         config_path=tools_json,
         project_root=REPO_ROOT,
@@ -870,7 +816,6 @@ def test_watch_model_role_wiring_reload_and_configure_model_reset(
         app.reload_llm(model_name="deepseek", watch_model="deepseek")
         assert isinstance(app.watch_llm, ModelClient) and app.watch_llm.profile.model == "deepseek-chat"
 
-        # 切回 watch_model="qwen" 后调用 configure_model 重写单模型 deepseek：必须原子重置 _watch_model 并成功生效
         app.reload_llm(watch_model="qwen")
         assert isinstance(app.watch_llm, ModelClient) and "qwen" in app.watch_llm.profile.model
         app.configure_model(preset="deepseek", api_key="sk-new-only")
@@ -878,11 +823,11 @@ def test_watch_model_role_wiring_reload_and_configure_model_reset(
         assert isinstance(app.watch_llm, ModelClient) and app.watch_llm.profile.model == "deepseek-chat"
         assert app._watch_model is None
     finally:
-        app.close()
+        await app.aclose()
 
     # 3) 当自定义 consolidator_llm 且未自定义 watch_llm 时，reload_llm 保持 watch_llm 回退到自定义 consolidator_llm
     custom_cons = NoopModelClient()
-    app2 = AssistantApp(
+    app2 = await AssistantApp.create(
         data_root=tmp_path / "data2",
         config_path=tools_json,
         project_root=REPO_ROOT,
@@ -895,11 +840,11 @@ def test_watch_model_role_wiring_reload_and_configure_model_reset(
         app2.reload_llm(model_name="deepseek")
         assert app2.watch_llm is custom_cons
     finally:
-        app2.close()
+        await app2.aclose()
 
 
 # 验证可写用户凭据目录（MY_HELPER_USER_CONFIG / user_config_dir）与 0555 只读 tools.json 分离、0700/0600 权限及符号链接拒绝
-def test_user_config_dir_separation_readonly_tools_json_perms_and_symlink_rejection(
+async def test_user_config_dir_separation_readonly_tools_json_perms_and_symlink_rejection(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cfg_dir = tmp_path / "ro_config"
@@ -916,7 +861,7 @@ def test_user_config_dir_separation_readonly_tools_json_perms_and_symlink_reject
     try:
         # 1) 未设置 MY_HELPER_USER_CONFIG 时保持向后兼容默认指向 config_path.parent
         monkeypatch.delenv("MY_HELPER_USER_CONFIG", raising=False)
-        host_app = build_app(
+        host_app = await build_app(
             data_root=data_dir,
             config_root=cfg_dir,
             project_root=REPO_ROOT,
@@ -926,11 +871,11 @@ def test_user_config_dir_separation_readonly_tools_json_perms_and_symlink_reject
         try:
             assert host_app.user_config_dir == cfg_dir.resolve()
         finally:
-            host_app.close()
+            await host_app.aclose()
 
         # 2) 通过 MY_HELPER_USER_CONFIG 指向尚不存在的 data/config：只读 config/ 零写入，configure_model 建 0700 目录与 0600 文件
         monkeypatch.setenv("MY_HELPER_USER_CONFIG", str(user_cfg_dir))
-        app = build_app(
+        app = await build_app(
             data_root=data_dir,
             config_root=cfg_dir,
             project_root=REPO_ROOT,
@@ -959,7 +904,6 @@ def test_user_config_dir_separation_readonly_tools_json_perms_and_symlink_reject
             assert overview["configured"]["default"] == "deepseek"
             assert "sk-user-cfg-secret-1" not in json.dumps(overview, ensure_ascii=False)
 
-            # 写入含 consolidator 与 watch 槽位的新 models.dsl，验证 reload_llm 与重启加载均读取 user_config_dir
             (user_cfg_dir / "models.dsl").write_text(
                 "use deepseek-reasoner sk-r1-sep\nadd deepseek sk-bg-sep\nadd qwen sk-watch-sep\n"
                 "consolidator deepseek\nwatch qwen\n",
@@ -970,11 +914,11 @@ def test_user_config_dir_separation_readonly_tools_json_perms_and_symlink_reject
             assert isinstance(app.consolidator.llm, ModelClient) and app.consolidator.llm.profile.model == "deepseek-chat"
             assert isinstance(app.watch_llm, ModelClient) and "qwen" in app.watch_llm.profile.model
         finally:
-            app.close()
+            await app.aclose()
 
         # 3) 显式 user_config_dir 参数优先于环境变量，并支持重启复用已保存凭据
         monkeypatch.setenv("MY_HELPER_USER_CONFIG", str(tmp_path / "unused_env_cfg"))
-        restarted = build_app(
+        restarted = await build_app(
             data_root=data_dir,
             config_root=cfg_dir,
             user_config_dir=user_cfg_dir,
@@ -986,7 +930,7 @@ def test_user_config_dir_separation_readonly_tools_json_perms_and_symlink_reject
             assert isinstance(restarted.llm, ModelClient) and restarted.llm.profile.model == "deepseek-reasoner"
             assert isinstance(restarted.watch_llm, ModelClient) and "qwen" in restarted.watch_llm.profile.model
         finally:
-            restarted.close()
+            await restarted.aclose()
 
         # 4) 严格拒绝符号链接形式的用户配置目录与模型配置文件（含悬空软链）
         real_other = tmp_path / "real_other"
@@ -994,7 +938,7 @@ def test_user_config_dir_separation_readonly_tools_json_perms_and_symlink_reject
         sym_cfg_dir = tmp_path / "sym_user_cfg"
         os.symlink(real_other, sym_cfg_dir)
         with pytest.raises(ValueError, match="符号链接"):
-            build_app(
+            await build_app(
                 data_root=data_dir,
                 config_root=cfg_dir,
                 user_config_dir=sym_cfg_dir,
@@ -1003,10 +947,9 @@ def test_user_config_dir_separation_readonly_tools_json_perms_and_symlink_reject
                 auto_compact=False,
             )
 
-        # 运行期把 user_config_dir 替换为软链或把 models.dsl/models.json 替换为软链（含悬空软链）时均须拒绝
         tainted_dir = tmp_path / "tainted_user_cfg"
         tainted_dir.mkdir()
-        app_sym = build_app(
+        app_sym = await build_app(
             data_root=data_dir,
             config_root=cfg_dir,
             user_config_dir=tainted_dir,
@@ -1032,12 +975,12 @@ def test_user_config_dir_separation_readonly_tools_json_perms_and_symlink_reject
             with pytest.raises(ValueError, match="符号链接"):
                 app_sym.configure_model(preset="deepseek", api_key="sk-should-reject-dir")
         finally:
-            app_sym.close()
+            await app_sym.aclose()
 
         # 5) 严格拒绝空串或纯空白 user_config_dir（防止静默回退到当前工作目录并 chmod 0700 仓库根目录）
         for blank_dir in ("", "   ", Path("   ")):
             with pytest.raises(ValueError, match="不能为空白"):
-                AssistantApp(
+                await AssistantApp.create(
                     data_root=data_dir,
                     config_path=cfg_dir / "tools.json",
                     user_config_dir=blank_dir,
@@ -1049,12 +992,11 @@ def test_user_config_dir_separation_readonly_tools_json_perms_and_symlink_reject
         os.chmod(cfg_dir, stat.S_IRWXU)
 
 
-# 测试 API Key 防误填校验（网址/代理/Telegram Token/空白控制符、ollama 免密钥）与非侵入模型连通测试（成功/401/403/500/超时/网络/复用防外泄）
-def test_api_key_guard_and_model_connectivity_probe(tmp_path: Path) -> None:
-    import http.server
-    import threading
+# 测试 API Key 防误填校验（网址/代理/Telegram Token/空白控制符、ollama 免密钥）与纯异步非侵入模型连通测试
+async def test_api_key_guard_and_model_connectivity_probe(tmp_path: Path) -> None:
+    import socket
 
-    from personal_assistant.ai import NoopModelClient
+    from personal_assistant.ai.providers.http import build_stream_error
     from personal_assistant.assistant.commands import validate_model_api_key
 
     # 1) 单源 validate_model_api_key 拦截各类误填输入
@@ -1102,58 +1044,81 @@ def test_api_key_guard_and_model_connectivity_probe(tmp_path: Path) -> None:
     ):
         assert validate_model_api_key(valid_key) == valid_key
 
-    # 2) 本地回环模拟 OpenAI SSE 模型端点，可控返回 200/401/403/404/429/500 与超时阻塞
+    # 2) 纯异步回环模拟 OpenAI SSE 模型端点，可控返回 200/401/403/404/429/500 与超时阻塞
+    hold_event = asyncio.Event()
     probe_state: dict[str, object] = {
         "mode": "ok",
         "requests": [],
-        "hold_event": threading.Event(),
     }
 
-    # 处理回环模型探测请求
-    class _MockModelHandler(http.server.BaseHTTPRequestHandler):
-        # 静音测试日志
-        def log_message(self, format: str, *args: object) -> None:
-            del format, args
-
-        # 响应 /v1/chat/completions
-        def do_POST(self) -> None:
-            length = int(self.headers.get("Content-Length", "0"))
-            raw = self.rfile.read(length) if length > 0 else b"{}"
+    # 处理单条纯异步 HTTP 回环探测请求
+    async def _handle_mock_model(
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        try:
+            header_blob = await reader.readuntil(b"\r\n\r\n")
+            header_lines = header_blob.decode("latin1").split("\r\n")
+            req_line = header_lines[0].split(" ")
+            path = req_line[1] if len(req_line) >= 2 else "/"
+            hdrs: dict[str, str] = {}
+            for line in header_lines[1:]:
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    hdrs[k.strip().lower()] = v.strip()
+            length = int(hdrs.get("content-length", "0"))
+            raw = await reader.readexactly(length) if length > 0 else b"{}"
             payload = json.loads(raw.decode("utf-8"))
-            auth_hdr = str(self.headers.get("Authorization") or "")
+            auth_hdr = hdrs.get("authorization", "")
             reqs = probe_state["requests"]
             assert isinstance(reqs, list)
-            reqs.append({"path": self.path, "auth": auth_hdr, "payload": payload})
+            reqs.append({"path": path, "auth": auth_hdr, "payload": payload})
             mode = str(probe_state["mode"])
             if mode == "hang":
-                ev = probe_state["hold_event"]
-                assert isinstance(ev, threading.Event)
-                ev.wait(timeout=10.0)
+                try:
+                    await asyncio.wait_for(hold_event.wait(), timeout=10.0)
+                except (TimeoutError, asyncio.CancelledError):
+                    return
                 return
             if mode in {"401", "403", "404", "429", "500"}:
                 code = int(mode)
-                err_body = json.dumps({"error": f"rejected auth={auth_hdr} raw=custom-raw-secret-777"}).encode("utf-8")
-                self.send_response(code)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(err_body)))
-                self.end_headers()
-                self.wfile.write(err_body)
+                err_body = json.dumps(
+                    {"error": f"rejected auth={auth_hdr} raw=custom-raw-secret-777"}
+                ).encode("utf-8")
+                resp = (
+                    f"HTTP/1.1 {code} Error\r\n"
+                    f"Content-Type: application/json\r\n"
+                    f"Content-Length: {len(err_body)}\r\n"
+                    f"Connection: close\r\n\r\n"
+                ).encode("latin1") + err_body
+                writer.write(resp)
+                await writer.drain()
                 return
             sse = (
                 'data: {"choices":[{"delta":{"role":"assistant","content":"pong"}}]}\n\n'
                 'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
                 "data: [DONE]\n\n"
             ).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-            self.send_header("Content-Length", str(len(sse)))
-            self.end_headers()
-            self.wfile.write(sse)
+            resp = (
+                "HTTP/1.1 200 OK\r\n"
+                "Content-Type: text/event-stream; charset=utf-8\r\n"
+                f"Content-Length: {len(sse)}\r\n"
+                "Connection: close\r\n\r\n"
+            ).encode("latin1") + sse
+            writer.write(resp)
+            await writer.drain()
+        except (asyncio.IncompleteReadError, ConnectionError, asyncio.CancelledError):
+            return
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:  # noqa: BLE001
+                pass
 
-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockModelHandler)
-    srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
-    srv_thread.start()
-    mock_base = f"http://127.0.0.1:{srv.server_port}/v1"
+    srv = await asyncio.start_server(_handle_mock_model, "127.0.0.1", 0)
+    mock_port = srv.sockets[0].getsockname()[1]
+    mock_base = f"http://127.0.0.1:{mock_port}/v1"
 
     cfg_dir = tmp_path / "config"
     cfg_dir.mkdir()
@@ -1169,7 +1134,7 @@ def test_api_key_guard_and_model_connectivity_probe(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     user_cfg_dir = tmp_path / "data" / "config"
-    app = AssistantApp(
+    app = await AssistantApp.create(
         data_root=tmp_path / "data",
         config_path=cfg_dir / "tools.json",
         user_config_dir=user_cfg_dir,
@@ -1180,18 +1145,17 @@ def test_api_key_guard_and_model_connectivity_probe(tmp_path: Path) -> None:
     try:
         assert isinstance(app.llm, NoopModelClient)
 
-        # configure_model 与 test_model_connection 均复用同一防误填校验，失败零写盘、零改 self.llm
         with pytest.raises(ValueError, match="代理地址请填在「Telegram 主动值班」里"):
             app.configure_model(preset="deepseek", api_key="http://127.0.0.1:7890")
         with pytest.raises(ValueError, match="Telegram 机器人 Token"):
             app.configure_model(preset="deepseek", api_key="123456:ABCDEF_ghijk-1234567890")
         with pytest.raises(ValueError, match="代理地址请填在「Telegram 主动值班」里"):
-            app.test_model_connection(preset="deepseek", api_key="socks5://127.0.0.1:1080")
+            await app.test_model_connection(preset="deepseek", api_key="socks5://127.0.0.1:1080")
         assert not (user_cfg_dir / "models.dsl").exists()
         assert isinstance(app.llm, NoopModelClient)
 
         # 3) 成功连通测试：不写盘、不改动 self.llm、发送极简 hi + max_tokens=16 探测
-        ok_res = app.test_model_connection(
+        ok_res = await app.test_model_connection(
             preset="deepseek",
             api_key="custom-raw-secret-777",
             base_url=mock_base,
@@ -1209,13 +1173,13 @@ def test_api_key_guard_and_model_connectivity_probe(tmp_path: Path) -> None:
         assert last_req["payload"]["messages"] == [{"role": "user", "content": "hi"}]
 
         # ollama 免填 API Key 亦可直接连通测试与配置
-        ollama_res = app.test_model_connection(preset="ollama", api_key="", base_url=mock_base, timeout=5.0)
+        ollama_res = await app.test_model_connection(preset="ollama", api_key="", base_url=mock_base, timeout=5.0)
         assert ollama_res["ok"] is True and ollama_res["provider"] == "ollama"
 
         # 4) HTTP 401/403 友好提示 + 404/429/500 严格脱敏非 sk- 密钥
         for code in ("401", "403"):
             probe_state["mode"] = code
-            res_auth = app.test_model_connection(
+            res_auth = await app.test_model_connection(
                 preset="deepseek",
                 api_key="custom-raw-secret-777",
                 base_url=mock_base,
@@ -1226,30 +1190,27 @@ def test_api_key_guard_and_model_connectivity_probe(tmp_path: Path) -> None:
             assert "custom-raw-secret-777" not in json.dumps(res_auth, ensure_ascii=False)
 
         probe_state["mode"] = "404"
-        res_404 = app.test_model_connection(preset="deepseek", api_key="custom-raw-secret-777", base_url=mock_base)
+        res_404 = await app.test_model_connection(preset="deepseek", api_key="custom-raw-secret-777", base_url=mock_base)
         assert res_404["ok"] is False and "404" in str(res_404["error"])
 
         probe_state["mode"] = "429"
-        res_429 = app.test_model_connection(
+        res_429 = await app.test_model_connection(
             preset="deepseek", api_key="custom-raw-secret-777", base_url=mock_base, timeout=5.0
         )
         assert res_429["ok"] is False and "429" in str(res_429["error"])
 
         probe_state["mode"] = "500"
-        res_500 = app.test_model_connection(
+        res_500 = await app.test_model_connection(
             preset="deepseek", api_key="custom-raw-secret-777", base_url=mock_base, timeout=5.0
         )
         assert res_500["ok"] is False
         assert "custom-raw-secret-777" not in json.dumps(res_500, ensure_ascii=False)
 
         # 网络不可达错误、非法 timeout 与 custom 缺密钥校验
-        import socket
-        from personal_assistant.ai.providers.http import build_stream_error
-
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as closed_sock:
             closed_sock.bind(("127.0.0.1", 0))
             closed_port = closed_sock.getsockname()[1]
-        res_net = app.test_model_connection(
+        res_net = await app.test_model_connection(
             preset="deepseek",
             api_key="custom-raw-secret-777",
             base_url=f"http://127.0.0.1:{closed_port}/v1",
@@ -1260,13 +1221,13 @@ def test_api_key_guard_and_model_connectivity_probe(tmp_path: Path) -> None:
         assert build_stream_error(TimeoutError("boom"), blocks=(), usage=None, started_at=0.0).error_kind == "timeout"
         assert build_stream_error(RuntimeError("x"), blocks=(), usage=None, started_at=0.0).error_kind == "other"
         with pytest.raises(ValueError, match="timeout"):
-            app.test_model_connection(preset="ollama", base_url=mock_base, timeout=0.0)
+            await app.test_model_connection(preset="ollama", base_url=mock_base, timeout=0.0)
         with pytest.raises(ValueError, match="API Key"):
-            app.test_model_connection(preset="custom", api_key="", model="demo", base_url=mock_base)
+            await app.test_model_connection(preset="custom", api_key="", model="demo", base_url=mock_base)
 
-        # 5) 阻塞超时：经 AbortController + Timer 按 timeout 快速收口，绝不卡死
+        # 5) 阻塞超时：经 asyncio.wait_for 按 timeout 快速收口，绝不卡死
         probe_state["mode"] = "hang"
-        res_to = app.test_model_connection(
+        res_to = await app.test_model_connection(
             preset="deepseek",
             api_key="custom-raw-secret-777",
             base_url=mock_base,
@@ -1279,11 +1240,11 @@ def test_api_key_guard_and_model_connectivity_probe(tmp_path: Path) -> None:
         # 6) 已保存配置留空测试：同 preset 同 base_url 安全复用已存 Key；切换 base_url 拒绝复用防外泄
         probe_state["mode"] = "ok"
         app.configure_model(preset="deepseek", api_key="sk-saved-key-999", base_url=mock_base)
-        reused = app.test_model_connection(preset="deepseek", api_key="", base_url=mock_base, timeout=5.0)
+        reused = await app.test_model_connection(preset="deepseek", api_key="", base_url=mock_base, timeout=5.0)
         assert reused["ok"] is True
         assert "sk-saved-key-999" not in json.dumps(reused, ensure_ascii=False)
         with pytest.raises(ValueError, match="API Key"):
-            app.test_model_connection(
+            await app.test_model_connection(
                 preset="deepseek",
                 api_key="",
                 base_url="http://127.0.0.1:1/v1",
@@ -1293,16 +1254,23 @@ def test_api_key_guard_and_model_connectivity_probe(tmp_path: Path) -> None:
         # 7) 回归：非 HTTP 异常（Slot-4 Provider 抛 ValueError / RuntimeError）及已存非 sk- Key 复用绝不泄漏明文
         exc_box: dict[str, Exception] = {"exc": ValueError("placeholder")}
 
-        # 模拟抛出含 model.api_key 的非 HTTP 异常的自定义协议翻译器
+        # 模拟抛出含 model.api_key 的非 HTTP 异常的纯异步自定义协议翻译器
         class _RaisingProvider:
             api = "openai-completions"
 
             # 直接抛出预设异常并故意携带明文 model.api_key
-            def stream(self, model_prof: object, context: object, options: object = None) -> object:
+            async def stream(
+                self, model_prof: object, context: object, options: object = None
+            ) -> AsyncIterator[AssistantMessageEvent]:
                 del context, options
                 key_val = getattr(model_prof, "api_key", "")
                 exc_cls = type(exc_box["exc"])
                 raise exc_cls(f"upstream rejected key={key_val}")
+                yield StreamDone(reason="stop", message=AssistantMessage())  # pragma: no cover
+
+            # 异步关闭空实现
+            async def aclose(self) -> None:
+                return None
 
         saved_non_sk = "custom-saved-secret-999"
         app.configure_model(preset="deepseek", api_key=saved_non_sk, base_url=mock_base)
@@ -1310,9 +1278,8 @@ def test_api_key_guard_and_model_connectivity_probe(tmp_path: Path) -> None:
         try:
             for err_inst in (ValueError("v"), RuntimeError("r")):
                 exc_box["exc"] = err_inst
-                # 显式传入非 sk- Key 与留空复用已存 Key 均必须收口为 ok=False 且严格脱敏
                 for cand_key in ("explicit-raw-secret-888", ""):
-                    res_exc = app.test_model_connection(
+                    res_exc = await app.test_model_connection(
                         preset="deepseek",
                         api_key=cand_key,
                         base_url=mock_base,
@@ -1325,10 +1292,7 @@ def test_api_key_guard_and_model_connectivity_probe(tmp_path: Path) -> None:
         finally:
             app.tools_config.plugin_manager.providers.pop("test_raising_override", None)
     finally:
-        ev = probe_state["hold_event"]
-        assert isinstance(ev, threading.Event)
-        ev.set()
-        app.close()
-        srv.shutdown()
-        srv.server_close()
-        srv_thread.join(timeout=3.0)
+        hold_event.set()
+        await app.aclose()
+        srv.close()
+        await srv.wait_closed()

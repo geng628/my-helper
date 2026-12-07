@@ -1163,7 +1163,7 @@ async def test_mid_conversation_cross_protocol_hot_swap_end_to_end(tmp_path: Pat
 
 
 # 单点扩展契约测试：新增第 5 套私有协议（custom-acme-rpc）仅需 1 个 Slot 4 翻译器插件 + models.dsl，零核心改动跑通全链路
-def test_new_fifth_protocol_extension_requires_only_one_translator_and_registration(tmp_path: Path) -> None:
+async def test_new_fifth_protocol_extension_requires_only_one_translator_and_registration(tmp_path: Path) -> None:
     from personal_assistant.assistant.app import build_app
     from plugins.telemetry import TelemetryObserver
 
@@ -1172,12 +1172,12 @@ def test_new_fifth_protocol_extension_requires_only_one_translator_and_registrat
     shutil.copy2(REPO_ROOT / "plugins" / "models_dsl.py", plugins_dir / "models_dsl.py")
     shutil.copy2(REPO_ROOT / "plugins" / "telemetry.py", plugins_dir / "telemetry.py")
 
-    # 动态写入全新的第 5 套私有协议翻译器（Slot 4 主板插件）
+    # 动态写入全新的第 5 套私有协议纯异步翻译器（Slot 4 主板插件）
     (plugins_dir / "acme_provider.py").write_text(
-        '''"""第 5 套虚构私有协议翻译器插件（custom-acme-rpc）：验证零核心改动单点扩展。"""
+        '''"""第 5 套虚构私有协议纯异步翻译器插件（custom-acme-rpc）：验证零核心改动单点扩展。"""
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import AsyncIterator
 
 from personal_assistant.agent.plugins import Plugin
 from personal_assistant.ai import (
@@ -1205,7 +1205,7 @@ from personal_assistant.ai import (
 )
 
 
-# 虚构 ACME RPC 协议翻译器：产出全部 12 种规范流事件，覆盖正常工具流、上游 StreamError 与恢复对话
+# 虚构 ACME RPC 协议纯异步翻译器：产出全部 12 种规范流事件，覆盖正常工具流、上游 StreamError 与恢复对话
 class AcmeRpcProvider:
     api = "custom-acme-rpc"
 
@@ -1215,13 +1215,13 @@ class AcmeRpcProvider:
         self.recorded_contexts: list[Context] = []
         self.recorded_options: list[StreamOptions | None] = []
 
-    # 产出规范 12 事件流（第 1 轮记忆工具调用成功 -> 第 2 轮工具后遇 StreamError -> 第 3 轮恢复正常）
-    def stream(
+    # 异步产出规范 12 事件流（第 1 轮记忆工具调用成功 -> 第 2 轮工具后遇 StreamError -> 第 3 轮恢复正常）
+    async def stream(
         self,
         model: ModelProfile,
         context: Context,
         options: StreamOptions | None = None,
-    ) -> Iterator[AssistantMessageEvent]:
+    ) -> AsyncIterator[AssistantMessageEvent]:
         del model
         self.call_count += 1
         self.recorded_contexts.append(context)
@@ -1286,6 +1286,10 @@ class AcmeRpcProvider:
         yield TextEnd(content_index=1, text=text.text, partial=msg)
         yield StreamDone(reason="stop", message=msg, usage=msg.usage, ttft_ms=2.0, latency_ms=8.0)
 
+    # 异步关闭空实现
+    async def aclose(self) -> None:
+        return None
+
 
 # ACME 私有协议主板插件：经 Slot 4 register_provider 单点接入
 class AcmeProviderPlugin(Plugin):
@@ -1328,7 +1332,7 @@ class AcmeProviderPlugin(Plugin):
         encoding="utf-8",
     )
 
-    app = build_app(
+    app = await build_app(
         data_root=tmp_path / "data",
         config_root=cfg_dir,
         project_root=tmp_path,
@@ -1344,7 +1348,7 @@ class AcmeProviderPlugin(Plugin):
         acme_provider = app.tools_config.plugin_manager.providers["custom-acme-rpc"]
 
         # 2. Turn 1：思考流 + 真实 remember_fact 工具调用 + 正常落库与观测
-        frames1 = list(app.stream_chat("请记住项目代号是北极星", chat_id="acme-chat"))
+        frames1 = [frame async for frame in app.stream_chat("请记住项目代号是北极星", chat_id="acme-chat")]
         assert [f["text"] for f in frames1 if f["type"] == "thinking_delta"] == [
             "ACME 正在规划记忆写入",
             "已收到工具观察",
@@ -1360,13 +1364,13 @@ class AcmeProviderPlugin(Plugin):
         assert "项目代号是北极星" in facts_after_t1
         assert "(msg#" in facts_after_t1
         assert "(turn#" not in facts_after_t1
-        assert len(app.state.active_messages("acme-chat")) == 2
+        assert len(await app.state.active_messages("acme-chat")) == 2
 
         # 3. Turn 2：Step 1 写暂存事实，Step 2 触发 StreamError -> 必须完整回滚消息与暂存事实、不污染遥测
         with pytest.raises(RuntimeError, match="ACME RPC 503 upstream overloaded"):
-            list(app.stream_chat("请记住这条脏事实必须回滚", chat_id="acme-chat"))
+            _ = [frame async for frame in app.stream_chat("请记住这条脏事实必须回滚", chat_id="acme-chat")]
 
-        assert len(app.state.active_messages("acme-chat")) == 2
+        assert len(await app.state.active_messages("acme-chat")) == 2
         facts_after_t2 = facts_path.read_text(encoding="utf-8")
         assert "这条脏事实必须回滚" not in facts_after_t2
         assert "(turn#" not in facts_after_t2
@@ -1381,11 +1385,11 @@ class AcmeProviderPlugin(Plugin):
         assert app.cache_monitor.summary(session_key="acme-chat")["llm_calls"] == 3
 
         # 4. Turn 3：正常恢复对话，校验历史无脏消息且遥测精确仅含 Turn 3 指标
-        res3 = app.chat("现在恢复正常了吗？", chat_id="acme-chat")
+        res3 = await app.chat("现在恢复正常了吗？", chat_id="acme-chat")
         assert res3["reply"] == "ACME 协议已恢复正常。"
         assert res3["thinking"] == "确认 ACME 连接已恢复"
 
-        persisted = app.state.active_messages("acme-chat")
+        persisted = await app.state.active_messages("acme-chat")
         assert [m["content"] for m in persisted] == [
             "请记住项目代号是北极星",
             "ACME 已记住项目代号北极星。",
@@ -1408,8 +1412,6 @@ class AcmeProviderPlugin(Plugin):
         assert last_opt.reasoning == "medium"
         assert last_opt.cache_retention == "long"
         assert last_opt.session_id == "acme-chat"
-        assert last_opt.abort_signal is not None
-        assert last_opt.abort_signal.aborted is False
 
         # 验证 Turn 3 遥测未被失败 Turn 2 污染，且 CacheMonitor 记录完整 4 次成功调用
         assert app.cache_monitor.summary(session_key="acme-chat")["llm_calls"] == 4
@@ -1432,4 +1434,4 @@ class AcmeProviderPlugin(Plugin):
         assert t3_totals["tool_calls"] == 1
         assert t3_totals["prompt_tokens"] == 550
     finally:
-        app.close()
+        await app.aclose()

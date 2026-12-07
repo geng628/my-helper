@@ -221,13 +221,14 @@ async def test_consolidator_failure_never_advances_cursor_or_loses_context(tmp_p
 
 
 # 测试 AssistantApp 端到端自动后台沉淀与压缩：不阻塞当前回复、后台落盘后下一轮上下文明显缩减
-def test_assistant_app_auto_background_consolidation_and_context_shrinking(tmp_path: Path) -> None:
-    import threading
+async def test_assistant_app_auto_background_consolidation_and_context_shrinking(
+    tmp_path: Path,
+) -> None:
     from personal_assistant.assistant.app import AssistantApp
     from personal_assistant.assistant.compactor import CompactionPolicy
 
-    started = threading.Event()
-    gate = threading.Event()
+    started = asyncio.Event()
+    gate = asyncio.Event()
 
     chat_llm = ControlledLLM(["答1", "答2", "答3", "答4"])
     consolidator_llm = ControlledLLM(
@@ -269,7 +270,7 @@ def test_assistant_app_auto_background_consolidation_and_context_shrinking(tmp_p
         keep_recent_messages=2,
         min_batch_messages=4,
     )
-    app = AssistantApp(
+    app = await AssistantApp.create(
         data_root=tmp_path / "data",
         llm=chat_llm,
         consolidator_llm=consolidator_llm,
@@ -278,40 +279,40 @@ def test_assistant_app_auto_background_consolidation_and_context_shrinking(tmp_p
         compaction_policy=comp_policy,
     )
     try:
-        r1 = app.chat("第1轮：我喜欢简洁中文回答", chat_id="auto-1")
+        r1 = await app.chat("第1轮：我喜欢简洁中文回答", chat_id="auto-1")
         assert r1["consolidation_scheduled"] is False
         assert r1["compaction_scheduled"] is False
-        r2 = app.chat("第2轮：我在开发 my-helper", chat_id="auto-1")
+        r2 = await app.chat("第2轮：我在开发 my-helper", chat_id="auto-1")
         assert r2["consolidation_scheduled"] is False
         assert r2["compaction_scheduled"] is False
 
-        # 第 3 轮结束后共 6 条消息，立刻在后台拉起沉淀与压缩，且主线程不等待门控事件就直接返回
-        r3 = app.chat("第3轮：继续推进", chat_id="auto-1")
+        # 第 3 轮结束后共 6 条消息，立刻在后台拉起沉淀与压缩协程，且主回合不等待门控事件就直接返回
+        r3 = await app.chat("第3轮：继续推进", chat_id="auto-1")
         assert r3["reply"] == "答3"
         assert r3["consolidation_scheduled"] is True
         assert r3["compaction_scheduled"] is True
-        assert started.wait(timeout=3.0)
+        await asyncio.wait_for(started.wait(), timeout=3.0)
 
-        # 放行后台沉淀线程并等待双路径完成
+        # 放行后台沉淀协程并等待双路径完成
         gate.set()
-        app.wait_for_consolidation(timeout=5.0)
-        app.wait_for_compaction(timeout=5.0)
+        await app.wait_for_consolidation(timeout=5.0)
+        await app.wait_for_compaction(timeout=5.0)
 
         assert "data/memory/preferences.md" in app.memory.read_memory_index()
-        cons_last = app.status()["consolidation"]["last_result"]  # type: ignore[index]
+        st = await app.status()
+        cons_last = st["consolidation"]["last_result"]  # type: ignore[index]
         assert isinstance(cons_last, dict) and cons_last["consolidated_messages"] == 4
-        comp_last = app.status()["compaction"]["last_result"]  # type: ignore[index]
+        comp_last = st["compaction"]["last_result"]  # type: ignore[index]
         assert isinstance(comp_last, dict) and comp_last["compacted_messages"] == 4
 
-        # 第 4 轮验证上下文已缩减：热聊窗口内 system_prompt 保持逐字节冻结（保护 KV Cache）且不混入摘要，
-        # 摘要落在 messages 头部 + 仅保留第3轮 2 条原话 + 本轮提问；显式 reset_session_prompt 后可见最新索引
-        r4 = app.chat("第4轮：现在还记得吗？", chat_id="auto-1")
+        # 第 4 轮验证上下文已缩减：热聊窗口内 system_prompt 保持逐字节冻结（保护 KV Cache）且不混入摘要
+        r4 = await app.chat("第4轮：现在还记得吗？", chat_id="auto-1")
         assert r4["reply"] == "答4"
         turn4_ctx = chat_llm.requests[3]
         assert turn4_ctx.system_prompt == chat_llm.requests[2].system_prompt
         assert "data/memory/preferences.md" not in turn4_ctx.system_prompt
         assert "【本会话已压缩前情摘要】" not in turn4_ctx.system_prompt
-        app.reset_session_prompt("auto-1")
+        await app.reset_session_prompt("auto-1")
         assert "data/memory/preferences.md" in app.get_session_system_prompt("auto-1", app.tools)
         contents = [
             m.content if isinstance(m, UserMessage) else (m.text if isinstance(m, AssistantMessage) else m.content)
@@ -327,10 +328,10 @@ def test_assistant_app_auto_background_consolidation_and_context_shrinking(tmp_p
         assert "第1轮" not in "\n".join(contents)
         assert "第2轮" not in "\n".join(contents)
         # 原始 SQLite 历史仍然完整保留全部 8 条消息
-        assert app.state.count_messages("auto-1") == 8
+        assert await app.state.count_messages("auto-1") == 8
     finally:
         gate.set()
-        app.close()
+        await app.aclose()
 
 
 # 测试 parse_json_object 稳健容忍尾部多余文本与重复输出第二个 JSON，同时拒绝非法内容

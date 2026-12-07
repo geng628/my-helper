@@ -252,7 +252,7 @@ async def test_consolidator_reads_existing_topics_resolves_conflicts_and_sets_ex
 
 
 # 测试 AssistantApp 对话启动时零成本自动归档已过期临时记忆，无需手动触发
-def test_assistant_app_auto_archives_expired_memories_on_new_day(tmp_path: Path) -> None:
+async def test_assistant_app_auto_archives_expired_memories_on_new_day(tmp_path: Path) -> None:
     from personal_assistant.assistant.app import AssistantApp
 
     data_root = tmp_path / "data"
@@ -269,9 +269,9 @@ def test_assistant_app_auto_archives_expired_memories_on_new_day(tmp_path: Path)
     )
 
     llm = CapturingLLM(["好的"])
-    app = AssistantApp(data_root=data_root, llm=llm, memory=memory)
+    app = await AssistantApp.create(data_root=data_root, llm=llm, memory=memory)
     try:
-        app.chat("你好", chat_id="daily-1")
+        await app.chat("你好", chat_id="daily-1")
         active_facts = (memory.memory_dir / "facts.md").read_text(encoding="utf-8")
         assert "历史临时会议" not in active_facts
         assert "永久技术偏好：纯标准库" in active_facts
@@ -279,7 +279,7 @@ def test_assistant_app_auto_archives_expired_memories_on_new_day(tmp_path: Path)
         assert len(archive_files) == 1
         assert "历史临时会议" in archive_files[0].read_text(encoding="utf-8")
     finally:
-        app.close()
+        await app.aclose()
 
 
 # 测试沉淀时自动清理 facts.md 中已被规范化沉淀的原始 (msg#...) 幽灵行，同时绝不误删未沉淀的无关原话

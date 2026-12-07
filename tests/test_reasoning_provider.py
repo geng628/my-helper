@@ -48,7 +48,7 @@ async def _aiter_lines(lines: list[str]) -> AsyncIterator[str]:
 
 
 # 测试 openai-reasoning 内建自动注册（无需加载 plugins/）与 models_dsl 一键切换 DeepSeek Reasoner（零环境变量）
-def test_builtin_openai_reasoning_provider_registers_and_builds_llm(
+async def test_builtin_openai_reasoning_provider_registers_and_builds_llm(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from personal_assistant.assistant.app import build_app
@@ -93,21 +93,24 @@ def test_builtin_openai_reasoning_provider_registers_and_builds_llm(
     )
 
     tcfg = ToolsConfig.load(cfg_dir / "tools.json", project_root=REPO_ROOT)
-    assert API_NAME in tcfg.build_provider_registry().available()
-    assert any(p["id"] == "deepseek-reasoner" for p in tcfg.model_presets())
+    try:
+        assert API_NAME in tcfg.build_provider_registry().available()
+        assert any(p["id"] == "deepseek-reasoner" for p in tcfg.model_presets())
+    finally:
+        await tcfg.plugin_manager.terminate_all()
 
-    app = build_app(data_root=tmp_path / "data", config_root=cfg_dir, project_root=REPO_ROOT)
+    app = await build_app(data_root=tmp_path / "data", config_root=cfg_dir, project_root=REPO_ROOT)
     try:
         saved = app.configure_model(preset="reasoner", api_key="sk-r1-direct-secret")
         assert saved["default"] == "deepseek-reasoner"
         assert "sk-r1-direct-secret" not in json.dumps(saved, ensure_ascii=False)
-        assert app.status()["llm_configured"] is True
+        assert (await app.status())["llm_configured"] is True
         assert isinstance(app.llm, ModelInvoker)
         assert isinstance(app.llm, ModelClient)
         assert app.llm.api == API_NAME
         assert app.llm.model == "deepseek-reasoner"
     finally:
-        app.close()
+        await app.aclose()
 
 
 # 测试 OpenAIReasoningProvider 的请求报文规则（禁发 temperature/reasoning_effort、显式透传 max_tokens、跨轮剥离/轮内透传 reasoning_content）与 12 事件流解析
@@ -224,7 +227,7 @@ async def test_openai_reasoning_provider_wire_protocol_and_sse_parsing() -> None
 
 
 # 测试 AssistantApp 双轮端到端推理 + 工具调用：轮内透传 reasoning_content、跨轮剥离、观测指标与历史干净持久化
-def test_assistant_app_two_turn_reasoning_tool_loop_and_telemetry(tmp_path: Path) -> None:
+async def test_assistant_app_two_turn_reasoning_tool_loop_and_telemetry(tmp_path: Path) -> None:
     from personal_assistant.agent import ToolStart, ToolStep, TurnEnd
     from personal_assistant.assistant.app import AssistantApp
 
@@ -253,12 +256,12 @@ def test_assistant_app_two_turn_reasoning_tool_loop_and_telemetry(tmp_path: Path
         ],
     ]
 
-    # 按序记录发往上游的消息切片并返回预设 SSE 帧
-    def scripted_stream(url: str, payload: dict[str, object], headers: dict[str, str], *, abort_signal=None) -> Iterator[str]:
-        del url, headers, abort_signal
+    # 按序记录发往上游的消息切片并返回预设异步 SSE 帧
+    def scripted_stream(url: str, payload: dict[str, object], headers: dict[str, str]) -> AsyncIterator[str]:
+        del url, headers
         assert "temperature" not in payload
         wire_history.append([dict(m) for m in payload["messages"]])  # type: ignore[arg-type]
-        return iter(turn_streams.pop(0))
+        return _aiter_lines(turn_streams.pop(0))
 
     reg = ApiProviderRegistry()
     reg.register(OpenAIReasoningProvider(post_stream=scripted_stream))
@@ -272,7 +275,7 @@ def test_assistant_app_two_turn_reasoning_tool_loop_and_telemetry(tmp_path: Path
         ),
         registry=reg,
     )
-    app = AssistantApp(
+    app = await AssistantApp.create(
         data_root=tmp_path / "data",
         config_path=REPO_ROOT / "config" / "tools.json",
         project_root=REPO_ROOT,
@@ -280,7 +283,10 @@ def test_assistant_app_two_turn_reasoning_tool_loop_and_telemetry(tmp_path: Path
     )
     try:
         turn1_events: list[object] = []
-        frames1 = list(app.stream_chat("现在几点了？", chat_id="r1-sess", on_event=turn1_events.append))
+        frames1 = [
+            frame
+            async for frame in app.stream_chat("现在几点了？", chat_id="r1-sess", on_event=turn1_events.append)
+        ]
         assert [f["text"] for f in frames1 if f["type"] == "text_delta"] == ["现在时间已确认。"]
         assert [e.text for e in turn1_events if isinstance(e, ThinkingDelta)] == ["先查当前时间", "核对完毕"]
         assert any(isinstance(e, ToolStart) and e.tool == "get_current_time" for e in turn1_events)
@@ -299,11 +305,11 @@ def test_assistant_app_two_turn_reasoning_tool_loop_and_telemetry(tmp_path: Path
         assert assistant_tc_msgs[0]["reasoning_content"] == "先查当前时间"
 
         # Turn 2（第三次 HTTP 请求）：跨轮历史绝不携带任何 reasoning_content，且 StateStore 只存纯文本回复
-        turn2 = app.chat("刚才用了什么工具？", chat_id="r1-sess")
+        turn2 = await app.chat("刚才用了什么工具？", chat_id="r1-sess")
         assert turn2["reply"] == "上轮调用了 get_current_time。"
         turn2_msgs = wire_history[2]
         assert all("reasoning_content" not in m for m in turn2_msgs)
-        persisted = app.state.active_messages("r1-sess")
+        persisted = await app.state.active_messages("r1-sess")
         assert [m["content"] for m in persisted] == [
             "现在几点了？",
             "现在时间已确认。",
@@ -311,7 +317,7 @@ def test_assistant_app_two_turn_reasoning_tool_loop_and_telemetry(tmp_path: Path
             "上轮调用了 get_current_time。",
         ]
     finally:
-        app.close()
+        await app.aclose()
 
 
 # 测试推理翻译器边界条件：空白归一化、无思考工具调用轮内补 reasoning_content=""、分片 tool_calls 与流中错误收敛为 StreamError

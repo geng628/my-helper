@@ -228,7 +228,7 @@ def test_truncate_or_offload_uses_my_helper_data_and_falls_back_on_oserror(
 
 
 # 测试 AssistantApp 使用自定义 data_root（未设 MY_HELPER_DATA）时，工具 TOAST 落盘自动对齐该实例并可由 read_markdown 续读
-def test_assistant_app_custom_data_root_binds_toast_offload_without_env_var(
+async def test_assistant_app_custom_data_root_binds_toast_offload_without_env_var(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from personal_assistant.assistant.app import AssistantApp
@@ -236,14 +236,14 @@ def test_assistant_app_custom_data_root_binds_toast_offload_without_env_var(
 
     monkeypatch.delenv("MY_HELPER_DATA", raising=False)
     custom_data = tmp_path / "isolated_instance_data"
-    app = AssistantApp(
+    app = await AssistantApp.create(
         data_root=custom_data,
         config_path=REPO_ROOT / "config" / "tools.json",
         project_root=REPO_ROOT,
     )
     try:
         reg = app.tools
-        res = reg.execute("run_command", '{"command": "cat personal_assistant/assistant/memory.py"}')
+        res = await reg.execute("run_command", '{"command": "cat personal_assistant/assistant/memory.py"}')
         assert res.is_error is False
         obs = res.content
         match = re.search(r"(data/workspace/tool_outputs/[A-Za-z0-9_.-]+\.txt)", obs)
@@ -256,7 +256,7 @@ def test_assistant_app_custom_data_root_binds_toast_offload_without_env_var(
         assert not (REPO_ROOT / "data" / "workspace" / "tool_outputs" / filename).exists()
 
         # 同实例的 read_markdown 与 search_markdown 必须能直接读取与检索该落盘文件
-        read_res = reg.execute(
+        read_res = await reg.execute(
             "read_markdown",
             f'{{"path": "{rel_path}", "start_line": 1, "end_line": 15}}',
         )
@@ -264,14 +264,14 @@ def test_assistant_app_custom_data_root_binds_toast_offload_without_env_var(
         assert "纯 Markdown 记忆" in read_res.content
         assert "文件不存在" not in read_res.content
 
-        search_res = reg.execute(
+        search_res = await reg.execute(
             "search_markdown",
             '{"query": "MemoryStore", "root": "data/workspace/tool_outputs"}',
         )
         assert search_res.is_error is False
         assert filename in search_res.content
     finally:
-        app.close()
+        await app.aclose()
 
 
 # 测试行数与字节双重上限（先触者胜）：满屏短行触发 max_lines 卸载，以及 max_lines=1 与 OSError 兜底

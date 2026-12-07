@@ -375,7 +375,7 @@ def test_app_runs_cleanly_with_readonly_config_dir(tmp_path: Path) -> None:
 
 
 # 模拟只读 /app/config:ro（0555）+ 可写 MY_HELPER_USER_CONFIG=/app/data/config，验证完整配置/热重载/脱敏视图零写 config/
-def test_readonly_config_dir_with_writable_user_config_dir_full_lifecycle(
+async def test_readonly_config_dir_with_writable_user_config_dir_full_lifecycle(
     tmp_path: Path, monkeypatch
 ) -> None:
     cfg_dir = tmp_path / "config"
@@ -391,7 +391,7 @@ def test_readonly_config_dir_with_writable_user_config_dir_full_lifecycle(
     os.chmod(cfg_dir, 0o555)
     monkeypatch.setenv("MY_HELPER_USER_CONFIG", str(user_cfg_dir))
     try:
-        app = build_app(
+        app = await build_app(
             data_root=data_dir,
             config_root=cfg_dir,
             project_root=REPO_ROOT,
@@ -415,6 +415,6 @@ def test_readonly_config_dir_with_writable_user_config_dir_full_lifecycle(
             assert isinstance(overview["configured"], dict)
             assert overview["configured"]["default"] == "deepseek"
         finally:
-            app.close()
+            await app.aclose()
     finally:
         os.chmod(cfg_dir, stat.S_IRWXU)

@@ -1,8 +1,9 @@
 """评测模块自身单元测试：验证离线检索评测、隔离 Agent 评测与报告路径保护。"""
 from __future__ import annotations
 
+import asyncio
 import json
-from collections.abc import Iterator
+from collections.abc import AsyncIterator
 from pathlib import Path
 
 import pytest
@@ -35,12 +36,12 @@ class ScriptedLLM:
         self._responses = list(responses)
         self.last_usage: TokenUsage | None = None
 
-    # 流式按序弹出下一条预设回复
-    def stream(
+    # 异步流式按序弹出下一条预设回复
+    async def stream(
         self,
         context: Context,
         options: StreamOptions | None = None,
-    ) -> Iterator[AssistantMessageEvent]:
+    ) -> AsyncIterator[AssistantMessageEvent]:
         del context, options
         msg = self._responses.pop(0)
         if msg.text:
@@ -48,14 +49,18 @@ class ScriptedLLM:
         reason = "toolUse" if msg.tool_calls else "stop"
         yield StreamDone(reason=reason, message=msg, usage=msg.usage)
 
-    # 同步按序弹出下一条预设回复
-    def complete(
+    # 异步按序弹出下一条预设回复
+    async def complete(
         self,
         context: Context,
         options: StreamOptions | None = None,
     ) -> AssistantMessage:
         del context, options
         return self._responses.pop(0)
+
+    # 异步关闭假模型（无资源可释放）
+    async def aclose(self) -> None:
+        return None
 
 
 # 测试公开样本集离线检索评测，并确认不会改写样本目录任何文件
@@ -310,12 +315,12 @@ def test_agent_eval_mounts_configured_retriever_and_isolates_toast_offload(
                     seen_observations.append(msg.content)
             return AssistantMessage.from_text("冬季压测演练有效，旧版架构评审会已过期。", stop_reason="stop")
 
-        # 流式返回当前步骤结果
-        def stream(
+        # 异步流式返回当前步骤结果
+        async def stream(
             self,
             context: Context,
             options: StreamOptions | None = None,
-        ) -> Iterator[AssistantMessageEvent]:
+        ) -> AsyncIterator[AssistantMessageEvent]:
             del options
             msg = self._reply_for(context)
             if msg.text:
@@ -323,14 +328,18 @@ def test_agent_eval_mounts_configured_retriever_and_isolates_toast_offload(
             reason = "toolUse" if msg.tool_calls else "stop"
             yield StreamDone(reason=reason, message=msg)
 
-        # 同步返回当前步骤结果
-        def complete(
+        # 异步返回当前步骤结果
+        async def complete(
             self,
             context: Context,
             options: StreamOptions | None = None,
         ) -> AssistantMessage:
             del options
             return self._reply_for(context)
+
+        # 异步关闭假模型（无资源可释放）
+        async def aclose(self) -> None:
+            return None
 
     cfg = ToolsConfig.load(REPO_ROOT / "config" / "tools.json", project_root=REPO_ROOT)
     before_repo_offloads = (
@@ -352,7 +361,7 @@ def test_agent_eval_mounts_configured_retriever_and_isolates_toast_offload(
         ]
         report = evaluate_agent(TemporalSpyLLM(), data_dir, cases, tools_config=cfg, git_commit="today-sha")
     finally:
-        cfg.plugin_manager.terminate_all()
+        asyncio.run(cfg.plugin_manager.terminate_all())
 
     after_repo_offloads = (
         set((REPO_ROOT / "data" / "workspace" / "tool_outputs").glob("*.txt"))
@@ -621,12 +630,12 @@ def test_agent_eval_isolates_per_case_sandbox_prompt_and_cache(tmp_path: Path) -
                     case2_observations.append(msg.content)
             return AssistantMessage.from_text("第二题环境干净。", stop_reason="stop")
 
-        # 流式返回当前步骤结果
-        def stream(
+        # 异步流式返回当前步骤结果
+        async def stream(
             self,
             context: Context,
             options: StreamOptions | None = None,
-        ) -> Iterator[AssistantMessageEvent]:
+        ) -> AsyncIterator[AssistantMessageEvent]:
             del options
             msg = self._reply_for(context)
             if msg.text:
@@ -634,14 +643,18 @@ def test_agent_eval_isolates_per_case_sandbox_prompt_and_cache(tmp_path: Path) -
             reason = "toolUse" if msg.tool_calls else "stop"
             yield StreamDone(reason=reason, message=msg)
 
-        # 同步返回当前步骤结果
-        def complete(
+        # 异步返回当前步骤结果
+        async def complete(
             self,
             context: Context,
             options: StreamOptions | None = None,
         ) -> AssistantMessage:
             del options
             return self._reply_for(context)
+
+        # 异步关闭假模型（无资源可释放）
+        async def aclose(self) -> None:
+            return None
 
     cases = [
         {"id": "case-mutate", "query": "CASE1_LEAK_FACT", "answerable": True, "expected_sources": [], "expected_tools": ["write_file"]},
@@ -763,15 +776,19 @@ def test_conftest_isolation_step1_mutates_providers_and_loads_tmp_dotenv(tmp_pat
     class _EphemeralProvider:
         api = "ephemeral-conftest-leak"
 
-        # 产出空流
-        def stream(
+        # 异步产出空流
+        async def stream(
             self,
             model: ModelProfile,
             context: Context,
             options: StreamOptions | None = None,
-        ) -> Iterator[AssistantMessageEvent]:
+        ) -> AsyncIterator[AssistantMessageEvent]:
             del model, context, options
             yield StreamDone(reason="stop", message=AssistantMessage.from_text("ok", stop_reason="stop"))
+
+        # 异步关闭假翻译器（无资源可释放）
+        async def aclose(self) -> None:
+            return None
 
     register_api_provider(_EphemeralProvider())
     assert "ephemeral-conftest-leak" in available_api_providers()
