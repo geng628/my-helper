@@ -1,9 +1,9 @@
 """持久化定时调度器（SCH-001~003）、候选提交、非雪崩恢复、非阻塞守护线程与 200 步影子差分测试。"""
 from __future__ import annotations
 
+import asyncio
 import json
 import random
-import threading
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -11,8 +11,8 @@ from pathlib import Path
 import pytest
 
 from personal_assistant.agent.tools import ToolRegistry
-from personal_assistant.ai import AbortSignal
 from personal_assistant.assistant.background_turn import BackgroundTurnResult, PushedMessage
+from personal_assistant.assistant.events import EventBus, ScheduleFired, StateChanged
 from personal_assistant.assistant.schedule_store import (
     ScheduleStore,
     ScheduleStoreError,
@@ -21,8 +21,8 @@ from personal_assistant.assistant.schedule_store import (
     normalize_schedule_spec,
 )
 from personal_assistant.assistant.scheduler import (
-    SchedulerDaemon,
     SchedulerEngine,
+    SchedulerService,
     SchedulerToolsetProvider,
 )
 from personal_assistant.shared.primitives import SHANGHAI_TZ
@@ -178,15 +178,15 @@ def test_schedule_store_corrupt_fail_loud_and_candidate_commit_rollback(
             ScheduleStore(bad_path, now_fn=lambda: now)
 
 
-# SCH-003：验证 notify 先送达后投影、run 隔离后台回合、主对话忙时让位、送达失败退避重试与停机不丢任务
-def test_scheduler_engine_notify_run_busy_defer_failure_backoff_and_toolset(tmp_path: Path) -> None:
+# SCH-003：验证 notify 先送达后投影、run 隔离后台回合、主对话忙时让位、送达失败退避重试与事件总线广播
+async def test_scheduler_engine_notify_run_busy_defer_failure_backoff_and_toolset(tmp_path: Path) -> None:
     clock = {"now": _sh(2026, 12, 5, 10, 0)}
     store = ScheduleStore(tmp_path / "state" / "schedules.json", now_fn=lambda: clock["now"])
 
     # 验证 SchedulerToolsetProvider 注册与跨会话取消隔离
     reg = ToolRegistry()
     reg.register_provider(SchedulerToolsetProvider(store))
-    res_add = reg.execute(
+    res_add = await reg.execute(
         "schedule_job",
         json.dumps(
             {
@@ -203,7 +203,7 @@ def test_scheduler_engine_notify_run_busy_defer_failure_backoff_and_toolset(tmp_
     once_job = store.list_jobs(chat_id="telegram:777")[0]
 
     # 跨会话取消被拒
-    bad_cancel = reg.execute(
+    bad_cancel = await reg.execute(
         "cancel_job",
         json.dumps({"job_id": once_job.job_id}),
         context={"chat_id": "telegram:999"},
@@ -223,32 +223,38 @@ def test_scheduler_engine_notify_run_busy_defer_failure_backoff_and_toolset(tmp_
     busy = {"value": True}
     fail_deliver = {"value": True}
     bg_calls: list[str] = []
+    bus = EventBus()
+    bus_fired: list[ScheduleFired] = []
+    bus_states: list[StateChanged] = []
+    bus.subscribe(ScheduleFired, lambda ev: bus_fired.append(ev))
+    bus.subscribe(StateChanged, lambda ev: bus_states.append(ev))
 
-    # 模拟偶发失败的通道投递
-    def _deliver(chat_id: str, text: str) -> None:
+    # 模拟偶发失败的异步通道投递
+    async def _deliver(chat_id: str, text: str) -> None:
         if fail_deliver["value"]:
             raise OSError("network timeout sk-secret123")
         delivered.append((chat_id, text))
 
-    # 模拟主会话主动消息投影
-    def _project(chat_id: str, text: str, created_at: str) -> int:
+    # 模拟主会话异步主动消息投影
+    async def _project(chat_id: str, text: str, created_at: str) -> int:
         projected.append((chat_id, text, created_at))
         return len(projected)
 
-    # 模拟隔离后台回合执行
-    def _run_bg(
+    # 模拟异步隔离后台回合执行
+    async def _run_bg(
         prompt: str,
         *,
         target_chat_id: str,
         deliver: object,
         purpose: str,
         skip_if_busy: bool,
-        abort_signal: AbortSignal | None,
     ) -> BackgroundTurnResult:
-        del purpose, skip_if_busy, abort_signal
+        del purpose, skip_if_busy
         assert callable(deliver)
         bg_calls.append(prompt)
-        deliver("后台整理结果：今天完成了 3 件事")
+        res = deliver("后台整理结果：今天完成了 3 件事")
+        if asyncio.iscoroutine(res):
+            await res
         return BackgroundTurnResult(
             purpose="scheduled_run",
             target_chat_id=target_chat_id,
@@ -265,18 +271,19 @@ def test_scheduler_engine_notify_run_busy_defer_failure_backoff_and_toolset(tmp_
         append_proactive=_project,
         run_background_turn=_run_bg,
         now_fn=lambda: clock["now"],
+        bus=bus,
     )
 
     # 1) 到点但主对话正忙 → 自动让位，不送达、不标完成
     clock["now"] = _sh(2026, 12, 5, 10, 30)
-    out_busy = engine.tick()
+    out_busy = await engine.tick()
     assert len(out_busy) == 1 and out_busy[0].action == "deferred_busy"
     assert delivered == [] and projected == []
     assert store.get_job(once_job.job_id).status == "active"
 
     # 2) 主对话空闲但网络异常 → 记录脱敏错误并进入退避，绝不伪装送达或提前完成
     busy["value"] = False
-    out_fail = engine.tick()
+    out_fail = await engine.tick()
     assert len(out_fail) == 1 and out_fail[0].action == "failed"
     assert delivered == [] and projected == []
     saved_failed = store.get_job(once_job.job_id)
@@ -284,31 +291,34 @@ def test_scheduler_engine_notify_run_busy_defer_failure_backoff_and_toolset(tmp_
     assert "sk-secret123" not in saved_failed.last_error
     # 1 秒后仍在退避冷却期，不重复猛撞网络
     clock["now"] = _sh(2026, 12, 5, 10, 30, 1)
-    assert engine.tick() == []
+    assert await engine.tick() == []
 
-    # 3) 15 秒后网络恢复 → 送达成功并投影，once 任务置为 completed，后续不再重发
+    # 3) 15 秒后网络恢复 → 送达成功并投影，once 任务置为 completed 并广播事件，后续不再重发
     fail_deliver["value"] = False
     clock["now"] = _sh(2026, 12, 5, 10, 30, 15)
-    out_ok = engine.tick()
+    out_ok = await engine.tick()
     assert len(out_ok) == 1 and out_ok[0].action == "fired"
     assert delivered == [("telegram:777", "记得交周报")]
     assert len(projected) == 1
     assert store.get_job(once_job.job_id).status == "completed"
-    assert engine.tick() == []
+    assert len(bus_fired) == 1 and bus_fired[0].job_id == once_job.job_id
+    assert any(st.scope == "jobs" for st in bus_states)
+    assert await engine.tick() == []
 
     # 4) 模拟停机 3 天后（12-08 12:00）唤醒 daily 11:00 run 任务 → 仅触发 1 次并直接跳到 12-09 11:00
     clock["now"] = _sh(2026, 12, 8, 12, 0)
-    out_run = engine.tick()
+    out_run = await engine.tick()
     assert len(out_run) == 1 and out_run[0].action == "fired"
     assert bg_calls == ["整理今日进展并按需推送"]
     updated_run = store.get_job(run_job.job_id)
     assert updated_run.status == "active"
     assert updated_run.next_run_at == "2026-12-09T11:00:00+08:00"
-    assert engine.tick() == []
+    assert await engine.tick() == []
+    await bus.aclose()
 
 
-# 验证 SchedulerDaemon 独立非阻塞线程启动、触发与 stop() 毫秒级优雅停机且不再产生新 tick
-def test_scheduler_daemon_non_blocking_lifecycle_and_stop(tmp_path: Path) -> None:
+# 验证 SchedulerService 纯异步周期巡检启动、wake() 立即唤醒与 aclose() 毫秒级优雅停机且不再产生新 tick
+async def test_scheduler_daemon_non_blocking_lifecycle_and_stop(tmp_path: Path) -> None:
     clock = {"now": _sh(2026, 12, 5, 10, 0)}
     store = ScheduleStore(tmp_path / "state" / "schedules.json", now_fn=lambda: clock["now"])
     store.add_job(
@@ -316,12 +326,12 @@ def test_scheduler_daemon_non_blocking_lifecycle_and_stop(tmp_path: Path) -> Non
         kind="notify",
         schedule_type="once",
         spec="2026-12-05 10:01",
-        payload="守护线程触发提醒",
+        payload="异步服务触发提醒",
     )
-    fired = threading.Event()
+    fired = asyncio.Event()
     delivered: list[str] = []
 
-    # 收到推送后置位事件供主线程立即断言
+    # 收到推送后置位协程事件供断言立即唤醒
     def _deliver(_cid: str, text: str) -> None:
         delivered.append(text)
         fired.set()
@@ -336,18 +346,20 @@ def test_scheduler_daemon_non_blocking_lifecycle_and_stop(tmp_path: Path) -> Non
         ),
         now_fn=lambda: clock["now"],
     )
-    daemon = SchedulerDaemon(engine, poll_interval=0.02)
-    daemon.start()
+    service = SchedulerService(engine, poll_interval=0.02)
+    service.start()
     try:
         clock["now"] = _sh(2026, 12, 5, 10, 1)
-        assert fired.wait(timeout=2.0)
-        assert delivered == ["守护线程触发提醒"]
+        service.wake()
+        await asyncio.wait_for(fired.wait(), timeout=2.0)
+        assert delivered == ["异步服务触发提醒"]
     finally:
         started_stop = time.monotonic()
-        daemon.stop(timeout=2.0)
+        await service.aclose(timeout=2.0)
         assert (time.monotonic() - started_stop) < 1.0
+        assert service.is_running is False
 
-    # SCH-002：stop 后即便再有到期任务也不会再自动 tick
+    # SCH-002：aclose 后即便再有到期任务也不会再自动 tick
     clock["now"] = _sh(2026, 12, 5, 10, 5)
     store.add_job(
         chat_id="telegram:777",
@@ -357,12 +369,12 @@ def test_scheduler_daemon_non_blocking_lifecycle_and_stop(tmp_path: Path) -> Non
         payload="停机后不应自动触发",
     )
     clock["now"] = _sh(2026, 12, 5, 10, 10)
-    time.sleep(0.06)
-    assert delivered == ["守护线程触发提醒"]
+    await asyncio.sleep(0.06)
+    assert delivered == ["异步服务触发提醒"]
 
 
 # 200 步固定种子独立影子模型差分测试：独立预言到期必触发集合、送达载荷与状态转移，严防空转假通过
-def test_scheduler_200_step_shadow_oracle_difftest(tmp_path: Path) -> None:
+async def test_scheduler_200_step_shadow_oracle_difftest(tmp_path: Path) -> None:
     rng = random.Random(2026120503)
     store_path = tmp_path / "state" / "schedules.json"
     clock = {"now": _sh(2026, 12, 5, 8, 0)}
@@ -383,22 +395,23 @@ def test_scheduler_200_step_shadow_oracle_difftest(tmp_path: Path) -> None:
             raise OSError("transient error")
         delivered_log.append((chat_id, text))
 
-    # 模拟后台回合：故障开关开启时抛错，否则 50% 推送、50% 静默
-    def _run_bg(
+    # 模拟异步后台回合：故障开关开启时抛错，否则 50% 推送、50% 静默
+    async def _run_bg(
         prompt: str,
         *,
         target_chat_id: str,
         deliver: object,
         purpose: str,
         skip_if_busy: bool,
-        abort_signal: AbortSignal | None,
     ) -> BackgroundTurnResult:
-        del purpose, skip_if_busy, abort_signal
+        del purpose, skip_if_busy
         assert callable(deliver)
         if flaky_fail["on"]:
             raise OSError("transient bg error")
         if rng.random() < 0.5:
-            deliver(f"run-out:{prompt}")
+            res = deliver(f"run-out:{prompt}")
+            if asyncio.iscoroutine(res):
+                await res
         return BackgroundTurnResult(
             purpose="scheduled_run",
             target_chat_id=target_chat_id,
@@ -523,7 +536,7 @@ def test_scheduler_200_step_shadow_oracle_difftest(tmp_path: Path) -> None:
                         expected_notify_deliveries.append((str(oj["chat_id"]), expected_payload))
 
             delivered_before = len(delivered_log)
-            outcomes = engine.tick()
+            outcomes = await engine.tick()
             actual_actions = {o.job_id: o.action for o in outcomes}
             # 活性不变式：真实 tick 处理集合与每个动作必须与独立影子模型 100% 精确相等
             assert actual_actions == expected_actions
@@ -574,7 +587,7 @@ def test_scheduler_200_step_shadow_oracle_difftest(tmp_path: Path) -> None:
 
 
 # 回归测试：SCH-001 严禁静默类型强转/非法版本/坏 UTF-8/UTC 归一化，退避防溢出与满盘保护，中途取消防误发，轮中忙让位保一次任务
-def test_scheduler_strict_disk_validation_backoff_overflow_midtick_cancel_and_busy_push(
+async def test_scheduler_strict_disk_validation_backoff_overflow_midtick_cancel_and_busy_push(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -722,15 +735,15 @@ def test_scheduler_strict_disk_validation_backoff_overflow_midtick_cancel_and_bu
         "personal_assistant.assistant.schedule_store.atomic_write_text",
         lambda _p, _t: (_ for _ in ()).throw(OSError("No space left on device")),
     )
-    out_fail = eng.tick()
+    out_fail = await eng.tick()
     assert len(out_fail) == 1 and out_fail[0].action == "failed"
     assert "alice:secret" not in out_fail[0].detail
-    assert eng.tick() == []  # 已进入退避冷却，绝不紧循环重撞
+    assert await eng.tick() == []  # 已进入退避冷却，绝不紧循环重撞
     monkeypatch.undo()
 
     # 取消失败任务后下次 tick 自动清理 _retry_state 零泄漏
     s2.cancel_job(job_bo.job_id, chat_id="tg:1")
-    eng.tick()
+    await eng.tick()
     assert job_bo.job_id not in eng._retry_state
 
     # 3) 中途取消防误发（Blocker 3）+ 轮中忙让位保 once run 任务（Nit 4）
@@ -761,7 +774,7 @@ def test_scheduler_strict_disk_validation_backoff_overflow_midtick_cancel_and_bu
         run_background_turn=_run_mid_cancel,
         now_fn=lambda: _sh(2026, 12, 5, 10, 5),
     )
-    outs3 = {o.job_id: o.action for o in eng3.tick()}
+    outs3 = {o.job_id: o.action for o in await eng3.tick()}
     assert outs3[job_a.job_id] == "fired"
     assert job_b.job_id not in outs3
     assert delivered_s3 == []
@@ -772,8 +785,8 @@ def test_scheduler_strict_disk_validation_backoff_overflow_midtick_cancel_and_bu
 
 
 # 端到端集成测试：AssistantApp 前台聊天调用定时工具 + create_scheduler_engine 触发 notify/run 并隔离会话
-def test_assistant_app_scheduler_chat_and_engine_e2e(tmp_path: Path) -> None:
-    from collections.abc import Iterator
+async def test_assistant_app_scheduler_chat_and_engine_e2e(tmp_path: Path) -> None:
+    from collections.abc import AsyncIterator
     from datetime import date
 
     from personal_assistant.ai import (
@@ -794,18 +807,20 @@ def test_assistant_app_scheduler_chat_and_engine_e2e(tmp_path: Path) -> None:
     )
     from personal_assistant.assistant.app import AssistantApp
 
-    # 脚本化假模型：依次驱动前台建任务/查任务与后台 run 回合推送消息
+    # 脚本化异步假模型：依次驱动前台建任务/查任务与后台 run 回合推送消息
     class _AppScriptedLLM:
+        last_usage: TokenUsage | None = None
+
         # 初始化预设回复序列
         def __init__(self, turns: list[tuple[str, list[ToolCall]]]) -> None:
             self._turns = list(turns)
 
-        # 按序返回流式工具调用或文本回复
-        def stream(
+        # 按序异步返回流式工具调用或文本回复
+        async def stream(
             self,
             context: Context,
             options: StreamOptions | None = None,
-        ) -> Iterator[AssistantMessageEvent]:
+        ) -> AsyncIterator[AssistantMessageEvent]:
             del context, options
             text, calls = self._turns.pop(0) if self._turns else ("好的", [])
             yield StreamStart()
@@ -822,6 +837,19 @@ def test_assistant_app_scheduler_chat_and_engine_e2e(tmp_path: Path) -> None:
                 reason="toolUse" if calls else "stop",
                 usage=TokenUsage(prompt_tokens=80, completion_tokens=20),
             )
+
+        # 异步完整回复占位
+        async def complete(
+            self,
+            context: Context,
+            options: StreamOptions | None = None,
+        ) -> AssistantMessage:
+            del context, options
+            return AssistantMessage.from_text("好的", stop_reason="stop")
+
+        # 异步关闭假模型（无资源可释放）
+        async def aclose(self) -> None:
+            return None
 
     repo_root = Path(__file__).resolve().parent.parent
     llm = _AppScriptedLLM(
@@ -898,7 +926,7 @@ def test_assistant_app_scheduler_chat_and_engine_e2e(tmp_path: Path) -> None:
         ]
     )
 
-    app = AssistantApp(
+    app = await AssistantApp.create(
         data_root=tmp_path / "data",
         config_path=repo_root / "config" / "tools.json",
         project_root=repo_root,
@@ -910,12 +938,12 @@ def test_assistant_app_scheduler_chat_and_engine_e2e(tmp_path: Path) -> None:
     try:
         # 系统提示词自动包含 schedule_job 指引
         assert "schedule_job" in app.build_system_prompt(app.tools)
-        res = app.chat("帮我定两个下午三点的提醒和任务", chat_id="tg:777")
+        res = await app.chat("帮我定两个下午三点的提醒和任务", chat_id="tg:777")
         assert res["reply"] == "已经帮你安排好两个定时任务。"
         # 伪造 chat_id 的工具调用被参数白名单拒绝
         forge_step = next(tc for tc in res["tool_calls"] if tc["call_id"] == "s3")
         assert forge_step["is_error"] is True
-        assert app.status()["scheduled_jobs"] == 2
+        assert (await app.status())["scheduled_jobs"] == 2
         jobs = app.schedule_store.list_jobs(chat_id="tg:777", active_only=True)
         assert len(jobs) == 2
 
@@ -924,18 +952,18 @@ def test_assistant_app_scheduler_chat_and_engine_e2e(tmp_path: Path) -> None:
             deliver=lambda cid, text: delivered.append((cid, text)),
             now_fn=lambda: _sh(2026, 12, 5, 15, 0),
         )
-        outcomes = engine.tick()
+        outcomes = await engine.tick()
         assert len(outcomes) == 2
         assert all(o.action == "fired" for o in outcomes)
         assert ("tg:777", "下午三点开会") in delivered
         assert ("tg:777", "今日后台巡检一切正常") in delivered
 
         # 两条推送均作为 source='proactive' 投影到 tg:777 会话历史
-        proactive_msgs = [m for m in app.state.active_messages("tg:777") if m["source"] == "proactive"]
+        proactive_msgs = [m for m in await app.state.active_messages("tg:777") if m["source"] == "proactive"]
         assert {m["content"] for m in proactive_msgs} == {"下午三点开会", "今日后台巡检一切正常"}
 
         # once 完成、daily 留存并推到明天，且后台未能非法建新任务
-        assert app.status()["scheduled_jobs"] == 1
+        assert (await app.status())["scheduled_jobs"] == 1
         remaining = app.schedule_store.list_jobs(chat_id="tg:777", active_only=True)
         assert len(remaining) == 1
         assert remaining[0].kind == "run"
@@ -1006,17 +1034,17 @@ def test_assistant_app_scheduler_chat_and_engine_e2e(tmp_path: Path) -> None:
             chat_id="tg:777",
             now_fn=lambda: _sh(2026, 12, 5, 16, 30),
         )
-        abort_outcomes = {o.job_id: o.action for o in abort_engine.tick()}
+        abort_outcomes = {o.job_id: o.action for o in await abort_engine.tick()}
         assert abort_outcomes[abort_zero_job.job_id] == "aborted"
         assert app.schedule_store.get_job(abort_zero_job.job_id).status == "active"
         assert abort_outcomes[abort_after_push_job.job_id] == "fired"
         assert app.schedule_store.get_job(abort_after_push_job.job_id).status == "completed"
     finally:
-        app.close()
+        await app.aclose()
 
 
 # 验证停机/重启后 notify 提醒超过 15 分钟自动附带 [延迟触发，原定 MM-DD HH:MM] 标注（15 分钟内不加前缀）
-def test_scheduler_delayed_notify_annotation_boundary_and_chat_filter(tmp_path: Path) -> None:
+async def test_scheduler_delayed_notify_annotation_boundary_and_chat_filter(tmp_path: Path) -> None:
     from personal_assistant.assistant.scheduler import format_notify_payload
 
     due_at = _sh(2026, 12, 5, 9, 0)
@@ -1066,7 +1094,7 @@ def test_scheduler_delayed_notify_annotation_boundary_and_chat_filter(tmp_path: 
 
     # 停机至 09:10 恢复：09:00 任务延迟 10 分钟不加前缀，08:30 任务延迟 40 分钟带原定时间标注，陌生 telegram:999 被过滤
     clock["now"] = _sh(2026, 12, 5, 9, 10)
-    outcomes = engine.tick()
+    outcomes = await engine.tick()
     assert {o.job_id for o in outcomes} == {job_ontime.job_id, job_delayed.job_id}
     assert ("web", "交周报") in delivered
     assert ("web-abc1", "[延迟触发，原定 12-05 08:30] 晨会提醒") in delivered
@@ -1075,7 +1103,7 @@ def test_scheduler_delayed_notify_annotation_boundary_and_chat_filter(tmp_path: 
 
 
 # 回归测试：外部投递成功后若 append_proactive（SQLite 锁）或 mark_fired（磁盘满）失败，绝不崩溃且恢复后零重复推送
-def test_scheduler_post_delivery_append_proactive_and_mark_fired_idempotency(
+async def test_scheduler_post_delivery_append_proactive_and_mark_fired_idempotency(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1134,18 +1162,18 @@ def test_scheduler_post_delivery_append_proactive_and_mark_fired_idempotency(
 
     # 1) 场景 A：deliver 成功但 append_proactive 抛 OperationalError -> 退避 + 脱敏 last_error，恢复后零重复 deliver 且补齐投影
     clock["now"] = _sh(2026, 12, 6, 10, 5)
-    out1 = engine.tick()
+    out1 = await engine.tick()
     assert len(out1) == 1 and out1[0].action == "failed"
     assert deliveries == [("telegram:777", "SQLite 锁测试提醒")]
     assert projections == []
     assert "sk-secret-db" not in store.get_job(job_db_fail.job_id).last_error
     # 退避期内跳过
     clock["now"] = _sh(2026, 12, 6, 10, 5, 2)
-    assert engine.tick() == []
+    assert await engine.tick() == []
     # SQLite 恢复后重试：绝不二次 deliver，仅补齐 append_proactive + mark_fired
     fail_db["on"] = False
     clock["now"] = _sh(2026, 12, 6, 10, 5, 6)
-    out2 = engine.tick()
+    out2 = await engine.tick()
     assert len(out2) == 1 and out2[0].action == "fired"
     assert deliveries == [("telegram:777", "SQLite 锁测试提醒")]
     assert projections == [("telegram:777", "SQLite 锁测试提醒")]
@@ -1154,14 +1182,14 @@ def test_scheduler_post_delivery_append_proactive_and_mark_fired_idempotency(
     # 2) 场景 B：deliver 与 append_proactive 均成功但 store.mark_fired 抛 OSError -> 退避，恢复后零重复 deliver 且零重复投影
     fail_mark["on"] = True
     clock["now"] = _sh(2026, 12, 6, 10, 10)
-    out3 = engine.tick()
+    out3 = await engine.tick()
     assert len(out3) == 1 and out3[0].action == "failed"
     assert len(deliveries) == 2 and len(projections) == 2
     assert "sk-secret-disk" not in out3[0].detail
     # 磁盘恢复后重试：既不二次 deliver 也不二次 append_proactive，仅补齐 mark_fired
     fail_mark["on"] = False
     clock["now"] = _sh(2026, 12, 6, 10, 10, 6)
-    out4 = engine.tick()
+    out4 = await engine.tick()
     assert len(out4) == 1 and out4[0].action == "fired"
     assert len(deliveries) == 2 and len(projections) == 2
     assert store.get_job(job_disk_fail.job_id).status == "completed"
@@ -1191,18 +1219,18 @@ def test_scheduler_post_delivery_append_proactive_and_mark_fired_idempotency(
         retry_max_seconds=30.0,
     )
     clock["now"] = _sh(2026, 12, 6, 10, 20)
-    assert engine_c.tick()[0].action == "failed"
+    assert (await engine_c.tick())[0].action == "failed"
     assert deliveries_c == [("telegram:777", "离线切换防重推提醒")]
     # Telegram 暂时离线 1 个 tick：_delivered_slots 必须保留（仅剪枝真正非 active 任务）
     tg_online["on"] = False
     clock["now"] = _sh(2026, 12, 6, 10, 20, 2)
-    assert engine_c.tick() == []
+    assert await engine_c.tick() == []
     assert job_toggle.job_id in engine_c._delivered_slots
     # Telegram 与磁盘同时恢复：跳过二次 deliver，直接 mark_fired 完成
     tg_online["on"] = True
     fail_mark["on"] = False
     clock["now"] = _sh(2026, 12, 6, 10, 20, 6)
-    out_c = engine_c.tick()
+    out_c = await engine_c.tick()
     assert len(out_c) == 1 and out_c[0].action == "fired"
     assert deliveries_c == [("telegram:777", "离线切换防重推提醒")]
     assert store.get_job(job_toggle.job_id).status == "completed"
@@ -1218,11 +1246,13 @@ def test_scheduler_post_delivery_append_proactive_and_mark_fired_idempotency(
     run_deliveries: list[str] = []
 
     # 模拟第 1 条 push 真实送达后落库失败且第 2 条撞忙返回 busy_deferred_push=True
-    def _bg_push_then_busy(prompt: str, **kwargs: object) -> BackgroundTurnResult:
+    async def _bg_push_then_busy(prompt: str, **kwargs: object) -> BackgroundTurnResult:
         del prompt
         deliver_fn = kwargs["deliver"]
         assert callable(deliver_fn)
-        deliver_fn("首次真实外发内容")
+        res = deliver_fn("首次真实外发内容")
+        if asyncio.iscoroutine(res):
+            await res
         return BackgroundTurnResult(
             purpose="scheduled_run",
             target_chat_id=str(kwargs["target_chat_id"]),
@@ -1240,8 +1270,8 @@ def test_scheduler_post_delivery_append_proactive_and_mark_fired_idempotency(
         now_fn=lambda: clock["now"],
     )
     clock["now"] = _sh(2026, 12, 6, 10, 30)
-    out_d = engine_d.tick()
+    out_d = await engine_d.tick()
     assert len(out_d) == 1 and out_d[0].action == "fired"
     assert store.get_job(job_busy_after_push.job_id).status == "completed"
-    assert engine_d.tick() == []
+    assert await engine_d.tick() == []
     assert run_deliveries == ["首次真实外发内容"]

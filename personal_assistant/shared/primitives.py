@@ -3,9 +3,7 @@ from __future__ import annotations
 
 import math
 import os
-import select
 import tempfile
-import time
 from collections.abc import Mapping
 from datetime import date, datetime
 from pathlib import Path
@@ -29,9 +27,7 @@ __all__ = [
     "reject_symlink",
     "require_non_negative_float",
     "require_positive_int",
-    "supports_nonreaping_wait",
     "today_shanghai",
-    "wait_process_exit_without_reaping",
 ]
 
 
@@ -142,81 +138,6 @@ def is_sandbox_shell_enabled(
         "yes",
         "on",
     }
-
-
-# 判断当前平台是否支持不回收 PID 的进程退出等待（Linux waitid WNOWAIT 或 BSD/macOS kqueue KQ_FILTER_PROC）
-def supports_nonreaping_wait() -> bool:
-    has_waitid = hasattr(os, "waitid") and hasattr(os, "WNOWAIT") and hasattr(os, "WNOHANG")
-    has_kqueue = (
-        hasattr(select, "kqueue")
-        and hasattr(select, "KQ_FILTER_PROC")
-        and hasattr(select, "KQ_NOTE_EXIT")
-    )
-    return has_waitid or has_kqueue
-
-
-# 在不回收目标子进程 PID 的前提下等待其退出（保持 PID 钉在进程表内以安全执行 killpg，杜绝 PID 复用竞态）
-def wait_process_exit_without_reaping(pid: int, *, timeout: float | None = None) -> bool:
-    if hasattr(os, "waitid") and hasattr(os, "WNOWAIT") and hasattr(os, "WNOHANG"):
-        if timeout is None:
-            while True:
-                try:
-                    os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
-                    return True
-                except InterruptedError:
-                    continue
-                except ChildProcessError:
-                    return True
-                except OSError:
-                    return False
-        deadline = time.monotonic() + max(0.0, timeout)
-        while True:
-            try:
-                info = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
-            except InterruptedError:
-                continue
-            except ChildProcessError:
-                return True
-            except OSError:
-                return False
-            if info is not None:
-                return True
-            remaining = deadline - time.monotonic()
-            if remaining <= 0.0:
-                return False
-            time.sleep(min(0.01, remaining))
-
-    if (
-        hasattr(select, "kqueue")
-        and hasattr(select, "KQ_FILTER_PROC")
-        and hasattr(select, "KQ_NOTE_EXIT")
-    ):
-        kq = select.kqueue()
-        try:
-            ev = select.kevent(
-                pid,
-                filter=select.KQ_FILTER_PROC,
-                flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
-                fflags=select.KQ_NOTE_EXIT,
-            )
-            deadline = None if timeout is None else (time.monotonic() + max(0.0, timeout))
-            while True:
-                wait_s = None if deadline is None else max(0.0, deadline - time.monotonic())
-                try:
-                    events = kq.control([ev], 1, wait_s)
-                except InterruptedError:
-                    continue
-                except ProcessLookupError:
-                    return True
-                except OSError:
-                    return False
-                return bool(events)
-        finally:
-            kq.close()
-
-    if timeout is not None and timeout > 0.0:
-        time.sleep(timeout)
-    return False
 
 
 # 读取本地 .env 文件（默认仓库根目录 .env）并将未设置的 KEY=VALUE 注入当前进程环境变量

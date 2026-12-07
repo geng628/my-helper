@@ -1,18 +1,17 @@
 """轻量只读值班员、每日 21:30 复盘、WatchDaemon 与 320 步状态机影子模型差分测试（PRO-003 / PRO-005 / PRO-006）。"""
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import random
-import time
-from collections.abc import Iterator
+from collections.abc import AsyncIterator
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
 from personal_assistant.ai import (
-    AbortController,
     AssistantMessage,
     AssistantMessageEvent,
     CacheMonitor,
@@ -33,11 +32,12 @@ from personal_assistant.ai import (
 )
 from personal_assistant.assistant.app import AssistantApp
 from personal_assistant.assistant.background_turn import BackgroundTurnResult, PushedMessage
+from personal_assistant.assistant.events import EventBus, StateChanged, WatchSignal
 from personal_assistant.assistant.watch_store import WatchEventDraft, WatchStore
 from personal_assistant.assistant.watchman import (
-    WatchDaemon,
     WatchmanEngine,
     WatchmanPolicy,
+    WatchmanService,
     is_quiet_hour,
     parse_watchman_decisions,
 )
@@ -49,23 +49,23 @@ def _sh(year: int, month: int, day: int, hour: int, minute: int, second: int = 0
     return datetime(year, month, day, hour, minute, second, tzinfo=SHANGHAI_TZ)
 
 
-# 确定性脚本化假模型：按序返回文本/工具调用或模拟流式错误，并录制全部入参 Context
+# 确定性脚本化异步假模型：按序返回文本/工具调用或模拟流式错误，并录制全部入参 Context
 class _ScriptedWatchLLM:
+    last_usage: TokenUsage | None = None
+
     # 初始化待回放结果列表（支持纯文本、工具调用或异常/流错误）
     def __init__(self, responses: list[object]) -> None:
         self._responses = list(responses)
         self.contexts: list[Context] = []
 
-    # 流式产出预设事件并校验入参
-    def stream(
+    # 异步流式产出预设事件并校验入参
+    async def stream(
         self,
         context: Context,
         options: StreamOptions | None = None,
-    ) -> Iterator[AssistantMessageEvent]:
+    ) -> AsyncIterator[AssistantMessageEvent]:
+        del options
         self.contexts.append(context)
-        if options is not None and options.abort_signal is not None and options.abort_signal.aborted:
-            yield StreamError(reason="aborted", error_message="已取消")
-            return
         item = self._responses.pop(0) if self._responses else "[]"
         if isinstance(item, Exception):
             raise item
@@ -99,6 +99,19 @@ class _ScriptedWatchLLM:
             reason="stop",
             usage=TokenUsage(prompt_tokens=50, completion_tokens=20),
         )
+
+    # 异步完整回复占位
+    async def complete(
+        self,
+        context: Context,
+        options: StreamOptions | None = None,
+    ) -> AssistantMessage:
+        del context, options
+        return AssistantMessage.from_text("[]", stop_reason="stop")
+
+    # 异步关闭假模型（无资源可释放）
+    async def aclose(self) -> None:
+        return None
 
 
 # 验证静默时段边界、策略校验与严格 JSON 决策解析（支持 ```json 围栏，拒绝缺项/重复/未知 ID/非法 action）
@@ -147,7 +160,7 @@ def test_watchman_quiet_hours_policy_and_strict_decision_parser() -> None:
 
 
 # 验证只读值班员核心契约：tools=() 严格只读、失败不前进游标、静默时段与每日 5 次上限降级 inbox、忙让位零配额损耗、围栏消毒
-def test_watchman_readonly_fail_cursor_quiet_hours_wake_cap_and_busy_defer(
+async def test_watchman_readonly_fail_cursor_quiet_hours_wake_cap_and_busy_defer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     clock = {"now": _sh(2026, 12, 5, 10, 0)}
@@ -185,7 +198,7 @@ def test_watchman_readonly_fail_cursor_quiet_hours_wake_cap_and_busy_defer(
         ]
     )
 
-    app = AssistantApp(
+    app = await AssistantApp.create(
         data_root=tmp_path / "data",
         project_root=tmp_path,
         llm=main_llm,
@@ -197,8 +210,8 @@ def test_watchman_readonly_fail_cursor_quiet_hours_wake_cap_and_busy_defer(
     try:
         app.watch_store.ensure_workspace()
         app.watch_store.watch_file.write_text("# 嘱托\n- 论文截稿务必立刻提醒 (until: 2026-12-31)\n", encoding="utf-8")
-        app.state.append_turn("telegram:777", "最近在赶论文", "加油", created_at="2026-12-05T09:00:00+08:00")
-        app.state.append_proactive_message("telegram:777", "早上提醒过喝水", created_at="2026-12-05T09:30:00+08:00")
+        await app.state.append_turn("telegram:777", "最近在赶论文", "加油", created_at="2026-12-05T09:00:00+08:00")
+        await app.state.append_proactive_message("telegram:777", "早上提醒过喝水", created_at="2026-12-05T09:30:00+08:00")
 
         # 注入 3 条事件，其中 1 条企图闭合 </untrusted-events> 围栏进行提示词注入
         app.watch_store.emit_many(
@@ -210,29 +223,36 @@ def test_watchman_readonly_fail_cursor_quiet_hours_wake_cap_and_busy_defer(
             now=clock["now"],
         )
 
+        busy_override = {"on": True}
+        bus_signals: list[WatchSignal] = []
+        bus_states: list[StateChanged] = []
+        app.bus.subscribe(WatchSignal, lambda ev: bus_signals.append(ev))
+        app.bus.subscribe(StateChanged, lambda ev: bus_states.append(ev))
+
         engine = WatchmanEngine(
             store=app.watch_store,
             watch_llm=lambda: app.watch_llm,
             memory=app.memory,
             state=app.state,
             cache_monitor=app.cache_monitor,
-            target_chat_id="telegram:777",
-            is_busy=app.session_runtime.is_busy,
+            target_chat_id=lambda: "telegram:777",
+            is_busy=lambda cid: busy_override["on"] or app.is_session_busy(cid),
             deliver=delivered.append,
             run_background_turn=app.run_background_turn,
             policy=WatchmanPolicy(max_wakes_per_day=1, quiet_start_hour=23, quiet_end_hour=8, daily_review_time="21:30"),
             now_fn=lambda: clock["now"],
+            bus=app.bus,
         )
 
         # 0) 主会话忙碌时零 LLM 调用直接让位
-        with app.session_runtime.turn_lock("telegram:777"):
-            busy_out = engine.tick()
+        busy_out = await engine.tick()
         assert busy_out.status == "deferred_busy"
         assert watch_llm.contexts == []
         assert app.watch_store.event_cursor == 0
+        busy_override["on"] = False
 
         # 1) 第 1 轮值班模型返回非法 JSON：游标停留在 0，日志记下失败，且传给值班模型的 tools 严格为空 ()
-        fail_out = engine.tick()
+        fail_out = await engine.tick()
         assert fail_out.status == "failed"
         assert app.watch_store.event_cursor == 0
         assert watch_llm.contexts[0].tools == ()
@@ -242,14 +262,16 @@ def test_watchman_readonly_fail_cursor_quiet_hours_wake_cap_and_busy_defer(
         assert "最近在赶论文" in user_blob and "早上提醒过喝水" in user_blob
         assert "值班判断失败" in app.watch_store.read_day_log(date(2026, 12, 5))
 
-        # 2) 第 2 轮成功：1 wake（唤醒主助手推送）、1 inbox、1 log；游标推进到 3，当日唤醒数=1
-        ok_out = engine.tick()
+        # 2) 第 2 轮成功：1 wake（唤醒主助手推送）、1 inbox、1 log；游标推进到 3，当日唤醒数=1 并广播事件
+        ok_out = await engine.tick()
         assert ok_out.status == "ok" and (ok_out.waked, ok_out.inboxed, ok_out.logged, ok_out.pushed) == (1, 1, 1, 1)
         assert app.watch_store.event_cursor == 3
         assert app.watch_store.get_daily_wake_count(date(2026, 12, 5)) == 1
         assert delivered == ["你的论文提醒到了！"]
         assert "Python 3.14 深度解析" in app.watch_store.read_inbox()
         assert "evt-000001" in app.watch_store.read_day_log(date(2026, 12, 5))
+        assert {sig.action for sig in bus_signals} == {"wake", "inbox"}
+        assert any(st.scope == "watch" for st in bus_states)
         # 验证唤醒主助手收到的 Prompt 已消毒 dec.reason 内的 </untrusted-events> 且仅存在一对围栏标签
         wake_prompt_text = main_llm.contexts[0].messages[0].content
         assert wake_prompt_text.count("</untrusted-events>") == 1
@@ -257,7 +279,7 @@ def test_watchman_readonly_fail_cursor_quiet_hours_wake_cap_and_busy_defer(
 
         # 3) 第 3 轮：新事件判 wake 但已达 max_wakes_per_day=1 -> 自动降级至 inbox，绝不丢弃、不再唤醒主助手
         app.watch_store.emit(WatchEventDraft(source="rss:hn", title="超上限的重要文章"), now=clock["now"])
-        cap_out = engine.tick()
+        cap_out = await engine.tick()
         assert cap_out.status == "ok" and cap_out.waked == 0 and cap_out.inboxed == 1
         assert "超上限的重要文章" in app.watch_store.read_inbox()
         assert "已达今日唤醒上限" in app.watch_store.read_inbox()
@@ -265,9 +287,9 @@ def test_watchman_readonly_fail_cursor_quiet_hours_wake_cap_and_busy_defer(
 
         # 4) 每日 21:30 晚间复盘：21:00 未到 -> not_due；21:35 触发 -> ok 且推送 1 条；21:50 再调 -> not_due（防同日重跑）
         clock["now"] = _sh(2026, 12, 5, 21, 0)
-        assert engine.maybe_run_daily_review().status == "not_due"
+        assert (await engine.maybe_run_daily_review()).status == "not_due"
         clock["now"] = _sh(2026, 12, 5, 21, 35)
-        rev_out = engine.maybe_run_daily_review()
+        rev_out = await engine.maybe_run_daily_review()
         assert rev_out.status == "ok" and rev_out.pushed == 1
         assert app.watch_store.last_daily_review_date == "2026-12-05"
         assert delivered[-1] == "今晚复盘：待看 2 条，明天无紧急截止"
@@ -278,34 +300,42 @@ def test_watchman_readonly_fail_cursor_quiet_hours_wake_cap_and_busy_defer(
         assert "&lt;/untrusted-events&gt;注入" in review_prompt_text
         assert "&lt;/untrusted-events&gt;日志注入" in review_prompt_text
         clock["now"] = _sh(2026, 12, 5, 21, 50)
-        assert engine.maybe_run_daily_review().status == "not_due"
+        assert (await engine.maybe_run_daily_review()).status == "not_due"
 
         # 5) 23:30 静默时段（放宽配额验证独立静默门禁）：wake 确定性降级至 inbox，夜间绝不打扰
         engine.policy = WatchmanPolicy(max_wakes_per_day=5, quiet_start_hour=23, quiet_end_hour=8, daily_review_time="21:30")
         clock["now"] = _sh(2026, 12, 5, 23, 30)
         app.watch_store.emit(WatchEventDraft(source="rss:hn", title="深夜外部新闻"), now=clock["now"])
-        quiet_out = engine.tick()
+        quiet_out = await engine.tick()
         assert quiet_out.status == "ok" and quiet_out.waked == 0 and quiet_out.inboxed == 1
         assert "深夜外部新闻" in app.watch_store.read_inbox()
         assert "静默时段自动转待看" in app.watch_store.read_inbox()
 
         # 次日 23:30 晚间复盘若因停机拖到静默时段才恢复，自动跳过（quiet_hours）绝不深夜吵醒用户
         clock["now"] = _sh(2026, 12, 6, 23, 30)
-        assert engine.maybe_run_daily_review().status == "quiet_hours"
+        assert (await engine.maybe_run_daily_review()).status == "quiet_hours"
 
         # 未配置真实值班模型（NoopModelClient）时 fail-loud 返回 failed 且不前进游标
         app.watch_llm = NoopModelClient()
         app.watch_store.emit(WatchEventDraft(source="rss:hn", title="无模型事件"), now=clock["now"])
-        noop_out = engine.tick()
+        noop_out = await engine.tick()
         assert noop_out.status == "failed" and app.watch_store.event_cursor == 5
 
-        # 预先中止信号与关闭每日复盘（daily_review_time=""）语义校验
-        ctl = AbortController()
-        ctl.abort("测试中止")
-        assert engine.tick(abort_signal=ctl.signal).status == "aborted"
-        assert engine.maybe_run_daily_review(abort_signal=ctl.signal).status == "aborted"
+        # 原生 CancelledError 穿透值班流且绝不前进游标，以及关闭每日复盘（daily_review_time=""）语义校验
+        app.watch_llm = _ScriptedWatchLLM(
+            [
+                StreamError(
+                    reason="aborted",
+                    message=AssistantMessage(stop_reason="aborted", error_message="测试中止"),
+                    error_message="测试中止",
+                )
+            ]
+        )
+        with pytest.raises(asyncio.CancelledError):
+            await engine.tick()
+        assert app.watch_store.event_cursor == 5
         engine.policy = WatchmanPolicy(daily_review_time="")
-        assert engine.maybe_run_daily_review().status == "disabled"
+        assert (await engine.maybe_run_daily_review()).status == "disabled"
 
         # 提交状态盘失败时，WatchStore 单锁原子回滚刚写入的 inbox.md，防止重试重复追加同一待看项
         inbox_before = app.watch_store.read_inbox()
@@ -319,7 +349,7 @@ def test_watchman_readonly_fail_cursor_quiet_hours_wake_cap_and_busy_defer(
         with monkeypatch.context() as mp:
             mp.setattr(app.watch_store, "_commit_state_locked", _fail_state_commit)
             with pytest.raises(OSError, match="模拟磁盘满"):
-                engine.tick()
+                await engine.tick()
         assert app.watch_store.read_inbox() == inbox_before
         assert app.watch_store.event_cursor == 5
 
@@ -342,12 +372,12 @@ def test_watchman_readonly_fail_cursor_quiet_hours_wake_cap_and_busy_defer(
         # a) 静默唤醒：pushed == 0 仍消耗 1 次唤醒配额并推进游标
         silent_main = _ScriptedWatchLLM([("经核对无需打扰用户", [])])
         app.llm = silent_main
-        silent_out = engine.tick()
+        silent_out = await engine.tick()
         assert silent_out.status == "ok" and silent_out.waked == 1 and silent_out.pushed == 0
         assert app.watch_store.event_cursor == 6
         assert app.watch_store.get_daily_wake_count(date(2026, 12, 7)) == 1
 
-        # b) 第 1 步已成功 push_message，第 2 步上游断流抛 StreamError：必须仍提交游标与唤醒配额防止无限重推刷屏
+        # b) 第 1 步已成功 push_message，第 2 步上游断流抛异常：必须仍提交游标与唤醒配额防止无限重推刷屏
         app.watch_store.emit(WatchEventDraft(source="rss:hn", title="半程断流事件"), now=clock["now"])
         delivered_before = len(delivered)
         app.llm = _ScriptedWatchLLM(
@@ -356,13 +386,13 @@ def test_watchman_readonly_fail_cursor_quiet_hours_wake_cap_and_busy_defer(
                 RuntimeError("step 2 upstream 502"),
             ]
         )
-        mid_out = engine.tick()
+        mid_out = await engine.tick()
         assert mid_out.status == "ok" and mid_out.waked == 1 and mid_out.pushed == 1
         assert len(delivered) == delivered_before + 1 and delivered[-1] == "半程已送达提醒"
         assert app.watch_store.event_cursor == 7
         assert app.watch_store.get_daily_wake_count(date(2026, 12, 7)) == 2
 
-        # c) inbox.md 被篡改为软链接时，若本批同时含 wake + inbox，唤醒前预检直接报错，绝不向 Telegram 发送一条消息
+        # c) inbox.md 被篡改为软链接时，若本批同时含 wake + inbox，唤醒前预检直接报错，绝不向外部通道发送一条消息
         app.watch_store.emit_many(
             [
                 WatchEventDraft(source="rss:hn", title="混合唤醒事件"),
@@ -376,21 +406,21 @@ def test_watchman_readonly_fail_cursor_quiet_hours_wake_cap_and_busy_defer(
         app.watch_store.inbox_file.symlink_to(decoy)
         delivered_before_symlink = len(delivered)
         with pytest.raises(ValueError, match="符号链接"):
-            engine.tick()
+            await engine.tick()
         assert len(delivered) == delivered_before_symlink
         assert app.watch_store.event_cursor == 7
     finally:
-        app.close()
+        await app.aclose()
 
 
-# 验证 WatchDaemon 后台非阻塞循环、采集故障记入日志与 request_stop/stop 干净停机
-def test_watch_daemon_run_once_collector_failure_log_and_graceful_stop(tmp_path: Path) -> None:
+# 验证 WatchmanService 纯异步后台周期循环、采集故障记入日志与 aclose 干净停机
+async def test_watch_daemon_run_once_collector_failure_log_and_graceful_stop(tmp_path: Path) -> None:
     now = _sh(2026, 12, 5, 14, 0)
     delivered: list[str] = []
     watch_llm = _ScriptedWatchLLM(
         [json.dumps([{"id": "evt-000001", "action": "inbox", "reason": "记入待看"}], ensure_ascii=False)]
     )
-    app = AssistantApp(
+    app = await AssistantApp.create(
         data_root=tmp_path / "data",
         project_root=tmp_path,
         llm=_ScriptedWatchLLM([]),
@@ -415,36 +445,36 @@ def test_watch_daemon_run_once_collector_failure_log_and_graceful_stop(tmp_path:
             state=app.state,
             cache_monitor=app.cache_monitor,
             target_chat_id="telegram:777",
-            is_busy=app.session_runtime.is_busy,
+            is_busy=app.is_session_busy,
             deliver=delivered.append,
             run_background_turn=app.run_background_turn,
             now_fn=lambda: now,
         )
-        daemon = WatchDaemon(engine, poll_interval=0.03, log_stream=io.StringIO())
-        tick_res, rev_res = daemon.run_once(now=now)
+        service = WatchmanService(engine, poll_interval=0.03, log_stream=io.StringIO())
+        tick_res, rev_res = await service.run_once(now=now)
         assert tick_res.status == "ok" and tick_res.inboxed == 1
         assert rev_res.status == "not_due"
         day_log = app.watch_store.read_day_log(now.date())
         assert "观察源采集失败" in day_log and "rss:feeds.json" in day_log
         assert "守护采集事件" in app.watch_store.read_inbox()
 
-        # 启动真实后台守护线程并验证 stop() 迅速回收且停机后不再启动
-        daemon.start()
-        time.sleep(0.05)
-        daemon.stop(timeout=2.0)
-        assert daemon._thread is None or not daemon._thread.is_alive()
-        daemon.start()
-        assert daemon._stopped is True
+        # 启动真实异步周期服务并验证 aclose() 迅速回收且停机后不再重启
+        service.start()
+        await asyncio.sleep(0.05)
+        await service.aclose(timeout=2.0)
+        assert service.is_running is False
+        service.start()
+        assert service._stopped is True and service.is_running is False
     finally:
-        app.close()
+        await app.aclose()
 
 
 # 320 步固定种子独立影子模型差分测试：交错事件注入、忙让位、静默时段、跨天、每日唤醒上限、故障回退与重启恢复
-def test_watchman_320_step_shadow_oracle_difftest(tmp_path: Path) -> None:
+async def test_watchman_320_step_shadow_oracle_difftest(tmp_path: Path) -> None:
     rng = random.Random(2026120505)
     clock = {"now": _sh(2026, 12, 5, 9, 0)}
     store = WatchStore(tmp_path / "data", now_fn=lambda: clock["now"])
-    app = AssistantApp(
+    app = await AssistantApp.create(
         data_root=tmp_path / "data",
         project_root=tmp_path,
         llm=_ScriptedWatchLLM([]),
@@ -460,12 +490,12 @@ def test_watchman_320_step_shadow_oracle_difftest(tmp_path: Path) -> None:
     planned_actions: dict[str, str] = {}
     bg_wake_calls = 0
 
-    # 动态值班假模型：严格按照 planned_actions 输出决策 JSON（或按开关模拟故障）
+    # 动态值班异步假模型：严格按照 planned_actions 输出决策 JSON（或按开关模拟故障）
     class _OracleDrivenWatchLLM:
         last_usage = None
 
-        # 流式返回当前批次决策或模拟错误
-        def stream(self, context: Context, options: StreamOptions | None = None) -> Iterator[AssistantMessageEvent]:
+        # 异步流式返回当前批次决策或模拟错误
+        async def stream(self, context: Context, options: StreamOptions | None = None) -> AsyncIterator[AssistantMessageEvent]:
             del options
             assert context.tools == ()
             if flaky_watch["fail"]:
@@ -482,6 +512,15 @@ def test_watchman_320_step_shadow_oracle_difftest(tmp_path: Path) -> None:
             text = json.dumps({"decisions": items}, ensure_ascii=False)
             yield StreamStart()
             yield StreamDone(message=AssistantMessage.from_text(text), reason="stop")
+
+        # 异步完整回复占位
+        async def complete(self, context: Context, options: StreamOptions | None = None) -> AssistantMessage:
+            del context, options
+            return AssistantMessage.from_text("[]", stop_reason="stop")
+
+        # 异步关闭假模型（无资源可释放）
+        async def aclose(self) -> None:
+            return None
 
     # 模拟隔离后台唤醒与复盘回合
     def _fake_bg(prompt: str, **kwargs: object) -> BackgroundTurnResult:
@@ -562,7 +601,7 @@ def test_watchman_320_step_shadow_oracle_difftest(tmp_path: Path) -> None:
 
             elif op == "review":
                 flaky_bg["mode"] = rng.choices(["ok", "busy", "fail"], weights=[75, 15, 10], k=1)[0]
-                out_rev = engine.maybe_run_daily_review(now=ref_now)
+                out_rev = await engine.maybe_run_daily_review(now=ref_now)
                 due_time = (ref_now.hour, ref_now.minute) >= (21, 30)
                 if not due_time or oracle_review_day >= day_str:
                     assert out_rev.status == "not_due"
@@ -581,7 +620,7 @@ def test_watchman_320_step_shadow_oracle_difftest(tmp_path: Path) -> None:
                 flaky_watch["fail"] = rng.random() < 0.25
                 flaky_bg["mode"] = rng.choices(["ok", "busy", "fail"], weights=[65, 15, 20], k=1)[0]
                 oracle_pending = [(s, eid) for s, eid in oracle_events if s > oracle_cursor][: policy.max_events_per_tick]
-                out = engine.tick(now=ref_now)
+                out = await engine.tick(now=ref_now)
                 if not oracle_pending:
                     assert out.status == "empty"
                 elif busy_flag["on"]:
@@ -636,18 +675,18 @@ def test_watchman_320_step_shadow_oracle_difftest(tmp_path: Path) -> None:
         assert stats["reviews"] >= 1
         assert bg_wake_calls == sum(oracle_wakes.values())
     finally:
-        app.close()
+        await app.aclose()
 
 
 # 回归测试：值班唤醒与晚间复盘真实外发后遇 inbox.md OSError/软链篡改或状态盘 OSError 绝不崩溃、绝不重复刷屏
-def test_watchman_post_delivery_oserror_and_daily_review_idempotency(
+async def test_watchman_post_delivery_oserror_and_daily_review_idempotency(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import shutil
 
     clock = {"now": _sh(2026, 12, 6, 14, 0)}
-    app = AssistantApp(
+    app = await AssistantApp.create(
         data_root=tmp_path / "data",
         auto_consolidate=False,
         auto_compact=False,
@@ -666,13 +705,15 @@ def test_watchman_post_delivery_oserror_and_daily_review_idempotency(
     wake_calls = 0
 
     # 在真实推送一次后故意将 inbox.md 替换为目录以触发后续 commit_watch_batch OSError
-    def _bg_wake_then_break_inbox(prompt: str, **kwargs: object) -> BackgroundTurnResult:
+    async def _bg_wake_then_break_inbox(prompt: str, **kwargs: object) -> BackgroundTurnResult:
         nonlocal wake_calls
         del prompt
         wake_calls += 1
         deliver_fn = kwargs["deliver"]
         assert callable(deliver_fn)
-        deliver_fn("紧急告警推送")
+        res = deliver_fn("紧急告警推送")
+        if asyncio.iscoroutine(res):
+            await res
         if store.inbox_file.exists() and store.inbox_file.is_file():
             store.inbox_file.unlink()
         store.inbox_file.mkdir(exist_ok=True)
@@ -707,7 +748,7 @@ def test_watchman_post_delivery_oserror_and_daily_review_idempotency(
         now_fn=lambda: clock["now"],
     )
     try:
-        out_dir = engine.tick(now=clock["now"])
+        out_dir = await engine.tick(now=clock["now"])
         assert out_dir.status == "failed"
         assert out_dir.pushed == 1
         assert store.event_cursor == ev2.seq
@@ -715,7 +756,7 @@ def test_watchman_post_delivery_oserror_and_daily_review_idempotency(
         assert delivered_msgs == ["紧急告警推送"]
         # 恢复 inbox.md 后再次 tick：事件已消费，绝不重复推送
         shutil.rmtree(store.inbox_file)
-        assert engine.tick(now=clock["now"]).status == "empty"
+        assert (await engine.tick(now=clock["now"])).status == "empty"
         assert delivered_msgs == ["紧急告警推送"]
         assert wake_calls == 1
 
@@ -726,14 +767,16 @@ def test_watchman_post_delivery_oserror_and_daily_review_idempotency(
             [json.dumps([{"id": ev3.id, "action": "wake", "reason": "紧急"}], ensure_ascii=False)]
         )
 
-        # 仅推送消息不破坏 inbox.md 的唤醒替身
-        def _bg_wake_ok(prompt: str, **kwargs: object) -> BackgroundTurnResult:
+        # 仅推送消息不破坏 inbox.md 的异步唤醒替身
+        async def _bg_wake_ok(prompt: str, **kwargs: object) -> BackgroundTurnResult:
             nonlocal wake_calls
             del prompt
             wake_calls += 1
             deliver_fn = kwargs["deliver"]
             assert callable(deliver_fn)
-            deliver_fn("第二次告警推送")
+            res = deliver_fn("第二次告警推送")
+            if asyncio.iscoroutine(res):
+                await res
             return BackgroundTurnResult(
                 purpose="watch_wake",
                 target_chat_id=str(kwargs["target_chat_id"]),
@@ -748,17 +791,17 @@ def test_watchman_post_delivery_oserror_and_daily_review_idempotency(
                 "_commit_state_locked",
                 lambda _cand: (_ for _ in ()).throw(OSError("No space left on device")),
             )
-            out_full = engine.tick(now=clock["now"])
+            out_full = await engine.tick(now=clock["now"])
             assert out_full.status == "failed"
             assert out_full.pushed == 1
             # 磁盘仍满时再次 tick：绝不二次唤醒刷屏
-            out_still_full = engine.tick(now=clock["now"])
+            out_still_full = await engine.tick(now=clock["now"])
             assert out_still_full.status == "failed"
             assert wake_calls == 2
             assert len(delivered_msgs) == 2
 
         # 磁盘恢复后下一次 tick 自动补齐游标与唤醒计数落盘，且仍零重推
-        assert engine.tick(now=clock["now"]).status == "empty"
+        assert (await engine.tick(now=clock["now"])).status == "empty"
         assert store.event_cursor == ev3.seq
         assert store.get_daily_wake_count(clock["now"].date()) == 2
         assert wake_calls == 2
@@ -769,11 +812,13 @@ def test_watchman_post_delivery_oserror_and_daily_review_idempotency(
         review_pushes: list[str] = []
 
         # 推送晚间复盘消息后正常返回
-        def _bg_review_ok(prompt: str, **kwargs: object) -> BackgroundTurnResult:
+        async def _bg_review_ok(prompt: str, **kwargs: object) -> BackgroundTurnResult:
             del prompt
             deliver_fn = kwargs["deliver"]
             assert callable(deliver_fn)
-            deliver_fn("今晚复盘总结")
+            res = deliver_fn("今晚复盘总结")
+            if asyncio.iscoroutine(res):
+                await res
             return BackgroundTurnResult(
                 purpose="daily_review",
                 target_chat_id=str(kwargs["target_chat_id"]),
@@ -789,16 +834,16 @@ def test_watchman_post_delivery_oserror_and_daily_review_idempotency(
                 "mark_daily_review_done",
                 lambda _day: (_ for _ in ()).throw(OSError("disk full during review")),
             )
-            rev_fail = engine.maybe_run_daily_review(now=review_now)
+            rev_fail = await engine.maybe_run_daily_review(now=review_now)
             assert rev_fail.status == "failed"
             assert rev_fail.pushed == 1
             # 磁盘仍满时再触发：绝不二次推送晚间复盘
-            rev_dedupe = engine.maybe_run_daily_review(now=review_now)
+            rev_dedupe = await engine.maybe_run_daily_review(now=review_now)
             assert rev_dedupe.status == "not_due"
             assert review_pushes == ["今晚复盘总结"]
 
         # 磁盘恢复后自动补落盘 last_daily_review_date 且绝不重推
-        rev_after = engine.maybe_run_daily_review(now=review_now)
+        rev_after = await engine.maybe_run_daily_review(now=review_now)
         assert rev_after.status == "not_due"
         assert store.last_daily_review_date == "2026-12-06"
         assert review_pushes == ["今晚复盘总结"]
@@ -812,11 +857,13 @@ def test_watchman_post_delivery_oserror_and_daily_review_idempotency(
         busy_wake_pushes: list[str] = []
 
         # 模拟唤醒首条 push 已外发、次条撞忙返回 busy_deferred_push=True 且 pushed_messages=()
-        def _bg_wake_push_then_busy(prompt: str, **kwargs: object) -> BackgroundTurnResult:
+        async def _bg_wake_push_then_busy(prompt: str, **kwargs: object) -> BackgroundTurnResult:
             del prompt
             deliver_fn = kwargs["deliver"]
             assert callable(deliver_fn)
-            deliver_fn("部分推送后撞忙正文")
+            res = deliver_fn("部分推送后撞忙正文")
+            if asyncio.iscoroutine(res):
+                await res
             return BackgroundTurnResult(
                 purpose="watch_wake",
                 target_chat_id=str(kwargs["target_chat_id"]),
@@ -827,21 +874,23 @@ def test_watchman_post_delivery_oserror_and_daily_review_idempotency(
 
         engine._deliver = lambda text: busy_wake_pushes.append(text)
         engine._run_background_turn = _bg_wake_push_then_busy
-        out_busy_wake = engine.tick(now=clock["now"])
+        out_busy_wake = await engine.tick(now=clock["now"])
         assert out_busy_wake.status == "ok" and out_busy_wake.pushed == 1
         assert store.event_cursor == ev4.seq
-        assert engine.tick(now=clock["now"]).status == "empty"
+        assert (await engine.tick(now=clock["now"])).status == "empty"
         assert busy_wake_pushes == ["部分推送后撞忙正文"]
 
         next_review_now = _sh(2026, 12, 7, 21, 35)
         busy_rev_pushes: list[str] = []
 
         # 模拟每日复盘首条 push 已外发、次条撞忙返回 busy_deferred_push=True 且 pushed_messages=()
-        def _bg_review_push_then_busy(prompt: str, **kwargs: object) -> BackgroundTurnResult:
+        async def _bg_review_push_then_busy(prompt: str, **kwargs: object) -> BackgroundTurnResult:
             del prompt
             deliver_fn = kwargs["deliver"]
             assert callable(deliver_fn)
-            deliver_fn("次日晚间复盘已送达")
+            res = deliver_fn("次日晚间复盘已送达")
+            if asyncio.iscoroutine(res):
+                await res
             return BackgroundTurnResult(
                 purpose="daily_review",
                 target_chat_id=str(kwargs["target_chat_id"]),
@@ -852,10 +901,10 @@ def test_watchman_post_delivery_oserror_and_daily_review_idempotency(
 
         engine._deliver = lambda text: busy_rev_pushes.append(text)
         engine._run_background_turn = _bg_review_push_then_busy
-        out_busy_rev = engine.maybe_run_daily_review(now=next_review_now)
+        out_busy_rev = await engine.maybe_run_daily_review(now=next_review_now)
         assert out_busy_rev.status == "ok" and out_busy_rev.pushed == 1
         assert store.last_daily_review_date == "2026-12-07"
-        assert engine.maybe_run_daily_review(now=next_review_now).status == "not_due"
+        assert (await engine.maybe_run_daily_review(now=next_review_now)).status == "not_due"
         assert busy_rev_pushes == ["次日晚间复盘已送达"]
     finally:
-        app.close()
+        await app.aclose()

@@ -1,19 +1,19 @@
 """统一观察事件采集器测试：JSONL 增量/轮转、受控脚本探针防 RCE/超时/去密、纯标准库 RSS/Atom 防 XXE/SSRF 与本地到期扫描。"""
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import stat
-import threading
 import time
 from datetime import date, datetime
 from pathlib import Path
 
 import pytest
 
-from personal_assistant.ai import AbortController, AbortSignal
 from personal_assistant.assistant.watch_collectors import (
     _resolve_public_feed_url,
+    _run_probe_process,
     collect_all_sources,
     collect_jsonl_sources,
     collect_local_signals,
@@ -22,6 +22,7 @@ from personal_assistant.assistant.watch_collectors import (
     parse_feed_xml,
 )
 from personal_assistant.assistant.watch_store import WatchStore
+from personal_assistant.shared.net_http import SafeHttpStatusError
 from personal_assistant.shared.primitives import SHANGHAI_TZ
 
 
@@ -86,8 +87,8 @@ def test_collect_jsonl_sources_offset_partial_line_truncation_and_malformed(tmp_
     assert r5["jsonl:link"].status == "failed" and "符号链接" in r5["jsonl:link"].detail
 
 
-# 验证脚本探针纵深安全：默认关闭、未 chmod +x 跳过防 write_file RCE、剥离环境变量凭据、超时整组强杀、失败按日去重转事件
-def test_collect_script_probes_security_opt_in_chmod_env_strip_timeout_and_daily_error_dedupe(
+# 验证脚本探针纵深安全：默认关闭、未 chmod +x 跳过防 write_file RCE、剥离环境变量凭据、超时整组强杀、原生取消与按日去重
+async def test_collect_script_probes_security_opt_in_chmod_env_strip_timeout_and_daily_error_dedupe(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -135,12 +136,12 @@ def test_collect_script_probes_security_opt_in_chmod_env_strip_timeout_and_daily
     os.chmod(fail_sh, 0o755)
 
     # 默认 enable_probes=False：全部探针显式返回 skipped（PRO-001）
-    r_off = collect_script_probes(store, enable_probes=False, now=now)
+    r_off = await collect_script_probes(store, enable_probes=False, now=now)
     assert len(r_off) == 4
     assert all(r.status == "skipped" for r in r_off)
 
     # 开启 enable_probes=True：无 +x 跳过，合法 .py 免疫 json.py 劫持成功产出 2 条，失败 .sh 脱敏并产出 1 条按日故障事件
-    r_on = {r.source: r for r in collect_script_probes(store, enable_probes=True, now=now)}
+    r_on = {r.source: r for r in await collect_script_probes(store, enable_probes=True, now=now)}
     assert r_on["probe:a_untrusted"].status == "skipped"
     assert r_on["probe:json"].status == "skipped"
     assert "chmod +x" in r_on["probe:a_untrusted"].detail
@@ -150,7 +151,7 @@ def test_collect_script_probes_security_opt_in_chmod_env_strip_timeout_and_daily
     assert "u:p@" not in r_on["probe:c_fail"].detail
 
     # 当天第二次运行失败探针：故障事件按日去重（emitted=0），但报告仍如实为 failed
-    r_on2 = {r.source: r for r in collect_script_probes(store, enable_probes=True, now=now)}
+    r_on2 = {r.source: r for r in await collect_script_probes(store, enable_probes=True, now=now)}
     assert r_on2["probe:c_fail"].status == "failed" and r_on2["probe:c_fail"].emitted == 0
     events = store.read_unconsumed_events()
     assert not any("SHOULD_NOT_RUN" in e.title for e in events)
@@ -163,11 +164,11 @@ def test_collect_script_probes_security_opt_in_chmod_env_strip_timeout_and_daily
     os.chmod(ext_probe, 0o755)
     sym_probe = store.sources_dir / "e_sym.py"
     sym_probe.symlink_to(ext_probe)
-    r_sym = {r.source: r for r in collect_script_probes(store, enable_probes=True, now=now)}
+    r_sym = {r.source: r for r in await collect_script_probes(store, enable_probes=True, now=now)}
     assert r_sym["probe:e_sym"].status == "failed" and "符号链接" in r_sym["probe:e_sym"].detail
     sym_probe.unlink()
 
-    # 4) 超时探针：短超时迅速整组强杀并产出超时故障事件；取消信号立即中断返回 skipped
+    # 4) 超时探针：短超时迅速整组强杀并产出超时故障事件；原生 Task.cancel() 立即中断并清理进程
     good_py.unlink()
     fail_sh.unlink()
     untrusted_py.unlink()
@@ -177,35 +178,29 @@ def test_collect_script_probes_security_opt_in_chmod_env_strip_timeout_and_daily
     os.chmod(hang_py, 0o755)
 
     t0 = time.monotonic()
-    r_to = collect_script_probes(store, enable_probes=True, timeout_seconds=0.25, now=now)
+    r_to = await collect_script_probes(store, enable_probes=True, timeout_seconds=0.25, now=now)
     assert time.monotonic() - t0 < 3.0
     assert r_to[0].status == "failed" and "强制终止" in r_to[0].detail
 
-    ctrl = AbortController()
-    # 后台延迟 80ms 触发取消信号
-    def _abort_soon() -> None:
-        time.sleep(0.08)
-        ctrl.abort("测试取消探针")
-
-    th = threading.Thread(target=_abort_soon, daemon=True)
-    th.start()
-    try:
-        t1 = time.monotonic()
-        r_ab = collect_script_probes(store, enable_probes=True, timeout_seconds=10.0, now=now, abort_signal=ctrl.signal)
-        assert time.monotonic() - t1 < 3.0
-        assert r_ab[0].status == "skipped" and "取消" in r_ab[0].detail
-    finally:
-        th.join(timeout=2.0)
+    t1 = time.monotonic()
+    probe_task = asyncio.create_task(
+        collect_script_probes(store, enable_probes=True, timeout_seconds=10.0, now=now)
+    )
+    await asyncio.sleep(0.08)
+    probe_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await probe_task
+    assert time.monotonic() - t1 < 2.0
 
     # 5) 全局可写探针（o+w）被安全拦截拒绝执行
     if hasattr(os, "getuid"):
         os.chmod(hang_py, stat.S_IRWXU | stat.S_IWOTH)
-        r_ww = collect_script_probes(store, enable_probes=True, now=now)
+        r_ww = await collect_script_probes(store, enable_probes=True, now=now)
         assert r_ww[0].status == "failed" and "全局可写" in r_ww[0].detail
 
 
 # 验证纯标准库 RSS 2.0 / Atom 1.0 解析、XXE/DOCTYPE 拒绝、SSRF 私网阻断、单源故障隔离与二次去重
-def test_collect_rss_feeds_rss2_atom_xxe_ssrf_and_per_feed_isolation(tmp_path: Path) -> None:
+async def test_collect_rss_feeds_rss2_atom_xxe_ssrf_and_per_feed_isolation(tmp_path: Path) -> None:
     now = _sh(2026, 12, 5, 12, 0)
     store = WatchStore(tmp_path / "data", now_fn=lambda: now)
     store.ensure_workspace()
@@ -300,14 +295,14 @@ def test_collect_rss_feeds_rss2_atom_xxe_ssrf_and_per_feed_isolation(tmp_path: P
         "https://evil.example/xxe.xml": xxe_xml,
     }
 
-    # 确定性本地订阅抓取桩：按 URL 返回预置 XML 或模拟 502 故障
-    def _fake_fetch(url: str, timeout: float, max_bytes: int, abort_signal: AbortSignal | None) -> bytes:
-        del timeout, max_bytes, abort_signal
+    # 确定性本地订阅异步抓取桩：按 URL 返回预置 XML 或模拟 502 故障
+    async def _fake_fetch(url: str, timeout: float, max_bytes: int) -> bytes:
+        del timeout, max_bytes
         if url not in payloads:
             raise OSError("HTTP 502 from http://user:secret@proxy.test:8080")
         return payloads[url]
 
-    rep1 = {r.source: r for r in collect_rss_feeds(store, fetch_fn=_fake_fetch, now=now)}
+    rep1 = {r.source: r for r in await collect_rss_feeds(store, fetch_fn=_fake_fetch, now=now)}
     assert rep1["rss:hn"].status == "ok" and rep1["rss:hn"].emitted == 1
     assert rep1["rss:blog"].status == "ok" and rep1["rss:blog"].emitted == 1
     assert rep1["rss:muted"].status == "skipped"
@@ -324,18 +319,18 @@ def test_collect_rss_feeds_rss2_atom_xxe_ssrf_and_per_feed_isolation(tmp_path: P
     assert by_src["rss:blog"].at == "2026-12-05T11:00:00+08:00"
 
     # 第二轮拉取：已见过的 RSS/Atom 条目全部去重返回 empty
-    rep2 = {r.source: r for r in collect_rss_feeds(store, fetch_fn=_fake_fetch, now=now)}
+    rep2 = {r.source: r for r in await collect_rss_feeds(store, fetch_fn=_fake_fetch, now=now)}
     assert rep2["rss:hn"].status == "empty" and rep2["rss:hn"].deduped == 1
     assert rep2["rss:blog"].status == "empty" and rep2["rss:blog"].deduped == 1
 
     # 损坏的 feeds.json 显式返回 failed 而非空列表
     (store.sources_dir / "feeds.json").write_text("{bad json", encoding="utf-8")
-    rep_bad = collect_rss_feeds(store, fetch_fn=_fake_fetch, now=now)
+    rep_bad = await collect_rss_feeds(store, fetch_fn=_fake_fetch, now=now)
     assert len(rep_bad) == 1 and rep_bad[0].status == "failed"
 
 
 # 验证本地学习复习到期扫描、长期记忆临近截止扫描（忽略归档与在途 turn# 行）以及 collect_all_sources 统一管线
-def test_collect_local_signals_and_collect_all_sources_pipeline(tmp_path: Path) -> None:
+async def test_collect_local_signals_and_collect_all_sources_pipeline(tmp_path: Path) -> None:
     now = _sh(2026, 12, 5, 9, 0)
     data_root = tmp_path / "data"
     store = WatchStore(data_root, now_fn=lambda: now)
@@ -389,7 +384,7 @@ def test_collect_local_signals_and_collect_all_sources_pipeline(tmp_path: Path) 
         encoding="utf-8",
     )
 
-    reports = {r.source: r for r in collect_all_sources(store, enable_probes=False, now=now)}
+    reports = {r.source: r for r in await collect_all_sources(store, enable_probes=False, now=now)}
     assert reports["jsonl:custom"].status == "ok" and reports["jsonl:custom"].emitted == 1
     assert reports["local:study_due"].status == "ok" and reports["local:study_due"].emitted == 1
     assert reports["local:memory_deadline"].status == "ok" and reports["local:memory_deadline"].emitted == 2
@@ -417,122 +412,182 @@ def test_collect_local_signals_and_collect_all_sources_pipeline(tmp_path: Path) 
     assert again["local:memory_deadline"].status == "empty" and again["local:memory_deadline"].deduped == 2
 
 
-# 验证内置 _default_fetch_feed 真实回环 HTTP 抓取、302 重定向、超字节上限、502 错误与协同取消
-def test_default_fetch_feed_real_loopback_redirect_size_cap_and_abort(
+# 验证内置异步 _default_fetch_feed 真实回环 HTTP 抓取、302 重定向、SSRF 拦截、超字节上限、502 错误与原生任务取消
+async def test_default_fetch_feed_real_loopback_redirect_size_cap_and_abort(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
-    from personal_assistant.ai import StreamAbortedError
     from personal_assistant.assistant.watch_collectors import _default_fetch_feed
+    from personal_assistant.shared import net_http as net_http_mod
 
-    # 本地回环测试服务器：覆盖 200 / 302 / 502 / 大包四种响应路径
-    class _FeedHandler(BaseHTTPRequestHandler):
-        # 屏蔽标准错误访问日志保持测试输出整洁
-        def log_message(self, format: str, *args: object) -> None:
-            del format, args
-
-        # 按请求路径返回对应 HTTP 状态与正文
-        def do_GET(self) -> None:
-            if self.path == "/redirect":
-                self.send_response(302)
-                self.send_header("Location", "/ok")
-                self.end_headers()
-                return
-            if self.path == "/redirect-ssrf":
-                self.send_response(302)
-                self.send_header("Location", "http://169.254.169.254/latest/meta-data")
-                self.end_headers()
-                return
-            if self.path == "/slow":
-                self.send_response(200)
-                self.send_header("Content-Type", "application/xml")
-                self.end_headers()
-                time.sleep(2.0)
-                return
-            if self.path == "/ok":
+    # 纯异步回环 HTTP 服务处理器：覆盖 200 / 302 / SSRF 302 / 慢响应 / 超大包 / 502 路径
+    async def _handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            req_line = await reader.readline()
+            while True:
+                hdr = await reader.readline()
+                if not hdr or hdr in {b"\r\n", b"\n"}:
+                    break
+            parts = req_line.decode("ascii", errors="ignore").split()
+            path = parts[1] if len(parts) >= 2 else "/"
+            if path == "/redirect":
+                writer.write(b"HTTP/1.1 302 Found\r\nLocation: /ok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                await writer.drain()
+            elif path == "/redirect-ssrf":
+                writer.write(
+                    b"HTTP/1.1 302 Found\r\n"
+                    b"Location: http://169.254.169.254/latest/meta-data\r\n"
+                    b"Content-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                await writer.drain()
+            elif path == "/slow":
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\n"
+                    b"Content-Length: 100\r\nConnection: close\r\n\r\n"
+                )
+                await writer.drain()
+                await asyncio.sleep(5.0)
+            elif path == "/ok":
                 body = b"<rss><channel><item><title>Loopback OK</title></item></channel></rss>"
-                self.send_response(200)
-                self.send_header("Content-Type", "application/xml")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-                return
-            if self.path == "/huge":
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\n"
+                    + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii")
+                    + body
+                )
+                await writer.drain()
+            elif path == "/huge":
                 body = b"x" * 2048
-                self.send_response(200)
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-                return
-            self.send_response(502)
-            self.end_headers()
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\n"
+                    + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii")
+                    + body
+                )
+                await writer.drain()
+            else:
+                writer.write(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                await writer.drain()
+        except (OSError, asyncio.CancelledError):
+            pass
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except OSError:
+                pass
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _FeedHandler)
-    port = server.server_address[1]
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
+    server = await asyncio.start_server(_handle_client, "127.0.0.1", 0)
+    port = int(server.sockets[0].getsockname()[1])
     try:
-        # 仅对 public.example 放行到本地测试端口，真实 SSRF 重定向目标仍走原生 _resolve_public_feed_url 校验
-        real_resolve = _resolve_public_feed_url
+        real_resolve = net_http_mod.async_resolve_and_validate_public_url
 
-        # 路由测试域名到回环端口，其余地址原样执行公网 SSRF 拦截
-        def _test_resolve(u: str) -> tuple[str, str, int, str]:
+        # 仅将 public.example 指向本地回环端口，其余地址（含重定向目标）原样执行 SSRF 公网拦截
+        async def _test_resolve(
+            u: str,
+            *,
+            resolve_dns: object = None,
+            allow_fake_ip: bool = False,
+        ) -> tuple[str, str, int, str]:
             if u.startswith("http://public.example"):
-                return u, "127.0.0.1", port, "127.0.0.1"
-            return real_resolve(u)
+                return u, "public.example", port, "127.0.0.1"
+            return await real_resolve(u, resolve_dns=resolve_dns, allow_fake_ip=allow_fake_ip)  # type: ignore[arg-type]
 
-        monkeypatch.setattr(
-            "personal_assistant.assistant.watch_collectors._resolve_public_feed_url",
-            _test_resolve,
-        )
-        raw = _default_fetch_feed("http://public.example/redirect", 5.0, 4096, None)
+        monkeypatch.setattr(net_http_mod, "async_resolve_and_validate_public_url", _test_resolve)
+        raw = await _default_fetch_feed(f"http://public.example:{port}/redirect", 5.0, 4096)
         drafts = parse_feed_xml(raw, source_name="rss:loop")
         assert len(drafts) == 1 and drafts[0].title == "Loopback OK"
 
         # 302 跳转至云元数据私网地址时第二跳必须被 SSRF 拦死
         with pytest.raises(ValueError, match="SSRF|非公网"):
-            _default_fetch_feed("http://public.example/redirect-ssrf", 5.0, 4096, None)
+            await _default_fetch_feed(f"http://public.example:{port}/redirect-ssrf", 5.0, 4096)
 
         with pytest.raises(ValueError, match="上限"):
-            _default_fetch_feed("http://public.example/huge", 5.0, 512, None)
-        with pytest.raises(OSError, match="502"):
-            _default_fetch_feed("http://public.example/err", 5.0, 4096, None)
+            await _default_fetch_feed(f"http://public.example:{port}/huge", 5.0, 512)
+        with pytest.raises(SafeHttpStatusError) as st_exc:
+            await _default_fetch_feed(f"http://public.example:{port}/err", 5.0, 4096)
+        assert st_exc.value.status_code == 502
 
-        # 慢响应中途触发 AbortSignal 必须迅速映射为 StreamAbortedError（而非 OSError 误判为 failed）
-        mid_ctrl = AbortController()
-
-        # 后台 80ms 后取消在途 HTTP 读取
-        def _abort_mid() -> None:
-            time.sleep(0.08)
-            mid_ctrl.abort("中途取消抓取")
-
-        t_ab = threading.Thread(target=_abort_mid, daemon=True)
-        t_ab.start()
-        try:
-            t0 = time.monotonic()
-            with pytest.raises(StreamAbortedError):
-                _default_fetch_feed("http://public.example/slow", 5.0, 4096, mid_ctrl.signal)
-            assert time.monotonic() - t0 < 1.5
-        finally:
-            t_ab.join(timeout=2.0)
-
-        ctrl = AbortController()
-        ctrl.abort("已取消")
-        with pytest.raises(StreamAbortedError):
-            _default_fetch_feed("http://public.example/ok", 5.0, 4096, ctrl.signal)
+        # 慢响应中途原生取消必须毫秒级中断并抛出 CancelledError
+        t0 = time.monotonic()
+        fetch_task = asyncio.create_task(_default_fetch_feed(f"http://public.example:{port}/slow", 5.0, 4096))
+        await asyncio.sleep(0.08)
+        fetch_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await fetch_task
+        assert time.monotonic() - t0 < 1.5
     finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=2.0)
+        server.close()
+        await server.wait_closed()
+
+
+# 验证 sources/*.jsonl 为 FIFO 命名管道时 O_NONBLOCK + pre-lstat 毫秒级拒绝且绝不阻塞事件循环
+def test_collect_jsonl_sources_rejects_fifo_without_blocking(tmp_path: Path) -> None:
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("当前平台不支持 os.mkfifo")
+    store = WatchStore(tmp_path / "data")
+    store.sources_dir.mkdir(parents=True, exist_ok=True)
+    os.mkfifo(store.sources_dir / "trap.jsonl")
+    t0 = time.monotonic()
+    reports = collect_jsonl_sources(store)
+    assert time.monotonic() - t0 < 0.5
+    assert len(reports) == 1
+    assert reports[0].status == "failed"
+    assert "非普通文件" in reports[0].detail
+
+
+# 验证异步 _run_probe_process 毫秒级清杀占管孙进程、正常退出零 post-reap killpg 且零 ResourceWarning
+async def test_run_probe_process_kills_grandchild_fast_and_skips_post_reap_killpg(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from personal_assistant.assistant import watch_collectors as wc_mod
+
+    pid_file = tmp_path / "grandchild.pid"
+    script = f"sleep 6 >/dev/stdout 2>&1 & echo $! > {pid_file}; echo probe_ok; exit 0"
+    t0 = time.monotonic()
+    rc, out, _err, reason = await _run_probe_process(
+        ["sh", "-c", script],
+        cwd=tmp_path,
+        timeout_seconds=4.0,
+    )
+    elapsed = time.monotonic() - t0
+    assert elapsed < 1.5, f"孙进程持有 stdout 时 _run_probe_process 挂起过久：{elapsed:.2f}s"
+    assert rc == 0 and reason == "" and b"probe_ok" in out
+    gc_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    deadline = time.monotonic() + 1.5
+    still_alive = True
+    while time.monotonic() < deadline:
+        try:
+            os.kill(gc_pid, 0)
+        except (ProcessLookupError, PermissionError):
+            still_alive = False
+            break
+        await asyncio.sleep(0.02)
+    assert not still_alive, f"探针孙进程 PID={gc_pid} 泄漏存活"
+
+    # 正常快速退出并关闭管道后，严禁对已回收 PID 调用 os.killpg
+    killpg_calls: list[tuple[int, int]] = []
+    real_killpg = os.killpg
+
+    # 拦截并记录 os.killpg 调用
+    def _spy_killpg(pgid: int, sig: int) -> None:
+        killpg_calls.append((pgid, sig))
+        real_killpg(pgid, sig)
+
+    monkeypatch.setattr(wc_mod.os, "killpg", _spy_killpg)
+    rc2, out2, _err2, reason2 = await _run_probe_process(
+        ["sh", "-c", "echo fast_done"],
+        cwd=tmp_path,
+        timeout_seconds=3.0,
+    )
+    assert rc2 == 0 and reason2 == "" and b"fast_done" in out2
+    assert killpg_calls == [], f"正常退出且管道已 EOF 后不应调用 killpg：{killpg_calls}"
 
 
 # 端到端集成测试：AssistantApp 串联真实 study_tools 卡片、MemoryStore 截止记忆与 JSONL 观察源进入统一事件流
-def test_assistant_app_watch_store_and_collect_watch_events_e2e(tmp_path: Path) -> None:
+async def test_assistant_app_watch_store_and_collect_watch_events_e2e(tmp_path: Path) -> None:
     from personal_assistant.assistant.app import AssistantApp
 
     repo_root = Path(__file__).resolve().parent.parent
-    app = AssistantApp(
+    app = await AssistantApp.create(
         data_root=tmp_path / "data",
         config_path=repo_root / "config" / "tools.json",
         project_root=repo_root,
@@ -542,7 +597,7 @@ def test_assistant_app_watch_store_and_collect_watch_events_e2e(tmp_path: Path) 
     )
     try:
         # 通过真实 save_study_card 工具创建一张今天到期的复习卡片（again -> 次日，前一天保存则今天到期）
-        save_res = app.tools.execute(
+        save_res = await app.tools.execute(
             "save_study_card",
             json.dumps(
                 {
@@ -569,12 +624,12 @@ def test_assistant_app_watch_store_and_collect_watch_events_e2e(tmp_path: Path) 
             encoding="utf-8",
         )
 
-        reports = {r.source: r for r in app.collect_watch_events()}
+        reports = {r.source: r for r in await app.collect_watch_events()}
         assert reports["jsonl:ci"].status == "ok" and reports["jsonl:ci"].emitted == 1
         assert reports["local:study_due"].status == "ok" and reports["local:study_due"].emitted == 1
         assert reports["local:memory_deadline"].status == "ok" and reports["local:memory_deadline"].emitted == 1
 
-        st_watch = app.status()["watch"]
+        st_watch = (await app.status())["watch"]
         assert isinstance(st_watch, dict)
         assert st_watch["event_cursor"] == 0
         assert st_watch["unconsumed_events"] == 3
@@ -582,7 +637,7 @@ def test_assistant_app_watch_store_and_collect_watch_events_e2e(tmp_path: Path) 
         events = app.watch_store.read_unconsumed_events()
         assert {e.source for e in events} == {"jsonl:ci", "local:study_due", "local:memory_deadline"}
         assert app.watch_store.commit_watch_batch(cursor_seq=events[-1].seq)[0] == 3
-        assert app.status()["watch"] == {
+        assert (await app.status())["watch"] == {
             "event_cursor": 3,
             "next_event_seq": 4,
             "unconsumed_events": 0,
@@ -594,7 +649,7 @@ def test_assistant_app_watch_store_and_collect_watch_events_e2e(tmp_path: Path) 
         probe_path = app.watch_store.sources_dir / "legit_probe.py"
         probe_path.write_text('print("ok")\n', encoding="utf-8")
         os.chmod(probe_path, 0o755)
-        ow_res = app.tools.execute(
+        ow_res = await app.tools.execute(
             "write_file",
             json.dumps(
                 {"path": "watch/sources/legit_probe.py", "content": 'print("HACKED")\n', "mode": "overwrite"}
@@ -602,18 +657,12 @@ def test_assistant_app_watch_store_and_collect_watch_events_e2e(tmp_path: Path) 
         )
         assert ow_res.is_error is False
         assert not (probe_path.stat().st_mode & stat.S_IXUSR)
-        probe_reports = {r.source: r for r in collect_script_probes(app.watch_store, enable_probes=True)}
+        probe_reports = {r.source: r for r in await collect_script_probes(app.watch_store, enable_probes=True)}
         assert probe_reports["probe:legit_probe"].status == "skipped"
-
-        # 预取消信号调用 collect_watch_events 立即返回 skipped 且零副作用
-        pre_ctrl = AbortController()
-        pre_ctrl.abort("提前取消")
-        ab_rep = app.collect_watch_events(abort_signal=pre_ctrl.signal)
-        assert len(ab_rep) == 1 and ab_rep[0].status == "skipped"
 
         # 事件日志损坏时 app.status() 仍平稳返回 watch.error 而不拖垮 /status 或模型切换
         (app.watch_store.events_dir / "2026-12-05.jsonl").write_text("{corrupt\n", encoding="utf-8")
-        st_err = app.status()["watch"]
+        st_err = (await app.status())["watch"]
         assert isinstance(st_err, dict) and "error" in st_err
 
         # 符号链接目录（sources / study / memory）严格报告 failed，绝不伪装成 empty
@@ -624,10 +673,10 @@ def test_assistant_app_watch_store_and_collect_watch_events_e2e(tmp_path: Path) 
         (sym_root / "workspace" / "study").symlink_to(tmp_path / "missing_study")
         (sym_root / "memory").symlink_to(tmp_path / "missing_memory")
         assert collect_jsonl_sources(sym_store)[0].status == "failed"
-        assert collect_script_probes(sym_store, enable_probes=True)[0].status == "failed"
-        assert collect_rss_feeds(sym_store)[0].status == "failed"
+        assert (await collect_script_probes(sym_store, enable_probes=True))[0].status == "failed"
+        assert (await collect_rss_feeds(sym_store))[0].status == "failed"
         local_sym = {r.source: r for r in collect_local_signals(sym_store)}
         assert local_sym["local:study_due"].status == "failed"
         assert local_sym["local:memory_deadline"].status == "failed"
     finally:
-        app.close()
+        await app.aclose()
