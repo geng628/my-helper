@@ -1616,15 +1616,24 @@ class WebChannel:
             return Path(raw_path)
         return self._telegram_config_path
 
-    # 读取用于错误兜底脱敏的已存 Telegram 令牌与代理地址（容错损坏配置）
-    def _read_saved_tg_secrets(self, config_path: Path) -> tuple[TelegramStoredConfig | None, str, str]:
+    # 读取用于错误兜底脱敏的已存 Telegram 配置、令牌与代理地址（优先磁盘最新配置，缺省回退控制器内存态并容错损坏文件）
+    def _read_saved_tg_secrets(
+        self,
+        config_path: Path,
+        *,
+        controller: object | None = None,
+    ) -> tuple[TelegramStoredConfig | None, str, str]:
+        mem_raw = getattr(controller, "config", None)
+        mem_cfg = mem_raw if isinstance(mem_raw, TelegramStoredConfig) else None
+        saved: TelegramStoredConfig | None = None
         try:
             saved = load_telegram_config(config_path)
         except ValueError:
+            saved = None
+        effective = saved if saved is not None else mem_cfg
+        if effective is None:
             return None, "", ""
-        if saved is None:
-            return None, "", ""
-        return saved, saved.bot_token, saved.proxy_url
+        return effective, effective.bot_token, effective.proxy_url
 
     # 组装 Starlette 路由表并包裹纯 ASGI 安全边界中间件
     def _build_asgi_app(self) -> ASGIApp:
@@ -1938,6 +1947,9 @@ class WebChannel:
                             event_name="auth_expired",
                         )
                         break
+
+                    if isinstance(event, StateChanged) and event.scope == "tasks" and str(event.detail).startswith("bg_task:"):
+                        continue
 
                     ev_name, payload = _build_live_sse_payload(self._runtime, event)
                     yield _format_sse_frame(payload, event_name=ev_name)
@@ -2431,7 +2443,9 @@ class WebChannel:
         if controller is None:
             return self._json_response(200, _unavailable_telegram_status())
         config_path = self._resolve_telegram_config_path(controller)
-        saved, saved_token_for_redact, saved_proxy_for_redact = self._read_saved_tg_secrets(config_path)
+        saved, saved_token_for_redact, saved_proxy_for_redact = self._read_saved_tg_secrets(
+            config_path, controller=controller
+        )
         saved_api_for_redact = saved.api_base if saved is not None else ""
         snap = controller.status_snapshot()
         redacted = self._runtime.bus.redactor.redact_value(dict(snap))
@@ -2464,7 +2478,9 @@ class WebChannel:
         raw_token_for_redact = _extract_secret_for_redact(body, "bot_token")
         raw_proxy_for_redact = body.get("proxy_url") if isinstance(body.get("proxy_url"), str) else ""
         raw_api_for_redact = body.get("api_base") if isinstance(body.get("api_base"), str) else ""
-        saved, saved_token_for_redact, saved_proxy_for_redact = self._read_saved_tg_secrets(config_path)
+        saved, saved_token_for_redact, saved_proxy_for_redact = self._read_saved_tg_secrets(
+            config_path, controller=controller
+        )
         saved_api_for_redact = saved.api_base if saved is not None else ""
 
         try:
@@ -2550,7 +2566,9 @@ class WebChannel:
         raw_token_for_redact = _extract_secret_for_redact(body, "bot_token")
         raw_proxy_for_redact = body.get("proxy_url") if isinstance(body.get("proxy_url"), str) else ""
         raw_api_for_redact = body.get("api_base") if isinstance(body.get("api_base"), str) else ""
-        saved, saved_token_for_redact, saved_proxy_for_redact = self._read_saved_tg_secrets(config_path)
+        saved, saved_token_for_redact, saved_proxy_for_redact = self._read_saved_tg_secrets(
+            config_path, controller=controller
+        )
         saved_api_for_redact = saved.api_base if saved is not None else ""
 
         try:
@@ -2639,12 +2657,21 @@ class WebChannel:
             except ValueError:
                 if not has_explicit_token:
                     raise
+            if saved is None:
+                mem_raw = getattr(controller, "config", None)
+                if isinstance(mem_raw, TelegramStoredConfig):
+                    saved = mem_raw
             if saved is not None:
                 saved_token_for_redact = saved.bot_token
                 saved_proxy_for_redact = saved.proxy_url
                 saved_api_for_redact = saved.api_base
             cfg = _build_telegram_config_from_body(body, saved)
             tg_status = await controller.reconfigure(cfg)
+            if cfg.enabled:
+                wait_probe = getattr(controller, "wait_initial_probe", None)
+                if callable(wait_probe):
+                    await wait_probe(timeout=5.0)
+                    tg_status = controller.status_snapshot()
         except ValueError as exc:
             return self._json_response(
                 400,

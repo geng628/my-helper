@@ -437,6 +437,7 @@ class TelegramChannel:
         client_factory: TelegramClientFactory | None = None,
         retry_base_seconds: float = DEFAULT_RECONNECT_BASE_SECONDS,
         retry_max_seconds: float = DEFAULT_RECONNECT_MAX_SECONDS,
+        boot_error: str = "",
         log_stream: TextIO | None = None,
     ) -> None:
         base_sec = require_non_negative_float(retry_base_seconds, "retry_base_seconds")
@@ -467,15 +468,22 @@ class TelegramChannel:
 
         self._bus: EventBus | None = None
         self._registry: ChannelRegistry | None = None
-        self._state: ChannelState = (
-            "not_configured"
-            if config is None
-            else ("disabled" if not config.enabled else "stopped")
-        )
+        clean_boot_err = str(boot_error or "").strip()
+        if config is None and clean_boot_err:
+            self._state: ChannelState = "error"
+        elif config is None:
+            self._state = "not_configured"
+        elif not config.enabled:
+            self._state = "disabled"
+        else:
+            self._state = "stopped"
         self._bot_username: str = ""
-        self._last_error: str = ""
+        self._last_error: str = clean_boot_err if config is None else ""
         self._stopping: bool = False
         self._ready_event = asyncio.Event()
+        self._initial_probe_event = asyncio.Event()
+        if config is None or not config.enabled:
+            self._initial_probe_event.set()
         self._lifecycle_lock = asyncio.Lock()
         self._lifecycle_task: asyncio.Task[None] | None = None
         self._inbound_tasks: set[asyncio.Task[None]] = set()
@@ -483,6 +491,47 @@ class TelegramChannel:
         self._started_correlations: set[str] = set()
         self._secret_unsub: Callable[[], None] | None = None
         self._bus_unsubs: list[Callable[[], None]] = []
+
+    # 从 AssistantApp 自动装配 TelegramChannel：加载磁盘 telegram.json，损坏时脱敏记日志并置为 error 态不崩主循环
+    @classmethod
+    def from_app(
+        cls,
+        app: AssistantApp,
+        *,
+        config_path: Path | None = None,
+        offset_path: Path | None = None,
+        client_factory: TelegramClientFactory | None = None,
+        retry_base_seconds: float = DEFAULT_RECONNECT_BASE_SECONDS,
+        retry_max_seconds: float = DEFAULT_RECONNECT_MAX_SECONDS,
+        log_stream: TextIO | None = None,
+    ) -> TelegramChannel:
+        stream = log_stream if log_stream is not None else sys.stderr
+        base_cfg_dir = (
+            app.user_config_dir if app.user_config_dir is not None else (app.data_root / "config")
+        )
+        resolved_cfg_path = config_path if config_path is not None else (base_cfg_dir / "telegram.json")
+        saved: TelegramStoredConfig | None = None
+        boot_error = ""
+        try:
+            saved = load_telegram_config(resolved_cfg_path)
+        except ValueError as exc:
+            boot_error = app.bus.redactor.redact_text(redact_telegram_token(str(exc)))
+            print(
+                f"[proactive] 已存 Telegram 配置异常，将在网页设置页展示错误：{boot_error}",
+                file=stream,
+                flush=True,
+            )
+        return cls(
+            app=app,
+            config=saved,
+            config_path=resolved_cfg_path,
+            offset_path=offset_path,
+            client_factory=client_factory,
+            retry_base_seconds=retry_base_seconds,
+            retry_max_seconds=retry_max_seconds,
+            boot_error=boot_error,
+            log_stream=stream,
+        )
 
     # 返回当前已配置的规范化主会话标识（未配置时返回空串）
     @property
@@ -556,6 +605,15 @@ class TelegramChannel:
         wait_sec = require_non_negative_float(timeout, "timeout")
         try:
             await asyncio.wait_for(self._ready_event.wait(), timeout=wait_sec)
+            return True
+        except TimeoutError:
+            return False
+
+    # 等待首轮 getMe 探测落定（成功进入 running 或报错进入 error 即刻返回，供 Web 热配置及时反馈状态）
+    async def wait_initial_probe(self, *, timeout: float = 5.0) -> bool:
+        wait_sec = require_non_negative_float(timeout, "timeout")
+        try:
+            await asyncio.wait_for(self._initial_probe_event.wait(), timeout=wait_sec)
             return True
         except TimeoutError:
             return False
@@ -635,9 +693,9 @@ class TelegramChannel:
         self._bind_secret_supplier(bus, cfg)
 
         if cfg is None:
-            self._state = "not_configured"
+            self._state = "error" if self._last_error else "not_configured"
             self._bot_username = ""
-            self._last_error = ""
+            self._initial_probe_event.set()
             await self._emit_status()
             return
 
@@ -645,6 +703,7 @@ class TelegramChannel:
             self._state = "disabled"
             self._bot_username = ""
             self._last_error = ""
+            self._initial_probe_event.set()
             await self._emit_status()
             return
 
@@ -655,6 +714,7 @@ class TelegramChannel:
         self._state = "starting"
         self._bot_username = ""
         self._last_error = ""
+        self._initial_probe_event.clear()
         await self._emit_status()
         self._lifecycle_task = asyncio.create_task(
             self._run_lifecycle(cfg, client),
@@ -715,11 +775,12 @@ class TelegramChannel:
         self._started_correlations.clear()
         self._bot_username = ""
         if self._config is None:
-            self._state = "not_configured"
+            self._state = "error" if self._last_error else "not_configured"
         elif not self._config.enabled:
             self._state = "disabled"
         else:
             self._state = "stopped"
+        self._initial_probe_event.set()
         await self._emit_status()
 
     # 后台单协程全生命周期：先执行 getMe（瞬态指数退避 2s->60s、永久 401/403/404 立刻停试），就绪后进入长轮询
@@ -729,81 +790,87 @@ class TelegramChannel:
         client: TelegramClient,
     ) -> None:
         backoff = self._retry_base_seconds
-        while not self._stopping:
-            try:
-                me = await client.get_me()
-            except asyncio.CancelledError:
-                raise
-            except TelegramAPIError as exc:
-                if self._stopping:
-                    return
-                safe_err = self._redact(str(exc), cfg=cfg)
-                if not is_transient_telegram_error(exc):
+        try:
+            while not self._stopping:
+                try:
+                    me = await client.get_me()
+                except asyncio.CancelledError:
+                    raise
+                except TelegramAPIError as exc:
+                    if self._stopping:
+                        return
+                    safe_err = self._redact(str(exc), cfg=cfg)
+                    if not is_transient_telegram_error(exc):
+                        self._state = "error"
+                        self._bot_username = ""
+                        self._last_error = safe_err
+                        self._ready_event.clear()
+                        self._initial_probe_event.set()
+                        self._log(f"启动鉴权或配置失败，停止重连：{safe_err}", cfg=cfg)
+                        await self._emit_status()
+                        return
+                    wait_sec = resolve_telegram_retry_delay(exc.retry_after, backoff)
                     self._state = "error"
                     self._bot_username = ""
-                    self._last_error = safe_err
+                    self._last_error = f"{safe_err}{_RECONNECT_NOTE_SUFFIX}"
                     self._ready_event.clear()
-                    self._log(f"启动鉴权或配置失败，停止重连：{safe_err}", cfg=cfg)
+                    self._initial_probe_event.set()
+                    self._log(f"启动连接瞬态失败（{wait_sec:.1f}s 后后台自动重连）：{safe_err}", cfg=cfg)
                     await self._emit_status()
-                    return
-                wait_sec = resolve_telegram_retry_delay(exc.retry_after, backoff)
-                self._state = "error"
-                self._bot_username = ""
-                self._last_error = f"{safe_err}{_RECONNECT_NOTE_SUFFIX}"
-                self._ready_event.clear()
-                self._log(f"启动连接瞬态失败（{wait_sec:.1f}s 后后台自动重连）：{safe_err}", cfg=cfg)
-                await self._emit_status()
-                await asyncio.sleep(wait_sec)
-                backoff = min(self._retry_max_seconds, max(self._retry_base_seconds, backoff * 2.0))
-                continue
-            else:
-                self._bot_username = str(me.get("username") or me.get("id") or "bot")
-                self._state = "running"
-                self._last_error = ""
-                self._ready_event.set()
-                self._log(
-                    f"已连接 @{self._bot_username}，仅响应授权会话 chat_id={cfg.allowed_chat_id}"
-                    f"（主会话 {cfg.chat_id}）。",
-                    cfg=cfg,
-                )
-                await self._emit_status()
-                break
+                    await asyncio.sleep(wait_sec)
+                    backoff = min(self._retry_max_seconds, max(self._retry_base_seconds, backoff * 2.0))
+                    continue
+                else:
+                    self._bot_username = str(me.get("username") or me.get("id") or "bot")
+                    self._state = "running"
+                    self._last_error = ""
+                    self._ready_event.set()
+                    self._initial_probe_event.set()
+                    self._log(
+                        f"已连接 @{self._bot_username}，仅响应授权会话 chat_id={cfg.allowed_chat_id}"
+                        f"（主会话 {cfg.chat_id}）。",
+                        cfg=cfg,
+                    )
+                    await self._emit_status()
+                    break
 
-        poll_backoff = self._retry_base_seconds
-        while not self._stopping:
-            try:
-                await self.poll_once()
-                poll_backoff = self._retry_base_seconds
-            except asyncio.CancelledError:
-                raise
-            except TelegramAPIError as exc:
-                if self._stopping:
-                    return
-                safe_err = self._redact(str(exc), cfg=cfg)
-                if not is_transient_telegram_error(exc):
-                    self._state = "error"
-                    self._last_error = safe_err
-                    self._ready_event.clear()
-                    self._log(f"轮询遭遇永久错误，停止轮询：{safe_err}", cfg=cfg)
-                    await self._emit_status()
-                    return
-                wait_sec = resolve_telegram_retry_delay(exc.retry_after, poll_backoff)
-                self._log(f"轮询失败（{wait_sec:.1f}s 后重试）：{safe_err}", cfg=cfg)
-                await asyncio.sleep(wait_sec)
-                poll_backoff = min(
-                    self._retry_max_seconds,
-                    max(self._retry_base_seconds, poll_backoff * 2.0),
-                )
-            except Exception as exc:  # noqa: BLE001
-                if self._stopping:
-                    return
-                safe_err = self._redact(f"{type(exc).__name__}: {exc}", cfg=cfg)
-                self._log(f"轮询处理异常（{poll_backoff:.1f}s 后重试）：{safe_err}", cfg=cfg)
-                await asyncio.sleep(poll_backoff)
-                poll_backoff = min(
-                    self._retry_max_seconds,
-                    max(self._retry_base_seconds, poll_backoff * 2.0),
-                )
+            poll_backoff = self._retry_base_seconds
+            while not self._stopping:
+                try:
+                    await self.poll_once()
+                    poll_backoff = self._retry_base_seconds
+                except asyncio.CancelledError:
+                    raise
+                except TelegramAPIError as exc:
+                    if self._stopping:
+                        return
+                    safe_err = self._redact(str(exc), cfg=cfg)
+                    if not is_transient_telegram_error(exc):
+                        self._state = "error"
+                        self._last_error = safe_err
+                        self._ready_event.clear()
+                        self._log(f"轮询遭遇永久错误，停止轮询：{safe_err}", cfg=cfg)
+                        await self._emit_status()
+                        return
+                    wait_sec = resolve_telegram_retry_delay(exc.retry_after, poll_backoff)
+                    self._log(f"轮询失败（{wait_sec:.1f}s 后重试）：{safe_err}", cfg=cfg)
+                    await asyncio.sleep(wait_sec)
+                    poll_backoff = min(
+                        self._retry_max_seconds,
+                        max(self._retry_base_seconds, poll_backoff * 2.0),
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    if self._stopping:
+                        return
+                    safe_err = self._redact(f"{type(exc).__name__}: {exc}", cfg=cfg)
+                    self._log(f"轮询处理异常（{poll_backoff:.1f}s 后重试）：{safe_err}", cfg=cfg)
+                    await asyncio.sleep(poll_backoff)
+                    poll_backoff = min(
+                        self._retry_max_seconds,
+                        max(self._retry_base_seconds, poll_backoff * 2.0),
+                    )
+        finally:
+            self._initial_probe_event.set()
 
     # 运行中免重启热更新 Telegram 配置：在生命周期锁内原子停旧、落盘与按新配置拉起，杜绝并发热切裂脑
     async def reconfigure(
@@ -815,6 +882,7 @@ class TelegramChannel:
         if cfg is not None and not isinstance(cfg, TelegramStoredConfig):
             raise TypeError("cfg 必须是 TelegramStoredConfig 或 None。")
         async with self._lifecycle_lock:
+            self._last_error = ""
             await self._stop_locked()
             if cfg is not None and persist:
                 save_telegram_config(self._config_path, cfg)
@@ -828,6 +896,7 @@ class TelegramChannel:
                     self._state = "disabled"
                 else:
                     self._state = "stopped"
+                self._initial_probe_event.set()
             return self.status_snapshot()
 
     # 读取当前已生效或落盘保存的配置，供探测接口执行防令牌转发守卫与双密钥脱敏
