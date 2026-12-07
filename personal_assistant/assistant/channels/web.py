@@ -442,17 +442,19 @@ def _extract_secret_for_redact(body: dict[str, object], key: str) -> str:
     return clean
 
 
-# 过滤并脱敏错误文本中的多个候选 Telegram 令牌、代理凭据与总线活跃密钥
+# 过滤并脱敏错误文本中的多个候选 Telegram 令牌、代理/接口凭据与总线活跃密钥
 def _redact_error_with_tokens(
     message: str,
     *tokens: str,
     proxy_url: str = "",
     saved_proxy_url: str = "",
+    api_base: str = "",
+    saved_api_base: str = "",
     extra_redactor: Callable[[str], str] | None = None,
 ) -> str:
-    safe = redact_telegram_secrets(message, proxy_url=proxy_url)
-    if saved_proxy_url:
-        safe = redact_telegram_secrets(safe, proxy_url=saved_proxy_url)
+    safe = redact_telegram_secrets(message, proxy_url=proxy_url, api_base=api_base)
+    if saved_proxy_url or saved_api_base:
+        safe = redact_telegram_secrets(safe, proxy_url=saved_proxy_url, api_base=saved_api_base)
     for tok in tokens:
         clean = tok.strip()
         if clean:
@@ -460,6 +462,55 @@ def _redact_error_with_tokens(
     if extra_redactor is not None:
         safe = extra_redactor(safe)
     return safe
+
+
+# 递归脱敏任意 JSON 返回值中的字符串（叠加候选 Telegram 令牌、代理/接口凭据与总线 SecretRedactor）
+def _redact_value_with_tokens(
+    value: object,
+    *tokens: str,
+    proxy_url: str = "",
+    saved_proxy_url: str = "",
+    api_base: str = "",
+    saved_api_base: str = "",
+    extra_redactor: Callable[[str], str] | None = None,
+) -> object:
+    if isinstance(value, str):
+        return _redact_error_with_tokens(
+            value,
+            *tokens,
+            proxy_url=proxy_url,
+            saved_proxy_url=saved_proxy_url,
+            api_base=api_base,
+            saved_api_base=saved_api_base,
+            extra_redactor=extra_redactor,
+        )
+    if isinstance(value, Mapping):
+        return {
+            str(k): _redact_value_with_tokens(
+                v,
+                *tokens,
+                proxy_url=proxy_url,
+                saved_proxy_url=saved_proxy_url,
+                api_base=api_base,
+                saved_api_base=saved_api_base,
+                extra_redactor=extra_redactor,
+            )
+            for k, v in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [
+            _redact_value_with_tokens(
+                item,
+                *tokens,
+                proxy_url=proxy_url,
+                saved_proxy_url=saved_proxy_url,
+                api_base=api_base,
+                saved_api_base=saved_api_base,
+                extra_redactor=extra_redactor,
+            )
+            for item in value
+        ]
+    return value
 
 
 # 校验聊天请求中的可选 uploads 附件相对路径列表并拼装为附带工作区说明的回合输入文本
@@ -740,6 +791,9 @@ class _BuiltinTelegramConfigController:
         self._boot_task: asyncio.Task[None] | None = None
         self._lock = asyncio.Lock()
         self._closed: bool = False
+        self._unregister_redactor: Callable[[], None] = self._runtime.bus.redactor.register_supplier(
+            lambda: self._config.secret_values() if self._config is not None else ()
+        )
 
     # 返回当前脱敏后的 Telegram 状态快照（与前端表单和状态灯契约 100% 对齐）
     def status_snapshot(self) -> dict[str, object]:
@@ -876,9 +930,10 @@ class _BuiltinTelegramConfigController:
             )
         )
 
-    # 取消在途启动探测任务并标记控制器关闭（绝不阻塞停机路径）
+    # 取消在途启动探测任务、注销动态脱敏供应器并标记控制器关闭（绝不阻塞停机路径）
     async def aclose(self) -> None:
         self._closed = True
+        self._unregister_redactor()
         if self._boot_task is not None and not self._boot_task.done():
             self._boot_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -2375,8 +2430,18 @@ class WebChannel:
         controller = self._resolve_telegram_controller()
         if controller is None:
             return self._json_response(200, _unavailable_telegram_status())
+        config_path = self._resolve_telegram_config_path(controller)
+        saved, saved_token_for_redact, saved_proxy_for_redact = self._read_saved_tg_secrets(config_path)
+        saved_api_for_redact = saved.api_base if saved is not None else ""
         snap = controller.status_snapshot()
         redacted = self._runtime.bus.redactor.redact_value(dict(snap))
+        redacted = _redact_value_with_tokens(
+            redacted,
+            saved_token_for_redact,
+            saved_proxy_url=saved_proxy_for_redact,
+            saved_api_base=saved_api_for_redact,
+            extra_redactor=self._runtime.bus.redactor.redact_text,
+        )
         payload = redacted if isinstance(redacted, dict) else {}
         return self._json_response(200, {"available": True, **payload})
 
@@ -2398,7 +2463,9 @@ class WebChannel:
         config_path = self._resolve_telegram_config_path(controller)
         raw_token_for_redact = _extract_secret_for_redact(body, "bot_token")
         raw_proxy_for_redact = body.get("proxy_url") if isinstance(body.get("proxy_url"), str) else ""
+        raw_api_for_redact = body.get("api_base") if isinstance(body.get("api_base"), str) else ""
         saved, saved_token_for_redact, saved_proxy_for_redact = self._read_saved_tg_secrets(config_path)
+        saved_api_for_redact = saved.api_base if saved is not None else ""
 
         try:
             raw_token = (_opt_str(body, "bot_token") or "").strip()
@@ -2445,11 +2512,23 @@ class WebChannel:
                         saved_token_for_redact,
                         proxy_url=raw_proxy_for_redact,
                         saved_proxy_url=saved_proxy_for_redact,
+                        api_base=raw_api_for_redact,
+                        saved_api_base=saved_api_for_redact,
                         extra_redactor=self._runtime.bus.redactor.redact_text,
                     )
                 },
             )
         safe_result = self._runtime.bus.redactor.redact_value(result)
+        safe_result = _redact_value_with_tokens(
+            safe_result,
+            raw_token_for_redact,
+            saved_token_for_redact,
+            proxy_url=raw_proxy_for_redact,
+            saved_proxy_url=saved_proxy_for_redact,
+            api_base=raw_api_for_redact,
+            saved_api_base=saved_api_for_redact,
+            extra_redactor=self._runtime.bus.redactor.redact_text,
+        )
         return self._json_response(200, safe_result if isinstance(safe_result, Mapping) else {"ok": False})
 
     # POST /api/telegram/detect-chat-id：强制经 resolve_telegram_connection_params 守卫并自动识别私聊 ID
@@ -2470,7 +2549,9 @@ class WebChannel:
         config_path = self._resolve_telegram_config_path(controller)
         raw_token_for_redact = _extract_secret_for_redact(body, "bot_token")
         raw_proxy_for_redact = body.get("proxy_url") if isinstance(body.get("proxy_url"), str) else ""
+        raw_api_for_redact = body.get("api_base") if isinstance(body.get("api_base"), str) else ""
         saved, saved_token_for_redact, saved_proxy_for_redact = self._read_saved_tg_secrets(config_path)
+        saved_api_for_redact = saved.api_base if saved is not None else ""
 
         try:
             raw_token = (_opt_str(body, "bot_token") or "").strip()
@@ -2509,11 +2590,23 @@ class WebChannel:
                         saved_token_for_redact,
                         proxy_url=raw_proxy_for_redact,
                         saved_proxy_url=saved_proxy_for_redact,
+                        api_base=raw_api_for_redact,
+                        saved_api_base=saved_api_for_redact,
                         extra_redactor=self._runtime.bus.redactor.redact_text,
                     )
                 },
             )
         safe_result = self._runtime.bus.redactor.redact_value(result)
+        safe_result = _redact_value_with_tokens(
+            safe_result,
+            raw_token_for_redact,
+            saved_token_for_redact,
+            proxy_url=raw_proxy_for_redact,
+            saved_proxy_url=saved_proxy_for_redact,
+            api_base=raw_api_for_redact,
+            saved_api_base=saved_api_for_redact,
+            extra_redactor=self._runtime.bus.redactor.redact_text,
+        )
         return self._json_response(200, safe_result if isinstance(safe_result, Mapping) else {"ok": False})
 
     # POST /api/telegram/setup：合并校验配置（防令牌转发）、0600 热应用并全链路脱敏
@@ -2534,9 +2627,11 @@ class WebChannel:
         config_path = self._resolve_telegram_config_path(controller)
         raw_token_for_redact = _extract_secret_for_redact(body, "bot_token")
         raw_proxy_for_redact = body.get("proxy_url") if isinstance(body.get("proxy_url"), str) else ""
+        raw_api_for_redact = body.get("api_base") if isinstance(body.get("api_base"), str) else ""
         has_explicit_token = isinstance(body.get("bot_token"), str) and bool(body["bot_token"].strip())
         saved_token_for_redact = ""
         saved_proxy_for_redact = ""
+        saved_api_for_redact = ""
         try:
             saved: TelegramStoredConfig | None = None
             try:
@@ -2547,6 +2642,7 @@ class WebChannel:
             if saved is not None:
                 saved_token_for_redact = saved.bot_token
                 saved_proxy_for_redact = saved.proxy_url
+                saved_api_for_redact = saved.api_base
             cfg = _build_telegram_config_from_body(body, saved)
             tg_status = await controller.reconfigure(cfg)
         except ValueError as exc:
@@ -2559,6 +2655,8 @@ class WebChannel:
                         saved_token_for_redact,
                         proxy_url=raw_proxy_for_redact,
                         saved_proxy_url=saved_proxy_for_redact,
+                        api_base=raw_api_for_redact,
+                        saved_api_base=saved_api_for_redact,
                         extra_redactor=self._runtime.bus.redactor.redact_text,
                     )
                 },
@@ -2573,6 +2671,8 @@ class WebChannel:
                         saved_token_for_redact,
                         proxy_url=raw_proxy_for_redact,
                         saved_proxy_url=saved_proxy_for_redact,
+                        api_base=raw_api_for_redact,
+                        saved_api_base=saved_api_for_redact,
                         extra_redactor=self._runtime.bus.redactor.redact_text,
                     )
                 },
@@ -2582,6 +2682,16 @@ class WebChannel:
                 ConfigReloadRequested(scope="channels", target="telegram", reason="web_setup")
             )
         safe_status = self._runtime.bus.redactor.redact_value(dict(tg_status))
+        safe_status = _redact_value_with_tokens(
+            safe_status,
+            raw_token_for_redact,
+            saved_token_for_redact,
+            proxy_url=raw_proxy_for_redact,
+            saved_proxy_url=saved_proxy_for_redact,
+            api_base=raw_api_for_redact,
+            saved_api_base=saved_api_for_redact,
+            extra_redactor=self._runtime.bus.redactor.redact_text,
+        )
         status_dict = safe_status if isinstance(safe_status, dict) else {}
         return self._json_response(200, {"ok": True, "telegram": {"available": True, **status_dict}})
 
