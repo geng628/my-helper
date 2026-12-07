@@ -1,14 +1,13 @@
 """ch05 三层工具体系、5 步垂直流水线、真三阶段并行与真实结构化 is_error 综合 TDD 测试。"""
 from __future__ import annotations
 
+import asyncio
 import contextlib
-import http.client
 import io
 import json
 import threading
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from pathlib import Path
-from urllib.error import HTTPError
 
 import pytest
 
@@ -41,19 +40,16 @@ from personal_assistant.assistant import (
     ToolPresentationCatalog,
     wrap_tool_definition,
 )
-from personal_assistant.assistant.app import AssistantApp
 from personal_assistant.assistant.builtin_tools import MemoryToolsetProvider
-from personal_assistant.assistant.cli import _stream_printer
 from personal_assistant.assistant.commands import CommandSpec, ParamSpec, ToolsConfig
 from personal_assistant.assistant.context import ContextAssembler
 from personal_assistant.assistant.memory import MemoryStore
 from personal_assistant.assistant.prompts import format_system_prompt
+from personal_assistant.shared.net_http import SafeHttpStatusError
 from plugins.tools.custom_tools import add_numbers
-from plugins.tools.shell_tools import ShellPolicy, execute_safe_command
-from plugins.tools.web_tools import WebPolicy, execute_fetch_webpage, execute_web_search
 
 
-# 确定性脚本化模型桩：按轮次产出预设流式事件并记录收到的中立 Context
+# 确定性纯异步脚本化模型桩：按轮次异步产出预设流式事件并记录收到的中立 Context
 class _ScriptedLLM:
     last_usage = None
 
@@ -63,12 +59,12 @@ class _ScriptedLLM:
         self.contexts: list[Context] = []
         self._idx = 0
 
-    # 流式返回单轮预设消息事件
-    def stream(
+    # 异步流式返回单轮预设消息事件
+    async def stream(
         self,
         context: Context,
         options: StreamOptions | None = None,
-    ) -> Iterator[StreamDone]:
+    ) -> AsyncIterator[StreamDone]:
         del options
         self.contexts.append(context)
         if callable(self._turns):
@@ -79,19 +75,23 @@ class _ScriptedLLM:
         reason = "toolUse" if msg.tool_calls else (msg.stop_reason or "stop")
         yield StreamDone(reason=reason, message=msg)
 
-    # 同步返回单轮预设消息
-    def complete(
+    # 异步返回单轮预设消息
+    async def complete(
         self,
         context: Context,
         options: StreamOptions | None = None,
     ) -> AssistantMessage:
-        for ev in self.stream(context, options):
+        async for ev in self.stream(context, options):
             return ev.message
         raise AssertionError("unreachable")
 
+    # 异步关闭句柄
+    async def aclose(self) -> None:
+        return None
+
 
 # 验证三层递进隔离：ToolSchema(零执行) -> Tool(执行/label/prepare_arguments) -> ToolDefinition(ctx/render/snippet)
-def test_three_layer_progressive_isolation_and_wrap_tool_definition(tmp_path: Path) -> None:
+async def test_three_layer_progressive_isolation_and_wrap_tool_definition(tmp_path: Path) -> None:
     schema = ToolSchema(
         name="lookup",
         description="只读检索",
@@ -162,7 +162,7 @@ def test_three_layer_progressive_isolation_and_wrap_tool_definition(tmp_path: Pa
         assert not hasattr(wrapped, layer3_only)
 
     reg2 = ToolRegistry(wrapped)
-    res = reg2.execute("ext_lookup", '{"query": "  hello  "}')
+    res = await reg2.execute("ext_lookup", '{"query": "  hello  "}')
     assert not res.is_error
     assert res.content == f"mem=mem@{tmp_path};q=hello;limit=10"
     assert res.details == {"limit": "10"}
@@ -181,11 +181,11 @@ def test_three_layer_progressive_isolation_and_wrap_tool_definition(tmp_path: Pa
             execute=_no_ctx_exec,
         )
     )
-    assert ToolRegistry(wrapped_no_ctx).execute("plain_def", '{"x": "1"}').content == "noctx:1"
+    assert (await ToolRegistry(wrapped_no_ctx).execute("plain_def", '{"x": "1"}')).content == "noctx:1"
 
 
 # 验证 5 步垂直流水线及全量错误路径统一收口为 ToolResultMessage(is_error=True) 且不崩溃 ReAct 循环
-def test_vertical_pipeline_unifies_all_errors_into_tool_result_without_crashing_loop() -> None:
+async def test_vertical_pipeline_unifies_all_errors_into_tool_result_without_crashing_loop() -> None:
     # 正常返回文本的工具，用于测试多种校验/钩子/覆盖路径
     @tool(
         name="echo_mode",
@@ -223,15 +223,15 @@ def test_vertical_pipeline_unifies_all_errors_into_tool_result_without_crashing_
     registry = ToolRegistry(echo_mode, prep_fail_tool, exec_fail_tool)
 
     # 1) 覆盖单条流水线全部失败场景
-    assert registry.execute("missing_tool", "{}").is_error is True
-    assert registry.execute("echo_mode", "{bad json").is_error is True
-    prep_res = registry.execute("prep_fail", '{"x": "1"}')
+    assert (await registry.execute("missing_tool", "{}")).is_error is True
+    assert (await registry.execute("echo_mode", "{bad json")).is_error is True
+    prep_res = await registry.execute("prep_fail", '{"x": "1"}')
     assert prep_res.is_error is True and "参数预处理失败" in prep_res.content
-    assert registry.execute("echo_mode", '{"mode": "invalid", "text": "a"}').is_error is True
-    assert registry.execute("echo_mode", '{"mode": "fast"}').is_error is True
+    assert (await registry.execute("echo_mode", '{"mode": "invalid", "text": "a"}')).is_error is True
+    assert (await registry.execute("echo_mode", '{"mode": "fast"}')).is_error is True
 
     # before_tool_call 拦截与抛异常
-    blk = registry.execute(
+    blk = await registry.execute(
         "echo_mode",
         '{"mode": "fast", "text": "hi"}',
         before_tool_call=lambda ctx: BeforeToolCallDecision(block=True, reason="禁止高频回显"),
@@ -242,7 +242,7 @@ def test_vertical_pipeline_unifies_all_errors_into_tool_result_without_crashing_
     def _crash_before(ctx: ToolCallContext) -> BeforeToolCallDecision | None:
         raise RuntimeError("before hook crashed")
 
-    blk_err = registry.execute(
+    blk_err = await registry.execute(
         "echo_mode",
         '{"mode": "fast", "text": "hi"}',
         before_tool_call=_crash_before,
@@ -250,11 +250,11 @@ def test_vertical_pipeline_unifies_all_errors_into_tool_result_without_crashing_
     assert blk_err.is_error is True and "前置钩子异常" in blk_err.content
 
     # execute 抛异常
-    exec_err = registry.execute("exec_fail", '{"x": "1"}')
+    exec_err = await registry.execute("exec_fail", '{"x": "1"}')
     assert exec_err.is_error is True and "ValueError: exec boom" in exec_err.content
 
     # after_tool_call 覆盖与抛异常
-    overridden = registry.execute(
+    overridden = await registry.execute(
         "echo_mode",
         '{"mode": "fast", "text": "hi"}',
         after_tool_call=lambda ctx, res: AfterToolCallOverride(
@@ -269,7 +269,7 @@ def test_vertical_pipeline_unifies_all_errors_into_tool_result_without_crashing_
     def _crash_after(ctx: ToolCallContext, res: ToolExecutionResult) -> AfterToolCallOverride | None:
         raise RuntimeError("after hook crashed")
 
-    after_err = registry.execute(
+    after_err = await registry.execute(
         "echo_mode",
         '{"mode": "fast", "text": "hi"}',
         after_tool_call=_crash_after,
@@ -298,14 +298,15 @@ def test_vertical_pipeline_unifies_all_errors_into_tool_result_without_crashing_
             return BeforeToolCallDecision(block=True, reason="策略阻断")
         return None
 
-    events = list(
-        iter_react(
+    events = [
+        ev
+        async for ev in iter_react(
             llm,
             Context(messages=(UserMessage("run"),)),
             registry,
             before_tool_call=_block_c5,
         )
-    )
+    ]
     steps = [ev for ev in events if ev.__class__.__name__ == "ToolStep"]
     assert len(steps) == 6
     assert all(step.is_error is True for step in steps)
@@ -317,7 +318,10 @@ def test_vertical_pipeline_unifies_all_errors_into_tool_result_without_crashing_
 
 
 # 验证真实结构化 is_error 彻底淘汰 startswith("错误：") 启发式误判，并覆盖插件/命令结构化 details
-def test_structured_is_error_eliminates_prefix_heuristic_and_sets_plugin_details(tmp_path: Path) -> None:
+async def test_structured_is_error_eliminates_prefix_heuristic_and_sets_plugin_details(tmp_path: Path) -> None:
+    from plugins.tools.shell_tools import ShellPolicy, execute_safe_command
+    from plugins.tools.web_tools import WebPolicy, execute_fetch_webpage, execute_web_search
+
     data_root = tmp_path / "data"
     memory = MemoryStore(data_root)
     memory.write_workspace_file("error_log.md", "错误：昨日部署报错\n第二行正常记录", mode="create")
@@ -341,7 +345,7 @@ def test_structured_is_error_eliminates_prefix_heuristic_and_sets_plugin_details
             AssistantMessage.from_text("已读取日志", stop_reason="stop"),
         ]
     )
-    events = list(iter_react(llm, Context(messages=(UserMessage("读日志"),)), registry))
+    events = [ev async for ev in iter_react(llm, Context(messages=(UserMessage("读日志"),)), registry)]
     step = next(ev for ev in events if ev.__class__.__name__ == "ToolStep")
     assert step.is_error is False
     assert "错误：昨日部署报错" in step.observation
@@ -350,50 +354,52 @@ def test_structured_is_error_eliminates_prefix_heuristic_and_sets_plugin_details
 
     # run_command：白名单拒绝与非零退出码均显式 is_error=True 且附带结构化 details
     policy = ShellPolicy(project_root=tmp_path, cwd=tmp_path)
-    denied = execute_safe_command("rm -rf /", policy)
+    denied = await execute_safe_command("rm -rf /", policy)
     assert denied.is_error is True and denied.details == {"command": "rm -rf /"}
 
-    nonzero = execute_safe_command("ls __definitely_missing_file__", policy)
+    nonzero = await execute_safe_command("ls __definitely_missing_file__", policy)
     assert nonzero.is_error is True
     assert isinstance(nonzero.details, Mapping)
     assert nonzero.details["command"] == "ls __definitely_missing_file__"
     assert isinstance(nonzero.details["returncode"], int) and nonzero.details["returncode"] != 0
 
-    ok_cmd = execute_safe_command("pwd", policy)
+    ok_cmd = await execute_safe_command("pwd", policy)
     assert ok_cmd.is_error is False
     assert ok_cmd.details == {"returncode": 0, "command": "pwd"}
 
     # web_search：空词 / HTTP 异常标 is_error=True，成功附带 provider/count details
     web_policy = WebPolicy()
-    empty_search = execute_web_search("   ", web_policy)
+    empty_search = await execute_web_search("   ", web_policy)
     assert empty_search.is_error is True
 
     # 模拟总是抛 HTTP 503 的抓取桩
-    def _http_503(url: str, headers: dict[str, str], timeout: float, max_bytes: int) -> tuple[str, str, bytes]:
-        raise HTTPError(url, 503, "Service Unavailable", {}, io.BytesIO(b"busy"))
+    async def _http_503(url: str, headers: dict[str, str], timeout: float, max_bytes: int) -> tuple[str, str, bytes]:
+        del headers, timeout, max_bytes
+        raise SafeHttpStatusError(status_code=503, reason="Service Unavailable", url=url)
 
-    http_err_search = execute_web_search("python", web_policy, http_get=_http_503)
+    http_err_search = await execute_web_search("python", web_policy, http_get=_http_503)
     assert http_err_search.is_error is True
     assert http_err_search.details == {"status": 503}
 
     # 模拟返回 DuckDuckGo 搜索结果的桩
-    def _ddg_ok(url: str, headers: dict[str, str], timeout: float, max_bytes: int) -> tuple[str, str, bytes]:
+    async def _ddg_ok(url: str, headers: dict[str, str], timeout: float, max_bytes: int) -> tuple[str, str, bytes]:
+        del headers, timeout, max_bytes
         html = '<a class="result__a" href="https://example.com/a">Title A</a><span class="result__snippet">Snippet</span>'
         return url, "text/html; charset=utf-8", html.encode("utf-8")
 
-    ok_search = execute_web_search("python", web_policy, http_get=_ddg_ok)
+    ok_search = await execute_web_search("python", web_policy, http_get=_ddg_ok)
     assert ok_search.is_error is False
     assert ok_search.details == {"provider": "duckduckgo", "count": 1}
 
     # fetch_webpage：SSRF 拒绝与 HTTP 错误标 is_error=True，成功附带 url/mime details
-    ssrf_res = execute_fetch_webpage(
+    ssrf_res = await execute_fetch_webpage(
         "http://127.0.0.1/secret",
         web_policy,
         http_get=_ddg_ok,
     )
     assert ssrf_res.is_error is True
 
-    http_err_fetch = execute_fetch_webpage(
+    http_err_fetch = await execute_fetch_webpage(
         "https://example.com/page",
         web_policy,
         resolve_dns=lambda host, port: [(2, 1, 6, "", ("93.184.216.34", port))],
@@ -403,10 +409,11 @@ def test_structured_is_error_eliminates_prefix_heuristic_and_sets_plugin_details
     assert http_err_fetch.details == {"status": 503, "url": "https://example.com/page"}
 
     # 模拟返回合法 HTML 页面的桩
-    def _page_ok(url: str, headers: dict[str, str], timeout: float, max_bytes: int) -> tuple[str, str, bytes]:
+    async def _page_ok(url: str, headers: dict[str, str], timeout: float, max_bytes: int) -> tuple[str, str, bytes]:
+        del headers, timeout, max_bytes
         return url, "text/html; charset=utf-8", b"<html><title>Hi</title><body><p>Hello</p></body></html>"
 
-    ok_fetch = execute_fetch_webpage(
+    ok_fetch = await execute_fetch_webpage(
         "https://example.com/page",
         web_policy,
         resolve_dns=lambda host, port: [(2, 1, 6, "", ("93.184.216.34", port))],
@@ -436,28 +443,28 @@ def test_structured_is_error_eliminates_prefix_heuristic_and_sets_plugin_details
     assert cmd_fail.is_error is True and cmd_fail.details is not None and cmd_fail.details["returncode"] != 0
 
 
-# 验证真三阶段分批执行：Phase 1 主线程顺序预检同批联动拦截 -> Phase 2 仅可运行项并发 -> Phase 3 原序收尾及 terminate=True
-def test_three_phase_parallel_batch_hooks_order_and_terminate(tmp_path: Path) -> None:
+# 验证真三阶段分批执行：Phase 1 顺序预检同批联动拦截 -> Phase 2 仅可运行项异步并发 -> Phase 3 原序收尾及 terminate=True
+async def test_three_phase_parallel_batch_hooks_order_and_terminate(tmp_path: Path) -> None:
     del tmp_path
     main_tid = threading.get_ident()
     phase_log: list[str] = []
-    barrier = threading.Barrier(2, timeout=2.0)
+    barrier = asyncio.Barrier(2)
     exec_tids: list[int] = []
     after_tids: list[int] = []
 
-    # 并发工具 A：等待栅栏确认与 B 真正并发执行，且即使被拦截的 C 也不会阻塞栅栏
+    # 并发异步工具 A：等待栅栏确认与 B 真正并发执行，且即使被拦截的 C 也不会阻塞栅栏
     @tool(name="par_a", description="并发A", parameters={"v": "值"}, parallel=True, label="并发A")
-    def par_a(v: str) -> str:
+    async def par_a(v: str) -> str:
         exec_tids.append(threading.get_ident())
-        barrier.wait()
+        await barrier.wait()
         phase_log.append(f"exec:a:{v}")
         return f"A:{v}"
 
-    # 并发工具 B：与 A 同步触发栅栏
+    # 并发异步工具 B：与 A 同步触发栅栏
     @tool(name="par_b", description="并发B", parameters={"v": "值"}, parallel=True, label="并发B")
-    def par_b(v: str) -> str:
+    async def par_b(v: str) -> str:
         exec_tids.append(threading.get_ident())
-        barrier.wait()
+        await barrier.wait()
         phase_log.append(f"exec:b:{v}")
         return f"B:{v}"
 
@@ -482,6 +489,7 @@ def test_three_phase_parallel_batch_hooks_order_and_terminate(tmp_path: Path) ->
 
     # Phase 3 后置钩子：校验在主线程按原始调用顺序收尾（被拦截项不触发 after_tool_call）
     def _after(ctx: ToolCallContext, res: ToolExecutionResult) -> AfterToolCallOverride | None:
+        del res
         assert threading.get_ident() == main_tid
         after_tids.append(threading.get_ident())
         phase_log.append(f"after:{ctx.call_id}")
@@ -500,8 +508,9 @@ def test_three_phase_parallel_batch_hooks_order_and_terminate(tmp_path: Path) ->
             AssistantMessage.from_text("批次完成", stop_reason="stop"),
         ]
     )
-    events = list(
-        iter_react(
+    events = [
+        ev
+        async for ev in iter_react(
             llm,
             Context(messages=(UserMessage("并发批"),)),
             registry,
@@ -509,13 +518,13 @@ def test_three_phase_parallel_batch_hooks_order_and_terminate(tmp_path: Path) ->
             before_tool_call=_before,
             after_tool_call=_after,
         )
-    )
+    ]
     # 所有 Phase 1 before 必须在任何 Phase 2 exec 之前完成，且 Phase 3 after 在 Phase 2 之后
     assert phase_log[:3] == ["before:c1", "before:c2", "before:c3"]
     assert set(phase_log[3:5]) == {"exec:a:1", "exec:b:3"}
     assert phase_log[5:] == ["after:c1", "after:c3"]
     assert after_tids == [main_tid, main_tid]
-    assert len(exec_tids) == 2
+    assert exec_tids == [main_tid, main_tid]
 
     steps = [ev for ev in events if ev.__class__.__name__ == "ToolStep"]
     assert [(s.call_id, s.is_error, s.observation) for s in steps] == [
@@ -539,34 +548,36 @@ def test_three_phase_parallel_batch_hooks_order_and_terminate(tmp_path: Path) ->
             AssistantMessage.from_text("绝不应触发的第二轮", stop_reason="stop"),
         ]
     )
-    barrier_term = threading.Barrier(2, timeout=2.0)
+    barrier_term = asyncio.Barrier(2)
 
-    # 独立栅栏的终止测试工具 1
+    # 独立栅栏的终止测试异步工具 1
     @tool(name="term_a", description="A", parameters={"v": "v"}, parallel=True)
-    def term_a(v: str) -> str:
-        barrier_term.wait()
+    async def term_a(v: str) -> str:
+        await barrier_term.wait()
         return f"TA:{v}"
 
-    # 独立栅栏的终止测试工具 2
+    # 独立栅栏的终止测试异步工具 2
     @tool(name="term_b", description="B", parameters={"v": "v"}, parallel=True)
-    def term_b(v: str) -> str:
-        barrier_term.wait()
+    async def term_b(v: str) -> str:
+        await barrier_term.wait()
         return f"TB:{v}"
 
     # 仅在首个结果收尾时请求 terminate=True，仍应等待同批 t2 收尾再产出 TurnEnd
     def _after_terminate(ctx: ToolCallContext, res: ToolExecutionResult) -> AfterToolCallOverride | None:
+        del res
         if ctx.call_id == "t1":
             return AfterToolCallOverride(content="提前收敛", terminate=True)
         return None
 
-    term_events = list(
-        iter_react(
+    term_events = [
+        ev
+        async for ev in iter_react(
             term_llm,
             Context(messages=(UserMessage("terminate"),)),
             ToolRegistry(term_a, term_b),
             after_tool_call=_after_terminate,
         )
-    )
+    ]
     assert len(term_llm.contexts) == 1
     term_steps = [ev for ev in term_events if ev.__class__.__name__ == "ToolStep"]
     assert [(s.call_id, s.observation) for s in term_steps] == [("t1", "提前收敛"), ("t2", "TB:y")]
@@ -575,6 +586,8 @@ def test_three_phase_parallel_batch_hooks_order_and_terminate(tmp_path: Path) ->
 
 # 验证 Layer 3 真实接线：app.py 网络污染阻断 save_rule、cli.py 工具目录渲染、[失败] 前缀与 prompts.py 静态指引
 def test_layer3_wiring_network_taint_cli_catalog_and_prompt_snippets(tmp_path: Path) -> None:
+    from personal_assistant.assistant.app import AssistantApp
+    from personal_assistant.assistant.cli import _stream_printer
     # 1) 构造含 network 与 exec 工具的真实 ToolsConfig 与 AssistantApp，验证同轮联网后阻断 save_rule 及 details 透传
     cfg_path = tmp_path / "tools.json"
     cfg_path.write_text(
@@ -705,7 +718,7 @@ def test_layer3_wiring_network_taint_cli_catalog_and_prompt_snippets(tmp_path: P
 
 
 # 验证两层错误提示实践：add_numbers 明确整数提示、read_markdown 行数范围提示与未知异常透传
-def test_two_layer_tool_error_hints_and_unknown_exception_passthrough(tmp_path: Path) -> None:
+async def test_two_layer_tool_error_hints_and_unknown_exception_passthrough(tmp_path: Path) -> None:
     mem = MemoryStore(tmp_path / "data")
     mem.write_workspace_file("two_lines.md", "第一行\n第二行", mode="create")
 
@@ -718,13 +731,13 @@ def test_two_layer_tool_error_hints_and_unknown_exception_passthrough(tmp_path: 
     registry.register_provider(MemoryToolsetProvider(mem))
 
     # 1) add_numbers 传入非法整数给出精确提示且 is_error=True
-    bad_add = registry.execute("add_numbers", '{"a": "abc", "b": "2"}')
+    bad_add = await registry.execute("add_numbers", '{"a": "abc", "b": "2"}')
     assert bad_add.is_error is True
     assert "参数 a 和 b 必须是合法整数" in bad_add.content
     assert "a='abc'" in bad_add.content
 
     # 2) read_markdown 参数预处理归一化整数/浮点/空白，越界行号返回含总行数提示的结构化错误
-    ok_norm = registry.execute(
+    ok_norm = await registry.execute(
         "read_markdown",
         json.dumps({"path": "  data/workspace/two_lines.md  ", "start_line": 1.0, "end_line": 2}),
     )
@@ -733,7 +746,7 @@ def test_two_layer_tool_error_hints_and_unknown_exception_passthrough(tmp_path: 
     with pytest.raises(ValueError, match="共 2 行"):
         mem.read_markdown("data/workspace/two_lines.md", 10, 20)
 
-    oob_read = registry.execute(
+    oob_read = await registry.execute(
         "read_markdown",
         '{"path": "data/workspace/two_lines.md", "start_line": 10, "end_line": 20}',
     )
@@ -742,10 +755,10 @@ def test_two_layer_tool_error_hints_and_unknown_exception_passthrough(tmp_path: 
     assert "有效行号范围重试" in oob_read.content
 
     # 3) 未知未捕获异常由流水线第 4 步兜底透传为 is_error=True，不崩溃
-    unknown_err = registry.execute("unhandled_boom", '{"v": "k"}')
+    unknown_err = await registry.execute("unhandled_boom", '{"v": "k"}')
     assert unknown_err.is_error is True
     assert "KeyError" in unknown_err.content
-    assert run_react(
+    assert await run_react(
         _ScriptedLLM(
             [
                 AssistantMessage(blocks=(ToolCall(id="u1", name="unhandled_boom", arguments='{"v": "k"}'),), stop_reason="toolUse"),

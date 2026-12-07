@@ -187,12 +187,12 @@ async def test_cache_monitor_attributes_prefix_breaks_and_context_composition() 
     assert "message[0]:user" in text
 
 
-# 验收 2：Layer 2 iter_react 与 run_react 完整透传 StreamOptions 到 ModelInvoker.stream
-def test_iter_react_and_run_react_forward_stream_options() -> None:
+# 验收 2：Layer 2 纯异步 iter_react 与 run_react 完整透传 StreamOptions 到 ModelInvoker.stream
+async def test_iter_react_and_run_react_forward_stream_options() -> None:
     from personal_assistant.agent import Tool, ToolRegistry, TurnEnd, iter_react, run_react
 
     opts = StreamOptions(session_id="sess-42", cache_retention="long", reasoning="low")
-    llm = _OptionsRecordingLLM(
+    llm = _AsyncOptionsRecordingLLM(
         [
             AssistantMessage(blocks=(ToolCall("t1", "echo", '{"text":"hi"}'),), stop_reason="toolUse"),
             AssistantMessage.from_text("完成", stop_reason="stop"),
@@ -204,11 +204,11 @@ def test_iter_react_and_run_react_forward_stream_options() -> None:
     )
     ctx = Context(system_prompt="sys", messages=(UserMessage("测选项"),))
 
-    events = list(iter_react(llm, ctx, reg, options=opts))
+    events = [ev async for ev in iter_react(llm, ctx, reg, options=opts)]
     assert any(isinstance(ev, TurnEnd) and ev.reply == "完成" for ev in events)
     assert llm.options_seen == [opts, opts]
 
-    reply = run_react(llm, ctx, reg, options=opts)
+    reply = await run_react(llm, ctx, reg, options=opts)
     assert reply == "二次完成"
     assert llm.options_seen[-1] == opts
 

@@ -1,13 +1,12 @@
-"""Layer 2 统一插件主板（Plugin ABC + PluginContext）与内层强类型极简子协议。"""
+"""Layer 2 统一插件主板（Plugin ABC + PluginContext）与内层强类型极简子协议（单线程纯异步无锁版）。"""
 from __future__ import annotations
 
 import hashlib
 import importlib.util
 import inspect
 import sys
-import threading
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import ModuleType
@@ -16,7 +15,7 @@ from typing import Any, ClassVar, Protocol, runtime_checkable
 from personal_assistant.agent.react import AgentEvent
 from personal_assistant.agent.tools import (
     Tool,
-    ToolExecutionResult,
+    ToolHandler,
     ToolMetadata,
     ToolsetProvider,
     bind_tool_context,
@@ -155,7 +154,7 @@ class PluginContext:
     # 插槽 1：向主板登记单个工具（裸 Tool 实例首次解析函数签名，绑定初始上下文并拦截重名）
     def register_tool(
         self,
-        item: Tool | Callable[..., str | ToolExecutionResult],
+        item: Tool | ToolHandler,
         *,
         metadata: ToolMetadata | None = None,
     ) -> None:
@@ -241,8 +240,8 @@ class Plugin(ABC):
     @abstractmethod
     def initialize(self) -> None: ...
 
-    # 统一停用清理生命周期（默认空操作，有状态插件可按需重写）
-    def terminate(self) -> None:
+    # 统一停用清理生命周期（默认空操作，有状态插件可按需重写同步或异步清理逻辑）
+    def terminate(self) -> None | Awaitable[None]:
         return None
 
 
@@ -290,38 +289,36 @@ def _resolve_plugin_targets(entries: Iterable[str], project_root: Path) -> list[
     return files
 
 
-_IMPORT_LOCK = threading.RLock()
 _MODULE_FINGERPRINTS: dict[str, tuple[int, int, int]] = {}
 
 
-# 动态导入单个插件 .py 文件并注册到 sys.modules（按文件指纹缓存未改动模块，支持热重载）
+# 动态导入单个插件 .py 文件并注册到 sys.modules（单线程无锁按文件指纹缓存未改动模块，支持热重载）
 def _import_plugin_module(file_path: Path) -> ModuleType:
     resolved = file_path.resolve()
     digest = hashlib.sha1(str(resolved).encode("utf-8")).hexdigest()[:10]
     module_name = f"my_helper_plugin_{resolved.stem}_{digest}"
-    with _IMPORT_LOCK:
-        try:
-            st = resolved.stat()
-            fingerprint: tuple[int, int, int] | None = (st.st_mtime_ns, st.st_size, st.st_ino)
-        except OSError:
-            fingerprint = None
-        cached = sys.modules.get(module_name)
-        if cached is not None and fingerprint is not None and _MODULE_FINGERPRINTS.get(module_name) == fingerprint:
-            return cached
-        spec = importlib.util.spec_from_file_location(module_name, resolved)
-        if spec is None or spec.loader is None:
-            raise ValueError(f"无法加载插件文件：{file_path}")
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[module_name] = module
-        try:
-            spec.loader.exec_module(module)
-        except Exception:
-            sys.modules.pop(module_name, None)
-            _MODULE_FINGERPRINTS.pop(module_name, None)
-            raise
-        if fingerprint is not None:
-            _MODULE_FINGERPRINTS[module_name] = fingerprint
-        return module
+    try:
+        st = resolved.stat()
+        fingerprint: tuple[int, int, int] | None = (st.st_mtime_ns, st.st_size, st.st_ino)
+    except OSError:
+        fingerprint = None
+    cached = sys.modules.get(module_name)
+    if cached is not None and fingerprint is not None and _MODULE_FINGERPRINTS.get(module_name) == fingerprint:
+        return cached
+    spec = importlib.util.spec_from_file_location(module_name, resolved)
+    if spec is None or spec.loader is None:
+        raise ValueError(f"无法加载插件文件：{file_path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    try:
+        spec.loader.exec_module(module)
+    except Exception:
+        sys.modules.pop(module_name, None)
+        _MODULE_FINGERPRINTS.pop(module_name, None)
+        raise
+    if fingerprint is not None:
+        _MODULE_FINGERPRINTS[module_name] = fingerprint
+    return module
 
 
 # 扫描模块命名空间内定义的具体 Plugin 子类并依次执行 initialize() 生命周期（无 Plugin 子类的模块直接忽略）
@@ -342,7 +339,7 @@ def _initialize_modules(modules: Iterable[ModuleType], context: PluginContext) -
     return active_plugins
 
 
-# 插件管理器（继承 ToolsetProvider）：加载全部显式 Plugin(ABC) 子类并支持轻量工具上下文重绑
+# 插件管理器（继承 ToolsetProvider）：加载全部显式 Plugin(ABC) 子类并支持轻量工具上下文重绑与异步停用
 @dataclass(frozen=True)
 class PluginManager(ToolsetProvider):
     retrievers: dict[str, RetrieverFactory] = field(default_factory=dict)
@@ -390,7 +387,16 @@ class PluginManager(ToolsetProvider):
         merged = {**self.bindings, **context}
         return [bind_tool_context(spec, merged) for spec in self.tool_specs]
 
-    # 统一触发全部已加载 Plugin 实例的 terminate() 停止清理钩子
-    def terminate_all(self) -> None:
+    # 统一异步触发全部已加载 Plugin 实例的 terminate() 停止清理钩子（单项出错不阻断后续插件清理）
+    async def terminate_all(self) -> None:
+        first_err: BaseException | None = None
         for plugin in self.plugins:
-            plugin.terminate()
+            try:
+                res = plugin.terminate()
+                if inspect.isawaitable(res):
+                    await res
+            except BaseException as exc:
+                if first_err is None:
+                    first_err = exc
+        if first_err is not None:
+            raise first_err

@@ -215,9 +215,41 @@ async def test_openai_sse_tool_calls_400_fallback_and_midstream_error() -> None:
     assert "rate_limit" in err_events[-1].error_message
 
 
-# 测试 iter_react 直接透传 ThinkingDelta / TextDelta / StreamDone 并按序产出 ToolStart -> ToolStep -> TurnEnd
-def test_iter_react_emits_slim_typed_events() -> None:
+# 测试 iter_react 异步透传 ThinkingDelta / TextDelta / StreamDone 并按序产出 ToolStart -> ToolStep -> TurnEnd
+async def test_iter_react_emits_slim_typed_events() -> None:
     from personal_assistant.agent import Tool, ToolRegistry, ToolStart, ToolStep, TurnEnd, iter_react
+
+    # 纯异步脚本化模型桩：逐轮异步弹出预设事件流
+    class _AsyncEventLLM:
+        last_usage: TokenUsage | None = None
+
+        # 初始化逐轮事件序列
+        def __init__(self, turns: list[list[AssistantMessageEvent]]) -> None:
+            self._turns = list(turns)
+
+        # 异步逐条吐出当前轮事件
+        async def stream(
+            self,
+            context: Context,
+            options: StreamOptions | None = None,
+        ) -> AsyncIterator[AssistantMessageEvent]:
+            del context, options
+            for ev in self._turns.pop(0):
+                if isinstance(ev, StreamDone):
+                    self.last_usage = ev.usage
+                yield ev
+
+        # 异步完成占位
+        async def complete(
+            self,
+            context: Context,
+            options: StreamOptions | None = None,
+        ) -> AssistantMessage:
+            raise NotImplementedError
+
+        # 异步关闭句柄
+        async def aclose(self) -> None:
+            return None
 
     observed_before_exec: list[object] = []
     streamed_events: list[object] = []
@@ -240,7 +272,7 @@ def test_iter_react_emits_slim_typed_events() -> None:
         stop_reason="stop",
         usage=TokenUsage(prompt_tokens=80, cached_tokens=50, completion_tokens=6),
     )
-    llm = ScriptedStreamLLM(
+    llm = _AsyncEventLLM(
         [
             [
                 ThinkingDelta(content_index=0, text="先调用翻倍工具"),
@@ -255,7 +287,7 @@ def test_iter_react_emits_slim_typed_events() -> None:
         ]
     )
     registry = ToolRegistry(Tool(name="double", description="翻倍", parameters={"n": "整数"}, handler=double_handler))
-    for ev in iter_react(llm, Context(messages=(UserMessage("21 翻倍"),)), registry):
+    async for ev in iter_react(llm, Context(messages=(UserMessage("21 翻倍"),)), registry):
         streamed_events.append(ev)
 
     assert isinstance(observed_before_exec[-1], ToolStart)

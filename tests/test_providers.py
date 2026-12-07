@@ -777,10 +777,11 @@ async def test_provider_wire_protocol_edge_cases_and_stream_options_override() -
 
 
 # 端到端跨协议热切换契约测试：同一条对话历史轨迹依次无缝穿越 Anthropic / OpenAI / Gemini / Reasoner 再回到 Anthropic
-def test_mid_conversation_cross_protocol_hot_swap_end_to_end(tmp_path: Path) -> None:
+async def test_mid_conversation_cross_protocol_hot_swap_end_to_end(tmp_path: Path) -> None:
     from personal_assistant.agent import ToolRegistry, TurnEnd, iter_react, tool
     from personal_assistant.assistant.builtin_tools import MemoryToolsetProvider
     from personal_assistant.assistant.memory import MemoryStore
+    from plugins.telemetry import TelemetryObserver
 
     memory = MemoryStore(tmp_path / "data")
     registry = ToolRegistry(allowed_names=["remember_fact", "search_markdown", "add_numbers"])
@@ -879,12 +880,12 @@ def test_mid_conversation_cross_protocol_hot_swap_end_to_end(tmp_path: Path) -> 
         ],
     ]
 
-    # 捕获 Anthropic 上游请求载荷并返回预设原生 SSE 帧
-    def _fake_anth_stream(url: str, payload: dict[str, object], headers: dict[str, str], *, abort_signal=None) -> Iterator[str]:
-        del abort_signal
+    # 捕获 Anthropic 上游请求载荷并异步返回预设原生 SSE 帧
+    async def _fake_anth_stream(url: str, payload: dict[str, object], headers: dict[str, str]) -> AsyncIterator[str]:
         del url, headers
         anth_payloads.append(payload)
-        return iter(anth_streams.pop(0))
+        for line in anth_streams.pop(0):
+            yield line
 
     oa_payloads: list[dict[str, object]] = []
     oa_streams: list[list[str]] = [
@@ -905,12 +906,12 @@ def test_mid_conversation_cross_protocol_hot_swap_end_to_end(tmp_path: Path) -> 
         ],
     ]
 
-    # 捕获 OpenAI Completions 上游请求载荷并返回预设 SSE 帧
-    def _fake_oa_stream(url: str, payload: dict[str, object], headers: dict[str, str], *, abort_signal=None) -> Iterator[str]:
-        del abort_signal
+    # 捕获 OpenAI Completions 上游请求载荷并异步返回预设 SSE 帧
+    async def _fake_oa_stream(url: str, payload: dict[str, object], headers: dict[str, str]) -> AsyncIterator[str]:
         del url, headers
         oa_payloads.append(payload)
-        return iter(oa_streams.pop(0))
+        for line in oa_streams.pop(0):
+            yield line
 
     gem_payloads: list[dict[str, object]] = []
     gem_streams: list[list[str]] = [
@@ -924,12 +925,12 @@ def test_mid_conversation_cross_protocol_hot_swap_end_to_end(tmp_path: Path) -> 
         ],
     ]
 
-    # 捕获 Gemini 上游请求载荷并返回预设原生 SSE 帧
-    def _fake_gem_stream(url: str, payload: dict[str, object], headers: dict[str, str], *, abort_signal=None) -> Iterator[str]:
-        del abort_signal
+    # 捕获 Gemini 上游请求载荷并异步返回预设原生 SSE 帧
+    async def _fake_gem_stream(url: str, payload: dict[str, object], headers: dict[str, str]) -> AsyncIterator[str]:
         del url, headers
         gem_payloads.append(payload)
-        return iter(gem_streams.pop(0))
+        for line in gem_streams.pop(0):
+            yield line
 
     r1_payloads: list[dict[str, object]] = []
     r1_streams: list[list[str]] = [
@@ -951,12 +952,12 @@ def test_mid_conversation_cross_protocol_hot_swap_end_to_end(tmp_path: Path) -> 
         ],
     ]
 
-    # 捕获 OpenAI Reasoning 上游请求载荷并返回预设 SSE 帧
-    def _fake_r1_stream(url: str, payload: dict[str, object], headers: dict[str, str], *, abort_signal=None) -> Iterator[str]:
-        del abort_signal
+    # 捕获 OpenAI Reasoning 上游请求载荷并异步返回预设 SSE 帧
+    async def _fake_r1_stream(url: str, payload: dict[str, object], headers: dict[str, str]) -> AsyncIterator[str]:
         del url, headers
         r1_payloads.append(payload)
-        return iter(r1_streams.pop(0))
+        for line in r1_streams.pop(0):
+            yield line
 
     local_reg = ApiProviderRegistry()
     local_reg.register(AnthropicMessagesProvider(post_stream=_fake_anth_stream))
@@ -1005,14 +1006,14 @@ def test_mid_conversation_cross_protocol_hot_swap_end_to_end(tmp_path: Path) -> 
     system_prompt = "你是一个跨协议无缝协作的个人助手。"
     trajectory: list[Message] = []
 
-    # 沿同一条中立对话轨迹热切换目标协议并执行一轮完整 iter_react 推理与观测
-    def _run_round(provider_key: str, user_text: str) -> str:
+    # 沿同一条中立对话轨迹热切换目标协议并执行一轮完整纯异步 iter_react 推理与观测
+    async def _run_round(provider_key: str, user_text: str) -> str:
         trajectory.append(UserMessage(content=user_text))
         client = ModelClient(profile=profiles[provider_key], registry=local_reg)
         tracked = monitor.wrap(client, session_key=session_key)
         ctx = Context(system_prompt=system_prompt, messages=tuple(trajectory), tools=registry.schemas())
         reply = ""
-        for ev in iter_react(tracked, ctx, registry, tool_context={"user_text": user_text}):
+        async for ev in iter_react(tracked, ctx, registry, tool_context={"user_text": user_text}):
             observer.on_event(session_key, ev)
             if isinstance(ev, TurnEnd):
                 reply = ev.reply
@@ -1020,7 +1021,7 @@ def test_mid_conversation_cross_protocol_hot_swap_end_to_end(tmp_path: Path) -> 
         return reply
 
     # Round 1：Anthropic（带签名思考 + 真实 remember_fact 工具写入 facts.md）
-    r1_reply = _run_round("anthropic", "请记住我偏好深色主题")
+    r1_reply = await _run_round("anthropic", "请记住我偏好深色主题")
     assert r1_reply == "已记住你偏好深色主题。"
     assert "偏好深色主题" in (tmp_path / "data" / "memory" / "facts.md").read_text(encoding="utf-8")
     assert anth_payloads[0]["system"] == [
@@ -1040,7 +1041,7 @@ def test_mid_conversation_cross_protocol_hot_swap_end_to_end(tmp_path: Path) -> 
     assert isinstance(r1_last, dict) and r1_last["tools"] == ["remember_fact"]
 
     # Round 2：热切换至 OpenAI Completions（接收 Anthropic 产出的中立轨迹 + 执行真实 add_numbers）
-    r2_reply = _run_round("openai", "帮我算一下 6 加 7")
+    r2_reply = await _run_round("openai", "帮我算一下 6 加 7")
     assert r2_reply == "6 + 7 = 13。"
     oa_step1_msgs = oa_payloads[0]["messages"]
     assert isinstance(oa_step1_msgs, list)
@@ -1057,7 +1058,7 @@ def test_mid_conversation_cross_protocol_hot_swap_end_to_end(tmp_path: Path) -> 
     assert isinstance(r2_last, dict) and r2_last["tools"] == ["add_numbers"]
 
     # Round 3：热切换至 Google Gemini（接收 Anthropic + OpenAI 轨迹，校验 model/parts/functionResponse + 真实 search_markdown）
-    r3_reply = _run_round("gemini", "查一下我刚才记了什么偏好")
+    r3_reply = await _run_round("gemini", "查一下我刚才记了什么偏好")
     assert r3_reply == "查到了，你偏好深色主题。"
     gem_step1_payload = gem_payloads[0]
     assert gem_step1_payload["systemInstruction"] == {"parts": [{"text": system_prompt}]}
@@ -1098,7 +1099,7 @@ def test_mid_conversation_cross_protocol_hot_swap_end_to_end(tmp_path: Path) -> 
     assert isinstance(r3_last, dict) and r3_last["tools"] == ["search_markdown"]
 
     # Round 4：热切换至 OpenAI Reasoning（接收前 3 厂商轨迹，校验跨轮剥离旧思维链、轮内续传当前 reasoning_content）
-    r4_reply = _run_round("reasoner", "再算一下 13 加 29")
+    r4_reply = await _run_round("reasoner", "再算一下 13 加 29")
     assert r4_reply == "13 + 29 = 42，偏好已核实。"
     assert "temperature" not in r1_payloads[0]
     r1_step1_msgs = r1_payloads[0]["messages"]
@@ -1119,7 +1120,7 @@ def test_mid_conversation_cross_protocol_hot_swap_end_to_end(tmp_path: Path) -> 
     assert isinstance(r4_last, dict) and r4_last["tools"] == ["add_numbers"]
 
     # Round 5：切回 Anthropic，验证跨协议无签名思考（来自 Gemini / Reasoner）被安全跳过、有签名思考保留且绝不发出空文本块
-    r5_reply = _run_round("anthropic", "最后确认一下前面所有记录")
+    r5_reply = await _run_round("anthropic", "最后确认一下前面所有记录")
     assert r5_reply == "跨四协议轨迹确认无误。"
     anth_r5_msgs = anth_payloads[2]["messages"]
     assert isinstance(anth_r5_msgs, list)
@@ -1158,6 +1159,7 @@ def test_mid_conversation_cross_protocol_hot_swap_end_to_end(tmp_path: Path) -> 
     assert totals["prompt_tokens"] == 4750
     assert totals["cached_tokens"] == 3428
     assert totals["completion_tokens"] == 255
+    await local_reg.aclose_all()
 
 
 # 单点扩展契约测试：新增第 5 套私有协议（custom-acme-rpc）仅需 1 个 Slot 4 翻译器插件 + models.dsl，零核心改动跑通全链路

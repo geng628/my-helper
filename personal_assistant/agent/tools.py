@@ -1,12 +1,12 @@
-"""Layer 2 通用工具抽象、统一构建器（build_tool）、上下文重绑器与统一注册表（ToolRegistry）。"""
+"""Layer 2 通用纯异步工具抽象、统一构建器（build_tool）、上下文重绑器与统一注册表（ToolRegistry）。"""
 from __future__ import annotations
 
 import inspect
 import json
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
-from typing import TypeVar
+from typing import Literal, TypeVar
 
 from personal_assistant.ai.protocol import ToolSchema
 
@@ -54,10 +54,20 @@ class AfterToolCallOverride:
     terminate: bool = False
 
 
+ToolReturn = str | ToolExecutionResult
+ToolHandler = Callable[..., ToolReturn | Awaitable[ToolReturn]]
+ToolUpdateStream = Literal["stdout", "stderr", "status"]
+ToolUpdateCallback = Callable[..., None]
 ArgumentPreparer = Callable[[Mapping[str, object]], Mapping[str, object]]
-BeforeToolCallHook = Callable[[ToolCallContext], BeforeToolCallDecision | None]
-AfterToolCallHook = Callable[[ToolCallContext, ToolExecutionResult], AfterToolCallOverride | None]
-_ToolFn = TypeVar("_ToolFn", bound=Callable[..., "str | ToolExecutionResult"])
+BeforeToolCallHook = Callable[
+    [ToolCallContext],
+    BeforeToolCallDecision | None | Awaitable[BeforeToolCallDecision | None],
+]
+AfterToolCallHook = Callable[
+    [ToolCallContext, ToolExecutionResult],
+    AfterToolCallOverride | None | Awaitable[AfterToolCallOverride | None],
+]
+_ToolFn = TypeVar("_ToolFn", bound=ToolHandler)
 
 
 # 按工具接受键白名单与非空约束过滤上下文参数，绝不覆盖模型声明参数
@@ -77,10 +87,10 @@ def _filter_context_kwargs(
     }
 
 
-# 内层子协议 1：纯值对象可执行工具（继承底层 ToolSchema，唯一执行入口收敛于 run_with_context）
+# 内层子协议 1：纯值对象可执行工具（继承底层 ToolSchema，原生异步执行并兼容纯 CPU 同步工具内联调用）
 @dataclass(frozen=True)
 class Tool(ToolSchema):
-    handler: Callable[..., str | ToolExecutionResult] | None = None
+    handler: ToolHandler | None = None
     metadata: ToolMetadata = field(default_factory=ToolMetadata, kw_only=True, repr=False, compare=False)
     bound_kwargs: Mapping[str, object] = field(default_factory=dict, kw_only=True, repr=False, compare=False)
     accepted_context_keys: frozenset[str] | None = field(
@@ -95,8 +105,8 @@ class Tool(ToolSchema):
     def display_label(self) -> str:
         return self.label or self.name
 
-    # 携带执行期上下文运行工具并返回结构化 ToolExecutionResult（兼容纯文本与结构化返回）
-    def run_with_context(
+    # 携带执行期上下文异步运行工具并返回结构化 ToolExecutionResult（async 工具原生 await，纯 CPU 同步工具直接内联执行）
+    async def run_with_context(
         self,
         values: Mapping[str, str],
         context: Mapping[str, object] | None = None,
@@ -107,13 +117,15 @@ class Tool(ToolSchema):
         call_kwargs.update(_filter_context_kwargs(self.parameters, self.accepted_context_keys, context))
         call_kwargs.update(values)
         raw = self.handler(**call_kwargs)
+        if inspect.isawaitable(raw):
+            raw = await raw
         if isinstance(raw, ToolExecutionResult):
             return raw
         return ToolExecutionResult(content=str(raw), is_error=False)
 
-    # 无额外运行时上下文时直接委派给唯一执行入口 run_with_context
-    def run(self, **values: str) -> ToolExecutionResult:
-        return self.run_with_context(values, None)
+    # 无额外运行时上下文时直接委派给唯一异步执行入口 run_with_context
+    async def run(self, **values: str) -> ToolExecutionResult:
+        return await self.run_with_context(values, None)
 
 
 # 已完成预处理、参数校验与前置钩子检查的可执行工具调用包
@@ -127,7 +139,7 @@ class PreparedToolCall:
 
 # 统一工具构建器：仅在构造期解析一次函数签名，推断必填参数与可接受上下文键并构造纯净 Tool 实例
 def build_tool(
-    fn: Callable[..., str | ToolExecutionResult],
+    fn: ToolHandler,
     *,
     description: str,
     parameters: dict[str, str] | None = None,
@@ -235,7 +247,7 @@ class ToolsetProvider(ABC):
             registry.register(item)
 
 
-# 装饰器：将普通 Python 函数统一通过 build_tool 包装为纯净 Tool 实例，同时保持原函数可直接调用
+# 装饰器：将同步或异步 Python 函数统一通过 build_tool 包装为纯净 Tool 实例，同时保持原函数可直接调用
 def tool(
     *,
     description: str,
@@ -287,12 +299,12 @@ def extract_tool(item: object) -> Tool:
     raise TypeError(f"对象不是合法的 Tool 或 @tool 函数：{item!r}")
 
 
-# 统一工具注册表：汇聚所有 ToolsetProvider 与工具对象，注册期一次性完成白名单（含 always_on）激活
+# 统一异步工具注册表：汇聚所有 ToolsetProvider 与工具对象，注册期一次性完成白名单（含 always_on）激活
 class ToolRegistry:
     # 初始化统一工具表并按可选 allowed_names 白名单（含 always_on）激活工具
     def __init__(
         self,
-        *tools: Tool | Callable[..., str | ToolExecutionResult],
+        *tools: Tool | ToolHandler,
         allowed_names: Iterable[str] | None = None,
     ) -> None:
         self._all_tools: dict[str, Tool] = {}
@@ -306,7 +318,7 @@ class ToolRegistry:
     # 将单个 Tool 实例或 @tool 函数注册入表，按白名单与 always_on 一次性决定是否激活
     def register(
         self,
-        item: Tool | Callable[..., str | ToolExecutionResult],
+        item: Tool | ToolHandler,
         *,
         metadata: ToolMetadata | None = None,
     ) -> None:
@@ -369,8 +381,8 @@ class ToolRegistry:
             for item in self._tools.values()
         )
 
-    # 流水线第 1~3 步：查找激活工具、解析 JSON、参数预处理、参数校验与前置钩子检查
-    def prepare_call(
+    # 流水线第 1~3 步（Pipe B fail-closed）：查找激活工具、解析 JSON、参数预处理、参数校验与同步/异步前置钩子检查
+    async def prepare_call(
         self,
         name: str,
         raw_arguments: str,
@@ -413,7 +425,7 @@ class ToolRegistry:
         if err:
             return ToolExecutionResult(content=f"错误：{err}", is_error=True)
 
-        # 第 3 步：构建只读 ToolCallContext 并执行前置拦截钩子
+        # 第 3 步：构建只读 ToolCallContext 并执行 Pipe B fail-closed 前置拦截钩子（绝不吞掉 CancelledError）
         call_ctx = ToolCallContext(
             call_id=call_id,
             tool_name=item.name,
@@ -424,18 +436,25 @@ class ToolRegistry:
         )
         if before_tool_call is not None:
             try:
-                decision = before_tool_call(call_ctx)
+                raw_decision = before_tool_call(call_ctx)
+                decision = await raw_decision if inspect.isawaitable(raw_decision) else raw_decision
             except Exception as err_hook:
                 return ToolExecutionResult(
                     content=f"错误：前置钩子异常（{type(err_hook).__name__}: {err_hook}）。",
                     is_error=True,
                 )
-            if decision is not None and decision.block:
-                reason = decision.reason.strip() or f"工具 {name} 已被拦截。"
-                return ToolExecutionResult(
-                    content=reason if reason.startswith("错误：") else f"错误：{reason}",
-                    is_error=True,
-                )
+            if decision is not None:
+                if not isinstance(decision, BeforeToolCallDecision):
+                    return ToolExecutionResult(
+                        content=f"错误：前置钩子返回值类型非法（{type(decision).__name__}）。",
+                        is_error=True,
+                    )
+                if decision.block:
+                    reason = decision.reason.strip() or f"工具 {name} 已被拦截。"
+                    return ToolExecutionResult(
+                        content=reason if reason.startswith("错误：") else f"错误：{reason}",
+                        is_error=True,
+                    )
 
         return PreparedToolCall(
             call_id=call_id,
@@ -444,23 +463,23 @@ class ToolRegistry:
             context=call_ctx,
         )
 
-    # 流水线第 4 步：执行已准备好的工具调用，统一捕获运行期异常并转换为结构化错误结果
-    def execute_prepared(
+    # 流水线第 4 步：异步执行已准备好的工具调用，捕获普通 Exception 转为结构化错误并原样透传 CancelledError
+    async def execute_prepared(
         self,
         prepared: PreparedToolCall,
         *,
         context: Mapping[str, object] | None = None,
     ) -> ToolExecutionResult:
         try:
-            return prepared.tool.run_with_context(prepared.arguments, context)
+            return await prepared.tool.run_with_context(prepared.arguments, context)
         except Exception as error:
             return ToolExecutionResult(
                 content=f"错误：工具执行异常（{type(error).__name__}: {error}）。",
                 is_error=True,
             )
 
-    # 流水线第 5 步：执行后置钩子并按字段非 None 覆盖合并结果，返回 (最终结果, 是否提前结束回合)
-    def finalize_call(
+    # 流水线第 5 步（Pipe B fail-closed）：执行同步/异步后置钩子并按字段非 None 覆盖合并结果，绝不吞掉 CancelledError
+    async def finalize_call(
         self,
         call_ctx: ToolCallContext,
         result: ToolExecutionResult,
@@ -470,7 +489,8 @@ class ToolRegistry:
         if after_tool_call is None:
             return result, False
         try:
-            override = after_tool_call(call_ctx, result)
+            raw_override = after_tool_call(call_ctx, result)
+            override = await raw_override if inspect.isawaitable(raw_override) else raw_override
         except Exception as error:
             return (
                 ToolExecutionResult(
@@ -481,6 +501,14 @@ class ToolRegistry:
             )
         if override is None:
             return result, False
+        if not isinstance(override, AfterToolCallOverride):
+            return (
+                ToolExecutionResult(
+                    content=f"错误：后置钩子返回值类型非法（{type(override).__name__}）。",
+                    is_error=True,
+                ),
+                False,
+            )
         merged = ToolExecutionResult(
             content=override.content if override.content is not None else result.content,
             is_error=override.is_error if override.is_error is not None else result.is_error,
@@ -488,8 +516,8 @@ class ToolRegistry:
         )
         return merged, bool(override.terminate)
 
-    # 运行完整 5 步工具流水线并直接返回结构化 ToolExecutionResult
-    def execute(
+    # 异步运行完整 5 步工具流水线并直接返回结构化 ToolExecutionResult
+    async def execute(
         self,
         name: str,
         raw_arguments: str,
@@ -499,7 +527,7 @@ class ToolRegistry:
         before_tool_call: BeforeToolCallHook | None = None,
         after_tool_call: AfterToolCallHook | None = None,
     ) -> ToolExecutionResult:
-        prepared = self.prepare_call(
+        prepared = await self.prepare_call(
             name,
             raw_arguments,
             call_id=call_id,
@@ -508,8 +536,8 @@ class ToolRegistry:
         )
         if not isinstance(prepared, PreparedToolCall):
             return prepared
-        raw_result = self.execute_prepared(prepared, context=context)
-        final_result, _ = self.finalize_call(
+        raw_result = await self.execute_prepared(prepared, context=context)
+        final_result, _ = await self.finalize_call(
             prepared.context,
             raw_result,
             after_tool_call=after_tool_call,

@@ -1,7 +1,6 @@
-"""运行期可观测插件（零第三方依赖）：实现 ObserverProtocol，提供有界会话账本、单调游标、分阶段耗时拆解与后台沉淀统计。"""
+"""运行期可观测插件（单线程异步无锁版）：实现 ObserverProtocol，提供有界会话账本、单调游标、分阶段耗时拆解与后台沉淀统计。"""
 from __future__ import annotations
 
-import threading
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field
 from typing import TypeVar
@@ -185,14 +184,13 @@ class _BackgroundStats(_TurnMetrics):
         }
 
 
-# 内层可观测器实现（符合 ObserverProtocol）：线程安全收集回合耗时与后台任务账本
+# 内层可观测器实现（符合 ObserverProtocol）：单线程事件循环内无锁收集回合耗时与后台任务账本
 class TelemetryObserver:
     name = OBSERVER_NAME
 
-    # 初始化线程互斥锁与有界会话隔离累加器
+    # 初始化有界会话隔离累加器与单调游标（单线程事件循环无需线程锁）
     def __init__(self, config: TelemetryConfig | None = None) -> None:
         self.config = config or TelemetryConfig()
-        self._lock = threading.Lock()
         self._turn_seq = 0
         self._task_seq = 0
         self._bg_totals = _BackgroundStats()
@@ -206,96 +204,94 @@ class TelemetryObserver:
     def on_event(self, session_key: str, event: RuntimeEvent) -> None:
         if not isinstance(event, (StreamDone, StreamError, ToolStep, TurnEnd, TaskEvent)):
             return
-        with self._lock:
-            if isinstance(event, StreamError):
+        if isinstance(event, StreamError):
+            self._in_flight.pop(session_key, None)
+            return
+        if isinstance(event, (StreamDone, ToolStep)):
+            acc = _touch_bounded(self._in_flight, session_key, _InFlightTurn, self.config.max_sessions)
+            if isinstance(event, StreamDone):
+                if acc.ttft_ms is None and event.ttft_ms is not None:
+                    acc.ttft_ms = round(max(0.0, float(event.ttft_ms)), 3)
+                acc.llm_ms += max(0.0, float(event.latency_ms))
+                acc.llm_calls += 1
+                acc.add_usage(event.usage)
+            else:
+                acc.tool_ms += max(0.0, float(event.duration_ms))
+                acc.tool_calls += 1
+                acc.tools.append(event.tool)
+        elif isinstance(event, TurnEnd):
+            acc = self._in_flight.pop(session_key, None) or _InFlightTurn()
+            llm_ms = round(acc.llm_ms, 3)
+            tool_ms = round(acc.tool_ms, 3)
+            total_ms = round(max(0.0, float(event.total_ms)), 3)
+            self._turn_seq += 1
+            rec = TurnRecord(
+                seq=self._turn_seq,
+                session_key=session_key,
+                total_ms=total_ms,
+                ttft_ms=acc.ttft_ms,
+                llm_ms=llm_ms,
+                tool_ms=tool_ms,
+                overhead_ms=round(max(0.0, total_ms - llm_ms - tool_ms), 3),
+                llm_calls=acc.llm_calls,
+                tool_calls=acc.tool_calls,
+                tools=tuple(acc.tools),
+                prompt_tokens=acc.prompt_tokens,
+                cached_tokens=acc.cached_tokens,
+                completion_tokens=acc.completion_tokens,
+            )
+            self._totals.add_turn(rec)
+            sess = _touch_bounded(self._sessions, session_key, _CumulativeStats, self.config.max_sessions)
+            sess.add_turn(rec)
+        else:
+            if event.kind == "turn_aborted":
                 self._in_flight.pop(session_key, None)
                 return
-            if isinstance(event, (StreamDone, ToolStep)):
-                acc = _touch_bounded(self._in_flight, session_key, _InFlightTurn, self.config.max_sessions)
-                if isinstance(event, StreamDone):
-                    if acc.ttft_ms is None and event.ttft_ms is not None:
-                        acc.ttft_ms = round(max(0.0, float(event.ttft_ms)), 3)
-                    acc.llm_ms += max(0.0, float(event.latency_ms))
-                    acc.llm_calls += 1
-                    acc.add_usage(event.usage)
-                else:
-                    acc.tool_ms += max(0.0, float(event.duration_ms))
-                    acc.tool_calls += 1
-                    acc.tools.append(event.tool)
-            elif isinstance(event, TurnEnd):
-                acc = self._in_flight.pop(session_key, None) or _InFlightTurn()
-                llm_ms = round(acc.llm_ms, 3)
-                tool_ms = round(acc.tool_ms, 3)
-                total_ms = round(max(0.0, float(event.total_ms)), 3)
-                self._turn_seq += 1
-                rec = TurnRecord(
-                    seq=self._turn_seq,
-                    session_key=session_key,
-                    total_ms=total_ms,
-                    ttft_ms=acc.ttft_ms,
-                    llm_ms=llm_ms,
-                    tool_ms=tool_ms,
-                    overhead_ms=round(max(0.0, total_ms - llm_ms - tool_ms), 3),
-                    llm_calls=acc.llm_calls,
-                    tool_calls=acc.tool_calls,
-                    tools=tuple(acc.tools),
-                    prompt_tokens=acc.prompt_tokens,
-                    cached_tokens=acc.cached_tokens,
-                    completion_tokens=acc.completion_tokens,
-                )
-                self._totals.add_turn(rec)
-                sess = _touch_bounded(self._sessions, session_key, _CumulativeStats, self.config.max_sessions)
-                sess.add_turn(rec)
-            else:
-                if event.kind == "turn_aborted":
-                    self._in_flight.pop(session_key, None)
-                    return
-                dur = round(max(0.0, float(event.duration_ms)), 3)
-                usage = event.usage if isinstance(event.usage, TokenUsage) else None
-                self._task_seq += 1
-                t_rec = TaskRecord(
-                    seq=self._task_seq,
-                    session_key=session_key,
-                    kind=event.kind,
-                    duration_ms=dur,
-                    prompt_tokens=usage.prompt_tokens if usage is not None else 0,
-                    cached_tokens=usage.cached_tokens if usage is not None else 0,
-                    completion_tokens=usage.completion_tokens if usage is not None else 0,
-                    error=event.error,
-                    details=dict(event.details),
-                )
-                self._bg_totals.add_task(dur, usage, event.error)
-                kind_stats = _touch_bounded(
-                    self._bg_by_kind, event.kind, _BackgroundStats, self.config.max_sessions
-                )
-                kind_stats.add_task(dur, usage, event.error)
-                self._bg_last = t_rec
+            dur = round(max(0.0, float(event.duration_ms)), 3)
+            usage = event.usage if isinstance(event.usage, TokenUsage) else None
+            self._task_seq += 1
+            t_rec = TaskRecord(
+                seq=self._task_seq,
+                session_key=session_key,
+                kind=event.kind,
+                duration_ms=dur,
+                prompt_tokens=usage.prompt_tokens if usage is not None else 0,
+                cached_tokens=usage.cached_tokens if usage is not None else 0,
+                completion_tokens=usage.completion_tokens if usage is not None else 0,
+                error=event.error,
+                details=dict(event.details),
+            )
+            self._bg_totals.add_task(dur, usage, event.error)
+            kind_stats = _touch_bounded(
+                self._bg_by_kind, event.kind, _BackgroundStats, self.config.max_sessions
+            )
+            kind_stats.add_task(dur, usage, event.error)
+            self._bg_last = t_rec
 
     # 导出紧凑只读快照，供 AssistantApp.chat / /status / 前端展示
     def snapshot(self, *, session_key: str | None = None) -> dict[str, object]:
-        with self._lock:
-            sess = self._sessions.get(session_key) if session_key is not None else None
-            if session_key is not None:
-                last = sess.last_turn if sess is not None else None
-            else:
-                last = self._totals.last_turn
-            data: dict[str, object] = {
-                "cursor": self._turn_seq,
-                "task_cursor": self._task_seq,
-                "totals": self._totals.to_dict(),
-                "last_turn": last.to_dict() if last is not None else None,
-                "background": {
-                    **self._bg_totals.to_dict(),
-                    "last_duration_ms": self._bg_last.duration_ms if self._bg_last is not None else None,
-                    "last_task": asdict(self._bg_last) if self._bg_last is not None else None,
-                    "by_kind": {
-                        kind: stats.to_dict() for kind, stats in self._bg_by_kind.items()
-                    },
+        sess = self._sessions.get(session_key) if session_key is not None else None
+        if session_key is not None:
+            last = sess.last_turn if sess is not None else None
+        else:
+            last = self._totals.last_turn
+        data: dict[str, object] = {
+            "cursor": self._turn_seq,
+            "task_cursor": self._task_seq,
+            "totals": self._totals.to_dict(),
+            "last_turn": last.to_dict() if last is not None else None,
+            "background": {
+                **self._bg_totals.to_dict(),
+                "last_duration_ms": self._bg_last.duration_ms if self._bg_last is not None else None,
+                "last_task": asdict(self._bg_last) if self._bg_last is not None else None,
+                "by_kind": {
+                    kind: stats.to_dict() for kind, stats in self._bg_by_kind.items()
                 },
-            }
-            if session_key is not None:
-                data["session"] = sess.to_dict() if sess is not None else _CumulativeStats().to_dict()
-            return data
+            },
+        }
+        if session_key is not None:
+            data["session"] = sess.to_dict() if sess is not None else _CumulativeStats().to_dict()
+        return data
 
 
 # 观测插件工厂函数：按 tools.json 的 telemetry 段创建独立 TelemetryObserver 实例

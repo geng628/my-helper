@@ -1,9 +1,10 @@
-"""Unit tests for Step 1: minimal ReAct loop, ToolRegistry, and neutral ModelInvoker."""
+"""Unit tests for Step 1: pure-async minimal ReAct loop, ToolRegistry, and neutral ModelInvoker."""
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
+from collections.abc import AsyncIterator
 
+import httpx
 import pytest
 
 from personal_assistant.agent.react import ToolStart, ToolStep, TurnEnd, iter_react, run_react
@@ -12,12 +13,14 @@ from personal_assistant.ai import (
     ApiProviderRegistry,
     AssistantMessage,
     AssistantMessageEvent,
+    AsyncProviderHttpClient,
     Context,
     LLMNotConfigured,
     ModelClient,
     ModelProfile,
     NoopModelClient,
     OpenAICompletionsProvider,
+    ProviderHttpStatusError,
     StreamDone,
     StreamError,
     StreamOptions,
@@ -49,9 +52,9 @@ def _demo_tools() -> ToolRegistry:
     )
 
 
-# 测试用确定性脚本模拟模型（实现 ModelInvoker 协议）
+# 测试用确定性异步脚本模拟模型（实现纯异步 ModelInvoker 协议）
 class ScriptedLLM:
-    """Deterministic fake ModelInvoker that snapshots every Context and replays scripted replies."""
+    """Deterministic fake async ModelInvoker that snapshots every Context and replays scripted replies."""
 
     # 初始化预设响应序列与请求记录列表
     def __init__(self, responses: list[AssistantMessage]) -> None:
@@ -59,12 +62,12 @@ class ScriptedLLM:
         self.requests: list[Context] = []
         self.last_usage: TokenUsage | None = None
 
-    # 记录请求 Context 快照并按统一事件流回放下一条预设 AssistantMessage
-    def stream(
+    # 异步记录请求 Context 快照并按统一事件流回放下一条预设 AssistantMessage
+    async def stream(
         self,
         context: Context,
         options: StreamOptions | None = None,
-    ) -> Iterator[AssistantMessageEvent]:
+    ) -> AsyncIterator[AssistantMessageEvent]:
         del options
         self.requests.append(
             Context(
@@ -89,16 +92,20 @@ class ScriptedLLM:
         reason = "toolUse" if msg.tool_calls else "stop"
         yield StreamDone(reason=reason, message=msg, usage=msg.usage)
 
-    # 同步返回下一条预设响应
-    def complete(
+    # 异步返回下一条预设响应
+    async def complete(
         self,
         context: Context,
         options: StreamOptions | None = None,
     ) -> AssistantMessage:
-        for ev in self.stream(context, options):
+        async for ev in self.stream(context, options):
             if isinstance(ev, StreamDone):
                 return ev.message
         raise AssertionError("ScriptedLLM did not emit StreamDone")
+
+    # 异步关闭资源占位
+    async def aclose(self) -> None:
+        return None
 
 
 # 构造仅含单个或多个工具调用的中立 AssistantMessage
@@ -111,15 +118,15 @@ def _tool_msg(*calls: ToolCall, thinking: str = "") -> AssistantMessage:
 
 
 # 测试无工具调用时直接返回文本、TurnEnd 携带完整轨迹并拒绝已废弃旧参数 on_step
-def test_direct_answer_without_tool_calls() -> None:
+async def test_direct_answer_without_tool_calls() -> None:
     llm = ScriptedLLM([AssistantMessage.from_text("你好，有什么可以帮你？", stop_reason="stop")])
     ctx = Context(system_prompt="sys", messages=(UserMessage("你好"),))
 
     with pytest.raises(TypeError):
-        run_react(llm, ctx, _demo_tools(), on_step=lambda *_: None)  # type: ignore[call-arg]
+        await run_react(llm, ctx, _demo_tools(), on_step=lambda *_: None)  # type: ignore[call-arg]
 
     ends: list[TurnEnd] = []
-    reply = run_react(
+    reply = await run_react(
         llm,
         ctx,
         _demo_tools(),
@@ -133,7 +140,7 @@ def test_direct_answer_without_tool_calls() -> None:
 
 
 # 测试单步工具调用 ReAct 循环与 ToolStep 耗时采集及中立 ToolResultMessage 回传
-def test_single_step_react_loop() -> None:
+async def test_single_step_react_loop() -> None:
     steps: list[ToolStep] = []
     tools = ToolRegistry(
         Tool(
@@ -151,7 +158,7 @@ def test_single_step_react_loop() -> None:
     )
     ctx = Context(messages=(UserMessage("上海今天天气怎么样？"),))
 
-    reply = run_react(
+    reply = await run_react(
         llm,
         ctx,
         tools,
@@ -173,7 +180,7 @@ def test_single_step_react_loop() -> None:
 
 
 # 测试多步链式工具调用 ReAct 循环
-def test_multi_step_chained_react_loop() -> None:
+async def test_multi_step_chained_react_loop() -> None:
     steps: list[ToolStep] = []
     tools = ToolRegistry(
         Tool(
@@ -198,7 +205,7 @@ def test_multi_step_chained_react_loop() -> None:
     )
     ctx = Context(messages=(UserMessage("自旋锁能 sleep 吗？"),))
 
-    reply = run_react(
+    reply = await run_react(
         llm,
         ctx,
         tools,
@@ -211,7 +218,7 @@ def test_multi_step_chained_react_loop() -> None:
 
 
 # 测试工具错误作为观察结果回传（is_error=True）并自愈
-def test_tool_error_as_observation_self_healing() -> None:
+async def test_tool_error_as_observation_self_healing() -> None:
     steps: list[ToolStep] = []
     tools = ToolRegistry(
         Tool(
@@ -233,7 +240,7 @@ def test_tool_error_as_observation_self_healing() -> None:
     )
     ctx = Context(messages=(UserMessage("算一下 19 加 23"),))
 
-    reply = run_react(
+    reply = await run_react(
         llm,
         ctx,
         tools,
@@ -249,11 +256,9 @@ def test_tool_error_as_observation_self_healing() -> None:
 
 
 # 测试纯 ReAct 循环移除轮次上限，仅在无 toolUse 时自然终止且全程保持 tools 前缀恒定
-def test_unbounded_react_loop_stops_only_when_no_tool_calls(tmp_path) -> None:
+async def test_unbounded_react_loop_stops_only_when_no_tool_calls() -> None:
     import personal_assistant.agent as agent_pkg
     import personal_assistant.agent.react as react_mod
-    from evals.agent_eval import evaluate_agent
-    from personal_assistant.assistant.app import AssistantApp
 
     assert not hasattr(react_mod, "MAX_TOOL_ROUNDS")
     assert not hasattr(agent_pkg, "MAX_TOOL_ROUNDS")
@@ -277,22 +282,10 @@ def test_unbounded_react_loop_stops_only_when_no_tool_calls(tmp_path) -> None:
     with pytest.raises(TypeError):
         iter_react(llm, ctx, tools, max_rounds=4)  # type: ignore[call-arg]
     with pytest.raises(TypeError):
-        run_react(llm, ctx, tools, max_rounds=4)  # type: ignore[call-arg]
-
-    app = AssistantApp(data_root=tmp_path / "app_data", llm=llm)
-    try:
-        with pytest.raises(TypeError):
-            app.chat("你好", max_rounds=4)  # type: ignore[call-arg]
-        with pytest.raises(TypeError):
-            app.stream_chat("你好", max_rounds=4)  # type: ignore[call-arg]
-    finally:
-        app.close()
-
-    with pytest.raises(TypeError):
-        evaluate_agent(llm, tmp_path / "eval_data", [], max_rounds=4)  # type: ignore[call-arg]
+        await run_react(llm, ctx, tools, max_rounds=4)  # type: ignore[call-arg]
 
     ends: list[TurnEnd] = []
-    reply = run_react(
+    reply = await run_react(
         llm,
         ctx,
         tools,
@@ -313,28 +306,23 @@ def test_unbounded_react_loop_stops_only_when_no_tool_calls(tmp_path) -> None:
 
 
 # 测试从环境变量构造句柄、OpenAI 翻译器载荷格式与 StreamError 在 iter_react/run_react 中的优雅收束
-def test_model_invoker_from_env_payload_and_stream_error_handling(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_model_invoker_from_env_payload_and_stream_error_handling(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("LLM_MODE", "off")
     monkeypatch.delenv("LLM_API_KEY", raising=False)
     client = from_env()
     assert isinstance(client, NoopModelClient)
     with pytest.raises(LLMNotConfigured):
-        client.complete(Context(messages=(UserMessage("hi"),)))
+        await client.complete(Context(messages=(UserMessage("hi"),)))
 
     captured: dict[str, object] = {}
 
-    # 模拟捕获请求参数的流式发送桩
-    def fake_post_stream(url: str, payload: dict[str, object], headers: dict[str, str], *, abort_signal=None) -> Iterator[str]:
-        del abort_signal
+    # 模拟捕获请求参数的异步流式发送桩
+    async def fake_post_stream(url: str, payload: dict[str, object], headers: dict[str, str]) -> AsyncIterator[str]:
         captured["url"] = url
         captured["payload"] = payload
         captured["headers"] = headers
-        return iter(
-            [
-                'data: {"choices":[{"delta":{"role":"assistant","content":"ok"}}]}\n',
-                "data: [DONE]\n",
-            ]
-        )
+        yield 'data: {"choices":[{"delta":{"role":"assistant","content":"ok"}}]}\n'
+        yield "data: [DONE]\n"
 
     reg = ApiProviderRegistry()
     reg.register(OpenAICompletionsProvider(post_stream=fake_post_stream))
@@ -348,7 +336,7 @@ def test_model_invoker_from_env_payload_and_stream_error_handling(monkeypatch: p
         ),
         registry=reg,
     )
-    msg = real_client.complete(Context(messages=(UserMessage("hi"),), tools=_demo_tools().schemas()))
+    msg = await real_client.complete(Context(messages=(UserMessage("hi"),), tools=_demo_tools().schemas()))
     assert msg.text == "ok"
     assert captured["url"] == "https://example.com/v1/chat/completions"
     assert captured["headers"] == {"Authorization": "Bearer sk-test"}
@@ -362,78 +350,75 @@ def test_model_invoker_from_env_payload_and_stream_error_handling(monkeypatch: p
     class _ErrorLLM:
         last_usage: TokenUsage | None = None
 
-        # 直接产出 StreamStart 与 StreamError
-        def stream(self, context: Context, options: StreamOptions | None = None) -> Iterator[AssistantMessageEvent]:
+        # 直接异步产出 StreamStart 与 StreamError
+        async def stream(
+            self, context: Context, options: StreamOptions | None = None
+        ) -> AsyncIterator[AssistantMessageEvent]:
             del context, options
             err_msg = AssistantMessage(stop_reason="error", error_message="rate limit 429")
             yield StreamStart(partial=AssistantMessage())
             yield StreamError(reason="error", message=err_msg, error_message="rate limit 429")
 
-        # 同步接口抛出对应错误
-        def complete(self, context: Context, options: StreamOptions | None = None) -> AssistantMessage:
+        # 异步接口抛出对应错误
+        async def complete(self, context: Context, options: StreamOptions | None = None) -> AssistantMessage:
             raise RuntimeError("rate limit 429")
 
-    err_events = list(iter_react(_ErrorLLM(), Context(messages=(UserMessage("hi"),)), ToolRegistry()))
+        # 异步关闭句柄
+        async def aclose(self) -> None:
+            return None
+
+    err_events = [ev async for ev in iter_react(_ErrorLLM(), Context(messages=(UserMessage("hi"),)), ToolRegistry())]
     assert [type(ev) for ev in err_events] == [StreamStart, StreamError]
     with pytest.raises(RuntimeError, match="rate limit 429"):
-        run_react(_ErrorLLM(), Context(messages=(UserMessage("hi"),)), ToolRegistry())
+        await run_react(_ErrorLLM(), Context(messages=(UserMessage("hi"),)), ToolRegistry())
 
 
-# 测试 default_post_json 对瞬时 TLS/网络抖动自动重试，但对 HTTP 400 客户端错误绝不重试
-def test_default_post_json_retries_transient_error_but_not_http_400(monkeypatch) -> None:
-    import io
-    import ssl
-    from urllib.error import HTTPError, URLError
-
+# 测试 AsyncProviderHttpClient.post_json 对瞬时网络抖动自动重试，但对 HTTP 400 客户端错误绝不重试
+async def test_default_post_json_retries_transient_error_but_not_http_400(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from personal_assistant.ai.providers import http as http_mod
 
-    monkeypatch.setattr(http_mod.time, "sleep", lambda _: None)
+    # 跳过重试退避等待以加快确定性单测
+    async def _no_sleep(_seconds: float) -> None:
+        return None
 
+    monkeypatch.setattr(http_mod.asyncio, "sleep", _no_sleep)
     attempts = {"count": 0}
 
-    # 模拟前 2 次遇到 TLS EOF，第 3 次成功返回 JSON
-    def flaky_urlopen(request, timeout=60, abort_signal=None):
-        del request, timeout, abort_signal
+    # 模拟前 2 次遇到连接断开，第 3 次成功返回 JSON
+    def flaky_handler(request: httpx.Request) -> httpx.Response:
+        del request
         attempts["count"] += 1
         if attempts["count"] < 3:
-            raise URLError(ssl.SSLEOFError("EOF occurred in violation of protocol"))
+            raise httpx.ConnectError("EOF occurred in violation of protocol")
+        return httpx.Response(200, json={"ok": True})
 
-        # 模拟成功 JSON 响应的上下文管理器
-        class _Resp:
-            # 进入上下文返回自身
-            def __enter__(self):
-                return self
-
-            # 退出上下文无操作
-            def __exit__(self, *args):
-                return False
-
-            # 返回成功 JSON 字节串
-            def read(self) -> bytes:
-                return b'{"ok": true}'
-
-        return _Resp()
-
-    monkeypatch.setattr(http_mod, "open_http_request", flaky_urlopen)
-    assert http_mod.default_post_json("https://example.com/v1", {"a": 1}, {}) == {"ok": True}
+    async with AsyncProviderHttpClient(
+        transport=httpx.MockTransport(flaky_handler),
+    ) as client:
+        assert await client.post_json("https://example.com/v1", {"a": 1}, {}) == {"ok": True}
     assert attempts["count"] == 3
 
     bad_attempts = {"count": 0}
 
     # 模拟 400 Bad Request：必须立刻抛出，不重试
-    def bad_request_urlopen(request, timeout=60, abort_signal=None):
-        del request, timeout, abort_signal
+    def bad_request_handler(request: httpx.Request) -> httpx.Response:
+        del request
         bad_attempts["count"] += 1
-        raise HTTPError("https://example.com/v1", 400, "Bad Request", {}, io.BytesIO(b"bad"))
+        return httpx.Response(400, content=b"bad")
 
-    monkeypatch.setattr(http_mod, "open_http_request", bad_request_urlopen)
-    with pytest.raises(HTTPError):
-        http_mod.default_post_json("https://example.com/v1", {"a": 1}, {})
+    async with AsyncProviderHttpClient(
+        transport=httpx.MockTransport(bad_request_handler),
+    ) as client:
+        with pytest.raises(ProviderHttpStatusError) as exc_info:
+            await client.post_json("https://example.com/v1", {"a": 1}, {})
+    assert exc_info.value.status_code == 400
     assert bad_attempts["count"] == 1
 
 
 # 测试 ToolStart -> 执行 -> ToolStep 顺序与纯中立 AssistantMessage 空回复/思维链保留
-def test_tool_execution_order_and_neutral_message_preservation() -> None:
+async def test_tool_execution_order_and_neutral_message_preservation() -> None:
     exec_order: list[str] = []
     tools = ToolRegistry(
         Tool(
@@ -453,7 +438,7 @@ def test_tool_execution_order_and_neutral_message_preservation() -> None:
         ]
     )
     events: list[object] = []
-    for ev in iter_react(llm, Context(messages=(UserMessage("ping"),)), tools):
+    async for ev in iter_react(llm, Context(messages=(UserMessage("ping"),)), tools):
         if isinstance(ev, ToolStart):
             exec_order.append(f"start:{ev.call_id}")
         elif isinstance(ev, ToolStep):
@@ -469,11 +454,11 @@ def test_tool_execution_order_and_neutral_message_preservation() -> None:
 
     # 空文本退出不伪造中文兜底
     empty_llm = ScriptedLLM([AssistantMessage(blocks=(ThinkingBlock(text="空回复前内部推理"),), stop_reason="stop")])
-    assert run_react(empty_llm, Context(messages=(UserMessage("hi"),)), ToolRegistry()) == ""
+    assert await run_react(empty_llm, Context(messages=(UserMessage("hi"),)), ToolRegistry()) == ""
 
 
 # 测试单阶段 convert_to_llm 边界转换面向不可变 Context 工作，且已彻底移除冗余 transform_context 参数
-def test_convert_to_llm_context_transformer_immutability() -> None:
+async def test_convert_to_llm_context_transformer_immutability() -> None:
     seen_stages: list[str] = []
     tools = ToolRegistry(
         Tool(name="echo", description="回显", parameters={"v": "值"}, handler=lambda v: f"ok:{v}")
@@ -490,7 +475,7 @@ def test_convert_to_llm_context_transformer_immutability() -> None:
     )
 
     with pytest.raises(TypeError):
-        run_react(llm, initial_ctx, tools, transform_context=lambda x: x)  # type: ignore[call-arg]
+        await run_react(llm, initial_ctx, tools, transform_context=lambda x: x)  # type: ignore[call-arg]
     with pytest.raises(TypeError):
         iter_react(llm, initial_ctx, tools, transform_context=lambda x: x)  # type: ignore[call-arg]
 
@@ -503,7 +488,7 @@ def test_convert_to_llm_context_transformer_immutability() -> None:
             tools=ctx.tools,
         )
 
-    reply = run_react(llm, initial_ctx, tools, convert_to_llm=convert_to_llm)
+    reply = await run_react(llm, initial_ctx, tools, convert_to_llm=convert_to_llm)
 
     assert reply == "管道执行完毕"
     assert seen_stages == ["convert", "convert"]
@@ -514,94 +499,104 @@ def test_convert_to_llm_context_transformer_immutability() -> None:
     assert len(llm.requests[1].messages) == 3
 
 
-# 测试 default_post_json 读取响应体中途发生瞬时异常时退避重试且对损坏 JSON 不重试
-def test_sync_post_json_body_read_retry_and_broken_json(monkeypatch: pytest.MonkeyPatch) -> None:
-    import http.client
-    import ssl
-    from urllib.error import URLError
+# 测试 AsyncProviderHttpClient.post_json 读取响应体中途发生瞬时异常时退避重试且对损坏 JSON 不重试
+async def test_async_post_json_body_read_retry_and_broken_json(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from personal_assistant.ai.providers import http as http_mod
 
-    monkeypatch.setattr(http_mod.time, "sleep", lambda _: None)
+    # 跳过重试退避等待以加快确定性单测
+    async def _no_sleep(_seconds: float) -> None:
+        return None
 
-    # 构造可定制 read() 与退出回调的模拟 HTTP 响应上下文对象
-    def _make_resp(read_fn, on_exit=None):
-        # 模拟标准库 HTTPResponse 上下文协议
-        class _FakeResp:
-            # 进入上下文返回自身
-            def __enter__(self):
-                return self
-
-            # 退出上下文并触发可选清理回调
-            def __exit__(self, *args):
-                if on_exit is not None:
-                    on_exit()
-                return False
-
-            # 执行注入的响应体读取行为
-            def read(self) -> bytes:
-                return read_fn()
-
-        return _FakeResp()
-
+    monkeypatch.setattr(http_mod.asyncio, "sleep", _no_sleep)
     read_attempts = {"count": 0, "closed": 0}
 
-    # 模拟连接建立成功但 response.read() 前两次分别抛 IncompleteRead 与 SSLError，第三次完整返回 JSON
-    def flaky_body_urlopen(request, timeout=60, abort_signal=None):
-        del request, timeout, abort_signal
+    # 自定义异步响应字节流：前 2 次读取抛瞬时网络异常，第 3 次成功返回 JSON 并统计关闭次数
+    class _FlakyStream(httpx.AsyncByteStream):
+        # 绑定当前尝试序号
+        def __init__(self, attempt: int) -> None:
+            self._attempt = attempt
+
+        # 迭代产出字节或抛出瞬时读错误
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            if self._attempt == 1:
+                raise httpx.RemoteProtocolError("peer closed connection without sending complete message body")
+            if self._attempt == 2:
+                raise httpx.ReadTimeout("TLS read timed out")
+            yield b'{"ok": true}'
+
+        # 记录流确定性关闭
+        async def aclose(self) -> None:
+            read_attempts["closed"] += 1
+
+    # 按尝试次数返回对应的流式响应
+    def flaky_body_handler(request: httpx.Request) -> httpx.Response:
+        del request
         read_attempts["count"] += 1
-        attempt = read_attempts["count"]
+        return httpx.Response(200, stream=_FlakyStream(read_attempts["count"]))
 
-        # 按调用次数返回瞬时读取异常或最终正常载荷
-        def _read() -> bytes:
-            if attempt == 1:
-                raise http.client.IncompleteRead(b'{"choices":', 12)
-            if attempt == 2:
-                raise ssl.SSLError("TLS read timed out")
-            return b'{"ok": true}'
-
-        return _make_resp(_read, on_exit=lambda: read_attempts.__setitem__("closed", read_attempts["closed"] + 1))
-
-    monkeypatch.setattr(http_mod, "open_http_request", flaky_body_urlopen)
-    assert http_mod.default_post_json("https://example.com/v1", {"a": 1}, {}) == {"ok": True}
+    async with AsyncProviderHttpClient(
+        transport=httpx.MockTransport(flaky_body_handler),
+    ) as client:
+        assert await client.post_json("https://example.com/v1", {"a": 1}, {}) == {"ok": True}
     assert read_attempts["count"] == 3
     assert read_attempts["closed"] == 3
 
-    err_seq = [ConnectionResetError("reset"), TimeoutError("timed out"), URLError("eof")]
+    err_seq: list[Exception] = [
+        httpx.ReadError("reset"),
+        httpx.ReadTimeout("timed out"),
+        httpx.RemoteProtocolError("eof"),
+    ]
     seq_attempts = {"count": 0}
 
-    # 依次抛出不同类型的读取阶段瞬时异常直至重试耗尽
-    def exhausted_body_urlopen(request, timeout=60, abort_signal=None):
-        del request, timeout, abort_signal
+    # 始终抛瞬时读异常直至重试耗尽
+    class _AlwaysFailStream(httpx.AsyncByteStream):
+        # 绑定对应异常实例
+        def __init__(self, exc: Exception) -> None:
+            self._exc = exc
+
+        # 迭代即抛异常
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            raise self._exc
+            yield b""
+
+        # 空关闭
+        async def aclose(self) -> None:
+            return None
+
+    # 依次产出不同读取阶段瞬时异常
+    def exhausted_handler(request: httpx.Request) -> httpx.Response:
+        del request
         idx = seq_attempts["count"]
         seq_attempts["count"] += 1
+        return httpx.Response(200, stream=_AlwaysFailStream(err_seq[idx]))
 
-        # 抛出当前索引对应的瞬时异常
-        def _read_fail() -> bytes:
-            raise err_seq[idx]
-
-        return _make_resp(_read_fail)
-
-    monkeypatch.setattr(http_mod, "open_http_request", exhausted_body_urlopen)
-    with pytest.raises(URLError):
-        http_mod.default_post_json("https://example.com/v1", {"a": 1}, {})
+    async with AsyncProviderHttpClient(
+        transport=httpx.MockTransport(exhausted_handler),
+    ) as client:
+        with pytest.raises(httpx.RemoteProtocolError):
+            await client.post_json("https://example.com/v1", {"a": 1}, {})
     assert seq_attempts["count"] == 3
 
     bad_json_attempts = {"count": 0}
 
     # 返回语法错误 JSON 字节流：不得盲目重试
-    def bad_json_urlopen(request, timeout=60, abort_signal=None):
-        del request, timeout, abort_signal
+    def bad_json_handler(request: httpx.Request) -> httpx.Response:
+        del request
         bad_json_attempts["count"] += 1
-        return _make_resp(lambda: b"{broken-json")
+        return httpx.Response(200, content=b"{broken-json")
 
-    monkeypatch.setattr(http_mod, "open_http_request", bad_json_urlopen)
-    with pytest.raises(json.JSONDecodeError):
-        http_mod.default_post_json("https://example.com/v1", {"a": 1}, {})
+    async with AsyncProviderHttpClient(
+        transport=httpx.MockTransport(bad_json_handler),
+    ) as client:
+        with pytest.raises(json.JSONDecodeError):
+            await client.post_json("https://example.com/v1", {"a": 1}, {})
     assert bad_json_attempts["count"] == 1
 
 
 # 测试复用同一 ToolRegistry 实例跨多轮调用 run_react/iter_react 透传当轮 tool_context 且隔离 accept_context=False 工具
-def test_react_forwards_runtime_tool_context_across_turns() -> None:
+async def test_react_forwards_runtime_tool_context_across_turns() -> None:
     from personal_assistant.agent.tools import build_tool
 
     # 记录模型参数与执行期注入上下文的函数工具
@@ -645,7 +640,7 @@ def test_react_forwards_runtime_tool_context_across_turns() -> None:
         ]
     )
     steps1: list[ToolStep] = []
-    reply1 = run_react(
+    reply1 = await run_react(
         llm1,
         Context(messages=(UserMessage("r1"),)),
         registry,
@@ -664,7 +659,7 @@ def test_react_forwards_runtime_tool_context_across_turns() -> None:
         ]
     )
     steps2: list[ToolStep] = []
-    reply2 = run_react(
+    reply2 = await run_react(
         llm2,
         Context(messages=(UserMessage("r2"),)),
         registry,
@@ -681,6 +676,6 @@ def test_react_forwards_runtime_tool_context_across_turns() -> None:
             AssistantMessage.from_text("轮次3完成", stop_reason="stop"),
         ]
     )
-    events3 = list(iter_react(llm3, Context(messages=(UserMessage("r3"),)), registry))
+    events3 = [ev async for ev in iter_react(llm3, Context(messages=(UserMessage("r3"),)), registry)]
     step3 = next(ev for ev in events3 if isinstance(ev, ToolStep))
     assert step3.observation == "q=gamma|limit=5|turn=None|label=pinned"
