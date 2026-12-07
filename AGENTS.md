@@ -4,7 +4,7 @@
 
 ## 一、架构与安全红线
 
-1. **零第三方依赖**：生产仅 Python 3.12+ 标准库，`pytest` 仅测试用。
+1. **精简异步依赖（[ADR 0003](docs/decisions/0003-single-thread-async-event-driven-architecture.md)）**：按需引入精简异步基座（`httpx`/`aiosqlite`/`starlette`/`uvicorn`，测试 `pytest`/`pytest-asyncio`），不预埋无用功能，拒重型框架与中间件集群，受 `scripts/check.py` 白名单锁死。
 2. **底座+三层漏斗+插件隔离**（[架构守卫](tests/test_architecture.py)）：
    - `personal_assistant/`：`shared/`（零向上依赖，供 `assistant/`/`plugins/`，`ai/`/`agent/` 禁导）；单向漏斗 `ai/`（`protocol`←`registry`←`providers`+`cache`）←`agent/`（ReAct/`Tool`/零业务 `Plugin`）←`assistant/`。
    - L2/L3 禁渗 OpenAI 方言（消费 `Context`/`Message`/`ToolSchema`/`ModelInvoker`）；`evals/` 零反向依赖且不导 `assistant.cli`。
@@ -27,7 +27,7 @@
    - 单轨重构改齐调用方与测试；禁兼容壳/双轨 API/死代码/跨文件重复/魔法字符串猜错或状态（命中即 `Blocker`）。
    - 5 树（`personal_assistant`/`plugins`/`scripts`/`tests`/`evals`）`class`/`def`/`async def`（含嵌套、装饰器上）紧贴中文 `#` 注释；4 非测试树 `0` `# type: ignore`。
    - 注释、PR 与文档只写反推不出的 Why（选型、否决方案、历史坑），不复述代码。
-4. **自检门禁**：快速 `uv run python scripts/check.py --quick`；PR 前全绿 `uv run python scripts/check.py`（pytest、覆盖率`>=90%`、`fts5_bm25>=90%`、注释/类型、配置/CI、隐私/怪字符/测试卫生棘轮、0 断链、文档体积、`git diff --check`）。
+4. **自检门禁**：快速 `uv run python scripts/check.py --quick`；PR 前全绿 `uv run python scripts/check.py`（pytest、覆盖率`>=90%`、`fts5_bm25>=90%`、依赖卫生、注释/类型、配置/CI、隐私/怪字符/测试卫生棘轮、0 断链、文档体积、`git diff --check`）。
 
 ## 三、评测、Review 与 GitHub 交付
 
@@ -41,5 +41,5 @@
    - **L2** 独立只读 Reviewer 审 `git diff main...HEAD`，减法拦截且禁泛泛好评（挑 2–3 处最可疑逻辑构造输入实跑取证）；
    - **L3** Owner 终审合并。
 4. **单源状态卡与三句收口**：
-   - 本文件硬上限 `<= 5 KB`（5120 B）、[dev-log.md](docs/dev-log.md) 原地状态卡 `<= 6 KB`（6144 B）、[architecture.md](docs/architecture.md) 总览 `<= 12 KB`（12288 B），交付前原地覆盖更新状态卡，旧历史归档 `docs/archive/`，均由 `scripts/check.py` 机械守卫。
+   - 本文件 `<= 5 KB`（5120 B）、[dev-log.md](docs/dev-log.md) `<= 6 KB`（6144 B）、[architecture.md](docs/architecture.md) `<= 12 KB`（12288 B）、[non-goals.md](docs/non-goals.md) `<= 3 KB`（3072 B），交付前原地更新状态卡，旧历史归档 `docs/archive/`。
    - 独立任务/PR 完成后，主动用 ≤3 句大白话讲清：① 什么边界会出事 ② 靠哪条核心规则兜底 ③ 为何不能更简单一刀切。

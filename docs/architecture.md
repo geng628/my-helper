@@ -3,7 +3,7 @@
 > 本文档只保留**分层依赖图、核心数据流、不可妥协的不变量与 Why 指针**（受 [scripts/check.py](../scripts/check.py) `<= 12288` 字节守卫）；具体方法签名、路由表与字段清单以源码为唯一真相源。
 > 快速上手见 [README.md](../README.md)；产品边界见 [non-goals.md](non-goals.md)；关键边界决策见 [ADR 目录](decisions/README.md)；实时基线见 [dev-log.md](dev-log.md)；早期设计稿已归档至 [archive/mvp-design-v1.md](archive/mvp-design-v1.md)。
 
-My Helper v2 坚持**生产零第三方依赖**（仅 Python 3.12+ 标准库，`pytest` 仅测试用），采用**零向上依赖的共享底座 `shared/` + 三层单向漏斗（`ai ← agent ← assistant`）+ 外置插件主板**架构，以极简单层 ReAct 核心承载透明 Markdown 记忆与纵深安全护栏。
+My Helper v2 遵循 [ADR 0003](decisions/0003-single-thread-async-event-driven-architecture.md) 的**单线程全异步事件驱动与精简成熟依赖策略**（按需引入 `httpx`/`aiosqlite`/`starlette`/`uvicorn` 等纯 Python 异步基座，不预埋无用功能，仍拒重型框架与外部中间件集群），采用**零向上依赖的共享底座 `shared/` + 三层单向漏斗（`ai ← agent ← assistant`）+ 外置插件主板**架构，以极简单层 ReAct 核心承载透明 Markdown 记忆与纵深安全护栏。
 
 ---
 
@@ -33,7 +33,7 @@ flowchart TD
         Prov --> Proto
         Cache --> Proto
     end
-    Shared["personal_assistant/shared/（零向上依赖标准库底座）"]
+    Shared["personal_assistant/shared/（零向上依赖共享底座）"]
     Plugins["plugins/（工具 / FTS5 / DSL / 协议 / 遥测）"]
     Evals["evals/（顶层独立评测，零反向依赖）"]
 
@@ -85,8 +85,9 @@ flowchart TD
   - **读路径（`compactor.py` → `compacted_until_id`）**：AST 守卫零导入 `consolidator`/`memory`；连续失败达重试预算后冻结游标并切入零 LLM 确定性省略指针（`raw#first-last`），`/refresh` 可恢复。
 - **顺序无关不变量**：`[compact → consolidate]` 与 `[consolidate → compact]` 严格等价。
 
-### 4. 主动值班与多通道共享内核
-- 终端 CLI、离线 Web 与单人 Telegram 共享同一 `AssistantApp` 与 `ProactiveRuntime`（支持热启停与 `SIGTERM` 优雅退场）。
+### 4. 主动值班、多通道共享内核与事件驱动演进
+- 终端 CLI、离线 Web 与单人 Telegram 共享同一业务内核与主动值班能力（支持热启停与 `SIGTERM` 优雅退场）；按 [ADR 0003](decisions/0003-single-thread-async-event-driven-architecture.md)（Issue `#173`）正分阶段演进为唯一单线程 `asyncio` 主循环 + 100% 事件驱动 `EventBus` + 自注册 `ChannelRegistry`（零核心通道路由硬编码）。
+- **事件驱动三红线（ADR 0003）**：① **双通道物理隔离**——`EventBus` 仅做消息路由与只读广播（fail-open、慢订阅者丢旧保新、异常隔离），安全钩子（`before_tool_call`/`after_tool_call`/HTTP 鉴权与跨源边界）走独立门禁（同步等待、异常一律 fail-closed）；② **轻主循环 + 受控重体力隔离 + 同会话排队**——网络/路由/调度全走单线程主循环，纯本地重 CPU/大规模检索或文件解析交受控后台执行器防冻住主循环，同会话经 `SessionMailbox` 严格串行、跨会话并发互不阻塞；③ **单次 DNS 钉死**——迁移 `httpx` 仍走自定义底层连接后端直连已校验 IP 并保留逻辑 Host/SNI，绝不二次解析。
 - 后台定时与值班回合均与主对话隔离：无人值守回合禁止写规则/长期记忆，仅经显式 `push_message` 先送达后投影；值班员 `tools=()` 严格只读，对不可信事件消毒并受静默时段与每日唤醒上限硬门禁约束。
 
 ---
@@ -95,7 +96,7 @@ flowchart TD
 
 1. **文件系统与凭据隔离**：`shared/files_policy.py` 以 `NFKC + casefold + 零宽剥离` 阻断 APFS 大小写折叠绕过，并以 `(st_dev, st_ino)` 递归封堵指向 `data/config`/`data/state`/凭据文件的软硬链接（统一覆盖文件工具、列举、检索与 Shell）；`write_root` 严格限定 `data/workspace/` 且覆盖自动备份；用户密钥以 `0700/0600` 存于 `data/config/`，与只读 `/app/config` 解耦。
 2. **双模 Shell 与内核级只读 Docker 沙箱**：宿主机默认 `host-readonly` 只读白名单 + 进程组回收；容器内以 Linux 只读根文件系统、`cap_drop: [ALL]`、`no-new-privileges`、`noexec /tmp`、非 root 与单文件零克隆 [compose.yaml](../compose.yaml) 构筑第二道防线，启用 `MY_HELPER_SANDBOX_SHELL=1` 完整沙箱 Shell 与 `edit_file`（详见 [ADR 0001](decisions/0001-docker-sandbox-full-shell.md)）。
-3. **直连防 SSRF 与防间接提示词注入**：联网与 RSS 采集统一经 `shared/net_http.py` 做公网 IP 校验（拦截私网/隧道）与 DNS Pinning 直连，不走环境代理；同轮一旦调用任意网络工具，执行期钩子立即锁死 `save_rule`，防止网页内容持久化篡改全局规则。
+3. **直连防 SSRF 与防间接提示词注入**：联网与 RSS 采集统一经 `shared/net_http.py` 做单次公网 IP 校验（拦截私网/隧道）与自定义底层直连 DNS Pinning（保留逻辑 Host/SNI，迁移 `httpx` 亦严禁二次解析），不走环境代理；同轮一旦调用任意网络工具，执行期门禁钩子立即 fail-closed 锁死 `save_rule`，防止网页内容持久化篡改全局规则。
 4. **Web 鉴权、附件闭环与脱敏自省**：一次性 `#t=` 票据仅落盘 SHA-256 哈希并原子兑换 `HttpOnly; SameSite=Lax` Cookie，全路由强校验 `Host`/`Origin`/`Sec-Fetch-Site` 与 CSP/`attachment`/`nosniff`；附件收发闭环与只读脱敏 `get_runtime_status` 决策见 [ADR 0002](decisions/0002-channel-attachments-and-runtime-introspection.md)。
 
 ---
@@ -104,5 +105,5 @@ flowchart TD
 
 - **跨轮历史剥离工具轨迹**：只持久化 `user`/`assistant` 正文以控 Token 与稳前缀缓存；代价是追问未写进上轮正文的工具细节时需重新读取。
 - **工作区写文件不做跨文件事务回滚**：回合中止仅回滚未提交问答对与暂存事实，已落盘工作区文件依靠 `data/workspace/.backups/` 恢复。
-- **零依赖词面检索上限**：内置双语 SQLite FTS5 BM25 兼顾毫秒级延迟与可解释性，零词面重叠的同义改写/跨会话多跳存在天然上限，按需经 `RetrieverProtocol` 外挂独立检索插件。
+- **轻量词面检索上限**：内置双语 SQLite FTS5 BM25 兼顾毫秒级延迟与可解释性，零词面重叠的同义改写/跨会话多跳存在天然上限，按需经 `RetrieverProtocol` 外挂独立检索插件。
 - **记忆插件显式白名单耦合**：仅 `plugins/fts5_retriever.py` 允许依赖 `assistant.memory` 与 `memory_lifecycle`，其余全部插件零耦合 `assistant.*` 且由 AST 与子进程守卫锁死。
