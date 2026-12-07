@@ -259,7 +259,27 @@ async def _execute_tool_batch(
         async with sem:
             return await _run_one(prepared)
 
-    return list(await asyncio.gather(*(_run_bounded(item) for item in runnable_items)))
+    tasks: list[asyncio.Task[tuple[ToolExecutionResult, float]]] = [
+        asyncio.create_task(_run_bounded(item)) for item in runnable_items
+    ]
+    pending: set[asyncio.Task[tuple[ToolExecutionResult, float]]] = set(tasks)
+    try:
+        while pending:
+            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            for finished in done:
+                if finished.cancelled():
+                    raise asyncio.CancelledError
+                exc = finished.exception()
+                if exc is not None:
+                    raise exc
+        return [task.result() for task in tasks]
+    except BaseException:
+        # 结构化取消：asyncio.wait 自身不取消子任务，此处对全部未完成任务精确发出唯一一次 cancel 并等完异步 finally 清理
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
 
 
 # 内部纯异步流式 ReAct 循环生成器：在完成入参校验后执行多轮 Reason -> 三阶段 Act & Observe，支持实时 ToolUpdate 与原生取消
@@ -386,7 +406,8 @@ async def _iter_react_loop(
                     try:
                         await asyncio.wait_for(asyncio.shield(batch_task), timeout=1.0)
                     except BaseException:
-                        pass
+                        if not batch_task.done():
+                            batch_task.cancel()
                     if batch_task.done() and not batch_task.cancelled():
                         batch_task.exception()
                     raise
