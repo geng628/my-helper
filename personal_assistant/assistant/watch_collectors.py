@@ -1,44 +1,42 @@
-"""Layer 3 统一观察事件采集器：JSONL 增量流、受控脚本探针、纯标准库 RSS/Atom 与本地到期扫描（PRO-001 / PRO-004）。"""
+"""Layer 3 纯异步统一观察事件采集器：JSONL 增量流（防 FIFO 阻塞）、原生 asyncio 脚本探针、异步安全 RSS/Atom 与本地到期扫描。"""
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import hashlib
+import inspect
 import json
 import os
 import re
 import signal
 import stat
-import subprocess
 import sys
-import threading
-import time
 import xml.etree.ElementTree as ET
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import BinaryIO, Literal
+from typing import Literal
 
-from personal_assistant.ai import AbortSignal, StreamAbortedError
 from personal_assistant.ai.providers.http import redact_error_tokens
 from personal_assistant.assistant.memory_lifecycle import extract_until_date, parse_memory_bullet
 from personal_assistant.assistant.schedule_store import parse_shanghai_datetime, to_shanghai_datetime
 from personal_assistant.assistant.watch_store import WatchEventDraft, WatchStore, normalize_event_url
 from personal_assistant.shared.net_http import (
-    pinned_http_get,
+    AsyncSafeHttpClient,
+    async_resolve_and_validate_public_url,
     resolve_and_validate_public_url as _resolve_public_feed_url,
 )
 from personal_assistant.shared.primitives import (
     parse_iso_date,
     require_non_negative_float,
     require_positive_int,
-    supports_nonreaping_wait,
-    wait_process_exit_without_reaping,
 )
 
 CollectStatus = Literal["ok", "empty", "skipped", "failed"]
-FeedFetchFn = Callable[[str, float, int, AbortSignal | None], bytes]
+FeedFetchFn = Callable[[str, float, int], bytes | Awaitable[bytes]]
 
 MAX_JSONL_READ_BYTES = 1024 * 1024
 MAX_PROBE_OUTPUT_BYTES = 256 * 1024
@@ -47,7 +45,7 @@ DEFAULT_PROBE_TIMEOUT_SECONDS = 30.0
 DEFAULT_FEED_TIMEOUT_SECONDS = 15.0
 DEFAULT_DEADLINE_LOOKAHEAD_DAYS = 3
 
-_FEED_USER_AGENT = "MyHelperWatch/1.0 (+stdlib-rss)"
+_FEED_USER_AGENT = "MyHelperWatch/1.0 (+async-rss)"
 _SECRET_ENV_MARKERS = ("TOKEN", "SECRET", "KEY", "PASSWORD", "PASSWD", "CREDENTIAL", "AUTH", "COOKIE", "PROXY")
 _XML_UNSAFE_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
 _STUDY_TOPIC_PREFIX = "# 学习卡片："
@@ -60,6 +58,7 @@ __all__ = [
     "DEFAULT_DEADLINE_LOOKAHEAD_DAYS",
     "FeedFetchFn",
     "SourceCollectReport",
+    "async_resolve_and_validate_public_url",
     "collect_all_sources",
     "collect_jsonl_sources",
     "collect_local_signals",
@@ -157,12 +156,11 @@ def _parse_json_event_draft(raw_line: str, *, default_source: str) -> WatchEvent
     )
 
 
-# 增量采集 data/workspace/watch/sources/*.jsonl：O_NOFOLLOW + fstat 防轮转竞态，支持截断归零持久化与原子偏移提交
+# 增量采集 data/workspace/watch/sources/*.jsonl：O_NONBLOCK + pre-lstat/fstat S_ISREG 防 FIFO 挂死与轮转竞态
 def collect_jsonl_sources(
     store: WatchStore,
     *,
     now: datetime | None = None,
-    abort_signal: AbortSignal | None = None,
 ) -> list[SourceCollectReport]:
     ok, dir_err = _check_directory_safety(store.sources_dir, root=store.data_root, source="jsonl:sources")
     if not ok:
@@ -175,9 +173,6 @@ def collect_jsonl_sources(
         if not path.name.endswith(".jsonl"):
             continue
         src = f"jsonl:{path.stem}"
-        if abort_signal is not None and abort_signal.aborted:
-            reports.append(SourceCollectReport(source=src, status="skipped", detail="已收到取消信号"))
-            break
         try:
             lst = os.lstat(path)
         except OSError as exc:
@@ -269,164 +264,158 @@ def _sanitized_probe_env() -> dict[str, str]:
     return clean
 
 
-# 在独立进程组中执行单个受控探针脚本：非回收等待保 PID 钉住、os.read 排空防缓冲锁死锁、回收前整组清孙防泄漏与 PID 复用误杀
-def _run_probe_process(
+# 原生 asyncio.SubprocessProtocol 探针协议：在主进程退出瞬间立即唤醒（不被孙进程管道阻塞），有界收流并追踪管道 EOF
+class _ProbeSubprocessProtocol(asyncio.SubprocessProtocol):
+    # 初始化事件循环、输出字节上限、收集缓冲与生命周期事件
+    def __init__(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        *,
+        max_stdout_bytes: int,
+        max_stderr_bytes: int,
+    ) -> None:
+        self._loop = loop
+        self._max_stdout = max_stdout_bytes
+        self._max_stderr = max_stderr_bytes
+        self.stdout_chunks: list[bytes] = []
+        self.stderr_chunks: list[bytes] = []
+        self._stdout_len = 0
+        self._stderr_len = 0
+        self._closed_pipes: set[int] = set()
+        self.exited_event = asyncio.Event()
+        self.pipes_eof_event = asyncio.Event()
+        self.done_event = asyncio.Event()
+        self.transport: asyncio.SubprocessTransport | None = None
+
+    # 绑定底层子进程传输对象
+    def connection_made(self, transport: asyncio.BaseTransport) -> None:
+        if isinstance(transport, asyncio.SubprocessTransport):
+            self.transport = transport
+
+    # 有界接收标准输出/标准错误分片，超限部分静默丢弃仍持续消费防管道写满卡死
+    def pipe_data_received(self, fd: int, data: bytes) -> None:
+        if not data:
+            return
+        if fd == 1:
+            if self._stdout_len < self._max_stdout:
+                take = data[: self._max_stdout - self._stdout_len]
+                self.stdout_chunks.append(take)
+                self._stdout_len += len(take)
+        elif fd == 2:
+            if self._stderr_len < self._max_stderr:
+                take = data[: self._max_stderr - self._stderr_len]
+                self.stderr_chunks.append(take)
+                self._stderr_len += len(take)
+
+    # 追踪 stdout/stderr 管道关闭并在两者均达 EOF 时置位事件
+    def pipe_connection_lost(self, fd: int, exc: Exception | None) -> None:
+        del exc
+        self._closed_pipes.add(fd)
+        if 1 in self._closed_pipes and 2 in self._closed_pipes:
+            self.pipes_eof_event.set()
+
+    # 主进程退出瞬间立刻触发唤醒，不等待滞留孙进程关闭管道
+    def process_exited(self) -> None:
+        self.exited_event.set()
+
+    # 传输层与全部管道彻底断开后置位完成事件，保证关闭零 ResourceWarning
+    def connection_lost(self, exc: Exception | None) -> None:
+        del exc
+        self.exited_event.set()
+        self.pipes_eof_event.set()
+        self.done_event.set()
+
+
+# 同步向探针进程组发送 SIGKILL：严格以 (returncode is None or not pipes_eof) 守卫，彻底杜绝回收后 PID 复用误杀
+def _kill_probe_group_if_pinned(
+    transport: asyncio.SubprocessTransport,
+    *,
+    pipes_eof: bool,
+) -> bool:
+    returncode = transport.get_returncode()
+    if returncode is not None and pipes_eof:
+        return False
+    pid = transport.get_pid()
+    try:
+        os.killpg(pid, signal.SIGKILL)
+        return True
+    except ProcessLookupError:
+        return False
+    except OSError:
+        if returncode is None:
+            try:
+                transport.kill()
+                return True
+            except OSError:
+                return False
+        return False
+
+
+# 使用原生 loop.subprocess_exec 在独立进程组执行受控探针：超时/取消/孙进程占管道均毫秒级整组清理且零资源泄漏
+async def _run_probe_process(
     argv: list[str],
     *,
     cwd: Path,
     timeout_seconds: float,
-    abort_signal: AbortSignal | None,
 ) -> tuple[int | None, bytes, bytes, str]:
-    proc = subprocess.Popen(
-        argv,
+    loop = asyncio.get_running_loop()
+    protocol = _ProbeSubprocessProtocol(
+        loop,
+        max_stdout_bytes=MAX_PROBE_OUTPUT_BYTES,
+        max_stderr_bytes=16 * 1024,
+    )
+    transport, _ = await loop.subprocess_exec(
+        lambda: protocol,
+        *argv,
         cwd=str(cwd),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
         env=_sanitized_probe_env(),
         start_new_session=True,
     )
-    out_chunks: list[bytes] = []
-    err_chunks: list[bytes] = []
-    wake = threading.Event()
-    reap_lock = threading.Lock()
-    reaped = False
-
-    # 用底层 os.read 排空管道并由读线程自身收口 close，彻底避开 CPython BufferedReader 跨线程 close 锁竞态
-    def _drain(stream: BinaryIO | None, bucket: list[bytes], limit: int) -> None:
-        if stream is None:
-            return
-        fd = stream.fileno()
-        total = 0
-        try:
-            while True:
-                try:
-                    data = os.read(fd, 4096)
-                except InterruptedError:
-                    continue
-                except OSError:
-                    break
-                if not data:
-                    break
-                if total < limit:
-                    take = data[: limit - total]
-                    bucket.append(take)
-                    total += len(take)
-        finally:
-            try:
-                stream.close()
-            except OSError:
-                pass
-
-    # 仅在主进程尚未被回收（PID 仍钉住）时向进程组发送 SIGKILL，严防回收后 PID 复用误杀
-    def _kill_group() -> None:
-        with reap_lock:
-            if reaped or proc.returncode is not None:
-                return
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            except OSError:
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
-
-    # 在进程组清理完成后原子回收主进程退出码并锁定后续 killpg
-    def _reap_proc(timeout: float = 2.0) -> None:
-        nonlocal reaped
-        with reap_lock:
-            if reaped:
-                return
-            try:
-                proc.wait(timeout=timeout)
-                reaped = True
-            except subprocess.TimeoutExpired:
-                pass
-
-    # 等待探针主进程退出并唤醒主线程（优先非回收等待，让主线程在回收 PID 前彻底清理残留孙进程）
-    def _wait_leader() -> None:
-        try:
-            if supports_nonreaping_wait():
-                wait_process_exit_without_reaping(proc.pid, timeout=None)
-            else:
-                _reap_proc(timeout=timeout_seconds + 2.0)
-        finally:
-            wake.set()
-
-    # 取消信号回调：在 PID 未回收前立即强杀进程组并唤醒主等待线程
-    def _on_abort() -> None:
-        _kill_group()
-        wake.set()
-
-    t_out = threading.Thread(target=_drain, args=(proc.stdout, out_chunks, MAX_PROBE_OUTPUT_BYTES), daemon=True)
-    t_err = threading.Thread(target=_drain, args=(proc.stderr, err_chunks, 16 * 1024), daemon=True)
-    t_wait = threading.Thread(target=_wait_leader, daemon=True)
-    out_started = False
-    err_started = False
-    wait_started = False
-    unsub = abort_signal.subscribe(_on_abort) if abort_signal is not None else None
     reason = ""
     try:
-        t_out.start()
-        out_started = True
-        t_err.start()
-        err_started = True
-        t_wait.start()
-        wait_started = True
-
-        waited = wake.wait(timeout=timeout_seconds)
-        if abort_signal is not None and abort_signal.aborted:
-            _kill_group()
-            reason = "aborted"
-        elif not waited:
-            _kill_group()
+        try:
+            await asyncio.wait_for(protocol.exited_event.wait(), timeout=timeout_seconds)
+        except TimeoutError:
             reason = "timeout"
+            _kill_probe_group_if_pinned(transport, pipes_eof=protocol.pipes_eof_event.is_set())
         else:
-            # 主进程已退出且 PID 仍钉住：给管道读线程短暂收尾窗口，随后无条件清理同组残留孙进程再回收主进程
-            drain_deadline = time.monotonic() + 0.15
-            for th in (t_out, t_err):
-                rem = max(0.0, drain_deadline - time.monotonic())
-                if th.is_alive():
-                    th.join(timeout=rem)
-            _kill_group()
-            if abort_signal is not None and abort_signal.aborted:
-                reason = "aborted"
-        _reap_proc(timeout=2.0)
-    except BaseException:
-        _kill_group()
-        _reap_proc(timeout=2.0)
+            # 主进程已退出：给管道短暂收尾窗口，若仍未 EOF 说明有滞留孙进程持有写端，立刻整组 SIGKILL 清除
+            if not protocol.pipes_eof_event.is_set():
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(protocol.pipes_eof_event.wait(), timeout=0.15)
+                if not protocol.pipes_eof_event.is_set():
+                    _kill_probe_group_if_pinned(transport, pipes_eof=False)
+    except asyncio.CancelledError:
+        _kill_probe_group_if_pinned(transport, pipes_eof=protocol.pipes_eof_event.is_set())
+        with contextlib.suppress(BaseException):
+            await asyncio.wait_for(protocol.done_event.wait(), timeout=2.0)
+        transport.close()
         raise
     finally:
-        if unsub is not None:
-            unsub()
-        _kill_group()
-        _reap_proc(timeout=1.0)
-        for th, started in ((t_out, out_started), (t_err, err_started), (t_wait, wait_started)):
-            if started and th.is_alive():
-                th.join(timeout=2.0)
-        if not out_started and proc.stdout is not None:
-            try:
-                proc.stdout.close()
-            except OSError:
-                pass
-        if not err_started and proc.stderr is not None:
-            try:
-                proc.stderr.close()
-            except OSError:
-                pass
-    return proc.returncode, b"".join(out_chunks), b"".join(err_chunks), reason
+        if transport.get_returncode() is None or not protocol.pipes_eof_event.is_set():
+            _kill_probe_group_if_pinned(transport, pipes_eof=protocol.pipes_eof_event.is_set())
+        with contextlib.suppress(BaseException):
+            await asyncio.wait_for(protocol.done_event.wait(), timeout=2.0)
+        transport.close()
+
+    return (
+        transport.get_returncode(),
+        b"".join(protocol.stdout_chunks),
+        b"".join(protocol.stderr_chunks),
+        reason,
+    )
 
 
-# 受控执行 data/workspace/watch/sources/*.py（python -I 隔离模式）与 *.sh 探针（显式开启 + 必须 chmod +x 且属主匹配）
-def collect_script_probes(
+# 受控异步执行 data/workspace/watch/sources/*.py（python -I 隔离模式）与 *.sh 探针（显式开启 + 必须 chmod +x 且属主匹配）
+async def collect_script_probes(
     store: WatchStore,
     *,
     enable_probes: bool = False,
     timeout_seconds: float = DEFAULT_PROBE_TIMEOUT_SECONDS,
     now: datetime | None = None,
-    abort_signal: AbortSignal | None = None,
 ) -> list[SourceCollectReport]:
     timeout_val = require_non_negative_float(timeout_seconds, "timeout_seconds")
     if timeout_val <= 0:
@@ -442,9 +431,6 @@ def collect_script_probes(
         if path.suffix not in {".py", ".sh"}:
             continue
         src = f"probe:{path.stem}"
-        if abort_signal is not None and abort_signal.aborted:
-            reports.append(SourceCollectReport(source=src, status="skipped", detail="已收到取消信号"))
-            break
         if not enable_probes:
             reports.append(SourceCollectReport(source=src, status="skipped", detail="未开启脚本探针执行"))
             continue
@@ -470,11 +456,10 @@ def collect_script_probes(
         # Python 探针强制使用 -I（isolated mode），彻底封堵 sources/ 同目录同名模块 sys.path[0] 劫持 RCE
         argv = [sys.executable, "-I", str(path)] if path.suffix == ".py" else ["/bin/sh", str(path)]
         try:
-            rc, raw_out, raw_err, stop_reason = _run_probe_process(
+            rc, raw_out, raw_err, stop_reason = await _run_probe_process(
                 argv,
                 cwd=store.watch_dir,
                 timeout_seconds=timeout_val,
-                abort_signal=abort_signal,
             )
         except OSError as exc:
             detail = redact_error_tokens(f"启动探针失败：{exc}")
@@ -492,9 +477,6 @@ def collect_script_probes(
             reports.append(SourceCollectReport(source=src, status="failed", emitted=len(err_emitted), detail=detail))
             continue
 
-        if stop_reason == "aborted":
-            reports.append(SourceCollectReport(source=src, status="skipped", detail="执行期间收到取消信号"))
-            break
         if stop_reason == "timeout" or rc != 0:
             err_snip = redact_error_tokens(raw_err.decode("utf-8", errors="replace").strip())[:400]
             detail = (
@@ -557,26 +539,30 @@ def collect_script_probes(
     return reports
 
 
-# 委托共享安全网络底座直连抓取公开 RSS/Atom 源（DNS Pinning 防 SSRF、有界下载、重定向上限与协同取消）
-def _default_fetch_feed(
+# 委托 Phase 1 异步安全 HTTP 客户端抓取公开 RSS/Atom 源（DNS Pinning 防 SSRF、严格有界下载与原生取消）
+async def _default_fetch_feed(
     url: str,
     timeout_seconds: float,
     max_bytes: int,
-    abort_signal: AbortSignal | None,
+    *,
+    http_client: AsyncSafeHttpClient | None = None,
 ) -> bytes:
-    _, _, raw = pinned_http_get(
-        url,
-        None,
-        timeout_seconds,
-        max_bytes,
-        user_agent=_FEED_USER_AGENT,
-        resolve_url=_resolve_public_feed_url,
-        abort_signal=abort_signal,
-        abort_exc_factory=StreamAbortedError,
-    )
-    if len(raw) > max_bytes:
-        raise ValueError(f"订阅响应超过 {max_bytes} 字节上限")
-    return raw
+    if http_client is not None:
+        resp = await http_client.get(
+            url,
+            timeout=timeout_seconds,
+            max_bytes=max_bytes,
+            strict_max_bytes=True,
+        )
+        return resp.body
+    async with AsyncSafeHttpClient(user_agent=_FEED_USER_AGENT) as client:
+        resp = await client.get(
+            url,
+            timeout=timeout_seconds,
+            max_bytes=max_bytes,
+            strict_max_bytes=True,
+        )
+        return resp.body
 
 
 # 剥离 XML 命名空间前缀返回小写本地标签名
@@ -702,14 +688,14 @@ def parse_feed_xml(
     raise ValueError(f"不支持的订阅根标签：{root.tag!r}（仅支持 RSS 2.0 / Atom 1.0）。")
 
 
-# 读取 sources/feeds.json 并逐源拉取解析 RSS/Atom 订阅，单源故障隔离上报不影响其他源
-def collect_rss_feeds(
+# 读取 sources/feeds.json 并逐源异步拉取解析 RSS/Atom 订阅，单源故障隔离上报不影响其他源（原生取消直接传播）
+async def collect_rss_feeds(
     store: WatchStore,
     *,
     fetch_fn: FeedFetchFn | None = None,
+    http_client: AsyncSafeHttpClient | None = None,
     timeout_seconds: float = DEFAULT_FEED_TIMEOUT_SECONDS,
     now: datetime | None = None,
-    abort_signal: AbortSignal | None = None,
 ) -> list[SourceCollectReport]:
     timeout_val = require_non_negative_float(timeout_seconds, "timeout_seconds")
     if timeout_val <= 0:
@@ -731,56 +717,72 @@ def collect_rss_feeds(
     if not isinstance(decoded, dict) or not isinstance(decoded.get("feeds"), list):
         return [SourceCollectReport(source="rss:feeds.json", status="failed", detail="feeds.json 必须包含 feeds 数组")]
 
-    fetcher = fetch_fn if fetch_fn is not None else _default_fetch_feed
     ref_now = to_shanghai_datetime(now) if now is not None else store.now()
     reports: list[SourceCollectReport] = []
+    owned_client = (
+        AsyncSafeHttpClient(user_agent=_FEED_USER_AGENT)
+        if fetch_fn is None and http_client is None
+        else None
+    )
+    active_client = http_client if http_client is not None else owned_client
 
-    for idx, entry in enumerate(decoded["feeds"]):
-        if not isinstance(entry, dict):
-            reports.append(SourceCollectReport(source=f"rss:#{idx}", status="failed", detail="订阅项必须为对象"))
-            continue
-        raw_name = entry.get("name")
-        raw_url = entry.get("url")
-        if (
-            not isinstance(raw_name, str)
-            or not raw_name.strip()
-            or "\x00" in raw_name
-            or not isinstance(raw_url, str)
-            or not raw_url.strip()
-        ):
-            reports.append(SourceCollectReport(source=f"rss:#{idx}", status="failed", detail="订阅项缺少有效 name 或 url"))
-            continue
-        src = f"rss:{raw_name.strip()}"
-        if abort_signal is not None and abort_signal.aborted:
-            reports.append(SourceCollectReport(source=src, status="skipped", detail="已收到取消信号"))
-            break
-        enabled = entry.get("enabled", True)
-        if not isinstance(enabled, bool):
-            reports.append(SourceCollectReport(source=src, status="failed", detail="enabled 必须为布尔值"))
-            continue
-        if not enabled:
-            reports.append(SourceCollectReport(source=src, status="skipped", detail="订阅源已禁用"))
-            continue
-        raw_max = entry.get("max_items", 10)
-        if isinstance(raw_max, bool) or not isinstance(raw_max, int) or not (1 <= raw_max <= 50):
-            reports.append(SourceCollectReport(source=src, status="failed", detail="max_items 必须为 1..50 的整数"))
-            continue
+    try:
+        for idx, entry in enumerate(decoded["feeds"]):
+            if not isinstance(entry, dict):
+                reports.append(SourceCollectReport(source=f"rss:#{idx}", status="failed", detail="订阅项必须为对象"))
+                continue
+            raw_name = entry.get("name")
+            raw_url = entry.get("url")
+            if (
+                not isinstance(raw_name, str)
+                or not raw_name.strip()
+                or "\x00" in raw_name
+                or not isinstance(raw_url, str)
+                or not raw_url.strip()
+            ):
+                reports.append(SourceCollectReport(source=f"rss:#{idx}", status="failed", detail="订阅项缺少有效 name 或 url"))
+                continue
+            src = f"rss:{raw_name.strip()}"
+            enabled = entry.get("enabled", True)
+            if not isinstance(enabled, bool):
+                reports.append(SourceCollectReport(source=src, status="failed", detail="enabled 必须为布尔值"))
+                continue
+            if not enabled:
+                reports.append(SourceCollectReport(source=src, status="skipped", detail="订阅源已禁用"))
+                continue
+            raw_max = entry.get("max_items", 10)
+            if isinstance(raw_max, bool) or not isinstance(raw_max, int) or not (1 <= raw_max <= 50):
+                reports.append(SourceCollectReport(source=src, status="failed", detail="max_items 必须为 1..50 的整数"))
+                continue
 
-        try:
-            raw_xml = fetcher(raw_url.strip(), timeout_val, MAX_FEED_BYTES, abort_signal)
-            drafts = parse_feed_xml(raw_xml, source_name=src, max_items=raw_max)
-            emitted = store.emit_many(drafts, now=ref_now) if drafts else []
-        except StreamAbortedError:
-            reports.append(SourceCollectReport(source=src, status="skipped", detail="抓取期间收到取消信号"))
-            break
-        except Exception as exc:  # noqa: BLE001
-            detail = redact_error_tokens(f"{type(exc).__name__}: {exc}")
-            reports.append(SourceCollectReport(source=src, status="failed", detail=detail))
-            continue
+            try:
+                if fetch_fn is not None:
+                    fetched = fetch_fn(raw_url.strip(), timeout_val, MAX_FEED_BYTES)
+                    raw_xml = await fetched if inspect.isawaitable(fetched) else fetched
+                else:
+                    raw_xml = await _default_fetch_feed(
+                        raw_url.strip(),
+                        timeout_val,
+                        MAX_FEED_BYTES,
+                        http_client=active_client,
+                    )
+                if len(raw_xml) > MAX_FEED_BYTES:
+                    raise ValueError(f"订阅响应超过 {MAX_FEED_BYTES} 字节上限")
+                drafts = parse_feed_xml(raw_xml, source_name=src, max_items=raw_max)
+                emitted = store.emit_many(drafts, now=ref_now) if drafts else []
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                detail = redact_error_tokens(f"{type(exc).__name__}: {exc}")
+                reports.append(SourceCollectReport(source=src, status="failed", detail=detail))
+                continue
 
-        deduped = len(drafts) - len(emitted)
-        status: CollectStatus = "ok" if emitted else "empty"
-        reports.append(SourceCollectReport(source=src, status=status, emitted=len(emitted), deduped=deduped))
+            deduped = len(drafts) - len(emitted)
+            status: CollectStatus = "ok" if emitted else "empty"
+            reports.append(SourceCollectReport(source=src, status=status, emitted=len(emitted), deduped=deduped))
+    finally:
+        if owned_client is not None:
+            await owned_client.aclose()
     return reports
 
 
@@ -790,12 +792,9 @@ def collect_local_signals(
     *,
     lookahead_days: int = DEFAULT_DEADLINE_LOOKAHEAD_DAYS,
     now: datetime | None = None,
-    abort_signal: AbortSignal | None = None,
 ) -> list[SourceCollectReport]:
     if isinstance(lookahead_days, bool) or not isinstance(lookahead_days, int) or lookahead_days < 0:
         raise ValueError("lookahead_days 必须为非负整数。")
-    if abort_signal is not None and abort_signal.aborted:
-        return [SourceCollectReport(source="local:signals", status="skipped", detail="已收到取消信号")]
     ref_now = to_shanghai_datetime(now) if now is not None else store.now()
     ref_day = ref_now.date()
     reports: list[SourceCollectReport] = []
@@ -862,10 +861,6 @@ def collect_local_signals(
                 )
             )
 
-    if abort_signal is not None and abort_signal.aborted:
-        reports.append(SourceCollectReport(source="local:memory_deadline", status="skipped", detail="已收到取消信号"))
-        return reports
-
     # 2) 本地长期记忆临近截止日期扫描（data/memory/*.md，排除隐藏文件、MEMORY.md 与 archive/rules 目录）
     memory_dir = store.data_root / "memory"
     mem_ok, mem_err = _check_directory_safety(memory_dir, root=store.data_root, source="local:memory_deadline")
@@ -930,20 +925,18 @@ def collect_local_signals(
     return reports
 
 
-# 统一巡检入口：先查取消信号防停机后脏写，再执行工作区维护与四类观察源采集并返回完整可观测报告
-def collect_all_sources(
+# 统一纯异步巡检入口：执行工作区维护与四类观察源采集并返回完整可观测报告（支持原生 CancelledError 即时退出）
+async def collect_all_sources(
     store: WatchStore,
     *,
     enable_probes: bool = False,
     fetch_fn: FeedFetchFn | None = None,
+    http_client: AsyncSafeHttpClient | None = None,
     probe_timeout_seconds: float = DEFAULT_PROBE_TIMEOUT_SECONDS,
     feed_timeout_seconds: float = DEFAULT_FEED_TIMEOUT_SECONDS,
     deadline_lookahead_days: int = DEFAULT_DEADLINE_LOOKAHEAD_DAYS,
     now: datetime | None = None,
-    abort_signal: AbortSignal | None = None,
 ) -> list[SourceCollectReport]:
-    if abort_signal is not None and abort_signal.aborted:
-        return [SourceCollectReport(source="watch", status="skipped", detail="巡检开始前已收到取消信号")]
     ref_now = to_shanghai_datetime(now) if now is not None else store.now()
     ref_day = ref_now.date()
     store.ensure_workspace()
@@ -952,23 +945,22 @@ def collect_all_sources(
     store.prune_old_events(today=ref_day)
 
     reports: list[SourceCollectReport] = []
-    reports.extend(collect_jsonl_sources(store, now=ref_now, abort_signal=abort_signal))
+    reports.extend(collect_jsonl_sources(store, now=ref_now))
     reports.extend(
-        collect_script_probes(
+        await collect_script_probes(
             store,
             enable_probes=enable_probes,
             timeout_seconds=probe_timeout_seconds,
             now=ref_now,
-            abort_signal=abort_signal,
         )
     )
     reports.extend(
-        collect_rss_feeds(
+        await collect_rss_feeds(
             store,
             fetch_fn=fetch_fn,
+            http_client=http_client,
             timeout_seconds=feed_timeout_seconds,
             now=ref_now,
-            abort_signal=abort_signal,
         )
     )
     reports.extend(
@@ -976,7 +968,6 @@ def collect_all_sources(
             store,
             lookahead_days=deadline_lookahead_days,
             now=ref_now,
-            abort_signal=abort_signal,
         )
     )
     return reports
