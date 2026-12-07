@@ -5,6 +5,7 @@ import asyncio
 import contextlib
 import signal
 import sys
+import time
 from collections.abc import Callable, Mapping
 from typing import TextIO
 
@@ -43,12 +44,14 @@ from personal_assistant.shared.net_http import AsyncSafeHttpClient
 from personal_assistant.shared.primitives import require_non_negative_float
 
 DEFAULT_SCHEDULER_INTERVAL_SECONDS = 5.0
+DEFAULT_STARTUP_DEFER_GRACE_SECONDS = 5.0
 _MAX_BG_TASK_CMD_PREVIEW = 120
 _MAX_BG_TASK_TAIL_PREVIEW = 1200
 
 __all__ = [
     "AssistantRuntime",
     "DEFAULT_SCHEDULER_INTERVAL_SECONDS",
+    "DEFAULT_STARTUP_DEFER_GRACE_SECONDS",
 ]
 
 
@@ -67,12 +70,18 @@ class AssistantRuntime:
         watch_http_client: AsyncSafeHttpClient | None = None,
         start_scheduler: bool = True,
         start_watchman: bool = True,
+        startup_defer_grace_seconds: float = DEFAULT_STARTUP_DEFER_GRACE_SECONDS,
+        clock: Callable[[], float] | None = None,
         log_stream: TextIO | None = None,
     ) -> None:
         sched_iv = require_non_negative_float(scheduler_interval, "scheduler_interval")
         if sched_iv <= 0.0:
             raise ValueError("scheduler_interval 必须大于 0。")
         watch_iv = require_non_negative_float(watch_interval, "watch_interval")
+        grace_sec = require_non_negative_float(
+            startup_defer_grace_seconds,
+            "startup_defer_grace_seconds",
+        )
 
         self.app = app
         self.bus: EventBus = app.bus
@@ -83,6 +92,8 @@ class AssistantRuntime:
         self._start_watchman = bool(start_watchman)
         self._scheduler_interval = sched_iv
         self._watch_interval = watch_iv
+        self._startup_defer_grace_seconds = grace_sec
+        self._clock: Callable[[], float] = clock or time.monotonic
         self._enable_watch_probes = enable_watch_probes
         self._watch_fetch_fn = watch_fetch_fn
         self._watch_http_client = watch_http_client
@@ -93,6 +104,8 @@ class AssistantRuntime:
         self._unsubscribers: list[Callable[[], None]] = []
         self._pending_inbound_futures: dict[str, asyncio.Future[None]] = {}
         self._shutdown_tasks: set[asyncio.Task[None]] = set()
+        self._channel_starting_since: dict[str, float] = {}
+        self._grace_wake_handles: dict[str, asyncio.TimerHandle] = {}
 
         # 构造纯基于 ChannelRegistry 能力谓词的定时调度与值班引擎（零通道名硬编码）
         self.scheduler_engine: SchedulerEngine = app.create_scheduler_engine(
@@ -163,7 +176,50 @@ class AssistantRuntime:
         self._unsubscribers.append(self.bus.subscribe(ChannelStatusChanged, self._on_channel_status_changed))
         self._unsubscribers.append(self.bus.subscribe(SystemShutdown, self._on_system_shutdown))
 
-    # 判断定时调度目标会话是否正忙：含主对话忙态与通道首轮握手期（state=="starting" 暂让位，握手落定立即唤醒补发）
+    # 启动宽限到期回调：清理定时器句柄并立刻唤醒调度器，防止长期卡在 starting 的通道饿死定时提醒
+    def _on_startup_grace_expired(self, channel_id: str) -> None:
+        self._grace_wake_handles.pop(channel_id, None)
+        if not self._closed:
+            self.scheduler_service.wake()
+
+    # 取消并移除指定通道的启动宽限唤醒定时器句柄
+    def _cancel_grace_timer(self, channel_id: str) -> None:
+        handle = self._grace_wake_handles.pop(channel_id, None)
+        if handle is not None:
+            handle.cancel()
+
+    # 判断指定通道是否仍处于有界启动握手宽限期内（超时即放行并按需挂接单次到期唤醒，杜绝无限饿死）
+    def _is_channel_within_startup_grace(self, adapter: ChannelAdapter) -> bool:
+        try:
+            state = adapter.status_snapshot().get("state")
+        except Exception:  # noqa: BLE001
+            return False
+        cid = adapter.channel_id
+        if state != "starting":
+            self._channel_starting_since.pop(cid, None)
+            self._cancel_grace_timer(cid)
+            return False
+        if self._startup_defer_grace_seconds <= 0.0:
+            self._cancel_grace_timer(cid)
+            return False
+        now = self._clock()
+        started_at = self._channel_starting_since.setdefault(cid, now)
+        elapsed = now - started_at
+        if elapsed >= self._startup_defer_grace_seconds:
+            self._cancel_grace_timer(cid)
+            return False
+        if not self._closed and cid not in self._grace_wake_handles:
+            remaining = max(0.0, self._startup_defer_grace_seconds - elapsed)
+            with contextlib.suppress(RuntimeError):
+                loop = asyncio.get_running_loop()
+                self._grace_wake_handles[cid] = loop.call_later(
+                    remaining,
+                    self._on_startup_grace_expired,
+                    cid,
+                )
+        return True
+
+    # 判断定时调度目标会话是否正忙：含主对话忙态与通道有界首轮握手期（宽限超时即放行投递并降级落待看）
     def _is_scheduler_chat_busy(self, chat_id: str) -> bool:
         if self.app.is_session_busy(chat_id):
             return True
@@ -173,29 +229,26 @@ class AssistantRuntime:
             return False
         if owner is None:
             return False
-        try:
-            if owner.status_snapshot().get("state") == "starting":
-                return True
-        except Exception:  # noqa: BLE001
-            pass
+        if self._is_channel_within_startup_grace(owner):
+            return True
         if owner.mirrors_proactive_to_peers:
             for peer in self.channels.list_channels():
                 if peer is owner or not peer.receives_proactive_mirror:
                     continue
-                try:
-                    if peer.status_snapshot().get("state") == "starting":
-                        return True
-                except Exception:  # noqa: BLE001
-                    continue
+                if self._is_channel_within_startup_grace(peer):
+                    return True
         return False
 
-    # 通道完成首轮握手进入 running 或 error 态时立刻唤醒调度器，及时补发启动期让位的逾期定时任务
+    # 跟踪通道进入或离开 starting 态：进入时起算宽限起点，离开为任意终态（running/error/disabled/stopped 等）立刻唤醒调度器
     def _on_channel_status_changed(self, event: BaseEvent) -> None:
-        if (
-            isinstance(event, ChannelStatusChanged)
-            and not self._closed
-            and event.state in {"running", "error"}
-        ):
+        if not isinstance(event, ChannelStatusChanged):
+            return
+        if event.state == "starting":
+            self._channel_starting_since.setdefault(event.channel_id, self._clock())
+            return
+        self._channel_starting_since.pop(event.channel_id, None)
+        self._cancel_grace_timer(event.channel_id)
+        if not self._closed:
             self.scheduler_service.wake()
 
     # Pipe B 故障关闭入站守卫：运行已关闭直接拒收；校验 chat_id 存在唯一授权归属通道且 channel_id 精确匹配防伪造
@@ -554,6 +607,10 @@ class AssistantRuntime:
             return
         self._closed = True
         self._shutdown_event.set()
+        for handle in list(self._grace_wake_handles.values()):
+            handle.cancel()
+        self._grace_wake_handles.clear()
+        self._channel_starting_since.clear()
         self.remove_signal_handlers()
         if self.watchman_service is not None:
             self.watchman_service.request_stop()

@@ -820,6 +820,18 @@ class TelegramChannel:
                     await asyncio.sleep(wait_sec)
                     backoff = min(self._retry_max_seconds, max(self._retry_base_seconds, backoff * 2.0))
                     continue
+                except Exception as exc:  # noqa: BLE001
+                    if self._stopping:
+                        return
+                    safe_err = self._redact(f"{type(exc).__name__}: {exc}", cfg=cfg)
+                    self._state = "error"
+                    self._bot_username = ""
+                    self._last_error = safe_err
+                    self._ready_event.clear()
+                    self._initial_probe_event.set()
+                    self._log(f"启动连接发生未预期异常，停止重连：{safe_err}", cfg=cfg)
+                    await self._emit_status()
+                    return
                 else:
                     self._bot_username = str(me.get("username") or me.get("id") or "bot")
                     self._state = "running"
@@ -871,6 +883,16 @@ class TelegramChannel:
                     )
         finally:
             self._initial_probe_event.set()
+            if self._state == "starting":
+                self._ready_event.clear()
+                if self._stopping:
+                    self._state = "stopped"
+                else:
+                    self._state = "error"
+                    if not self._last_error:
+                        self._last_error = "Telegram 生命周期任务在启动握手期间意外退出。"
+                    with contextlib.suppress(Exception):
+                        await self._emit_status()
 
     # 运行中免重启热更新 Telegram 配置：在生命周期锁内原子停旧、落盘与按新配置拉起，杜绝并发热切裂脑
     async def reconfigure(
