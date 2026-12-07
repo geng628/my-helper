@@ -1,0 +1,2676 @@
+"""Layer 3 单线程全异步 Starlette + 裸 Uvicorn WebChannel：完整 HTTP/SSE 路由、/api/events 实时推送与零死锁优雅停机。"""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import ipaddress
+import json
+import os
+import re
+import socket
+import sys
+import tempfile
+import uuid
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+from pathlib import Path
+from typing import Protocol, TextIO, runtime_checkable
+from urllib.parse import unquote, urlparse
+
+import httpx
+import uvicorn
+from starlette.applications import Starlette
+from starlette.requests import ClientDisconnect, Request
+from starlette.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
+from starlette.routing import Route
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+from personal_assistant.ai import LLMNotConfigured, NoopModelClient
+from personal_assistant.assistant.app import AssistantApp
+from personal_assistant.assistant.attachments import (
+    MAX_ATTACHMENT_BYTES,
+    MAX_OUTBOUND_FILES_PER_TURN,
+    build_inbound_attachments_prompt,
+    format_content_disposition_attachment,
+    open_workspace_file,
+    resolve_workspace_outbound_file,
+    save_uploaded_stream,
+)
+from personal_assistant.assistant.channels import (
+    ChannelCapabilities,
+    ChannelRegistry,
+)
+from personal_assistant.assistant.channels.telegram_config import (
+    DEFAULT_TELEGRAM_API_BASE,
+    TelegramStoredConfig,
+    _validate_api_base,
+    _validate_proxy_url,
+    load_telegram_config,
+    redact_telegram_secrets,
+    redact_telegram_token,
+    resolve_telegram_connection_params,
+    save_telegram_config,
+)
+from personal_assistant.assistant.events import (
+    BackgroundTaskCompleted,
+    BaseEvent,
+    ChannelState,
+    ChannelStatusChanged,
+    ConfigReloadRequested,
+    EventBus,
+    EventBusClosedError,
+    EventStream,
+    GuardDeniedError,
+    InboundMessage,
+    OutboundMessage,
+    StateChanged,
+    StreamDelta,
+    SubscriberLimitError,
+    ThinkingDelta,
+    ToolStart,
+    ToolStep,
+    ToolUpdate,
+    TurnAbortRequested,
+    TurnError,
+    TurnFinished,
+)
+from personal_assistant.assistant.mailbox import (
+    MailboxClosedError,
+    MailboxFullError,
+    TurnAbortedError,
+)
+from personal_assistant.assistant.runtime import AssistantRuntime
+from personal_assistant.assistant.watch_store import WatchStoreError
+from personal_assistant.assistant.watchman import (
+    DEFAULT_DAILY_REVIEW_TIME,
+    DEFAULT_MAX_WAKES_PER_DAY,
+    DEFAULT_WATCH_INTERVAL_SECONDS,
+)
+from personal_assistant.assistant.web_auth import (
+    WebAuthStore,
+    format_clear_cookie_header,
+    format_set_cookie_header,
+    verify_bearer_header,
+)
+from personal_assistant.shared.primitives import (
+    require_non_negative_float,
+    require_positive_int,
+)
+
+DEFAULT_UI_HTML_PATH = Path(__file__).resolve().parents[3] / "scripts" / "web_ui.html"
+MAX_REQUEST_BYTES = 256 * 1024
+DEFAULT_SSE_HEARTBEAT_SECONDS = 15.0
+_DOWNLOAD_CHUNK_BYTES = 64 * 1024
+_UPLOAD_SPOOL_MAX_BYTES = 2 * 1024 * 1024
+_MAX_TG_PROBE_JSON_BYTES = 16 * 1024 * 1024
+_MAX_TG_PROBE_ERR_BYTES = 64 * 1024
+_ACTIVE_WEB_MIME_TYPES = frozenset(
+    {"text/html", "application/xhtml+xml", "image/svg+xml", "text/xml", "application/xml"}
+)
+LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "[::1]")
+ALLOWED_SEC_FETCH_SITES = frozenset({"same-origin", "none"})
+_NUMERIC_CHAT_ID_RE = re.compile(r"-?\d+", re.ASCII)
+
+_TURN_STREAM_EVENT_TYPES: tuple[type[BaseEvent], ...] = (
+    ThinkingDelta,
+    ToolStart,
+    ToolUpdate,
+    StreamDelta,
+    ToolStep,
+    TurnFinished,
+    TurnError,
+)
+_LIVE_SSE_EVENT_TYPES: tuple[type[BaseEvent], ...] = (
+    StateChanged,
+    ChannelStatusChanged,
+    BackgroundTaskCompleted,
+)
+
+__all__ = [
+    "ALLOWED_SEC_FETCH_SITES",
+    "DEFAULT_SSE_HEARTBEAT_SECONDS",
+    "DEFAULT_UI_HTML_PATH",
+    "LOOPBACK_HOSTS",
+    "MAX_REQUEST_BYTES",
+    "TelegramControllerProtocol",
+    "TelegramProbeProtocol",
+    "WebChannel",
+    "is_local_owner_chat_id",
+]
+
+
+# 判断会话标识是否属于本机单人拥有者的网页本地会话（仅放行 web / web-* / default，严禁放行未授权外部通道）
+def is_local_owner_chat_id(chat_id: str) -> bool:
+    if not isinstance(chat_id, str) or chat_id != chat_id.strip():
+        return False
+    return chat_id in {"web", "default"} or (chat_id.startswith("web-") and len(chat_id) > 4)
+
+
+# 标记 POST 请求 Content-Type 非 application/json 时的 415 协议错误
+class _UnsupportedMediaTypeError(ValueError):
+    pass
+
+
+# 可注入的纯异步 Telegram 探针协议（用于解耦连通测试与 Chat ID 自动识别，零旧同步客户端依赖）
+@runtime_checkable
+class TelegramProbeProtocol(Protocol):
+    # 测试 Telegram Bot API 连通性并可选发送测试消息
+    async def test_connection(
+        self,
+        *,
+        bot_token: str,
+        allowed_chat_id: str = "",
+        proxy_url: str = "",
+        api_base: str = DEFAULT_TELEGRAM_API_BASE,
+        send_test_message: bool = False,
+    ) -> dict[str, object]: ...
+
+    # 调用官方 getUpdates 自动识别最近一条私聊会话 ID
+    async def detect_chat_id(
+        self,
+        *,
+        bot_token: str,
+        proxy_url: str = "",
+        api_base: str = DEFAULT_TELEGRAM_API_BASE,
+    ) -> dict[str, object]: ...
+
+
+# 可注入的纯异步 Telegram 通道控制协议（兼容 Phase 4A-2 TelegramChannel 与内置兜底控制器）
+@runtime_checkable
+class TelegramControllerProtocol(Protocol):
+    # 返回脱敏后的 Telegram 通道运行状态快照
+    def status_snapshot(self) -> Mapping[str, object]: ...
+
+    # 持久化并热应用新的 TelegramStoredConfig，返回更新后的脱敏状态快照
+    async def reconfigure(self, cfg: TelegramStoredConfig) -> Mapping[str, object]: ...
+
+
+# 解析绑定主机名（去括号、IP 字面量 RFC 5952 规范化与小写处理）并判断是否为 IPv6 字面量
+def _parse_bind_host(host: str) -> tuple[str, bool]:
+    clean = host.strip().strip("[]").lower()
+    if not clean:
+        return "", False
+    try:
+        ip = ipaddress.ip_address(clean)
+        return str(ip), ip.version == 6
+    except ValueError:
+        return clean, False
+
+
+# 判断绑定主机名是否仅限本机回环地址（127.0.0.0/8、localhost、::1）
+def _is_loopback_host(host: str) -> bool:
+    clean, _ = _parse_bind_host(host)
+    if clean in {"127.0.0.1", "localhost", "::1"}:
+        return True
+    if not clean:
+        return False
+    try:
+        return ipaddress.ip_address(clean).is_loopback
+    except ValueError:
+        return False
+
+
+# 当绑定非回环地址时向 stderr 打印醒目安全警告，提示开启令牌或一次性登录鉴权
+def _warn_if_non_loopback(host: str, stream: TextIO | None = None) -> bool:
+    if _is_loopback_host(host):
+        return False
+    target = stream if stream is not None else sys.stderr
+    print(
+        f"[安全警告] 本地网页服务正在监听非回环地址 {host!r}，可能暴露到局域网或外部网络；"
+        "请设置环境变量 MY_HELPER_WEB_TOKEN、传入 --auth-token 或启用 --require-auth 开启鉴权。",
+        file=target,
+    )
+    return True
+
+
+# 校验 TCP 端口号范围（1..65535，拒绝布尔值与越界端口）
+def _validate_port(value: object, name: str) -> int:
+    port = require_positive_int(value, name)
+    if port > 65535:
+        raise ValueError(f"{name} 必须在 1~65535 之间：{port}")
+    return port
+
+
+# 校验监听端口号（允许 0 表示由内核分配临时回环端口，拒绝布尔与越界）
+def _validate_listen_port(value: object, name: str = "port") -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0 or value > 65535:
+        raise ValueError(f"{name} 必须是 0~65535 之间的整数：{value!r}")
+    return value
+
+
+# 解析对外公开端口（优先显式参数，其次 MY_HELPER_PUBLIC_PORT；均未设置时按 fallback_port 返回）
+def _resolve_public_port(explicit_port: int | None, *, fallback_port: int | None = None) -> int | None:
+    if explicit_port is not None:
+        return _validate_port(explicit_port, "--public-port")
+    raw_env = os.getenv("MY_HELPER_PUBLIC_PORT", "").strip()
+    if raw_env:
+        try:
+            parsed = int(raw_env)
+        except ValueError as exc:
+            raise ValueError(f"MY_HELPER_PUBLIC_PORT 必须是 1~65535 的整数：{raw_env!r}") from exc
+        return _validate_port(parsed, "MY_HELPER_PUBLIC_PORT")
+    if fallback_port is None:
+        return None
+    return _validate_port(fallback_port, "--port")
+
+
+# 基于绑定地址、监听端口与可选对外映射端口构造允许的 Host 与同源 Origin 白名单
+def _allowed_hosts_and_origins(
+    host: str,
+    port: int,
+    *,
+    extra_host: str | None = None,
+    extra_ports: Sequence[int] = (),
+) -> tuple[frozenset[str], frozenset[str]]:
+    clean, is_ipv6 = _parse_bind_host(host)
+    is_loopback = _is_loopback_host(host)
+
+    formatted = f"[{clean}]" if is_ipv6 else clean
+    if is_loopback:
+        base_hosts = set(LOOPBACK_HOSTS)
+        if clean not in {"127.0.0.1", "localhost", "::1"}:
+            base_hosts.add(formatted)
+    elif clean in {"", "0.0.0.0", "::"}:
+        base_hosts = set(LOOPBACK_HOSTS)
+        if formatted:
+            base_hosts.add(formatted)
+    else:
+        base_hosts = {formatted}
+
+    if extra_host:
+        base_hosts.add(extra_host)
+
+    ports = {port}
+    for extra in extra_ports:
+        if extra > 0:
+            ports.add(extra)
+
+    allowed_hosts: set[str] = set()
+    allowed_origins: set[str] = set()
+    for item in base_hosts:
+        for item_port in ports:
+            host_port = f"{item}:{item_port}"
+            allowed_hosts.add(host_port)
+            allowed_origins.add(f"http://{host_port}")
+            if item_port == 80:
+                allowed_hosts.add(item)
+                allowed_origins.add(f"http://{item}")
+    return frozenset(allowed_hosts), frozenset(allowed_origins)
+
+
+# 从 ASGI scope["server"] 提取当前连接落地的本机 IP（供通配绑定放行本机局域网 Host/Origin）
+def _socket_local_host_from_scope(scope: Scope) -> str | None:
+    server = scope.get("server")
+    if not isinstance(server, (tuple, list)) or not server:
+        return None
+    raw_host = str(server[0] or "").split("%", 1)[0].strip().strip("[]")
+    if not raw_host:
+        return None
+    try:
+        ip = ipaddress.ip_address(raw_host)
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        return f"[{ip}]" if ip.version == 6 else str(ip)
+    except ValueError:
+        return None
+
+
+# 从 JSON 请求体读取可选字符串字段（拒绝非字符串类型）
+def _opt_str(body: dict[str, object], key: str) -> str | None:
+    if key not in body or body[key] is None:
+        return None
+    val = body[key]
+    if not isinstance(val, str):
+        raise ValueError(f"字段 {key} 必须是字符串。")
+    return val
+
+
+# 从 JSON 请求体读取可选布尔字段（拒绝非布尔类型）
+def _opt_bool(body: dict[str, object], key: str) -> bool | None:
+    if key not in body or body[key] is None:
+        return None
+    val = body[key]
+    if not isinstance(val, bool):
+        raise ValueError(f"字段 {key} 必须是布尔值。")
+    return val
+
+
+# 从 JSON 请求体读取可选整数字段（显式拒绝 bool）
+def _opt_int(body: dict[str, object], key: str) -> int | None:
+    if key not in body or body[key] is None:
+        return None
+    val = body[key]
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"字段 {key} 必须是整数。")
+    return val
+
+
+# 从 JSON 请求体读取可选数字字段（显式拒绝 bool）
+def _opt_float(body: dict[str, object], key: str) -> float | None:
+    if key not in body or body[key] is None:
+        return None
+    val = body[key]
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"字段 {key} 必须是数字。")
+    return float(val)
+
+
+# 将 /api/telegram/setup 请求体与既有持久化配置合并为单源校验的 TelegramStoredConfig
+def _build_telegram_config_from_body(
+    body: dict[str, object],
+    saved: TelegramStoredConfig | None,
+) -> TelegramStoredConfig:
+    raw_token = _opt_str(body, "bot_token")
+    raw_chat = _opt_str(body, "allowed_chat_id")
+    chat_id = (raw_chat or "").strip() or (saved.allowed_chat_id if saved is not None else "")
+
+    proxy_opt = (
+        _opt_str(body, "proxy_url")
+        if "proxy_url" in body and body["proxy_url"] is not None
+        else None
+    )
+    raw_api_base = _opt_str(body, "api_base")
+    token, proxy_url, api_base = resolve_telegram_connection_params(
+        saved,
+        bot_token=raw_token or "",
+        proxy_url=proxy_opt,
+        api_base=raw_api_base or "",
+    )
+
+    enabled_opt = _opt_bool(body, "enabled")
+    poll_opt = _opt_int(body, "poll_timeout")
+    sched_opt = _opt_float(body, "scheduler_interval")
+    watch_opt = _opt_float(body, "watch_interval")
+    wakes_opt = _opt_int(body, "watch_max_wakes")
+    probes_opt = _opt_bool(body, "enable_watch_probes")
+
+    if "daily_review_time" in body and body["daily_review_time"] is not None:
+        review_opt = _opt_str(body, "daily_review_time")
+        daily_review_time = review_opt if review_opt is not None else ""
+    else:
+        daily_review_time = saved.daily_review_time if saved is not None else DEFAULT_DAILY_REVIEW_TIME
+
+    return TelegramStoredConfig(
+        bot_token=token,
+        allowed_chat_id=chat_id,
+        proxy_url=proxy_url,
+        api_base=api_base,
+        enabled=enabled_opt if enabled_opt is not None else (saved.enabled if saved is not None else True),
+        poll_timeout=poll_opt if poll_opt is not None else (saved.poll_timeout if saved is not None else 30),
+        scheduler_interval=(
+            sched_opt if sched_opt is not None else (saved.scheduler_interval if saved is not None else 5.0)
+        ),
+        watch_interval=(
+            watch_opt
+            if watch_opt is not None
+            else (saved.watch_interval if saved is not None else DEFAULT_WATCH_INTERVAL_SECONDS)
+        ),
+        watch_max_wakes=(
+            wakes_opt
+            if wakes_opt is not None
+            else (saved.watch_max_wakes if saved is not None else DEFAULT_MAX_WAKES_PER_DAY)
+        ),
+        daily_review_time=daily_review_time,
+        enable_watch_probes=(
+            probes_opt if probes_opt is not None else (saved.enable_watch_probes if saved is not None else False)
+        ),
+    )
+
+
+# 构造未启用主动运行时时的只读 Telegram 默认状态字典
+def _unavailable_telegram_status() -> dict[str, object]:
+    return {
+        "available": False,
+        "state": "not_configured",
+        "bot_username": "",
+        "allowed_chat_id": "",
+        "proxy_configured": False,
+        "watch_interval": DEFAULT_WATCH_INTERVAL_SECONDS,
+        "daily_review_time": DEFAULT_DAILY_REVIEW_TIME,
+        "last_error": "",
+        "config_redacted": None,
+    }
+
+
+# 从请求体中安全提取待脱敏字符串（忽略非字符串、过短串与 ollama 占位符，防误替常规提示文案）
+def _extract_secret_for_redact(body: dict[str, object], key: str) -> str:
+    raw_val = body.get(key)
+    if not isinstance(raw_val, str):
+        return ""
+    clean = raw_val.strip()
+    if len(clean) < 4 or clean.lower() == "ollama":
+        return ""
+    return clean
+
+
+# 过滤并脱敏错误文本中的多个候选 Telegram 令牌、代理凭据与总线活跃密钥
+def _redact_error_with_tokens(
+    message: str,
+    *tokens: str,
+    proxy_url: str = "",
+    saved_proxy_url: str = "",
+    extra_redactor: Callable[[str], str] | None = None,
+) -> str:
+    safe = redact_telegram_secrets(message, proxy_url=proxy_url)
+    if saved_proxy_url:
+        safe = redact_telegram_secrets(safe, proxy_url=saved_proxy_url)
+    for tok in tokens:
+        clean = tok.strip()
+        if clean:
+            safe = redact_telegram_token(safe, clean)
+    if extra_redactor is not None:
+        safe = extra_redactor(safe)
+    return safe
+
+
+# 校验聊天请求中的可选 uploads 附件相对路径列表并拼装为附带工作区说明的回合输入文本
+def _compose_chat_input_with_attachments(
+    app: AssistantApp,
+    raw_message: str,
+    raw_attachments: object,
+) -> str:
+    if raw_attachments is None:
+        return raw_message
+    if not isinstance(raw_attachments, list):
+        raise ValueError("attachments 必须是字符串数组。")
+    if len(raw_attachments) > MAX_OUTBOUND_FILES_PER_TURN:
+        raise ValueError(f"单条消息最多附带 {MAX_OUTBOUND_FILES_PER_TURN} 个附件。")
+    if not raw_attachments:
+        return raw_message
+
+    validated = []
+    for entry in raw_attachments:
+        if not isinstance(entry, str) or not entry.strip():
+            raise ValueError("attachments 中的每一项必须是非空相对路径字符串。")
+        validated.append(
+            resolve_workspace_outbound_file(
+                app.memory.workspace_dir,
+                entry,
+                max_bytes=MAX_ATTACHMENT_BYTES,
+                data_root=app.data_root,
+                require_uploads_prefix=True,
+            )
+        )
+    return build_inbound_attachments_prompt(validated, raw_message)
+
+
+# 内置纯异步 httpx Telegram 探针：直连官方 Bot API（禁用重定向、有界读体、全链路脱敏，零旧同步客户端依赖）
+class _BuiltinHttpxTelegramProbe:
+    # 初始化单次探测超时时间
+    def __init__(self, *, timeout_seconds: float = 15.0) -> None:
+        self._timeout = require_non_negative_float(timeout_seconds, "timeout_seconds") or 15.0
+
+    # 执行一次有界 POST Bot API JSON 调用，拦截 3xx 重定向与超限响应体并全链路脱敏
+    async def _post_api(
+        self,
+        *,
+        bot_token: str,
+        method: str,
+        payload: dict[str, object],
+        api_base: str,
+        proxy_url: str,
+    ) -> tuple[int, dict[str, object] | None, str]:
+        clean_token = str(bot_token or "").strip()
+        if not clean_token:
+            raise ValueError("缺少 Telegram Bot Token。")
+        clean_api = _validate_api_base(api_base or DEFAULT_TELEGRAM_API_BASE)
+        clean_proxy = _validate_proxy_url(proxy_url)
+        url = f"{clean_api}/bot{clean_token}/{method}"
+
+        try:
+            async with httpx.AsyncClient(
+                proxy=clean_proxy or None,
+                follow_redirects=False,
+                timeout=self._timeout,
+                trust_env=False,
+            ) as client:
+                async with client.stream("POST", url, json=payload) as resp:
+                    status = resp.status_code
+                    if 300 <= status < 400:
+                        return status, None, f"Telegram API 返回意外重定向（HTTP {status}），已按安全策略拒绝跟随。"
+                    limit = _MAX_TG_PROBE_JSON_BYTES if status == 200 else _MAX_TG_PROBE_ERR_BYTES
+                    buf = bytearray()
+                    async for chunk in resp.aiter_bytes():
+                        if len(buf) + len(chunk) > limit:
+                            if status == 200:
+                                return status, None, "Telegram API 响应体积超出上限。"
+                            buf.extend(chunk[: max(0, limit - len(buf))])
+                            break
+                        buf.extend(chunk)
+        except httpx.HTTPError as exc:
+            safe_err = redact_telegram_secrets(
+                f"{type(exc).__name__}: {exc}",
+                bot_token=clean_token,
+                proxy_url=clean_proxy,
+                api_base=clean_api,
+            )
+            return 0, None, safe_err
+
+        raw_text = bytes(buf).decode("utf-8", errors="replace")
+        try:
+            decoded = json.loads(raw_text)
+        except json.JSONDecodeError:
+            safe_text = redact_telegram_secrets(
+                raw_text[:300],
+                bot_token=clean_token,
+                proxy_url=clean_proxy,
+                api_base=clean_api,
+            )
+            return status, None, f"Telegram API 返回非 JSON 响应（HTTP {status}）：{safe_text}"
+
+        if not isinstance(decoded, dict):
+            return status, None, f"Telegram API 响应根节点非 JSON 对象（HTTP {status}）。"
+        return status, decoded, ""
+
+    # 测试 Bot Token 连通性（getMe）并在配置 allowed_chat_id 时可选发送验证消息
+    async def test_connection(
+        self,
+        *,
+        bot_token: str,
+        allowed_chat_id: str = "",
+        proxy_url: str = "",
+        api_base: str = DEFAULT_TELEGRAM_API_BASE,
+        send_test_message: bool = False,
+    ) -> dict[str, object]:
+        clean_token = str(bot_token or "").strip()
+        if not clean_token:
+            raise ValueError("请填写 Telegram Bot Token。")
+        clean_chat = str(allowed_chat_id or "").strip()
+        if send_test_message and (not clean_chat or not _NUMERIC_CHAT_ID_RE.fullmatch(clean_chat)):
+            raise ValueError("发送测试消息时必须填写纯数字 allowed_chat_id。")
+
+        status, data, err = await self._post_api(
+            bot_token=clean_token,
+            method="getMe",
+            payload={},
+            api_base=api_base,
+            proxy_url=proxy_url,
+        )
+        if err or data is None or status != 200 or not data.get("ok"):
+            desc = ""
+            if isinstance(data, dict):
+                desc = str(data.get("description") or "")
+            raw_msg = err or desc or f"HTTP {status}"
+            safe_err = redact_telegram_secrets(
+                raw_msg,
+                bot_token=clean_token,
+                proxy_url=proxy_url,
+                api_base=api_base,
+            )
+            return {"ok": False, "error": f"Telegram 连通测试失败：{safe_err}"}
+
+        result_obj = data.get("result")
+        if not isinstance(result_obj, dict):
+            return {"ok": False, "error": "Telegram getMe 返回数据结构异常。"}
+        bot_id = result_obj.get("id")
+        bot_username = str(result_obj.get("username") or "")
+
+        sent = False
+        if send_test_message and clean_chat:
+            s_status, s_data, s_err = await self._post_api(
+                bot_token=clean_token,
+                method="sendMessage",
+                payload={"chat_id": int(clean_chat), "text": "My Helper 连接测试成功。"},
+                api_base=api_base,
+                proxy_url=proxy_url,
+            )
+            if s_err or s_data is None or s_status != 200 or not s_data.get("ok"):
+                s_desc = str(s_data.get("description") or "") if isinstance(s_data, dict) else ""
+                safe_send_err = redact_telegram_secrets(
+                    s_err or s_desc or f"HTTP {s_status}",
+                    bot_token=clean_token,
+                    proxy_url=proxy_url,
+                    api_base=api_base,
+                )
+                return {
+                    "ok": False,
+                    "bot_id": bot_id,
+                    "bot_username": bot_username,
+                    "test_message_sent": False,
+                    "error": f"Bot 验证成功，但发送测试消息失败：{safe_send_err}",
+                }
+            sent = True
+
+        return {
+            "ok": True,
+            "bot_id": bot_id,
+            "bot_username": bot_username,
+            "test_message_sent": sent,
+        }
+
+    # 通过官方 getUpdates 探测最近私聊消息并提取 chat_id（安全容错 409、空列表与畸形结构）
+    async def detect_chat_id(
+        self,
+        *,
+        bot_token: str,
+        proxy_url: str = "",
+        api_base: str = DEFAULT_TELEGRAM_API_BASE,
+    ) -> dict[str, object]:
+        clean_token = str(bot_token or "").strip()
+        if not clean_token:
+            raise ValueError("请先填写 Telegram Bot Token。")
+
+        status, data, err = await self._post_api(
+            bot_token=clean_token,
+            method="getUpdates",
+            payload={"limit": 20, "timeout": 0},
+            api_base=api_base,
+            proxy_url=proxy_url,
+        )
+        if status == 409:
+            return {
+                "ok": False,
+                "error": "检测到 409 冲突：已有其他 Telegram 轮询实例或 Webhook 在运行，请先暂停后再自动获取。",
+            }
+        if err or data is None or status != 200 or not data.get("ok"):
+            desc = str(data.get("description") or "") if isinstance(data, dict) else ""
+            safe_err = redact_telegram_secrets(
+                err or desc or f"HTTP {status}",
+                bot_token=clean_token,
+                proxy_url=proxy_url,
+                api_base=api_base,
+            )
+            return {"ok": False, "error": f"获取 Telegram 更新失败：{safe_err}"}
+
+        updates = data.get("result")
+        if not isinstance(updates, list):
+            return {"ok": False, "error": "Telegram getUpdates 返回数据格式异常。"}
+        if not updates:
+            return {
+                "ok": False,
+                "error": "未检测到最近消息：请先在 Telegram 打开你的机器人点 Start 并随便发一句 hi，然后再试。",
+            }
+
+        best_chat: dict[str, object] | None = None
+        for upd in reversed(updates):
+            if not isinstance(upd, dict):
+                continue
+            msg = upd.get("message") or upd.get("edited_message")
+            if not isinstance(msg, dict):
+                continue
+            chat = msg.get("chat")
+            if not isinstance(chat, dict):
+                continue
+            raw_id = chat.get("id")
+            if isinstance(raw_id, bool) or not isinstance(raw_id, int):
+                continue
+            if chat.get("type") == "private":
+                best_chat = chat
+                break
+            if best_chat is None:
+                best_chat = chat
+
+        if best_chat is None:
+            return {
+                "ok": False,
+                "error": "最近的更新中未找到有效会话 ID，请先在 Telegram 私聊机器人点 Start 后重试。",
+            }
+
+        first = str(best_chat.get("first_name") or "").strip()
+        last = str(best_chat.get("last_name") or "").strip()
+        title = str(best_chat.get("title") or "").strip()
+        username = str(best_chat.get("username") or "").strip()
+        chat_name = " ".join(p for p in (first, last) if p) or title or (f"@{username}" if username else "")
+        return {
+            "ok": True,
+            "chat_id": str(best_chat["id"]),
+            "chat_name": chat_name,
+            "username": username,
+        }
+
+
+# 内置纯异步 Telegram 配置状态控制器（在未单独注入 TelegramChannel 时承接 /api/telegram/* 配置落盘与非阻塞启动探测）
+class _BuiltinTelegramConfigController:
+    # 绑定配置文件路径、运行时事件总线、异步探针与日志流
+    def __init__(
+        self,
+        *,
+        config_path: Path,
+        runtime: AssistantRuntime,
+        probe: TelegramProbeProtocol,
+        log_stream: TextIO | None = None,
+    ) -> None:
+        self.config_path = config_path
+        self._runtime = runtime
+        self._probe = probe
+        self._log_stream = log_stream if log_stream is not None else sys.stderr
+        self._state: ChannelState = "not_configured"
+        self._bot_username: str = ""
+        self._last_error: str = ""
+        self._config: TelegramStoredConfig | None = None
+        self._boot_task: asyncio.Task[None] | None = None
+        self._lock = asyncio.Lock()
+        self._closed: bool = False
+
+    # 返回当前脱敏后的 Telegram 状态快照（与前端表单和状态灯契约 100% 对齐）
+    def status_snapshot(self) -> dict[str, object]:
+        cfg = self._config
+        return {
+            "state": self._state,
+            "bot_username": self._bot_username,
+            "allowed_chat_id": cfg.allowed_chat_id if cfg is not None else "",
+            "proxy_configured": bool(cfg and cfg.proxy_url),
+            "watch_interval": cfg.watch_interval if cfg is not None else DEFAULT_WATCH_INTERVAL_SECONDS,
+            "daily_review_time": cfg.daily_review_time if cfg is not None else DEFAULT_DAILY_REVIEW_TIME,
+            "last_error": self._last_error,
+            "config_redacted": cfg.redacted_dict() if cfg is not None else None,
+        }
+
+    # 非阻塞加载已存 telegram.json 并在启用时后台验证连通性（绝不阻塞 Web 服务端口监听与健康检查）
+    def start_nonblocking_boot(self) -> None:
+        if self._boot_task is not None and not self._boot_task.done():
+            return
+        self._boot_task = asyncio.create_task(
+            self._boot_from_saved(),
+            name="web-telegram-nonblocking-boot",
+        )
+
+    # 异步执行配置读取与可选 getMe 连通性校验，损坏配置脱敏写入 stderr 并标为 error 绝不崩溃
+    async def _boot_from_saved(self) -> None:
+        try:
+            saved = load_telegram_config(self.config_path)
+        except ValueError as exc:
+            safe_err = self._runtime.bus.redactor.redact_text(redact_telegram_token(str(exc)))
+            self._state = "error"
+            self._last_error = safe_err
+            self._log_stream.write(
+                f"[proactive] 已存 Telegram 配置异常，将在网页设置页展示错误：{safe_err}\n"
+            )
+            self._log_stream.flush()
+            await self._publish_status()
+            return
+
+        if saved is None:
+            self._state = "not_configured"
+            self._last_error = ""
+            return
+
+        self._config = saved
+        if not saved.enabled:
+            self._state = "disabled"
+            self._last_error = ""
+            await self._publish_status()
+            return
+
+        self._state = "starting"
+        self._last_error = ""
+        await self._publish_status()
+        try:
+            probe_res = await self._probe.test_connection(
+                bot_token=saved.bot_token,
+                allowed_chat_id=saved.allowed_chat_id,
+                proxy_url=saved.proxy_url,
+                api_base=saved.api_base,
+                send_test_message=False,
+            )
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:  # noqa: BLE001
+            safe_err = redact_telegram_secrets(
+                f"{type(exc).__name__}: {exc}",
+                bot_token=saved.bot_token,
+                proxy_url=saved.proxy_url,
+                api_base=saved.api_base,
+            )
+            self._state = "error"
+            self._last_error = safe_err
+            await self._publish_status()
+            return
+
+        if self._closed:
+            return
+        if probe_res.get("ok"):
+            self._state = "running"
+            self._bot_username = str(probe_res.get("bot_username") or "")
+            self._last_error = ""
+        else:
+            self._state = "error"
+            self._last_error = str(probe_res.get("error") or "Telegram 连接失败")
+        await self._publish_status()
+
+    # 持久化新配置并立刻应用状态（加异步锁防并发 POST /api/telegram/setup 竞态裂脑，停机后抛 RuntimeError 触发 503）
+    async def reconfigure(self, cfg: TelegramStoredConfig) -> Mapping[str, object]:
+        async with self._lock:
+            if self._closed or self._runtime.bus.closed:
+                raise RuntimeError("主动运行时已关闭，无法应用新的 Telegram 配置。")
+            if self._boot_task is not None and not self._boot_task.done():
+                self._boot_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await self._boot_task
+            save_telegram_config(self.config_path, cfg)
+            self._config = cfg
+            if not cfg.enabled:
+                self._state = "disabled"
+                self._last_error = ""
+                await self._publish_status()
+                return self.status_snapshot()
+
+            probe_res = await self._probe.test_connection(
+                bot_token=cfg.bot_token,
+                allowed_chat_id=cfg.allowed_chat_id,
+                proxy_url=cfg.proxy_url,
+                api_base=cfg.api_base,
+                send_test_message=False,
+            )
+            if self._closed:
+                return self.status_snapshot()
+            if probe_res.get("ok"):
+                self._state = "running"
+                self._bot_username = str(probe_res.get("bot_username") or "")
+                self._last_error = ""
+            else:
+                self._state = "error"
+                self._last_error = str(probe_res.get("error") or "Telegram 启动失败")
+            await self._publish_status()
+            return self.status_snapshot()
+
+    # 向总线广播脱敏后的通道状态变化事件
+    async def _publish_status(self) -> None:
+        if self._runtime.bus.closed:
+            return
+        await self._runtime.bus.publish(
+            ChannelStatusChanged(
+                channel_id="telegram",
+                state=self._state,
+                summary=self.status_snapshot(),
+                last_error=self._last_error,
+            )
+        )
+
+    # 取消在途启动探测任务并标记控制器关闭（绝不阻塞停机路径）
+    async def aclose(self) -> None:
+        self._closed = True
+        if self._boot_task is not None and not self._boot_task.done():
+            self._boot_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._boot_task
+
+
+# 禁用 Uvicorn 内部信号接管与退出重放，统一由 AssistantRuntime 持有单循环 SIGINT/SIGTERM 生命周期
+class _EmbeddedUvicornServer(uvicorn.Server):
+    # 初始化启动就绪事件供 WebChannel.start 确定性等待端口监听就绪（零轮询 sleep）
+    def __init__(self, config: uvicorn.Config) -> None:
+        super().__init__(config)
+        self.started_event = asyncio.Event()
+
+    # 空信号捕获上下文：绝不覆盖事件循环原生 add_signal_handler
+    @contextlib.contextmanager
+    def capture_signals(self) -> Iterator[None]:
+        yield
+
+    # 完成底层套接字监听启动后立刻置位 started_event
+    async def startup(self, sockets: list[socket.socket] | None = None) -> None:
+        await super().startup(sockets=sockets)
+        self.started_event.set()
+
+
+# 保证断连或取消时确定性调用 body_iterator.aclose() 的 Starlette 流式响应子类（防止 SSE 槽位或文件句柄泄漏）
+class _ClosingStreamingResponse(StreamingResponse):
+    # 在 stream_response 退出或被取消时强制关闭异步生成器
+    async def stream_response(self, send: Send) -> None:
+        aclose_fn = getattr(self.body_iterator, "aclose", None)
+        try:
+            await super().stream_response(send)
+        finally:
+            if callable(aclose_fn):
+                with contextlib.suppress(BaseException):
+                    await aclose_fn()
+
+
+# 将单帧 SSE 事件格式化为 UTF-8 字节块（支持具名 event: 字段与紧凑无转义 JSON）
+def _format_sse_frame(payload: Mapping[str, object], *, event_name: str = "") -> bytes:
+    data_str = json.dumps(payload, ensure_ascii=False)
+    if event_name:
+        return f"event: {event_name}\ndata: {data_str}\n\n".encode("utf-8")
+    return f"data: {data_str}\n\n".encode("utf-8")
+
+
+# 绑定非阻塞 IPv4/IPv6 TCP 监听套接字（支持 port=0 临时端口分配与 SO_REUSEADDR）
+def _bind_listen_socket(host: str, port: int) -> socket.socket:
+    clean_host, is_ipv6 = _parse_bind_host(host)
+    bind_host = clean_host or host.strip() or "127.0.0.1"
+    family = socket.AF_INET6 if is_ipv6 else socket.AF_INET
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind((bind_host, port))
+        sock.listen(128)
+        sock.setblocking(False)
+    except BaseException:
+        sock.close()
+        raise
+    return sock
+
+
+# 将 EventBus 广播事件映射为 /api/events 语义事件名与双闸门脱敏后的 JSON 字典
+def _build_live_sse_payload(
+    runtime: AssistantRuntime,
+    event: BaseEvent,
+) -> tuple[str, dict[str, object]]:
+    sanitized = runtime.sanitize_event_for_broadcast(event)
+    if isinstance(event, StateChanged):
+        if event.scope == "messages":
+            ev_name = "proactive_message" if str(event.detail).startswith("proactive:") else "chat_updated"
+        elif event.scope == "sessions":
+            ev_name = "chat_updated"
+        elif event.scope == "jobs":
+            ev_name = "jobs_updated"
+        elif event.scope == "watch":
+            ev_name = "watch_updated"
+        elif event.scope == "models":
+            ev_name = "model_changed"
+        elif event.scope == "memory":
+            ev_name = "memory_updated"
+        elif event.scope == "channels":
+            ev_name = "channel_status_changed"
+        elif event.scope == "tasks":
+            ev_name = "background_task_done"
+        else:
+            ev_name = "state_changed"
+    elif isinstance(event, ChannelStatusChanged):
+        ev_name = "channel_status_changed"
+    elif isinstance(event, BackgroundTaskCompleted):
+        ev_name = "background_task_done"
+    else:
+        ev_name = "state_changed"
+    sanitized["event"] = ev_name
+    return ev_name, sanitized
+
+
+# 将单个回合总线事件转换为 /api/chat/stream SSE 帧（返回 (可选 event 名, 载荷字典, 是否终态)）
+def _turn_event_to_sse(
+    event: BaseEvent,
+    *,
+    redactor: Callable[[str], str],
+) -> tuple[str, dict[str, object], bool] | None:
+    if isinstance(event, ThinkingDelta):
+        if not event.text:
+            return None
+        return "", {"type": "thinking_delta", "text": event.text}, False
+    if isinstance(event, ToolStart):
+        return (
+            "",
+            {
+                "type": "tool_start",
+                "tool": event.tool,
+                "label": event.label,
+                "arguments": event.arguments,
+                "call_id": event.call_id,
+            },
+            False,
+        )
+    if isinstance(event, ToolUpdate):
+        return (
+            "tool_execution_update",
+            {
+                "type": "tool_execution_update",
+                "tool": event.tool,
+                "label": event.label,
+                "call_id": event.call_id,
+                "chunk": event.chunk,
+                "stream": event.stream,
+            },
+            False,
+        )
+    if isinstance(event, StreamDelta):
+        if not event.text:
+            return None
+        return "", {"type": "text_delta", "text": event.text}, False
+    if isinstance(event, ToolStep):
+        frame: dict[str, object] = {
+            "type": "tool_step",
+            "tool": event.tool,
+            "label": event.label,
+            "arguments": event.arguments,
+            "observation": event.observation,
+            "call_id": event.call_id,
+            "duration_ms": event.duration_ms,
+            "is_error": event.is_error,
+        }
+        if event.details is not None:
+            frame["details"] = dict(event.details)
+        return "", frame, False
+    if isinstance(event, TurnFinished):
+        done_frame: dict[str, object] = {
+            "type": "done",
+            "reply": event.reply,
+            "thinking": event.thinking,
+            "chat_id": event.chat_id,
+            "message_id": event.message_id,
+            "tool_calls": [dict(tc) for tc in event.tool_calls],
+            "files": [item.to_dict() for item in event.files],
+            "cache": dict(event.cache),
+            "consolidation_scheduled": event.consolidation_scheduled,
+            "compaction_scheduled": event.compaction_scheduled,
+        }
+        if event.budget_exceeded:
+            done_frame["budget_exceeded"] = event.budget_exceeded
+        if event.telemetry:
+            done_frame["telemetry"] = dict(event.telemetry)
+        return "", done_frame, True
+    if isinstance(event, TurnError):
+        safe_err = redactor(event.error)
+        if event.aborted:
+            return (
+                "",
+                {
+                    "type": "aborted",
+                    "reason": safe_err or "请求已取消",
+                    "chat_id": event.chat_id,
+                },
+                True,
+            )
+        err_msg = safe_err if safe_err.startswith("对话执行失败：") else f"对话执行失败：{safe_err}"
+        return "", {"type": "error", "error": err_msg}, True
+    return None
+
+
+# 纯 ASGI 安全边界与响应头中间件：全路径零缓冲执行 Host/Origin/Sec-Fetch-Site/Auth 故障关闭门禁并附加防劫持响应头
+class _SecurityBoundaryASGI:
+    # 绑定底层 Starlette ASGI 应用与所属 WebChannel 实例
+    def __init__(self, inner: ASGIApp, channel: WebChannel) -> None:
+        self._inner = inner
+        self._channel = channel
+
+    # 拦截每个 HTTP 请求执行统一安全门禁，并为下游响应补齐防嗅探/防点击劫持安全头
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self._inner(scope, receive, send)
+            return
+
+        request = Request(scope, receive=receive)
+        path = request.url.path
+        method = request.method.upper()
+        is_static_shell = method == "GET" and path in {"/", "/index.html"}
+        is_unauth_get = method == "GET" and path in {"/api/auth/status", "/api/health"}
+        is_unauth_post = method == "POST" and path in {"/api/auth/ticket", "/api/auth/logout"}
+        is_api = path == "/api" or path.startswith("/api/")
+
+        denied = self._channel._check_request_boundary(
+            request,
+            check_origin=is_api,
+            check_auth=not (is_static_shell or is_unauth_get or is_unauth_post),
+        )
+        if denied is not None:
+            await denied(scope, receive, send)
+            return
+
+        # 包装 ASGI send，确保所有正常或异常响应均携带防嗅探与防点击劫持响应头
+        async def _send_with_security_headers(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                raw_headers = list(message.get("headers", ()))
+                present = {k.lower() for k, _ in raw_headers}
+                if b"x-content-type-options" not in present:
+                    raw_headers.append((b"x-content-type-options", b"nosniff"))
+                if b"x-frame-options" not in present:
+                    raw_headers.append((b"x-frame-options", b"DENY"))
+                if b"content-security-policy" not in present:
+                    raw_headers.append((b"content-security-policy", b"frame-ancestors 'none'"))
+                message = {**message, "headers": raw_headers}
+            await send(message)
+
+        await self._inner(scope, receive, _send_with_security_headers)
+
+
+# 单线程全异步 Starlette + Uvicorn 网页通道适配器（实现 ChannelAdapter，零线程与零死锁优雅停机）
+class WebChannel:
+    channel_id: str = "web"
+    chat_prefixes: tuple[str, ...] = ("web", "web-", "default")
+    mirrors_proactive_to_peers: bool = True
+    receives_proactive_mirror: bool = False
+    is_opaque: bool = False
+
+    # 绑定 AssistantRuntime、网络监听地址、鉴权存储、可选 Telegram 控制器/探针与 SSE 心跳周期
+    def __init__(
+        self,
+        runtime: AssistantRuntime,
+        *,
+        host: str = "127.0.0.1",
+        port: int = 8765,
+        auth_token: str | None = None,
+        auth_store: WebAuthStore | None = None,
+        public_port: int | None = None,
+        proactive_enabled: bool = False,
+        telegram_controller: TelegramControllerProtocol | None = None,
+        telegram_probe: TelegramProbeProtocol | None = None,
+        telegram_config_path: Path | None = None,
+        ui_html_path: Path | None = None,
+        sse_heartbeat_seconds: float = DEFAULT_SSE_HEARTBEAT_SECONDS,
+        serve_http: bool = True,
+        log_stream: TextIO | None = None,
+    ) -> None:
+        self._runtime = runtime
+        self._app: AssistantApp = runtime.app
+        self._host = str(host or "127.0.0.1").strip() or "127.0.0.1"
+        self._port = _validate_listen_port(port, "port")
+        clean_bind_host, self._is_ipv6 = _parse_bind_host(self._host)
+        self._clean_bind_host = clean_bind_host
+        self._is_wildcard_bind = clean_bind_host in {"", "0.0.0.0", "::"}
+        self._effective_token = (
+            auth_token if auth_token is not None else os.getenv("MY_HELPER_WEB_TOKEN", "")
+        ).strip()
+        self._auth_store = auth_store
+        self._auth_required = bool(self._effective_token) or auth_store is not None
+        self._extra_ports: tuple[int, ...] = (
+            (_validate_port(public_port, "public_port"),) if public_port is not None else ()
+        )
+        self._proactive_enabled = bool(proactive_enabled or telegram_controller is not None)
+        self._telegram_controller = telegram_controller
+        self._telegram_probe: TelegramProbeProtocol = (
+            telegram_probe if telegram_probe is not None else _BuiltinHttpxTelegramProbe()
+        )
+        if telegram_config_path is not None:
+            self._telegram_config_path = Path(telegram_config_path)
+        else:
+            cfg_base = (
+                self._app.user_config_dir
+                if self._app.user_config_dir is not None
+                else (self._app.data_root / "config")
+            )
+            self._telegram_config_path = cfg_base / "telegram.json"
+        self._builtin_tg_controller: _BuiltinTelegramConfigController | None = None
+        self._ui_html_path = Path(ui_html_path) if ui_html_path is not None else DEFAULT_UI_HTML_PATH
+        self._ui_html: str = self._ui_html_path.read_text(encoding="utf-8")
+        heartbeat = require_non_negative_float(sse_heartbeat_seconds, "sse_heartbeat_seconds")
+        if heartbeat <= 0.0:
+            raise ValueError("sse_heartbeat_seconds 必须大于 0。")
+        self._sse_heartbeat_seconds = heartbeat
+        self._serve_http = bool(serve_http)
+        self._log_stream = log_stream if log_stream is not None else sys.stderr
+
+        self.capabilities = ChannelCapabilities(
+            chat_prefixes=self.chat_prefixes,
+            mirrors_proactive_to_peers=True,
+            receives_proactive_mirror=False,
+            default_chat_id="web",
+            supports_attachments=True,
+            supports_streaming=True,
+        )
+
+        self._bus: EventBus | None = None
+        self._registry: ChannelRegistry | None = None
+        self._state: ChannelState = "stopped"
+        self._bound_port: int | None = None
+        self._socket: socket.socket | None = None
+        self._server: _EmbeddedUvicornServer | None = None
+        self._serve_task: asyncio.Task[None] | None = None
+        self._lifecycle_lock = asyncio.Lock()
+        self._shutdown_event = asyncio.Event()
+        self._active_streams: set[EventStream] = set()
+        self._abort_tasks: set[asyncio.Task[None]] = set()
+        self._delivered_count: int = 0
+        self._asgi_app: ASGIApp = self._build_asgi_app()
+
+    # 暴露可直接挂接 httpx.ASGITransport 或 Uvicorn 的完整 ASGI 应用
+    @property
+    def asgi_app(self) -> ASGIApp:
+        return self._asgi_app
+
+    # 返回实际监听端口号（支持 port=0 动态绑定后的真实端口查询）
+    @property
+    def bound_port(self) -> int:
+        if self._bound_port is not None:
+            return self._bound_port
+        return self._port
+
+    # 返回外部客户端可访问的回环或绑定基地址
+    @property
+    def base_url(self) -> str:
+        url_host = (
+            f"[{self._clean_bind_host}]"
+            if self._is_ipv6
+            else (self._clean_bind_host or self._host)
+        )
+        return f"http://{url_host}:{self.bound_port}"
+
+    # 返回当前是否启用鉴权门禁
+    @property
+    def auth_required(self) -> bool:
+        return self._auth_required
+
+    # 判断指定会话是否属于网页本地主控命名空间（web / web-* / default）
+    def owns(self, chat_id: str) -> bool:
+        return is_local_owner_chat_id(chat_id)
+
+    # 判断网页通道当前是否处于运行就绪状态
+    def is_ready(self) -> bool:
+        return self._state == "running" and not self._shutdown_event.is_set()
+
+    # 导出脱敏后的网页通道运行态快照
+    def status_snapshot(self) -> Mapping[str, object]:
+        return {
+            "state": self._state,
+            "host": self._host,
+            "port": self.bound_port,
+            "auth_required": self._auth_required,
+            "active_sse_streams": len(self._active_streams),
+            "delivered_count": self._delivered_count,
+        }
+
+    # 接收发往本地网页会话的出站消息（实时内容已由 EventBus 推送，此处严格核验归属并更新计数）
+    async def deliver(self, event: OutboundMessage) -> None:
+        if not self.owns(event.chat_id):
+            raise ValueError(f"WebChannel 拒绝投递非本地会话：{event.chat_id!r}")
+        self._delivered_count += 1
+
+    # 在共享单线程 asyncio 循环上启动 Uvicorn HTTP/SSE 服务并广播通道就绪事件（加生命周期锁防并发双启僵尸任务）
+    async def start(self, bus: EventBus, registry: ChannelRegistry) -> None:
+        async with self._lifecycle_lock:
+            if self._state == "running":
+                return
+            self._bus = bus
+            self._registry = registry
+            self._shutdown_event.clear()
+
+            if self._serve_http:
+                sock = _bind_listen_socket(self._host, self._port)
+                self._socket = sock
+                self._bound_port = int(sock.getsockname()[1])
+                config = uvicorn.Config(
+                    app=self._asgi_app,
+                    host=self._clean_bind_host or self._host,
+                    port=self._bound_port,
+                    lifespan="off",
+                    log_config=None,
+                    access_log=False,
+                    timeout_graceful_shutdown=2.0,
+                )
+                server = _EmbeddedUvicornServer(config)
+                self._server = server
+                serve_task = asyncio.create_task(
+                    server.serve(sockets=[sock]),
+                    name=f"web-channel-uvicorn:{self._bound_port}",
+                )
+                self._serve_task = serve_task
+                started_waiter = asyncio.create_task(server.started_event.wait(), name="web-uvicorn-ready")
+                try:
+                    done, pending = await asyncio.wait(
+                        (started_waiter, serve_task),
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    for task in pending:
+                        if task is started_waiter:
+                            task.cancel()
+                            with contextlib.suppress(asyncio.CancelledError):
+                                await task
+                    if serve_task in done:
+                        exc = serve_task.exception()
+                        if exc is not None:
+                            raise exc
+                        raise RuntimeError("Uvicorn 服务在完成监听启动前意外退出。")
+                except BaseException:
+                    self._shutdown_event.set()
+                    server.should_exit = True
+                    if not serve_task.done():
+                        serve_task.cancel()
+                    with contextlib.suppress(BaseException):
+                        await serve_task
+                    with contextlib.suppress(OSError):
+                        sock.close()
+                    self._socket = None
+                    self._server = None
+                    self._serve_task = None
+                    self._bound_port = None
+                    raise
+
+            if (
+                self._proactive_enabled
+                and self._telegram_controller is None
+                and self._runtime.channels.get("telegram") is None
+            ):
+                if self._builtin_tg_controller is None:
+                    self._builtin_tg_controller = _BuiltinTelegramConfigController(
+                        config_path=self._telegram_config_path,
+                        runtime=self._runtime,
+                        probe=self._telegram_probe,
+                        log_stream=self._log_stream,
+                    )
+                self._builtin_tg_controller.start_nonblocking_boot()
+
+            self._state = "running"
+            if not bus.closed:
+                await bus.publish(
+                    ChannelStatusChanged(
+                        channel_id=self.channel_id,
+                        state="running",
+                        summary=self.status_snapshot(),
+                    )
+                )
+
+    # 零死锁幂等优雅停机（Trap #2）：先置位 _shutdown_event 并关闭全部 SSE 流，再在生命周期锁内退出 Uvicorn 并排空任务
+    async def stop(self) -> None:
+        self._shutdown_event.set()
+        for stream in list(self._active_streams):
+            stream.close()
+        self._active_streams.clear()
+
+        async with self._lifecycle_lock:
+            if self._builtin_tg_controller is not None:
+                await self._builtin_tg_controller.aclose()
+
+            server = self._server
+            serve_task = self._serve_task
+            if server is not None:
+                server.should_exit = True
+            if serve_task is not None:
+                try:
+                    await asyncio.wait_for(serve_task, timeout=3.0)
+                except TimeoutError:
+                    if server is not None:
+                        server.force_exit = True
+                    serve_task.cancel()
+                    with contextlib.suppress(BaseException):
+                        await serve_task
+                except BaseException:
+                    pass
+            self._server = None
+            self._serve_task = None
+            if self._socket is not None:
+                with contextlib.suppress(OSError):
+                    self._socket.close()
+                self._socket = None
+
+            if self._abort_tasks:
+                done, pending = await asyncio.wait(list(self._abort_tasks), timeout=1.0)
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+                for task in done:
+                    with contextlib.suppress(BaseException):
+                        task.result()
+                self._abort_tasks.clear()
+
+            was_running = self._state == "running"
+            self._state = "stopped"
+            if was_running and self._bus is not None and not self._bus.closed:
+                await self._bus.publish(
+                    ChannelStatusChanged(
+                        channel_id=self.channel_id,
+                        state="stopped",
+                        summary=self.status_snapshot(),
+                    )
+                )
+
+    # 构造带统一 Cache-Control 与可选额外响应头的 UTF-8 JSON 响应
+    @staticmethod
+    def _json_response(
+        status_code: int,
+        payload: Mapping[str, object],
+        *,
+        extra_headers: dict[str, str] | None = None,
+    ) -> JSONResponse:
+        headers: dict[str, str] = {"Cache-Control": "no-store"}
+        if extra_headers:
+            headers.update(extra_headers)
+        return JSONResponse(content=dict(payload), status_code=status_code, headers=headers)
+
+    # 确定当前请求用于 Host/Origin 白名单计算的逻辑监听端口（兼容 Uvicorn 与 ASGITransport）
+    def _effective_listen_port(self, request: Request) -> int:
+        if self._bound_port is not None and self._bound_port > 0:
+            return self._bound_port
+        server = request.scope.get("server")
+        if isinstance(server, (tuple, list)) and len(server) >= 2:
+            raw_port = server[1]
+            if isinstance(raw_port, int) and not isinstance(raw_port, bool) and raw_port > 0:
+                return raw_port
+        return self._port if self._port > 0 else 80
+
+    # 判断当前请求是否已通过 HttpOnly 会话 Cookie 或 Bearer Token 鉴权
+    def _is_authenticated(self, request: Request) -> bool:
+        if not self._auth_required:
+            return True
+        auth_headers = request.headers.getlist("authorization")
+        if len(auth_headers) == 1:
+            if self._auth_store is not None:
+                if self._auth_store.verify_bearer(auth_headers[0], extra_token=self._effective_token):
+                    return True
+            elif verify_bearer_header(auth_headers[0], (self._effective_token,)):
+                return True
+        if self._auth_store is not None:
+            cookie_values = request.headers.getlist("cookie")
+            if self._auth_store.verify_session_cookie("; ".join(cookie_values)):
+                return True
+        return False
+
+    # 故障关闭校验 Host、Sec-Fetch-Site、Origin 与可选鉴权状态；放行返回 None，拦截返回对应错误 Response
+    def _check_request_boundary(
+        self,
+        request: Request,
+        *,
+        check_origin: bool,
+        check_auth: bool,
+    ) -> Response | None:
+        sock_host = _socket_local_host_from_scope(request.scope) if self._is_wildcard_bind else None
+        allowed_hosts, allowed_origins = _allowed_hosts_and_origins(
+            self._host,
+            self._effective_listen_port(request),
+            extra_host=sock_host,
+            extra_ports=self._extra_ports,
+        )
+
+        host_headers = request.headers.getlist("host")
+        if len(host_headers) != 1 or host_headers[0].strip().lower() not in allowed_hosts:
+            return self._json_response(403, {"error": "非法的 Host 请求头。"})
+
+        if check_origin:
+            sec_fetch_sites = [v.strip().lower() for v in request.headers.getlist("sec-fetch-site")]
+            if len(sec_fetch_sites) > 1 or (
+                sec_fetch_sites and sec_fetch_sites[0] not in ALLOWED_SEC_FETCH_SITES
+            ):
+                return self._json_response(403, {"error": "禁止跨站访问本地接口。"})
+
+            origin_headers = request.headers.getlist("origin")
+            if len(origin_headers) > 1:
+                return self._json_response(403, {"error": "非法的 Origin 请求头。"})
+            if origin_headers and origin_headers[0].strip().lower() not in allowed_origins:
+                return self._json_response(403, {"error": "禁止跨源访问本地接口。"})
+
+        if check_auth and self._auth_required:
+            try:
+                ok = self._is_authenticated(request)
+            except ValueError as exc:
+                safe_err = self._runtime.bus.redactor.redact_text(str(exc))
+                return self._json_response(500, {"error": f"鉴权存储异常：{safe_err}"})
+            if not ok:
+                return self._json_response(
+                    401,
+                    {"error": "未授权访问，请通过登录链接登录或提供有效的 Bearer Token。"},
+                    extra_headers={"WWW-Authenticate": "Bearer"},
+                )
+        return None
+
+    # 校验唯一且无逗号折叠的 application/json Content-Type，并有界读取解析 JSON 对象请求体
+    async def _read_json_body(self, request: Request) -> dict[str, object]:
+        ct_headers = request.headers.getlist("content-type")
+        if len(ct_headers) != 1 or "," in ct_headers[0]:
+            raise _UnsupportedMediaTypeError("Content-Type 必须为 application/json。")
+        media_type = ct_headers[0].split(";", 1)[0].strip().lower()
+        if media_type != "application/json":
+            raise _UnsupportedMediaTypeError("Content-Type 必须为 application/json。")
+
+        cl_headers = request.headers.getlist("content-length")
+        if len(cl_headers) > 1:
+            raise ValueError("存在重复的 Content-Length 请求头。")
+        if len(cl_headers) == 1:
+            raw_cl = cl_headers[0].strip()
+            try:
+                declared_len = int(raw_cl)
+            except ValueError as exc:
+                raise ValueError("无效的 Content-Length。") from exc
+            if declared_len < 0 or declared_len > MAX_REQUEST_BYTES:
+                raise ValueError("请求体大小超出限制。")
+
+        buf = bytearray()
+        try:
+            async for chunk in request.stream():
+                if not chunk:
+                    continue
+                if len(buf) + len(chunk) > MAX_REQUEST_BYTES:
+                    raise ValueError("请求体大小超出限制。")
+                buf.extend(chunk)
+        except ClientDisconnect as exc:
+            raise ValueError("请求体传输中断。") from exc
+
+        raw = bytes(buf) if buf else b"{}"
+        parsed = json.loads(raw.decode("utf-8"))
+        if not isinstance(parsed, dict):
+            raise ValueError("请求体必须是 JSON 对象。")
+        return parsed
+
+    # 在取消上下文外安全投递 TurnAbortRequested，确保客户端断连时仍能精准唤醒邮箱取消对应回合
+    def _schedule_abort_event(self, event: TurnAbortRequested) -> None:
+        if self._runtime.bus.closed:
+            self._runtime.mailboxes.abort(
+                event.chat_id,
+                reason=event.reason,
+                clear_pending=event.clear_pending,
+                target_correlation_id=event.target_correlation_id,
+            )
+            return
+        task = asyncio.create_task(
+            self._runtime.bus.publish(event),
+            name=f"web-abort:{event.chat_id}",
+        )
+        self._abort_tasks.add(task)
+        task.add_done_callback(self._abort_tasks.discard)
+
+    # 动态解析当前生效的 Telegram 通道控制器（优先注入控制器 -> 注册表 telegram 通道 -> 懒创建内置兜底控制器）
+    def _resolve_telegram_controller(self) -> TelegramControllerProtocol | None:
+        if self._telegram_controller is not None:
+            return self._telegram_controller
+        registered = self._runtime.channels.get("telegram")
+        if registered is not None and isinstance(registered, TelegramControllerProtocol):
+            return registered
+        if self._proactive_enabled:
+            if self._builtin_tg_controller is None:
+                self._builtin_tg_controller = _BuiltinTelegramConfigController(
+                    config_path=self._telegram_config_path,
+                    runtime=self._runtime,
+                    probe=self._telegram_probe,
+                    log_stream=self._log_stream,
+                )
+            return self._builtin_tg_controller
+        return None
+
+    # 定位当前 Telegram 配置文件路径（支持外部控制器自带 config_path 属性）
+    def _resolve_telegram_config_path(self, controller: object | None) -> Path:
+        raw_path = getattr(controller, "config_path", None)
+        if isinstance(raw_path, Path):
+            return raw_path
+        if isinstance(raw_path, str) and raw_path.strip():
+            return Path(raw_path)
+        return self._telegram_config_path
+
+    # 读取用于错误兜底脱敏的已存 Telegram 令牌与代理地址（容错损坏配置）
+    def _read_saved_tg_secrets(self, config_path: Path) -> tuple[TelegramStoredConfig | None, str, str]:
+        try:
+            saved = load_telegram_config(config_path)
+        except ValueError:
+            return None, "", ""
+        if saved is None:
+            return None, "", ""
+        return saved, saved.bot_token, saved.proxy_url
+
+    # 组装 Starlette 路由表并包裹纯 ASGI 安全边界中间件
+    def _build_asgi_app(self) -> ASGIApp:
+        routes = [
+            Route("/", self._handle_index, methods=["GET"]),
+            Route("/index.html", self._handle_index, methods=["GET"]),
+            Route("/api/health", self._handle_health, methods=["GET"]),
+            Route("/api/auth/status", self._handle_auth_status, methods=["GET"]),
+            Route("/api/auth/ticket", self._handle_auth_ticket, methods=["POST"]),
+            Route("/api/auth/logout", self._handle_auth_logout, methods=["POST"]),
+            Route("/api/status", self._handle_status, methods=["GET"]),
+            Route("/api/memory", self._handle_memory, methods=["GET"]),
+            Route("/api/models", self._handle_models, methods=["GET"]),
+            Route("/api/models/setup", self._handle_models_setup, methods=["POST"]),
+            Route("/api/models/test", self._handle_models_test, methods=["POST"]),
+            Route("/api/sessions", self._handle_sessions, methods=["GET"]),
+            Route("/api/history", self._handle_history, methods=["GET"]),
+            Route("/api/events", self._handle_events, methods=["GET"]),
+            Route("/api/chat", self._handle_chat, methods=["POST"]),
+            Route("/api/chat/stream", self._handle_chat_stream, methods=["POST"]),
+            Route("/api/chat/abort", self._handle_chat_abort, methods=["POST"]),
+            Route("/api/chat/stop", self._handle_chat_abort, methods=["POST"]),
+            Route("/api/refresh", self._handle_refresh, methods=["POST"]),
+            Route("/api/uploads", self._handle_uploads, methods=["POST"]),
+            Route("/api/workspace/file", self._handle_workspace_file, methods=["GET"]),
+            Route("/api/telegram", self._handle_telegram_status, methods=["GET"]),
+            Route("/api/telegram/status", self._handle_telegram_status, methods=["GET"]),
+            Route("/api/telegram/test", self._handle_telegram_test, methods=["POST"]),
+            Route("/api/telegram/detect-chat-id", self._handle_telegram_detect_chat_id, methods=["POST"]),
+            Route("/api/telegram/setup", self._handle_telegram_setup, methods=["POST"]),
+            Route("/api/watch", self._handle_watch, methods=["GET"]),
+            Route("/api/watch/instructions", self._handle_watch_instructions, methods=["POST"]),
+            Route("/api/jobs", self._handle_jobs, methods=["GET"]),
+            Route("/api/jobs/cancel", self._handle_jobs_cancel, methods=["POST"]),
+            Route("/{path:path}", self._handle_not_found, methods=["GET", "POST", "PUT", "DELETE", "PATCH"]),
+        ]
+        starlette_app = Starlette(routes=routes)
+        return _SecurityBoundaryASGI(starlette_app, self)
+
+    # 返回单文件离线纸面书房前端 HTML 壳
+    async def _handle_index(self, request: Request) -> Response:
+        del request
+        return HTMLResponse(content=self._ui_html, status_code=200)
+
+    # 免认证健康检查接口（供容器 HEALTHCHECK 与本地探针使用，不暴露任何用户数据）
+    async def _handle_health(self, request: Request) -> Response:
+        del request
+        return self._json_response(200, {"status": "ok"})
+
+    # 免认证鉴权状态探针：失败关闭透传损坏鉴权存储 500，正常仅返回布尔状态
+    async def _handle_auth_status(self, request: Request) -> Response:
+        try:
+            authenticated = self._is_authenticated(request)
+        except ValueError as exc:
+            safe_err = self._runtime.bus.redactor.redact_text(str(exc))
+            return self._json_response(500, {"error": f"鉴权存储异常：{safe_err}"})
+        return self._json_response(
+            200,
+            {"auth_required": self._auth_required, "authenticated": authenticated},
+        )
+
+    # 一次性登录票据兑换 HttpOnly HMAC 会话 Cookie（单次有效、防重放与损坏存储 500）
+    async def _handle_auth_ticket(self, request: Request) -> Response:
+        try:
+            body = await self._read_json_body(request)
+        except _UnsupportedMediaTypeError as exc:
+            return self._json_response(415, {"error": str(exc)})
+        except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return self._json_response(400, {"error": str(exc)})
+
+        if self._auth_store is None:
+            return self._json_response(401, {"error": "当前服务未启用一次性登录票据。"})
+        raw_ticket = body.get("ticket")
+        if not isinstance(raw_ticket, str) or not raw_ticket.strip():
+            return self._json_response(401, {"error": "登录票据无效或为空。"})
+        try:
+            session_token = self._auth_store.redeem_ticket(raw_ticket)
+        except ValueError as exc:
+            safe_err = self._runtime.bus.redactor.redact_text(str(exc))
+            return self._json_response(500, {"error": f"鉴权存储异常：{safe_err}"})
+        if session_token is None:
+            return self._json_response(401, {"error": "登录链接无效、已过期或已被使用，请重新生成。"})
+        return self._json_response(
+            200,
+            {"ok": True},
+            extra_headers={
+                "Set-Cookie": format_set_cookie_header(
+                    session_token, max_age=self._auth_store.session_ttl_seconds
+                )
+            },
+        )
+
+    # 退出登录并下发 Max-Age=0 清除会话 Cookie
+    async def _handle_auth_logout(self, request: Request) -> Response:
+        try:
+            await self._read_json_body(request)
+        except _UnsupportedMediaTypeError as exc:
+            return self._json_response(415, {"error": str(exc)})
+        except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return self._json_response(400, {"error": str(exc)})
+        return self._json_response(
+            200,
+            {"ok": True},
+            extra_headers={"Set-Cookie": format_clear_cookie_header()},
+        )
+
+    # 返回系统异步运行态状态摘要
+    async def _handle_status(self, request: Request) -> Response:
+        del request
+        return self._json_response(200, await self._app.status())
+
+    # 返回长期记忆索引、规则与最近事实概览
+    async def _handle_memory(self, request: Request) -> Response:
+        del request
+        return self._json_response(200, {"overview": self._app.memory_overview()})
+
+    # 返回内置模型厂商预设与脱敏配置视图
+    async def _handle_models(self, request: Request) -> Response:
+        del request
+        return self._json_response(200, self._app.models_overview())
+
+    # 零代码生成并热加载模型配置，同时广播 models 失效事件供其他标签页同步
+    async def _handle_models_setup(self, request: Request) -> Response:
+        try:
+            body = await self._read_json_body(request)
+        except _UnsupportedMediaTypeError as exc:
+            return self._json_response(415, {"error": str(exc)})
+        except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return self._json_response(400, {"error": str(exc)})
+
+        raw_key_for_redact = _extract_secret_for_redact(body, "api_key")
+        try:
+            configured = self._app.configure_model(
+                preset=_opt_str(body, "preset") or "",
+                api_key=_opt_str(body, "api_key") or "",
+                model=_opt_str(body, "model") or "",
+                base_url=_opt_str(body, "base_url") or "",
+                name=_opt_str(body, "name") or "",
+            )
+        except ValueError as exc:
+            return self._json_response(
+                400,
+                {
+                    "error": _redact_error_with_tokens(
+                        str(exc),
+                        raw_key_for_redact,
+                        extra_redactor=self._runtime.bus.redactor.redact_text,
+                    )
+                },
+            )
+        if not self._runtime.bus.closed:
+            await self._runtime.bus.publish(
+                StateChanged(scope="models", detail=str(configured.get("default") or "setup"))
+            )
+        return self._json_response(
+            200,
+            {"ok": True, "configured": configured, "status": await self._app.status()},
+        )
+
+    # 纯异步非侵入测试模型连通性（零写盘、全链路脱敏）
+    async def _handle_models_test(self, request: Request) -> Response:
+        try:
+            body = await self._read_json_body(request)
+        except _UnsupportedMediaTypeError as exc:
+            return self._json_response(415, {"error": str(exc)})
+        except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return self._json_response(400, {"error": str(exc)})
+
+        raw_key_for_redact = _extract_secret_for_redact(body, "api_key")
+        try:
+            timeout_opt = _opt_float(body, "timeout")
+            result = await self._app.test_model_connection(
+                preset=_opt_str(body, "preset") or "",
+                api_key=_opt_str(body, "api_key") or "",
+                model=_opt_str(body, "model") or "",
+                base_url=_opt_str(body, "base_url") or "",
+                name=_opt_str(body, "name") or "",
+                timeout=timeout_opt if timeout_opt is not None else 15.0,
+            )
+        except ValueError as exc:
+            return self._json_response(
+                400,
+                {
+                    "error": _redact_error_with_tokens(
+                        str(exc),
+                        raw_key_for_redact,
+                        extra_redactor=self._runtime.bus.redactor.redact_text,
+                    )
+                },
+            )
+        return self._json_response(200, result)
+
+    # 动态按 ChannelRegistry 不透明通道前缀过滤并返回本地网页历史会话列表（零硬编码通道名）
+    async def _handle_sessions(self, request: Request) -> Response:
+        raw_limit = (request.query_params.get("limit") or "50").strip()
+        try:
+            limit = int(raw_limit)
+        except ValueError:
+            return self._json_response(400, {"error": "limit 必须是正整数。"})
+        if limit <= 0:
+            return self._json_response(400, {"error": "limit 必须是正整数。"})
+        opaque_prefixes = self._runtime.channels.opaque_chat_prefixes()
+        sessions = await self._app.state.list_sessions(
+            limit=min(limit, 100),
+            exclude_prefixes=opaque_prefixes,
+        )
+        return self._json_response(200, {"sessions": sessions})
+
+    # 返回指定本地网页会话的上下文摘要与历史消息（拦截非本通道归属会话）
+    async def _handle_history(self, request: Request) -> Response:
+        chat_id = (request.query_params.get("chat_id") or "web").strip() or "web"
+        if not self.owns(chat_id):
+            return self._json_response(403, {"error": f"拒绝访问非本地网页会话：{chat_id!r}"})
+        compaction, msgs = await self._app.state.get_context_snapshot(chat_id, limit=40)
+        return self._json_response(
+            200,
+            {
+                "chat_id": chat_id,
+                "summary": compaction.get("summary") or "",
+                "messages": msgs,
+            },
+        )
+
+    # GET /api/events 实时 SSE 订阅端：32 连接上限 503+Retry-After、逐帧与心跳双鉴权复核、双隐私闸门与瞬时停机
+    async def _handle_events(self, request: Request) -> Response:
+        if self._shutdown_event.is_set() or self._runtime.bus.closed:
+            return self._json_response(
+                503,
+                {"error": "服务正在关闭，暂时无法建立实时事件订阅。"},
+                extra_headers={"Retry-After": "5"},
+            )
+
+        stream_cm = self._runtime.bus.open_stream(_LIVE_SSE_EVENT_TYPES, external=True)
+        try:
+            stream = await stream_cm.__aenter__()
+        except SubscriberLimitError:
+            return self._json_response(
+                503,
+                {"error": "实时事件订阅连接数已达上限，请稍后重试。"},
+                extra_headers={"Retry-After": "5"},
+            )
+        except EventBusClosedError:
+            return self._json_response(
+                503,
+                {"error": "事件总线已关闭，请稍后重试。"},
+                extra_headers={"Retry-After": "5"},
+            )
+
+        self._active_streams.add(stream)
+
+        # 实时推送协程：发首帧建链注释 -> 竞态等待总线事件/停机信号/心跳超时 -> 每帧发前强制复核鉴权防过期泄漏
+        async def _event_generator() -> AsyncIterator[bytes]:
+            try:
+                yield b": connected\n\n"
+                while not self._shutdown_event.is_set():
+                    get_task = asyncio.create_task(stream.get(), name="web-sse-event-get")
+                    shutdown_task = asyncio.create_task(
+                        self._shutdown_event.wait(),
+                        name="web-sse-shutdown-wait",
+                    )
+                    try:
+                        done, pending = await asyncio.wait(
+                            (get_task, shutdown_task),
+                            timeout=self._sse_heartbeat_seconds,
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                    except BaseException:
+                        for task in (get_task, shutdown_task):
+                            if not task.done():
+                                task.cancel()
+                        with contextlib.suppress(BaseException):
+                            await asyncio.gather(get_task, shutdown_task, return_exceptions=True)
+                        raise
+
+                    for task in pending:
+                        task.cancel()
+                    if pending:
+                        with contextlib.suppress(BaseException):
+                            await asyncio.gather(*pending, return_exceptions=True)
+
+                    if shutdown_task in done or self._shutdown_event.is_set():
+                        break
+
+                    if get_task not in done:
+                        # 心跳超时复核当前 Cookie/Bearer 有效期，失效立刻下发 auth_expired 并闭流
+                        try:
+                            still_authed = self._is_authenticated(request)
+                        except ValueError:
+                            still_authed = False
+                        if not still_authed:
+                            yield _format_sse_frame(
+                                {"reason": "session_expired"},
+                                event_name="auth_expired",
+                            )
+                            break
+                        yield b": keepalive\n\n"
+                        continue
+
+                    event = get_task.result()
+                    if event is None:
+                        break
+
+                    # 活跃突发流量下仍在每条事件发送前强制复核鉴权（确保过期后 0 条事件泄漏）
+                    try:
+                        still_authed = self._is_authenticated(request)
+                    except ValueError:
+                        still_authed = False
+                    if not still_authed:
+                        yield _format_sse_frame(
+                            {"reason": "session_expired"},
+                            event_name="auth_expired",
+                        )
+                        break
+
+                    ev_name, payload = _build_live_sse_payload(self._runtime, event)
+                    yield _format_sse_frame(payload, event_name=ev_name)
+            finally:
+                self._active_streams.discard(stream)
+                with contextlib.suppress(BaseException):
+                    await stream_cm.__aexit__(None, None, None)
+
+        return _ClosingStreamingResponse(
+            _event_generator(),
+            status_code=200,
+            media_type="text/event-stream; charset=utf-8",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    # 校验并构造经 EventBus 派发的入站消息（统一校验附件、非空正文与模型就绪态）
+    def _prepare_inbound_chat(
+        self,
+        body: dict[str, object],
+    ) -> tuple[str, str, InboundMessage]:
+        chat_id = str(body.get("chat_id") or "web").strip() or "web"
+        message = _compose_chat_input_with_attachments(
+            self._app,
+            str(body.get("message") or ""),
+            body.get("attachments"),
+        )
+        clean_text = message.strip()
+        if not clean_text:
+            raise ValueError("消息内容不能为空。")
+        if isinstance(self._app.llm, NoopModelClient):
+            raise LLMNotConfigured(
+                "未配置真实大模型（LLM_MODE!=on）。请运行 `uv run python -m personal_assistant setup` 或配置 API Key。"
+            )
+        corr_id = uuid.uuid4().hex
+        inbound = InboundMessage(
+            chat_id=chat_id,
+            channel_id=self.channel_id,
+            text=clean_text,
+            correlation_id=corr_id,
+        )
+        return chat_id, corr_id, inbound
+
+    # POST /api/chat 同步风格 JSON 对话入口：100% 经 AssistantRuntime.dispatch_inbound + EventBus 消费结果
+    async def _handle_chat(self, request: Request) -> Response:
+        try:
+            body = await self._read_json_body(request)
+        except _UnsupportedMediaTypeError as exc:
+            return self._json_response(415, {"error": str(exc)})
+        except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return self._json_response(400, {"error": str(exc)})
+
+        redactor = self._runtime.bus.redactor.redact_text
+        try:
+            chat_id, corr_id, inbound = self._prepare_inbound_chat(body)
+        except ValueError as exc:
+            return self._json_response(400, {"error": redactor(str(exc))})
+        except LLMNotConfigured as exc:
+            return self._json_response(503, {"error": redactor(str(exc))})
+
+        done_result: dict[str, object] | None = None
+        turn_error: TurnError | None = None
+
+        try:
+            async with self._runtime.bus.open_stream(
+                (TurnFinished, TurnError),
+                chat_id=chat_id,
+                correlation_id=corr_id,
+                maxsize=64,
+                drop_oldest=True,
+                external=False,
+            ) as stream:
+                self._active_streams.add(stream)
+                try:
+                    dispatch_fut = await self._runtime.dispatch_inbound(inbound)
+                    shutdown_task = asyncio.create_task(
+                        self._shutdown_event.wait(),
+                        name="web-chat-shutdown-wait",
+                    )
+                    try:
+                        done, pending = await asyncio.wait(
+                            (dispatch_fut, shutdown_task),
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                    except BaseException:
+                        if not shutdown_task.done():
+                            shutdown_task.cancel()
+                            with contextlib.suppress(BaseException):
+                                await shutdown_task
+                        raise
+                    for task in pending:
+                        if task is shutdown_task:
+                            task.cancel()
+                            with contextlib.suppress(BaseException):
+                                await task
+                    if shutdown_task in done and not dispatch_fut.done():
+                        self._schedule_abort_event(
+                            TurnAbortRequested(
+                                chat_id=chat_id,
+                                reason="服务正在关闭",
+                                clear_pending=True,
+                                target_correlation_id=corr_id,
+                            )
+                        )
+                        return self._json_response(409, {"error": "服务正在关闭", "aborted": True})
+                    await dispatch_fut
+                except asyncio.CancelledError:
+                    self._schedule_abort_event(
+                        TurnAbortRequested(
+                            chat_id=chat_id,
+                            reason="连接已断开",
+                            clear_pending=True,
+                            target_correlation_id=corr_id,
+                        )
+                    )
+                    raise
+                except GuardDeniedError as exc:
+                    return self._json_response(403, {"error": redactor(exc.reason)})
+                except (MailboxFullError, MailboxClosedError) as exc:
+                    return self._json_response(503, {"error": redactor(str(exc))})
+                except TurnAbortedError as exc:
+                    return self._json_response(
+                        409,
+                        {"error": redactor(exc.reason or str(exc)), "aborted": True},
+                    )
+                except ValueError as exc:
+                    return self._json_response(400, {"error": redactor(str(exc))})
+                except LLMNotConfigured as exc:
+                    return self._json_response(503, {"error": redactor(str(exc))})
+                except Exception as exc:  # noqa: BLE001
+                    return self._json_response(
+                        500,
+                        {"error": redactor(f"对话执行失败：{type(exc).__name__}: {exc}")},
+                    )
+                finally:
+                    while True:
+                        try:
+                            ev = stream.get_nowait()
+                        except asyncio.QueueEmpty:
+                            break
+                        if isinstance(ev, TurnFinished):
+                            mapped = _turn_event_to_sse(ev, redactor=redactor)
+                            if mapped is not None:
+                                done_result = {k: v for k, v in mapped[1].items() if k != "type"}
+                        elif isinstance(ev, TurnError):
+                            turn_error = ev
+                    self._active_streams.discard(stream)
+        except EventBusClosedError:
+            return self._json_response(503, {"error": "服务正在关闭。"})
+
+        if turn_error is not None:
+            safe_err = redactor(turn_error.error)
+            if turn_error.aborted:
+                return self._json_response(409, {"error": safe_err or "请求已取消", "aborted": True})
+            return self._json_response(500, {"error": f"对话执行失败：{safe_err}"})
+        if done_result is not None:
+            return self._json_response(200, done_result)
+        return self._json_response(500, {"error": "对话已完成但未收到有效结果帧。"})
+
+    # POST /api/chat/stream 全异步流式 SSE 对话入口：经 EventBus 逐帧吐流，断连精准发 TurnAbortRequested
+    async def _handle_chat_stream(self, request: Request) -> Response:
+        try:
+            body = await self._read_json_body(request)
+        except _UnsupportedMediaTypeError as exc:
+            return self._json_response(415, {"error": str(exc)})
+        except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return self._json_response(400, {"error": str(exc)})
+
+        redactor = self._runtime.bus.redactor.redact_text
+        try:
+            chat_id, corr_id, inbound = self._prepare_inbound_chat(body)
+        except ValueError as exc:
+            return self._json_response(400, {"error": redactor(str(exc))})
+        except LLMNotConfigured as exc:
+            return self._json_response(503, {"error": redactor(str(exc))})
+
+        if self._shutdown_event.is_set() or self._runtime.bus.closed:
+            return self._json_response(503, {"error": "服务正在关闭。"})
+
+        stream_cm = self._runtime.bus.open_stream(
+            _TURN_STREAM_EVENT_TYPES,
+            chat_id=chat_id,
+            correlation_id=corr_id,
+            maxsize=4096,
+            drop_oldest=True,
+            external=False,
+        )
+        try:
+            stream = await stream_cm.__aenter__()
+        except EventBusClosedError:
+            return self._json_response(503, {"error": "服务正在关闭。"})
+
+        try:
+            dispatch_fut = await self._runtime.dispatch_inbound(inbound)
+        except GuardDeniedError as exc:
+            await stream_cm.__aexit__(None, None, None)
+            return self._json_response(403, {"error": redactor(exc.reason)})
+        except (MailboxFullError, MailboxClosedError) as exc:
+            await stream_cm.__aexit__(None, None, None)
+            return self._json_response(503, {"error": redactor(str(exc))})
+        except ValueError as exc:
+            await stream_cm.__aexit__(None, None, None)
+            return self._json_response(400, {"error": redactor(str(exc))})
+        except BaseException:
+            await stream_cm.__aexit__(None, None, None)
+            raise
+
+        self._active_streams.add(stream)
+
+        # 按序消费当前 correlation_id 回合事件并编码 SSE 帧，异常/断连/停机时精准中止并回收流资源
+        async def _chat_sse_generator() -> AsyncIterator[bytes]:
+            completed_terminal = False
+            try:
+                while not self._shutdown_event.is_set():
+                    get_task = asyncio.create_task(stream.get(), name="web-chat-sse-get")
+                    shutdown_task = asyncio.create_task(
+                        self._shutdown_event.wait(),
+                        name="web-chat-sse-shutdown",
+                    )
+                    wait_set: list[asyncio.Future[object]] = [get_task, shutdown_task]
+                    if not dispatch_fut.done():
+                        wait_set.append(dispatch_fut)
+                    try:
+                        done, pending = await asyncio.wait(
+                            wait_set,
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                    except BaseException:
+                        for task in (get_task, shutdown_task):
+                            if not task.done():
+                                task.cancel()
+                        with contextlib.suppress(BaseException):
+                            await asyncio.gather(get_task, shutdown_task, return_exceptions=True)
+                        raise
+
+                    for task in pending:
+                        if task is not dispatch_fut:
+                            task.cancel()
+                    cancel_wait = [t for t in pending if t is not dispatch_fut]
+                    if cancel_wait:
+                        with contextlib.suppress(BaseException):
+                            await asyncio.gather(*cancel_wait, return_exceptions=True)
+
+                    if shutdown_task in done or self._shutdown_event.is_set():
+                        break
+
+                    if get_task in done:
+                        event = get_task.result()
+                        if event is None:
+                            break
+                        mapped = _turn_event_to_sse(event, redactor=redactor)
+                        if mapped is not None:
+                            ev_name, payload, is_terminal = mapped
+                            yield _format_sse_frame(payload, event_name=ev_name)
+                            if is_terminal:
+                                completed_terminal = True
+                                break
+                        continue
+
+                    # dispatch_fut 先完成：先让出一次事件循环把末尾事件冲进流队列，再完整排空
+                    await asyncio.sleep(0)
+                    while True:
+                        try:
+                            queued_ev = stream.get_nowait()
+                        except asyncio.QueueEmpty:
+                            break
+                        if queued_ev is None:
+                            break
+                        mapped = _turn_event_to_sse(queued_ev, redactor=redactor)
+                        if mapped is not None:
+                            ev_name, payload, is_terminal = mapped
+                            yield _format_sse_frame(payload, event_name=ev_name)
+                            if is_terminal:
+                                completed_terminal = True
+                    if completed_terminal:
+                        break
+                    if dispatch_fut.cancelled():
+                        yield _format_sse_frame(
+                            {"type": "aborted", "reason": "请求已取消", "chat_id": chat_id}
+                        )
+                        completed_terminal = True
+                        break
+                    exc = dispatch_fut.exception()
+                    if isinstance(exc, TurnAbortedError):
+                        yield _format_sse_frame(
+                            {
+                                "type": "aborted",
+                                "reason": redactor(exc.reason or "请求已取消"),
+                                "chat_id": chat_id,
+                            }
+                        )
+                        completed_terminal = True
+                        break
+                    if exc is not None:
+                        yield _format_sse_frame(
+                            {
+                                "type": "error",
+                                "error": redactor(f"对话执行失败：{type(exc).__name__}: {exc}"),
+                            }
+                        )
+                        completed_terminal = True
+                        break
+                    break
+            finally:
+                self._active_streams.discard(stream)
+                with contextlib.suppress(BaseException):
+                    await stream_cm.__aexit__(None, None, None)
+                if not completed_terminal and not dispatch_fut.done():
+                    self._schedule_abort_event(
+                        TurnAbortRequested(
+                            chat_id=chat_id,
+                            reason="服务正在关闭" if self._shutdown_event.is_set() else "连接已断开",
+                            clear_pending=True,
+                            target_correlation_id=corr_id,
+                        )
+                    )
+
+        return _ClosingStreamingResponse(
+            _chat_sse_generator(),
+            status_code=200,
+            media_type="text/event-stream; charset=utf-8",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    # POST /api/chat/abort 与 /api/chat/stop：经 EventBus 广播 TurnAbortRequested 精准中止当前会话回合
+    async def _handle_chat_abort(self, request: Request) -> Response:
+        try:
+            body = await self._read_json_body(request)
+        except _UnsupportedMediaTypeError as exc:
+            return self._json_response(415, {"error": str(exc)})
+        except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return self._json_response(400, {"error": str(exc)})
+
+        chat_id = str(body.get("chat_id") or "web").strip() or "web"
+        if not self.owns(chat_id):
+            return self._json_response(403, {"error": f"拒绝中止非本地网页会话：{chat_id!r}"})
+        raw_corr = body.get("correlation_id")
+        target_corr = raw_corr.strip() if isinstance(raw_corr, str) else ""
+        was_busy = self._runtime.mailboxes.is_busy(chat_id)
+        if not self._runtime.bus.closed:
+            await self._runtime.bus.publish(
+                TurnAbortRequested(
+                    chat_id=chat_id,
+                    reason="用户已停止生成",
+                    clear_pending=True,
+                    target_correlation_id=target_corr,
+                )
+            )
+        aborted = was_busy and not self._runtime.bus.closed
+        return self._json_response(200, {"ok": True, "chat_id": chat_id, "aborted": aborted})
+
+    # POST /api/refresh：重置指定本地会话的系统提示词冻结缓存与压缩降级状态
+    async def _handle_refresh(self, request: Request) -> Response:
+        try:
+            body = await self._read_json_body(request)
+        except _UnsupportedMediaTypeError as exc:
+            return self._json_response(415, {"error": str(exc)})
+        except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return self._json_response(400, {"error": str(exc)})
+
+        chat_id = str(body.get("chat_id") or "web").strip() or "web"
+        if not self.owns(chat_id):
+            return self._json_response(403, {"error": f"拒绝刷新非本地网页会话：{chat_id!r}"})
+        await self._app.reset_session_prompt(chat_id)
+        return self._json_response(200, {"ok": True, "chat_id": chat_id})
+
+    # POST /api/uploads：严格单值 Content-Length、拒 Transfer-Encoding、20 MiB 上限与整长完整性校验后原子落盘
+    async def _handle_uploads(self, request: Request) -> Response:
+        if request.headers.getlist("transfer-encoding"):
+            return self._json_response(
+                400,
+                {"error": "上传接口不支持 Transfer-Encoding，请提供明确 Content-Length。"},
+            )
+        cl_values = request.headers.getlist("content-length")
+        if len(cl_values) != 1:
+            return self._json_response(400, {"error": "必须提供唯一的 Content-Length 请求头。"})
+        raw_cl = cl_values[0].strip()
+        if not raw_cl or not raw_cl.isascii() or not raw_cl.isdigit():
+            return self._json_response(400, {"error": "无效的 Content-Length 请求头。"})
+        length = int(raw_cl)
+        if length <= 0:
+            return self._json_response(400, {"error": "上传内容不能为空。"})
+        if length > MAX_ATTACHMENT_BYTES:
+            return self._json_response(
+                413,
+                {"error": f"上传文件大小超过上限（最大 {MAX_ATTACHMENT_BYTES // (1024 * 1024)} MiB）。"},
+            )
+        raw_x_filename = str(request.headers.get("x-filename") or "").strip()
+        if not raw_x_filename:
+            return self._json_response(400, {"error": "缺少 X-Filename 请求头。"})
+        raw_filename = unquote(raw_x_filename)
+        raw_ct = str(request.headers.get("content-type") or "").strip()
+
+        received = 0
+        with tempfile.SpooledTemporaryFile(max_size=_UPLOAD_SPOOL_MAX_BYTES, mode="w+b") as spool:
+            try:
+                async for chunk in request.stream():
+                    if not chunk:
+                        continue
+                    received += len(chunk)
+                    if received > MAX_ATTACHMENT_BYTES:
+                        return self._json_response(
+                            413,
+                            {"error": f"上传文件大小超过上限（最大 {MAX_ATTACHMENT_BYTES // (1024 * 1024)} MiB）。"},
+                        )
+                    if received > length:
+                        return self._json_response(400, {"error": "上传请求体超出声明的 Content-Length。"})
+                    spool.write(chunk)
+            except ClientDisconnect:
+                return self._json_response(
+                    400,
+                    {"error": "上传请求体未完整传输（连接提前中断）。"},
+                )
+
+            if received != length:
+                return self._json_response(
+                    400,
+                    {"error": "上传请求体未完整传输（实际字节数少于 Content-Length）。"},
+                )
+            spool.seek(0)
+            try:
+                meta = save_uploaded_stream(
+                    self._app.memory.workspace_dir,
+                    spool,
+                    filename=raw_filename,
+                    media_type=raw_ct,
+                    max_bytes=MAX_ATTACHMENT_BYTES,
+                )
+            except ValueError as exc:
+                return self._json_response(400, {"error": str(exc)})
+        return self._json_response(200, meta.to_dict())
+
+    # GET /api/workspace/file：TOCTOU 安全打开工作区文件并以强安全头 + 64 KiB 分块流式下载
+    async def _handle_workspace_file(self, request: Request) -> Response:
+        raw_rel = request.query_params.get("path") or ""
+        if not raw_rel.strip():
+            return self._json_response(400, {"error": "缺少文件路径参数 path。"})
+        try:
+            stream, outbound = open_workspace_file(
+                self._app.memory.workspace_dir,
+                raw_rel,
+                max_bytes=MAX_ATTACHMENT_BYTES,
+                data_root=self._app.data_root,
+            )
+        except ValueError as exc:
+            return self._json_response(400, {"error": str(exc)})
+
+        dl_mime = (
+            "application/octet-stream"
+            if outbound.media_type in _ACTIVE_WEB_MIME_TYPES
+            else outbound.media_type
+        )
+
+        # 按 64 KiB 分块读取已安全打开的文件描述符并在结束/断连时立即关闭句柄
+        async def _file_chunks() -> AsyncIterator[bytes]:
+            remaining = outbound.size_bytes
+            try:
+                while remaining > 0:
+                    chunk = stream.read(min(_DOWNLOAD_CHUNK_BYTES, remaining))
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+                    yield chunk
+            finally:
+                with contextlib.suppress(OSError):
+                    stream.close()
+
+        return _ClosingStreamingResponse(
+            _file_chunks(),
+            status_code=200,
+            media_type=dl_mime,
+            headers={
+                "Content-Length": str(outbound.size_bytes),
+                "Content-Disposition": format_content_disposition_attachment(outbound.filename),
+                "Cache-Control": "private, no-store",
+                "X-Content-Type-Options": "nosniff",
+                "X-Frame-Options": "DENY",
+                "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
+            },
+        )
+
+    # GET /api/telegram 与 /api/telegram/status：返回脱敏后的 Telegram 主动值班运行态
+    async def _handle_telegram_status(self, request: Request) -> Response:
+        del request
+        controller = self._resolve_telegram_controller()
+        if controller is None:
+            return self._json_response(200, _unavailable_telegram_status())
+        snap = controller.status_snapshot()
+        redacted = self._runtime.bus.redactor.redact_value(dict(snap))
+        payload = redacted if isinstance(redacted, dict) else {}
+        return self._json_response(200, {"available": True, **payload})
+
+    # POST /api/telegram/test：强制经 resolve_telegram_connection_params 防令牌跨址/跨代理转发并全链路脱敏
+    async def _handle_telegram_test(self, request: Request) -> Response:
+        try:
+            body = await self._read_json_body(request)
+        except _UnsupportedMediaTypeError as exc:
+            return self._json_response(415, {"error": str(exc)})
+        except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return self._json_response(400, {"error": str(exc)})
+
+        controller = self._resolve_telegram_controller()
+        if controller is None:
+            return self._json_response(
+                503,
+                {"error": "当前未启用主动值班运行时（请使用 --enable-proactive 启动）。"},
+            )
+        config_path = self._resolve_telegram_config_path(controller)
+        raw_token_for_redact = _extract_secret_for_redact(body, "bot_token")
+        raw_proxy_for_redact = body.get("proxy_url") if isinstance(body.get("proxy_url"), str) else ""
+        saved, saved_token_for_redact, saved_proxy_for_redact = self._read_saved_tg_secrets(config_path)
+
+        try:
+            raw_token = (_opt_str(body, "bot_token") or "").strip()
+            proxy_opt = (
+                _opt_str(body, "proxy_url")
+                if "proxy_url" in body and body["proxy_url"] is not None
+                else None
+            )
+            raw_api = (_opt_str(body, "api_base") or "").strip()
+            effective_bot_token, proxy_url, api_base = resolve_telegram_connection_params(
+                saved,
+                bot_token=raw_token,
+                proxy_url=proxy_opt,
+                api_base=raw_api,
+            )
+            chat_id = (_opt_str(body, "allowed_chat_id") or "").strip() or (
+                saved.allowed_chat_id if saved is not None else ""
+            )
+            send_msg = _opt_bool(body, "send_test_message")
+            probe_fn = getattr(controller, "test_connection", None)
+            if callable(probe_fn):
+                result = await probe_fn(
+                    bot_token=effective_bot_token,
+                    allowed_chat_id=chat_id,
+                    proxy_url=proxy_url,
+                    api_base=api_base,
+                    send_test_message=bool(send_msg) if send_msg is not None else False,
+                )
+            else:
+                result = await self._telegram_probe.test_connection(
+                    bot_token=effective_bot_token,
+                    allowed_chat_id=chat_id,
+                    proxy_url=proxy_url,
+                    api_base=api_base,
+                    send_test_message=bool(send_msg) if send_msg is not None else False,
+                )
+        except ValueError as exc:
+            return self._json_response(
+                400,
+                {
+                    "error": _redact_error_with_tokens(
+                        str(exc),
+                        raw_token_for_redact,
+                        saved_token_for_redact,
+                        proxy_url=raw_proxy_for_redact,
+                        saved_proxy_url=saved_proxy_for_redact,
+                        extra_redactor=self._runtime.bus.redactor.redact_text,
+                    )
+                },
+            )
+        safe_result = self._runtime.bus.redactor.redact_value(result)
+        return self._json_response(200, safe_result if isinstance(safe_result, Mapping) else {"ok": False})
+
+    # POST /api/telegram/detect-chat-id：强制经 resolve_telegram_connection_params 守卫并自动识别私聊 ID
+    async def _handle_telegram_detect_chat_id(self, request: Request) -> Response:
+        try:
+            body = await self._read_json_body(request)
+        except _UnsupportedMediaTypeError as exc:
+            return self._json_response(415, {"error": str(exc)})
+        except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return self._json_response(400, {"error": str(exc)})
+
+        controller = self._resolve_telegram_controller()
+        if controller is None:
+            return self._json_response(
+                503,
+                {"error": "当前未启用主动值班运行时（请使用 --enable-proactive 启动）。"},
+            )
+        config_path = self._resolve_telegram_config_path(controller)
+        raw_token_for_redact = _extract_secret_for_redact(body, "bot_token")
+        raw_proxy_for_redact = body.get("proxy_url") if isinstance(body.get("proxy_url"), str) else ""
+        saved, saved_token_for_redact, saved_proxy_for_redact = self._read_saved_tg_secrets(config_path)
+
+        try:
+            raw_token = (_opt_str(body, "bot_token") or "").strip()
+            proxy_opt = (
+                _opt_str(body, "proxy_url")
+                if "proxy_url" in body and body["proxy_url"] is not None
+                else None
+            )
+            raw_api = (_opt_str(body, "api_base") or "").strip()
+            effective_bot_token, proxy_url, api_base = resolve_telegram_connection_params(
+                saved,
+                bot_token=raw_token,
+                proxy_url=proxy_opt,
+                api_base=raw_api,
+            )
+            detect_fn = getattr(controller, "detect_chat_id", None)
+            if callable(detect_fn):
+                result = await detect_fn(
+                    bot_token=effective_bot_token,
+                    proxy_url=proxy_url,
+                    api_base=api_base,
+                )
+            else:
+                result = await self._telegram_probe.detect_chat_id(
+                    bot_token=effective_bot_token,
+                    proxy_url=proxy_url,
+                    api_base=api_base,
+                )
+        except ValueError as exc:
+            return self._json_response(
+                400,
+                {
+                    "error": _redact_error_with_tokens(
+                        str(exc),
+                        raw_token_for_redact,
+                        saved_token_for_redact,
+                        proxy_url=raw_proxy_for_redact,
+                        saved_proxy_url=saved_proxy_for_redact,
+                        extra_redactor=self._runtime.bus.redactor.redact_text,
+                    )
+                },
+            )
+        safe_result = self._runtime.bus.redactor.redact_value(result)
+        return self._json_response(200, safe_result if isinstance(safe_result, Mapping) else {"ok": False})
+
+    # POST /api/telegram/setup：合并校验配置（防令牌转发）、0600 热应用并全链路脱敏
+    async def _handle_telegram_setup(self, request: Request) -> Response:
+        try:
+            body = await self._read_json_body(request)
+        except _UnsupportedMediaTypeError as exc:
+            return self._json_response(415, {"error": str(exc)})
+        except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return self._json_response(400, {"error": str(exc)})
+
+        controller = self._resolve_telegram_controller()
+        if controller is None:
+            return self._json_response(
+                503,
+                {"error": "当前未启用主动值班运行时（请使用 --enable-proactive 启动）。"},
+            )
+        config_path = self._resolve_telegram_config_path(controller)
+        raw_token_for_redact = _extract_secret_for_redact(body, "bot_token")
+        raw_proxy_for_redact = body.get("proxy_url") if isinstance(body.get("proxy_url"), str) else ""
+        has_explicit_token = isinstance(body.get("bot_token"), str) and bool(body["bot_token"].strip())
+        saved_token_for_redact = ""
+        saved_proxy_for_redact = ""
+        try:
+            saved: TelegramStoredConfig | None = None
+            try:
+                saved = load_telegram_config(config_path)
+            except ValueError:
+                if not has_explicit_token:
+                    raise
+            if saved is not None:
+                saved_token_for_redact = saved.bot_token
+                saved_proxy_for_redact = saved.proxy_url
+            cfg = _build_telegram_config_from_body(body, saved)
+            tg_status = await controller.reconfigure(cfg)
+        except ValueError as exc:
+            return self._json_response(
+                400,
+                {
+                    "error": _redact_error_with_tokens(
+                        str(exc),
+                        raw_token_for_redact,
+                        saved_token_for_redact,
+                        proxy_url=raw_proxy_for_redact,
+                        saved_proxy_url=saved_proxy_for_redact,
+                        extra_redactor=self._runtime.bus.redactor.redact_text,
+                    )
+                },
+            )
+        except RuntimeError as exc:
+            return self._json_response(
+                503,
+                {
+                    "error": _redact_error_with_tokens(
+                        str(exc),
+                        raw_token_for_redact,
+                        saved_token_for_redact,
+                        proxy_url=raw_proxy_for_redact,
+                        saved_proxy_url=saved_proxy_for_redact,
+                        extra_redactor=self._runtime.bus.redactor.redact_text,
+                    )
+                },
+            )
+        if not self._runtime.bus.closed:
+            await self._runtime.bus.publish(
+                ConfigReloadRequested(scope="channels", target="telegram", reason="web_setup")
+            )
+        safe_status = self._runtime.bus.redactor.redact_value(dict(tg_status))
+        status_dict = safe_status if isinstance(safe_status, dict) else {}
+        return self._json_response(200, {"ok": True, "telegram": {"available": True, **status_dict}})
+
+    # GET /api/watch：读取 WATCH.md 嘱托清单、inbox.md 待看箱、今日值班日志与摘要
+    async def _handle_watch(self, request: Request) -> Response:
+        del request
+        try:
+            payload: dict[str, object] = {
+                "watch_md": self._app.watch_store.read_watch_instructions(),
+                "inbox_md": self._app.watch_store.read_inbox(),
+                "day_log": self._app.watch_store.read_day_log(),
+                "today": self._app.watch_store.now().date().isoformat(),
+                "summary": self._app.watch_store.status_summary(),
+            }
+        except (ValueError, WatchStoreError) as exc:
+            return self._json_response(400, {"error": str(exc)})
+        return self._json_response(200, payload)
+
+    # POST /api/watch/instructions：原子保存 WATCH.md（64 KiB 上限与防软链）并广播 watch 失效事件
+    async def _handle_watch_instructions(self, request: Request) -> Response:
+        try:
+            body = await self._read_json_body(request)
+        except _UnsupportedMediaTypeError as exc:
+            return self._json_response(415, {"error": str(exc)})
+        except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return self._json_response(400, {"error": str(exc)})
+
+        content = body.get("content")
+        if not isinstance(content, str):
+            return self._json_response(400, {"error": "content 必须是字符串。"})
+        try:
+            saved_md = self._app.watch_store.write_watch_instructions(content)
+        except (ValueError, WatchStoreError) as exc:
+            return self._json_response(400, {"error": str(exc)})
+        if not self._runtime.bus.closed:
+            await self._runtime.bus.publish(StateChanged(scope="watch", detail="instructions_updated"))
+        return self._json_response(
+            200,
+            {
+                "ok": True,
+                "watch_md": saved_md,
+                "summary": self._app.watch_store.status_summary(),
+            },
+        )
+
+    # GET /api/jobs：查询全部或仅生效中的持久化定时提醒任务
+    async def _handle_jobs(self, request: Request) -> Response:
+        active_only = (request.query_params.get("active_only") or "0").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+        }
+        jobs = sorted(
+            self._app.schedule_store.list_jobs(active_only=active_only),
+            key=lambda j: (j.status != "active", j.next_run_at, j.job_id),
+        )
+        return self._json_response(200, {"jobs": [j.to_dict() for j in jobs]})
+
+    # POST /api/jobs/cancel：取消指定定时任务并广播 jobs 失效事件
+    async def _handle_jobs_cancel(self, request: Request) -> Response:
+        try:
+            body = await self._read_json_body(request)
+        except _UnsupportedMediaTypeError as exc:
+            return self._json_response(415, {"error": str(exc)})
+        except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return self._json_response(400, {"error": str(exc)})
+
+        raw_job_id = body.get("job_id")
+        job_id = raw_job_id.strip() if isinstance(raw_job_id, str) else ""
+        if not job_id:
+            return self._json_response(400, {"error": "job_id 不能为空。"})
+        try:
+            existing_job = self._app.schedule_store.get_job(job_id)
+        except KeyError as exc:
+            return self._json_response(404, {"error": str(exc)})
+        raw_chat = body.get("chat_id")
+        target_chat_id = (
+            raw_chat.strip() if isinstance(raw_chat, str) and raw_chat.strip() else existing_job.chat_id
+        )
+        try:
+            cancelled = self._app.schedule_store.cancel_job(job_id, chat_id=target_chat_id)
+        except ValueError as exc:
+            return self._json_response(400, {"error": str(exc)})
+        if not self._runtime.bus.closed:
+            await self._runtime.bus.publish(
+                StateChanged(scope="jobs", chat_id=cancelled.chat_id, detail=f"cancelled:{cancelled.job_id}")
+            )
+        return self._json_response(200, {"ok": True, "job": cancelled.to_dict()})
+
+    # 未知路由统一返回 404 JSON 错误
+    async def _handle_not_found(self, request: Request) -> Response:
+        return self._json_response(404, {"error": f"未知接口：{request.url.path}"})
