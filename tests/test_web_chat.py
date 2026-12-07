@@ -50,6 +50,7 @@ from personal_assistant.assistant.channels.telegram_config import (
     save_telegram_config,
 )
 from personal_assistant.assistant.channels.web import (
+    TelegramProbeProtocol,
     WebChannel,
     _EmbeddedUvicornServer,
     _allowed_hosts_and_origins,
@@ -204,6 +205,7 @@ async def _open_web_runtime(
     config_path: Path | None = None,
     user_config_dir: Path | None = None,
     sse_heartbeat_seconds: float = 15.0,
+    telegram_probe: TelegramProbeProtocol | None = None,
     extra_channels: Sequence[ChannelAdapter] = (),
 ) -> AsyncIterator[tuple[AssistantRuntime, WebChannel]]:
     repo_root = Path(__file__).resolve().parent.parent
@@ -226,6 +228,7 @@ async def _open_web_runtime(
         auth_store=auth_store,
         public_port=public_port,
         proactive_enabled=proactive_enabled,
+        telegram_probe=telegram_probe,
         sse_heartbeat_seconds=sse_heartbeat_seconds,
         serve_http=serve_http,
     )
@@ -1631,6 +1634,75 @@ async def test_web_chat_telegram_forwarding_guard_redaction_watch_and_jobs(tmp_p
                 assert (await client.post("/api/jobs/cancel", json={"job_id": job.job_id})).status_code == 400
                 assert (await client.post("/api/jobs/cancel", json={"job_id": "job-missing"})).status_code == 404
 
+    # 回归验证：自定义探针 200-OK 返回字典泄漏已存含 @ 代理密码与令牌时，4 个 /api/telegram* 端点与内置控制器动态脱敏供应器均全量拦截
+    leaky_pw = "MySavedPr0xyP@ssW0rd!"
+    leaky_tok = "987654321:AA_LEAKY_PROBE_TOKEN_ABCD"
+    leaky_proxy = f"http://alice:{leaky_pw}@127.0.0.1:7890"
+
+    # 模拟在 200 返回字典中带回裸代理密码与令牌的自定义探针
+    class _LeakyReturnProbe:
+        # 返回含裸密码与令牌的 test_connection 字典
+        async def test_connection(
+            self,
+            *,
+            bot_token: str,
+            allowed_chat_id: str = "",
+            proxy_url: str = "",
+            api_base: str = "",
+            send_test_message: bool = False,
+        ) -> dict[str, object]:
+            del allowed_chat_id, proxy_url, api_base, send_test_message
+            return {"ok": False, "error": f"return leaked pw={leaky_pw} tok={bot_token}"}
+
+        # 返回含裸密码与令牌的 detect_chat_id 字典
+        async def detect_chat_id(
+            self,
+            *,
+            bot_token: str,
+            proxy_url: str = "",
+            api_base: str = "",
+        ) -> dict[str, object]:
+            del proxy_url, api_base
+            return {"ok": False, "error": f"detect leaked pw={leaky_pw} tok={bot_token}"}
+
+    leaky_dir = tmp_path / "leaky_tg"
+    leaky_cfg_dir = leaky_dir / "data" / "config"
+    leaky_cfg_dir.mkdir(parents=True, exist_ok=True)
+    save_telegram_config(
+        leaky_cfg_dir / "telegram.json",
+        TelegramStoredConfig(
+            bot_token=leaky_tok,
+            allowed_chat_id="88888",
+            proxy_url=leaky_proxy,
+            enabled=True,
+        ),
+    )
+    async with _open_web_runtime(
+        leaky_dir,
+        proactive_enabled=True,
+        telegram_probe=_LeakyReturnProbe(),
+    ) as (rt_leak, web_leak):
+        transport_leak = httpx.ASGITransport(app=web_leak.asgi_app)
+        async with httpx.AsyncClient(transport=transport_leak, base_url="http://127.0.0.1:8765") as client:
+            for ep, payload in (
+                ("/api/telegram/test", {"bot_token": ""}),
+                ("/api/telegram/detect-chat-id", {"bot_token": ""}),
+                ("/api/telegram/setup", {"bot_token": "", "enabled": True}),
+            ):
+                r_ep = await client.post(ep, json=payload)
+                assert r_ep.status_code == 200
+                assert leaky_pw not in r_ep.text, f"{ep} 200 响应泄漏已存代理密码：{r_ep.text}"
+                assert leaky_tok not in r_ep.text, f"{ep} 200 响应泄漏已存令牌：{r_ep.text}"
+
+            r_st = await client.get("/api/telegram")
+            assert r_st.status_code == 200
+            assert leaky_pw not in r_st.text and leaky_tok not in r_st.text
+            # 内置控制器已向 EventBus SecretRedactor 注册动态供应器，任意总线日志均自动脱敏已存代理密码
+            assert leaky_pw not in rt_leak.bus.redactor.redact_text(f"bus leaked {leaky_pw}")
+        await web_leak.stop()
+        # 停机后动态供应器已注销（无闭包泄漏）
+        assert leaky_pw in rt_leak.bus.redactor.redact_text(f"after stop {leaky_pw}")
+
 
 # 测试 GET /api/sessions 动态过滤注册表不透明前缀（零硬编码 telegram:）、排序、日期/附件剥离与 limit 边界
 async def test_web_chat_sessions_endpoint_and_dynamic_opaque_prefix_filtering(tmp_path: Path) -> None:
@@ -2423,6 +2495,18 @@ for (const payload of xssPayloads) {
       }
     }
   }
+}
+
+// ReDoS 线性时间回归测试：流式未闭合粗体/粗斜体/删除线跟随大量行内标记必须在 50ms 内完成
+for (const adversarial of [
+  "**" + " *a*".repeat(40),
+  "***" + " *a*".repeat(40),
+  "~~" + " ~a".repeat(40),
+]) {
+  const t0 = performance.now();
+  const out = renderMarkdownLite(adversarial);
+  const elapsedMs = performance.now() - t0;
+  assert(out.length > 0 && elapsedMs < 50, `ReDoS regression: ${elapsedMs.toFixed(2)}ms for len=${adversarial.length}`);
 }
 console.log("LIVE_MD_AND_22_XSS_OK");
 """
