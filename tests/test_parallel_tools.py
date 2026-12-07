@@ -536,8 +536,8 @@ async def test_parallel_error_isolation_inline_fallback_and_real_tools_concurren
     data_root = tmp_path / "real_parallel"
     memory = MemoryStore(data_root)
     memory.remember_user_statement("我最近在学 Rust 异步并发", message_id=1)
-    state = StateStore(data_root / "state" / "chat_history.sqlite3")
-    state.append_turn("real-p", "之前聊过并发优化", "是的，讨论过只读并发。")
+    state = await StateStore.open(data_root / "state" / "chat_history.sqlite3")
+    await state.append_turn("real-p", "之前聊过并发优化", "是的，讨论过只读并发。")
     cfg = ToolsConfig.load(REPO_ROOT / "config" / "tools.json", project_root=REPO_ROOT)
     try:
         real_reg = cfg.build_registry(
@@ -556,7 +556,7 @@ async def test_parallel_error_isolation_inline_fallback_and_real_tools_concurren
         assert [t.call_id for t in smoke_steps] == ["m1", "m2", "m3", "m4", "m5"]
         assert all(not t.is_error for t in smoke_steps)
     finally:
-        state.close()
+        await state.close()
         await cfg.plugin_manager.terminate_all()
 
 
