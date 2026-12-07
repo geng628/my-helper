@@ -593,7 +593,11 @@ class WatchmanEngine:
                         )
                         return WatchTickOutcome(status="failed", detail=safe_err)
                 else:
-                    if bg_res.busy_skipped or bg_res.busy_deferred_push:
+                    if (
+                        (bg_res.busy_skipped or bg_res.busy_deferred_push)
+                        and not bg_res.pushed_messages
+                        and delivered_during_wake == 0
+                    ):
                         self._safe_append_log(
                             f"- 值班唤醒因主会话忙碌让位（涉及 {len(wake_pairs)} 条事件，游标与唤醒配额未消耗）",
                             now=ref_now,
@@ -768,7 +772,11 @@ class WatchmanEngine:
                     )
                 self._safe_append_log(f"- 每日复盘执行失败：{safe_err}", now=ref_now)
                 return DailyReviewOutcome(status="failed", detail=safe_err)
-            if res.busy_skipped or res.busy_deferred_push:
+            if (
+                (res.busy_skipped or res.busy_deferred_push)
+                and not res.pushed_messages
+                and delivered_during_review == 0
+            ):
                 return DailyReviewOutcome(status="deferred_busy", detail="每日复盘期间主会话忙碌，已让位")
             if res.aborted and not res.pushed_messages and delivered_during_review == 0:
                 return DailyReviewOutcome(status="aborted", detail=res.abort_reason or "每日复盘已中止")

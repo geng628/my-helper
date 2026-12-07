@@ -194,11 +194,14 @@ class SchedulerEngine:
         wall_clock = now is None
         with self._tick_lock:
             ref_now = to_shanghai_datetime(now if now is not None else self._now_fn())
-            raw_active = self.store.list_jobs(chat_id=self._chat_id, active_only=True)
-            if self._chat_filter is not None:
-                raw_active = [j for j in raw_active if self._chat_filter(j.chat_id)]
-            active_jobs = sorted(raw_active, key=lambda j: (j.next_run_at, j.job_id))
-            self._prune_retry_state({j.job_id for j in active_jobs})
+            all_active = self.store.list_jobs(chat_id=self._chat_id, active_only=True)
+            self._prune_retry_state({j.job_id for j in all_active})
+            filtered_active = (
+                [j for j in all_active if self._chat_filter(j.chat_id)]
+                if self._chat_filter is not None
+                else all_active
+            )
+            active_jobs = sorted(filtered_active, key=lambda j: (j.next_run_at, j.job_id))
             outcomes: list[SchedulerTickOutcome] = []
 
             for job in active_jobs:
@@ -319,7 +322,7 @@ class SchedulerEngine:
                 else:
                     return self._handle_job_failure(job, exc, ref_now=ref_now)
             else:
-                if res.busy_skipped or res.busy_deferred_push:
+                if (res.busy_skipped or res.busy_deferred_push) and not res.pushed_messages and delivered_in_run == 0:
                     return SchedulerTickOutcome(
                         job_id=job.job_id,
                         chat_id=job.chat_id,

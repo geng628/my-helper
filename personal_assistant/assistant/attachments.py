@@ -319,7 +319,7 @@ def save_uploaded_bytes(
     )
 
 
-# 单源安全打开普通文件原语：先 lstat 校验再 O_NOFOLLOW|O_NONBLOCK 打开并 fstat 复核（含受保护 Inode 复核、零 TOCTOU 与异常关 FD）
+# 单源安全打开普通文件原语：先 lstat 校验再 O_NOFOLLOW|O_NONBLOCK 打开并 fstat 复核（含受保护 Inode 复核、防叶节点软硬链 TOCTOU 与异常关 FD）
 def open_safe_regular_file(
     path: Path | str,
     *,

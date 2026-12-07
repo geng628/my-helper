@@ -1320,3 +1320,23 @@ def test_telegram_bot_script_boot_get_me_bounded_retry_and_abort() -> None:
     t_ab.join(timeout=2.0)
     assert res_ab is None
     assert (time.monotonic() - t0) < 1.5
+
+    # 5) 服务端返回 retry_after=0.0 时必须回退到 retry_base_seconds（绝不 0ms 热旋）
+    c_zero = _FakeBootClient(
+        [
+            TelegramAPIError("HTTP 429 zero", method="getMe", status_code=429, retry_after=0.0),
+            {"id": 2, "username": "zero_fallback_bot"},
+        ]
+    )
+    t_z = time.monotonic()
+    me_z = script_mod._connect_get_me_with_retry(
+        c_zero,  # type: ignore[arg-type]
+        config=cfg,
+        max_attempts=3,
+        retry_base_seconds=0.05,
+        retry_max_seconds=0.1,
+        log_stream=io.StringIO(),
+    )
+    assert me_z == {"id": 2, "username": "zero_fallback_bot"}
+    assert c_zero.calls == 2
+    assert (time.monotonic() - t_z) >= 0.04

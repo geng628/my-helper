@@ -1475,3 +1475,184 @@ def test_proactive_runtime_web_scheduled_reminders_and_single_owner_routing(tmp_
         server.close()
     assert _live_proactive_threads() == []
     assert tok not in log_buf.getvalue()
+
+
+# 回归测试：retry_after=0 绝不触发 0ms 热旋刷屏，且 close()/stop() 与启动失败分支竞态绝不泄漏重连线程
+def test_proactive_runtime_retry_after_zero_backoff_and_shutdown_reconnect_race(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from personal_assistant.assistant.telegram_client import (
+        TelegramAPIError,
+        TelegramClient,
+        resolve_telegram_retry_delay,
+    )
+
+    assert resolve_telegram_retry_delay(None, 5.0) == 5.0
+    assert resolve_telegram_retry_delay(0.0, 5.0) == 5.0
+    assert resolve_telegram_retry_delay(-1.0, 5.0) == 5.0
+    assert resolve_telegram_retry_delay(1.5, 5.0) == 1.5
+
+    tok = "802:RACE-ZERO-RETRY-SECRET"
+    server = _LoopbackTelegramServer({tok: "race_bot"}, updates_hold_seconds=0.05)
+    log_buf = io.StringIO()
+    data_dir = tmp_path / "data"
+    app = AssistantApp(
+        data_root=data_dir,
+        user_config_dir=data_dir / "config",
+        auto_consolidate=False,
+        auto_compact=False,
+    )
+    cfg = TelegramStoredConfig(
+        bot_token=tok,
+        allowed_chat_id="8802",
+        api_base=server.base_url,
+        enabled=True,
+        poll_timeout=5,
+        scheduler_interval=0.1,
+        watch_interval=0.0,
+        daily_review_time="",
+    )
+
+    # 1) 服务端返回 HTTP 429 且 retry_after=0：必须回退到 reconnect_base_seconds，60ms 内仅 1 次 getMe（绝不热旋）
+    rt_zero = ProactiveRuntime(
+        app,
+        config_path=data_dir / "config" / "tg_zero.json",
+        log_stream=log_buf,
+        scheduler_interval=0.1,
+        reconnect_base_seconds=5.0,
+        reconnect_max_seconds=60.0,
+    )
+    try:
+        server.get_me_calls.clear()
+        server.get_me_error_queue = [
+            (429, {"ok": False, "description": "Too Many Requests", "parameters": {"retry_after": 0}})
+            for _ in range(10)
+        ]
+        st_zero = rt_zero.configure_and_apply(cfg)
+        assert st_zero["state"] == "error"
+        assert "后台自动重连中" in str(st_zero["last_error"])
+        time.sleep(0.08)
+        assert len(server.get_me_calls) == 1, f"retry_after=0 触发了热旋重试：{len(server.get_me_calls)} 次"
+        rt_zero.stop(timeout=2.0)
+        assert _live_proactive_threads() == []
+    finally:
+        rt_zero.close(timeout=2.0)
+
+    # 2) 确定性竞态：复现 _shutdown 与 _start_with_config_locked 瞬断分支撞车（含两段锁窗口与 Thread.start 窗口），
+    #    断言 close() 返回后零重连线程泄漏、无死锁且清除「后台自动重连中…」后缀
+    rt_race = ProactiveRuntime(
+        app,
+        config_path=data_dir / "config" / "tg_race.json",
+        log_stream=log_buf,
+        scheduler_interval=0.1,
+        reconnect_base_seconds=10.0,
+        reconnect_max_seconds=60.0,
+    )
+    save_telegram_config(rt_race.config_path, cfg)
+    err_entered = threading.Event()
+    release_err = threading.Event()
+    reconnect_staged = threading.Event()
+    real_cancel_rec = rt_race._cancel_reconnect_signal
+    real_thread_start = threading.Thread.start
+
+    # 在 get_me() 抛出 429(retry_after=120) 前挂起，等待外部精确同步释放
+    def _racy_get_me(self: TelegramClient, *, abort_signal: object = None) -> dict[str, object]:
+        del self, abort_signal
+        err_entered.set()
+        release_err.wait(timeout=3.0)
+        raise TelegramAPIError("HTTP 429 rate limited", method="getMe", status_code=429, retry_after=120.0)
+
+    # 若 _shutdown 在置 _closed=True 前过早调用 _cancel_reconnect_signal，精确放行瞬断线程造出新重连线程以暴露两段锁竞态
+    def _gated_cancel_reconnect() -> threading.Thread | None:
+        res = real_cancel_rec()
+        if not rt_race._closed:
+            release_err.set()
+            reconnect_staged.wait(timeout=2.0)
+        return res
+
+    # 在重连线程调用 start() 处记录已入场，用于屏障同步
+    def _spy_thread_start(self: threading.Thread) -> None:
+        if self.name == "my-helper-telegram-reconnect":
+            reconnect_staged.set()
+        real_thread_start(self)
+
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(TelegramClient, "get_me", _racy_get_me)
+            mp.setattr(threading.Thread, "start", _spy_thread_start)
+            start_t = threading.Thread(target=rt_race.start_from_saved_or_env, daemon=True)
+            start_t.start()
+            assert err_entered.wait(timeout=3.0)
+            mp.setattr(rt_race, "_cancel_reconnect_signal", _gated_cancel_reconnect)
+            close_done = threading.Event()
+
+            # 并发调用 close() 并在释放 get_me() 异常后断言无重连线程残留
+            def _do_close() -> None:
+                rt_race.close(timeout=2.0)
+                close_done.set()
+
+            close_t = threading.Thread(target=_do_close, daemon=True)
+            close_t.start()
+            assert _wait_until(lambda: rt_race._closed or reconnect_staged.is_set(), timeout=2.0)
+            release_err.set()
+            assert close_done.wait(timeout=3.0)
+            start_t.join(timeout=3.0)
+            close_t.join(timeout=3.0)
+
+        assert rt_race._closed is True
+        assert rt_race._reconnect_thread is None
+        assert _live_proactive_threads() == []
+        assert "后台自动重连中" not in str(rt_race.status()["last_error"])
+
+        # 2b) 另一竞态方向：重连线程已注册并刚抵达 Thread.start() 时并发调用 close()，close() 必须原子取消并回收它
+        rt_race2 = ProactiveRuntime(
+            app,
+            config_path=data_dir / "config" / "tg_race2.json",
+            log_stream=log_buf,
+            scheduler_interval=0.1,
+            reconnect_base_seconds=10.0,
+            reconnect_max_seconds=60.0,
+        )
+        save_telegram_config(rt_race2.config_path, cfg)
+        before_start = threading.Event()
+        allow_start = threading.Event()
+
+        # 立即抛出 429(retry_after=120) 触发重连线程创建
+        def _fast_429(self: TelegramClient, *, abort_signal: object = None) -> dict[str, object]:
+            del self, abort_signal
+            raise TelegramAPIError("HTTP 429 rate limited", method="getMe", status_code=429, retry_after=120.0)
+
+        # 拦截重连线程 start()，等并发 close() 置位 _closed 后再放行 start()
+        def _paused_reconnect_start(self: threading.Thread) -> None:
+            if self.name == "my-helper-telegram-reconnect":
+                before_start.set()
+                allow_start.wait(timeout=3.0)
+            real_thread_start(self)
+
+        try:
+            with monkeypatch.context() as mp:
+                mp.setattr(TelegramClient, "get_me", _fast_429)
+                mp.setattr(threading.Thread, "start", _paused_reconnect_start)
+                st_t2 = threading.Thread(target=rt_race2.start_from_saved_or_env, daemon=True)
+                st_t2.start()
+                assert before_start.wait(timeout=3.0)
+                cl_t2 = threading.Thread(target=rt_race2.close, kwargs={"timeout": 2.0}, daemon=True)
+                cl_t2.start()
+                assert _wait_until(lambda: rt_race2._closed, timeout=2.0)
+                allow_start.set()
+                st_t2.join(timeout=3.0)
+                cl_t2.join(timeout=3.0)
+            assert rt_race2._closed is True
+            assert rt_race2._reconnect_thread is None
+            assert _live_proactive_threads() == []
+            assert "后台自动重连中" not in str(rt_race2.status()["last_error"])
+        finally:
+            allow_start.set()
+            rt_race2.close(timeout=2.0)
+    finally:
+        release_err.set()
+        rt_race.close(timeout=2.0)
+        app.close()
+        server.close()
+    assert _live_proactive_threads() == []

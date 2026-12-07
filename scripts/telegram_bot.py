@@ -21,6 +21,7 @@ from personal_assistant.assistant.telegram_client import (
     TelegramClient,
     is_transient_telegram_error,
     redact_telegram_secrets,
+    resolve_telegram_retry_delay,
 )
 from personal_assistant.assistant.watchman import (
     DEFAULT_DAILY_REVIEW_TIME,
@@ -80,7 +81,7 @@ def _connect_get_me_with_retry(
                         flush=True,
                     )
                     raise
-                wait_sec = exc.retry_after if exc.retry_after is not None else backoff
+                wait_sec = resolve_telegram_retry_delay(exc.retry_after, backoff)
                 print(
                     f"[telegram] 启动连接瞬态失败（第 {attempt}/{attempts} 次，{wait_sec:.1f}s 后重试）：{safe_err}",
                     file=stream,

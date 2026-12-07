@@ -802,5 +802,60 @@ def test_watchman_post_delivery_oserror_and_daily_review_idempotency(
         assert rev_after.status == "not_due"
         assert store.last_daily_review_date == "2026-12-06"
         assert review_pushes == ["今晚复盘总结"]
+
+        # 4) 唤醒与每日复盘若已真实外发（delivered > 0）后又触发 busy_deferred_push（且 pushed_messages=()），绝不让位重推
+        ev4 = store.emit(WatchEventDraft(source="rss:tech", title="部分推送后撞忙告警"), now=clock["now"])
+        assert ev4 is not None
+        engine._watch_llm_source = _ScriptedWatchLLM(
+            [json.dumps([{"id": ev4.id, "action": "wake", "reason": "紧急"}], ensure_ascii=False)]
+        )
+        busy_wake_pushes: list[str] = []
+
+        # 模拟唤醒首条 push 已外发、次条撞忙返回 busy_deferred_push=True 且 pushed_messages=()
+        def _bg_wake_push_then_busy(prompt: str, **kwargs: object) -> BackgroundTurnResult:
+            del prompt
+            deliver_fn = kwargs["deliver"]
+            assert callable(deliver_fn)
+            deliver_fn("部分推送后撞忙正文")
+            return BackgroundTurnResult(
+                purpose="watch_wake",
+                target_chat_id=str(kwargs["target_chat_id"]),
+                internal_reply="partial",
+                pushed_messages=(),
+                busy_deferred_push=True,
+            )
+
+        engine._deliver = lambda text: busy_wake_pushes.append(text)
+        engine._run_background_turn = _bg_wake_push_then_busy
+        out_busy_wake = engine.tick(now=clock["now"])
+        assert out_busy_wake.status == "ok" and out_busy_wake.pushed == 1
+        assert store.event_cursor == ev4.seq
+        assert engine.tick(now=clock["now"]).status == "empty"
+        assert busy_wake_pushes == ["部分推送后撞忙正文"]
+
+        next_review_now = _sh(2026, 12, 7, 21, 35)
+        busy_rev_pushes: list[str] = []
+
+        # 模拟每日复盘首条 push 已外发、次条撞忙返回 busy_deferred_push=True 且 pushed_messages=()
+        def _bg_review_push_then_busy(prompt: str, **kwargs: object) -> BackgroundTurnResult:
+            del prompt
+            deliver_fn = kwargs["deliver"]
+            assert callable(deliver_fn)
+            deliver_fn("次日晚间复盘已送达")
+            return BackgroundTurnResult(
+                purpose="daily_review",
+                target_chat_id=str(kwargs["target_chat_id"]),
+                internal_reply="partial",
+                pushed_messages=(),
+                busy_deferred_push=True,
+            )
+
+        engine._deliver = lambda text: busy_rev_pushes.append(text)
+        engine._run_background_turn = _bg_review_push_then_busy
+        out_busy_rev = engine.maybe_run_daily_review(now=next_review_now)
+        assert out_busy_rev.status == "ok" and out_busy_rev.pushed == 1
+        assert store.last_daily_review_date == "2026-12-07"
+        assert engine.maybe_run_daily_review(now=next_review_now).status == "not_due"
+        assert busy_rev_pushes == ["次日晚间复盘已送达"]
     finally:
         app.close()

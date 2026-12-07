@@ -1165,3 +1165,83 @@ def test_scheduler_post_delivery_append_proactive_and_mark_fired_idempotency(
     assert len(out4) == 1 and out4[0].action == "fired"
     assert len(deliveries) == 2 and len(projections) == 2
     assert store.get_job(job_disk_fail.job_id).status == "completed"
+
+    # 3) 场景 C：chat_filter 临时排除已投递待 mark_fired 的会话时，绝不得误剪枝 _delivered_slots 导致恢复后重复推送
+    job_toggle = store.add_job(
+        chat_id="telegram:777",
+        kind="notify",
+        schedule_type="once",
+        spec="2026-12-06 10:20",
+        payload="离线切换防重推提醒",
+    )
+    tg_online = {"on": True}
+    deliveries_c: list[tuple[str, str]] = []
+    fail_mark["on"] = True
+    engine_c = SchedulerEngine(
+        store=store,
+        is_busy=lambda _cid: False,
+        deliver=lambda cid, text: deliveries_c.append((cid, text)),
+        append_proactive=lambda _c, _t, _ts: 1,
+        run_background_turn=lambda *a, **kw: BackgroundTurnResult(
+            purpose="scheduled_run", target_chat_id="telegram:777", internal_reply=""
+        ),
+        chat_filter=lambda cid: tg_online["on"] or cid == "web",
+        now_fn=lambda: clock["now"],
+        retry_base_seconds=5.0,
+        retry_max_seconds=30.0,
+    )
+    clock["now"] = _sh(2026, 12, 6, 10, 20)
+    assert engine_c.tick()[0].action == "failed"
+    assert deliveries_c == [("telegram:777", "离线切换防重推提醒")]
+    # Telegram 暂时离线 1 个 tick：_delivered_slots 必须保留（仅剪枝真正非 active 任务）
+    tg_online["on"] = False
+    clock["now"] = _sh(2026, 12, 6, 10, 20, 2)
+    assert engine_c.tick() == []
+    assert job_toggle.job_id in engine_c._delivered_slots
+    # Telegram 与磁盘同时恢复：跳过二次 deliver，直接 mark_fired 完成
+    tg_online["on"] = True
+    fail_mark["on"] = False
+    clock["now"] = _sh(2026, 12, 6, 10, 20, 6)
+    out_c = engine_c.tick()
+    assert len(out_c) == 1 and out_c[0].action == "fired"
+    assert deliveries_c == [("telegram:777", "离线切换防重推提醒")]
+    assert store.get_job(job_toggle.job_id).status == "completed"
+
+    # 4) 场景 D：run 任务第 1 条 push 已外发但第 2 条遇到 busy_deferred_push（且 pushed_messages 为空），必须直接提交防重推
+    job_busy_after_push = store.add_job(
+        chat_id="telegram:777",
+        kind="run",
+        schedule_type="once",
+        spec="2026-12-06 10:30",
+        payload="已外发后忙让位防重推",
+    )
+    run_deliveries: list[str] = []
+
+    # 模拟第 1 条 push 真实送达后落库失败且第 2 条撞忙返回 busy_deferred_push=True
+    def _bg_push_then_busy(prompt: str, **kwargs: object) -> BackgroundTurnResult:
+        del prompt
+        deliver_fn = kwargs["deliver"]
+        assert callable(deliver_fn)
+        deliver_fn("首次真实外发内容")
+        return BackgroundTurnResult(
+            purpose="scheduled_run",
+            target_chat_id=str(kwargs["target_chat_id"]),
+            internal_reply="partial",
+            pushed_messages=(),
+            busy_deferred_push=True,
+        )
+
+    engine_d = SchedulerEngine(
+        store=store,
+        is_busy=lambda _cid: False,
+        deliver=lambda _c, text: run_deliveries.append(text),
+        append_proactive=lambda _c, _t, _ts: 1,
+        run_background_turn=_bg_push_then_busy,
+        now_fn=lambda: clock["now"],
+    )
+    clock["now"] = _sh(2026, 12, 6, 10, 30)
+    out_d = engine_d.tick()
+    assert len(out_d) == 1 and out_d[0].action == "fired"
+    assert store.get_job(job_busy_after_push.job_id).status == "completed"
+    assert engine_d.tick() == []
+    assert run_deliveries == ["首次真实外发内容"]
