@@ -1,16 +1,15 @@
 """Layer 1 Pi ch04 三层翻译架构专项单元测试：覆盖协议契约、注册表、OpenAI / DeepSeek 推理 / Anthropic / Gemini 四大原生翻译器。"""
 from __future__ import annotations
 
-import io
+import contextlib
 import json
 import shutil
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
-from urllib.error import HTTPError, URLError
 
+import httpx
 import pytest
 
-from personal_assistant.agent import ToolRegistry, TurnEnd, iter_react, tool
 from personal_assistant.ai import (
     AnthropicMessagesProvider,
     ApiProviderRegistry,
@@ -25,6 +24,7 @@ from personal_assistant.ai import (
     NoopModelClient,
     OpenAICompletionsProvider,
     OpenAIReasoningProvider,
+    ProviderHttpStatusError,
     StreamDone,
     StreamError,
     StreamOptions,
@@ -45,21 +45,23 @@ from personal_assistant.ai import (
     ToolResultMessage,
     ToolSchema,
     UserMessage,
+    aiter_sse_events,
     available_api_providers,
     clamp_thinking_level,
     complete,
     from_env,
     from_model_profile,
-    iter_sse_events,
     stream,
     stream_simple,
 )
 from personal_assistant.ai.providers.http import redact_error_tokens
-from personal_assistant.assistant.app import build_app
-from personal_assistant.assistant.builtin_tools import MemoryToolsetProvider
 from personal_assistant.shared.primitives import REPO_ROOT
-from personal_assistant.assistant.memory import MemoryStore
-from plugins.telemetry import TelemetryObserver
+
+
+# 将预设 SSE 行列表包装为异步行迭代器，供翻译器异步测试复用
+async def _aiter_lines(lines: list[str]) -> AsyncIterator[str]:
+    for line in lines:
+        yield line
 
 
 # 测试语义思考级别夹紧规则（先向上找、找不到再向下找）与 ModelProfile.from_dict 严格校验
@@ -126,8 +128,8 @@ def test_protocol_clamp_thinking_and_model_profile_validation() -> None:
     assert redacted["cache_retention"] == "long"
 
 
-# 测试全局默认注册表四大内建翻译器、同步抛 LLMNotConfigured、stream_simple 合并与 complete() 语义
-def test_registry_builtin_providers_sync_auth_and_stream_simple() -> None:
+# 测试全局默认注册表四大内建翻译器、急切抛 LLMNotConfigured、stream_simple 合并与异步 complete() 语义
+async def test_registry_builtin_providers_sync_auth_and_stream_simple() -> None:
     assert set(available_api_providers()) >= {
         "anthropic-messages",
         "google-generative-ai",
@@ -135,7 +137,7 @@ def test_registry_builtin_providers_sync_auth_and_stream_simple() -> None:
         "openai-reasoning",
     }
 
-    # 缺密钥时 stream() 必须同步抛出 LLMNotConfigured（不等消费迭代器）
+    # 缺密钥时 stream() 必须同步急切抛出 LLMNotConfigured（不等消费异步迭代器）
     unauth = ModelProfile(name="no-key", api="openai-completions", base_url="https://x/v1", model="m")
     with pytest.raises(LLMNotConfigured):
         stream(unauth, Context(messages=(UserMessage("hi"),)))
@@ -149,7 +151,7 @@ def test_registry_builtin_providers_sync_auth_and_stream_simple() -> None:
     # stream_simple 合并模型默认项与显式 StreamOptions（开启 reasoning 且未指定 max_tokens 自动补足上限）
     captured_options: list[StreamOptions | None] = []
 
-    # 记录收到的合并选项并返回文本或错误事件的探针翻译器
+    # 记录收到的合并选项并返回文本或错误事件的异步探针翻译器
     class _SpyProvider:
         api = "spy-api"
 
@@ -157,13 +159,14 @@ def test_registry_builtin_providers_sync_auth_and_stream_simple() -> None:
         def __init__(self, fail: bool = False) -> None:
             self.fail = fail
 
-        # 产出成功或错误事件流
-        def stream(
+        # 异步产出成功或错误事件流
+        async def stream(
             self,
             model: ModelProfile,
             context: Context,
             options: StreamOptions | None = None,
-        ) -> Iterator[object]:
+        ) -> AsyncIterator[object]:
+            del model, context
             captured_options.append(options)
             yield StreamStart(partial=AssistantMessage())
             if self.fail:
@@ -175,6 +178,10 @@ def test_registry_builtin_providers_sync_auth_and_stream_simple() -> None:
             yield TextDelta(content_index=0, text="ok", partial=msg)
             yield TextEnd(content_index=0, text="ok", partial=msg)
             yield StreamDone(reason="stop", message=msg, usage=msg.usage)
+
+        # 异步关闭句柄
+        async def aclose(self) -> None:
+            return None
 
     reg = ApiProviderRegistry()
     reg.register(_SpyProvider(fail=False))
@@ -188,7 +195,7 @@ def test_registry_builtin_providers_sync_auth_and_stream_simple() -> None:
         reasoning="high",
         cache_retention="long",
     )
-    msg = complete(prof, Context(messages=(UserMessage("q"),)), registry=reg)
+    msg = await complete(prof, Context(messages=(UserMessage("q"),)), registry=reg)
     assert msg.text == "ok"
     assert captured_options[-1] == StreamOptions(
         temperature=0.3,
@@ -202,7 +209,7 @@ def test_registry_builtin_providers_sync_auth_and_stream_simple() -> None:
     err_reg = ApiProviderRegistry()
     err_reg.register(_SpyProvider(fail=True))
     with pytest.raises(RuntimeError, match="upstream 503"):
-        complete(prof, Context(messages=(UserMessage("q"),)), registry=err_reg)
+        await complete(prof, Context(messages=(UserMessage("q"),)), registry=err_reg)
 
     # from_env 复用 ModelProfile.from_dict 校验（拒绝 NaN 温度）
     with pytest.raises(ValueError, match="temperature"):
@@ -210,16 +217,15 @@ def test_registry_builtin_providers_sync_auth_and_stream_simple() -> None:
 
 
 # 测试 OpenAI Completions 翻译器：双向请求翻译（含 reasoning_effort/max_tokens/tools）、12 事件与异常转 StreamError
-def test_openai_completions_provider_bidirectional_and_stream_error() -> None:
+async def test_openai_completions_provider_bidirectional_and_stream_error() -> None:
     captured: dict[str, object] = {}
 
-    # 模拟 OpenAI SSE 流式输出文本与工具调用
-    def fake_stream(url: str, payload: dict[str, object], headers: dict[str, str], *, abort_signal=None) -> Iterator[str]:
-        del abort_signal
+    # 模拟 OpenAI 异步 SSE 流式输出文本与工具调用
+    def fake_stream(url: str, payload: dict[str, object], headers: dict[str, str]) -> AsyncIterator[str]:
         captured["url"] = url
         captured["payload"] = payload
         captured["headers"] = headers
-        return iter(
+        return _aiter_lines(
             [
                 'data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"准备查询"}}]}\n',
                 'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read_","arguments":"{\\"path\\":"}}]}}]}\n',
@@ -258,7 +264,7 @@ def test_openai_completions_provider_bidirectional_and_stream_error() -> None:
         ),
         tools=(schema,),
     )
-    events = list(provider.stream(model, ctx, StreamOptions(temperature=0.5, max_tokens=2048, reasoning="xhigh")))
+    events = [ev async for ev in provider.stream(model, ctx, StreamOptions(temperature=0.5, max_tokens=2048, reasoning="xhigh"))]
 
     assert captured["url"] == "https://api.openai.com/v1/chat/completions"
     assert captured["headers"] == {"Authorization": "Bearer sk-oa-key"}
@@ -291,21 +297,23 @@ def test_openai_completions_provider_bidirectional_and_stream_error() -> None:
     assert done.usage == TokenUsage(prompt_tokens=150, cached_tokens=96, completion_tokens=20)
 
     # HTTP/传输异常必须收敛为 StreamError 且脱敏凭据
-    def fail_stream(url: str, payload: dict[str, object], headers: dict[str, str], *, abort_signal=None) -> Iterator[str]:
-        del abort_signal
-        raise HTTPError(
-            url,
-            401,
-            "Unauthorized",
-            {},
-            io.BytesIO(b'{"error":"bad key sk-secret123 Bearer tok_xyz"}'),
+    async def fail_stream(url: str, payload: dict[str, object], headers: dict[str, str]) -> AsyncIterator[str]:
+        del payload, headers
+        raise ProviderHttpStatusError(
+            status_code=401,
+            reason="Unauthorized",
+            url=url,
+            body_preview='{"error":"bad key sk-secret123 Bearer tok_xyz"}',
         )
+        yield ""
 
-    err_events = list(OpenAICompletionsProvider(post_stream=fail_stream).stream(model, ctx))
+    err_events = [ev async for ev in OpenAICompletionsProvider(post_stream=fail_stream).stream(model, ctx)]
     assert [type(ev) for ev in err_events] == [StreamStart, StreamError]
     err_ev = err_events[-1]
     assert isinstance(err_ev, StreamError)
     assert err_ev.reason == "error"
+    assert err_ev.status_code == 401
+    assert err_ev.error_kind == "http"
     assert "401" in err_ev.error_message
     assert "sk-secret123" not in err_ev.error_message
     assert "tok_xyz" not in err_ev.error_message
@@ -313,12 +321,11 @@ def test_openai_completions_provider_bidirectional_and_stream_error() -> None:
 
 
 # 测试原生 Anthropic Messages 翻译器：请求翻译（缓存断点/工具/思考预算/合并 tool_result）、原生 SSE 12 事件与异常收敛
-def test_anthropic_messages_provider_request_sse_caching_thinking_and_errors() -> None:
+async def test_anthropic_messages_provider_request_sse_caching_thinking_and_errors() -> None:
     captured: dict[str, object] = {}
 
-    # 模拟 Anthropic 原生 SSE 完整流（message_start -> thinking+signature -> text -> tool_use -> message_delta -> message_stop）
-    def fake_anthropic_stream(url: str, payload: dict[str, object], headers: dict[str, str], *, abort_signal=None) -> Iterator[str]:
-        del abort_signal
+    # 模拟 Anthropic 原生异步 SSE 完整流（message_start -> thinking+signature -> text -> tool_use -> message_delta -> message_stop）
+    def fake_anthropic_stream(url: str, payload: dict[str, object], headers: dict[str, str]) -> AsyncIterator[str]:
         captured["url"] = url
         captured["payload"] = payload
         captured["headers"] = headers
@@ -363,7 +370,7 @@ def test_anthropic_messages_provider_request_sse_caching_thinking_and_errors() -
             'data: {"type":"message_stop"}\n',
             "\n",
         ]
-        return iter(lines)
+        return _aiter_lines(lines)
 
     provider = AnthropicMessagesProvider(post_stream=fake_anthropic_stream)
     model = ModelProfile(
@@ -395,13 +402,14 @@ def test_anthropic_messages_provider_request_sse_caching_thinking_and_errors() -
             ToolSchema(name="read_doc", description="读文档", parameters={"path": "路径"}),
         ),
     )
-    events = list(
-        provider.stream(
+    events = [
+        ev
+        async for ev in provider.stream(
             model,
             ctx,
             StreamOptions(max_tokens=1024, reasoning="low", cache_retention="long"),
         )
-    )
+    ]
 
     # 1. 验证请求地址、鉴权头、Prompt Caching 断点、思考预算与 max_tokens > budget_tokens 自动保障
     assert captured["url"] == "https://api.anthropic.com/v1/messages"
@@ -471,10 +479,10 @@ def test_anthropic_messages_provider_request_sse_caching_thinking_and_errors() -
     none_captured: dict[str, object] = {}
 
     # 模拟关闭缓存并在流内返回原生 error 帧
-    def err_anthropic_stream(url: str, payload: dict[str, object], headers: dict[str, str], *, abort_signal=None) -> Iterator[str]:
-        del abort_signal
+    def err_anthropic_stream(url: str, payload: dict[str, object], headers: dict[str, str]) -> AsyncIterator[str]:
+        del url, headers
         none_captured["payload"] = payload
-        return iter(
+        return _aiter_lines(
             [
                 "event: error\n",
                 'data: {"type":"error","error":{"type":"overloaded_error","message":"x-api-key: ant-secret-999"}}\n',
@@ -482,13 +490,14 @@ def test_anthropic_messages_provider_request_sse_caching_thinking_and_errors() -
             ]
         )
 
-    err_evs = list(
-        AnthropicMessagesProvider(post_stream=err_anthropic_stream).stream(
+    err_evs = [
+        ev
+        async for ev in AnthropicMessagesProvider(post_stream=err_anthropic_stream).stream(
             model,
             ctx,
             StreamOptions(reasoning="off", cache_retention="none"),
         )
-    )
+    ]
     none_payload = none_captured["payload"]
     assert isinstance(none_payload, dict)
     assert "cache_control" not in json.dumps(none_payload)
@@ -498,12 +507,11 @@ def test_anthropic_messages_provider_request_sse_caching_thinking_and_errors() -
 
 
 # 测试原生 Google Gemini 翻译器：请求翻译（systemInstruction/contents/functionDeclarations/thinkingConfig）、SSE 与错误收敛
-def test_google_genai_provider_request_sse_and_errors() -> None:
+async def test_google_genai_provider_request_sse_and_errors() -> None:
     captured: dict[str, object] = {}
 
-    # 模拟 Gemini 原生 SSE 流（思考 -> 文本 -> functionCall + usageMetadata）
-    def fake_gemini_stream(url: str, payload: dict[str, object], headers: dict[str, str], *, abort_signal=None) -> Iterator[str]:
-        del abort_signal
+    # 模拟 Gemini 原生异步 SSE 流（思考 -> 文本 -> functionCall + usageMetadata）
+    def fake_gemini_stream(url: str, payload: dict[str, object], headers: dict[str, str]) -> AsyncIterator[str]:
         captured["url"] = url
         captured["payload"] = payload
         captured["headers"] = headers
@@ -513,7 +521,7 @@ def test_google_genai_provider_request_sse_and_errors() -> None:
             'data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"get_weather","args":{"city":"北京"}}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":300,"cachedContentTokenCount":120,"candidatesTokenCount":30,"thoughtsTokenCount":10}}\n',
             "\n",
         ]
-        return iter(lines)
+        return _aiter_lines(lines)
 
     provider = GoogleGenAIProvider(post_stream=fake_gemini_stream)
     model = ModelProfile(
@@ -541,13 +549,14 @@ def test_google_genai_provider_request_sse_and_errors() -> None:
         ),
         tools=(ToolSchema(name="get_weather", description="查天气", parameters={"city": "城市"}),),
     )
-    events = list(
-        provider.stream(
+    events = [
+        ev
+        async for ev in provider.stream(
             model,
             ctx,
             StreamOptions(temperature=0.3, max_tokens=4096, reasoning="medium"),
         )
-    )
+    ]
 
     # 1. 验证 URL、鉴权头与 Gemini 请求载荷结构
     assert captured["url"] == "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"
@@ -596,12 +605,14 @@ def test_google_genai_provider_request_sse_and_errors() -> None:
     assert done.usage == TokenUsage(prompt_tokens=300, cached_tokens=120, completion_tokens=40)
 
     # 3. 验证网络异常转为 StreamError 且脱敏 Google API Key
-    def fail_net(url: str, payload: dict[str, object], headers: dict[str, str], *, abort_signal=None) -> Iterator[str]:
-        del abort_signal
-        raise URLError("x-goog-api-key: AIzaSyLeakedToken9999999")
+    async def fail_net(url: str, payload: dict[str, object], headers: dict[str, str]) -> AsyncIterator[str]:
+        del url, payload, headers
+        raise httpx.ConnectError("x-goog-api-key: AIzaSyLeakedToken9999999")
+        yield ""
 
-    err_evs = list(GoogleGenAIProvider(post_stream=fail_net).stream(model, ctx))
+    err_evs = [ev async for ev in GoogleGenAIProvider(post_stream=fail_net).stream(model, ctx)]
     assert isinstance(err_evs[-1], StreamError)
+    assert err_evs[-1].error_kind == "network"
     assert "AIzaSyLeakedToken9999999" not in err_evs[-1].error_message
 
     # 4. 验证脱敏函数覆盖全部常见密钥头与查询参数
@@ -609,26 +620,29 @@ def test_google_genai_provider_request_sse_and_errors() -> None:
     for secret in ("abc", "sk-123", "ant99", "g99", "q99", "AIzaSyAbCdEf123456"):
         assert secret not in redacted
 
-    # 5. 验证通用 iter_sse_events 同时兼容标准空行分隔、多行 data 拼接、无空行紧凑流与提前中断关流
-    parsed_sse = list(
-        iter_sse_events(
-            [
-                ": ping\n",
-                "event: msg\n",
-                'data: {"a":\n',
-                "data: 1}\n",
-                "\n",
-                'data: {"b": 2}\n',
-                "data: [DONE]\n",
-            ]
+    # 5. 验证通用 aiter_sse_events 同时兼容标准空行分隔、多行 data 拼接、无空行紧凑流与提前中断关流
+    parsed_sse = [
+        item
+        async for item in aiter_sse_events(
+            _aiter_lines(
+                [
+                    ": ping\n",
+                    "event: msg\n",
+                    'data: {"a":\n',
+                    "data: 1}\n",
+                    "\n",
+                    'data: {"b": 2}\n',
+                    "data: [DONE]\n",
+                ]
+            )
         )
-    )
+    ]
     assert parsed_sse == [("msg", '{"a":\n1}'), ("", '{"b": 2}'), ("", "[DONE]")]
 
     sse_closed: list[bool] = []
 
-    # 追踪提前关闭时底层 SSE 行生成器是否确定性清理
-    def _closing_lines() -> Iterator[str]:
+    # 追踪提前关闭时底层异步 SSE 行生成器是否确定性清理
+    async def _closing_lines() -> AsyncIterator[str]:
         try:
             yield 'data: {"k": 1}\n'
             yield "\n"
@@ -637,28 +651,23 @@ def test_google_genai_provider_request_sse_and_errors() -> None:
         finally:
             sse_closed.append(True)
 
-    sse_iter = iter_sse_events(_closing_lines())
-    assert next(sse_iter) == ("", '{"k": 1}')
-    sse_iter.close()
+    async with contextlib.aclosing(aiter_sse_events(_closing_lines())) as sse_iter:
+        assert await anext(sse_iter) == ("", '{"k": 1}')
     assert sse_closed == [True]
 
 
 # 测试审查补齐的实网线协议细节：Gemini 零参工具与 URL 归一化、Anthropic null usage/非空文本块/温度夹紧、StreamOptions 覆写与 URL 密钥脱敏
-def test_provider_wire_protocol_edge_cases_and_stream_options_override() -> None:
-    import io
-    from urllib.error import HTTPError
-
-    from personal_assistant.ai.providers.http import format_http_error
+async def test_provider_wire_protocol_edge_cases_and_stream_options_override() -> None:
     from personal_assistant.ai.registry import _merge_stream_options
 
     # 1. Gemini：零参数工具省略空 OBJECT.properties；剥离 models/ 前缀、URL 编码且尊重 /v1 与 /v1alpha
     gem_url_calls: list[tuple[str, dict[str, object]]] = []
 
     # 捕获 Gemini 请求地址与载荷并返回最小终止流
-    def _cap_gem(url: str, payload: dict[str, object], headers: dict[str, str], *, abort_signal=None) -> Iterator[str]:
-        del abort_signal
+    def _cap_gem(url: str, payload: dict[str, object], headers: dict[str, str]) -> AsyncIterator[str]:
+        del headers
         gem_url_calls.append((url, payload))
-        return iter(['data: {"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}\n\n'])
+        return _aiter_lines(['data: {"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}\n\n'])
 
     gem_provider = GoogleGenAIProvider(post_stream=_cap_gem)
     gem_model = ModelProfile(
@@ -676,7 +685,7 @@ def test_provider_wire_protocol_edge_cases_and_stream_options_override() -> None
             ToolSchema(name="echo", description="回显", parameters={"msg": "消息"}, required=()),
         ),
     )
-    list(gem_provider.stream(gem_model, gem_ctx, StreamOptions(temperature=0.4)))
+    _ = [ev async for ev in gem_provider.stream(gem_model, gem_ctx, StreamOptions(temperature=0.4))]
     gem_url, gem_payload = gem_url_calls[0]
     assert gem_url == "https://generativelanguage.googleapis.com/v1/models/gemini-2.5-flash:streamGenerateContent?alt=sse"
     decls = gem_payload["tools"][0]["functionDeclarations"]  # type: ignore[index]
@@ -689,10 +698,10 @@ def test_provider_wire_protocol_edge_cases_and_stream_options_override() -> None
     anth_captured: dict[str, object] = {}
 
     # 模拟真实 Anthropic SSE（message_delta.usage 含 null 输入字段）
-    def _cap_anth(url: str, payload: dict[str, object], headers: dict[str, str], *, abort_signal=None) -> Iterator[str]:
-        del abort_signal
+    def _cap_anth(url: str, payload: dict[str, object], headers: dict[str, str]) -> AsyncIterator[str]:
+        del url, headers
         anth_captured["payload"] = payload
-        return iter(
+        return _aiter_lines(
             [
                 "event: message_start\n",
                 'data: {"type":"message_start","message":{"usage":{"input_tokens":120,"cache_read_input_tokens":300,"cache_creation_input_tokens":50}}}\n',
@@ -737,7 +746,7 @@ def test_provider_wire_protocol_edge_cases_and_stream_options_override() -> None
     assert merged_override.reasoning == "off"
     assert merged_override.cache_retention == "short"
 
-    anth_evs = list(AnthropicMessagesProvider(post_stream=_cap_anth).stream(anth_model, anth_ctx, merged_override))
+    anth_evs = [ev async for ev in AnthropicMessagesProvider(post_stream=_cap_anth).stream(anth_model, anth_ctx, merged_override)]
     anth_payload = anth_captured["payload"]
     assert isinstance(anth_payload, dict)
     assert anth_payload["temperature"] == 1.0
@@ -755,15 +764,13 @@ def test_provider_wire_protocol_edge_cases_and_stream_options_override() -> None
         cache_write_tokens=50,
     )
 
-    # 3. format_http_error 空响应体时仍必须脱敏 error.url 中的 ?key=... 及 JSON 引号形式头密钥
-    raw_err = HTTPError(
-        "https://generativelanguage.googleapis.com/v1beta/models/m:stream?key=AIzaSyUrlSecret999",
-        403,
-        "Forbidden",
-        {},
-        io.BytesIO(b""),
+    # 3. ProviderHttpStatusError 空响应体时仍必须脱敏 error.url 中的 ?key=... 及 JSON 引号形式头密钥
+    fmt_err = ProviderHttpStatusError(
+        status_code=403,
+        reason="Forbidden",
+        url="https://generativelanguage.googleapis.com/v1beta/models/m:stream?key=AIzaSyUrlSecret999",
+        body_preview="",
     )
-    fmt_err, _ = format_http_error(raw_err)
     assert "AIzaSyUrlSecret999" not in str(fmt_err.url)
     assert "proxy-secret-xyz" not in redact_error_tokens('{"x-api-key": "proxy-secret-xyz"}')
     assert clamp_thinking_level("off", ("low", "medium", "high")) == "off"
@@ -771,6 +778,10 @@ def test_provider_wire_protocol_edge_cases_and_stream_options_override() -> None
 
 # 端到端跨协议热切换契约测试：同一条对话历史轨迹依次无缝穿越 Anthropic / OpenAI / Gemini / Reasoner 再回到 Anthropic
 def test_mid_conversation_cross_protocol_hot_swap_end_to_end(tmp_path: Path) -> None:
+    from personal_assistant.agent import ToolRegistry, TurnEnd, iter_react, tool
+    from personal_assistant.assistant.builtin_tools import MemoryToolsetProvider
+    from personal_assistant.assistant.memory import MemoryStore
+
     memory = MemoryStore(tmp_path / "data")
     registry = ToolRegistry(allowed_names=["remember_fact", "search_markdown", "add_numbers"])
     registry.register_provider(MemoryToolsetProvider(memory))
@@ -1151,6 +1162,9 @@ def test_mid_conversation_cross_protocol_hot_swap_end_to_end(tmp_path: Path) -> 
 
 # 单点扩展契约测试：新增第 5 套私有协议（custom-acme-rpc）仅需 1 个 Slot 4 翻译器插件 + models.dsl，零核心改动跑通全链路
 def test_new_fifth_protocol_extension_requires_only_one_translator_and_registration(tmp_path: Path) -> None:
+    from personal_assistant.assistant.app import build_app
+    from plugins.telemetry import TelemetryObserver
+
     plugins_dir = tmp_path / "plugins"
     plugins_dir.mkdir()
     shutil.copy2(REPO_ROOT / "plugins" / "models_dsl.py", plugins_dir / "models_dsl.py")

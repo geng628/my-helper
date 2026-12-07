@@ -1,9 +1,9 @@
-"""Layer 1 原生 Google Gemini API 翻译器（api = "google-generative-ai"）：支持原生思考与函数调用。"""
+"""Layer 1 原生 Google Gemini API 纯异步翻译器（api = "google-generative-ai"）：支持原生思考与函数调用。"""
 from __future__ import annotations
 
 import json
 import time
-from collections.abc import Iterator
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from urllib.parse import quote
 
@@ -37,12 +37,12 @@ from personal_assistant.ai.protocol import (
     clamp_thinking_level,
 )
 from personal_assistant.ai.providers.http import (
-    PostStream,
+    AsyncPostStream,
+    AsyncProviderHttpClient,
+    _aclose_async_iter,
+    aiter_sse_events,
     build_stream_error,
-    default_post_stream,
-    iter_sse_events,
     non_negative_int,
-    raise_if_aborted,
 )
 
 
@@ -141,11 +141,30 @@ def _map_finish_reason(raw_reason: str | None, *, has_tool_calls: bool) -> DoneR
     return "stop"
 
 
-# 原生 Google Gemini API 翻译器（零第三方依赖）
+# 原生 Google Gemini API 纯异步翻译器
 @dataclass
 class GoogleGenAIProvider:
     api: str = "google-generative-ai"
-    post_stream: PostStream = field(default=default_post_stream, kw_only=True)
+    http_client: AsyncProviderHttpClient | None = field(default=None, kw_only=True)
+    post_stream: AsyncPostStream | None = field(default=None, kw_only=True)
+    _owned_http_client: AsyncProviderHttpClient | None = field(default=None, init=False, repr=False)
+
+    # 解析实际使用的异步流式 POST 函数（优先显式注入，其次外部客户端，最后懒创建自有 httpx 连接池）
+    def _resolve_post_stream(self) -> AsyncPostStream:
+        if self.post_stream is not None:
+            return self.post_stream
+        if self.http_client is not None:
+            return self.http_client.post_stream
+        if self._owned_http_client is None:
+            self._owned_http_client = AsyncProviderHttpClient()
+        return self._owned_http_client.post_stream
+
+    # 异步关闭仅由本翻译器懒创建的底层 httpx 客户端
+    async def aclose(self) -> None:
+        if self._owned_http_client is not None:
+            client = self._owned_http_client
+            self._owned_http_client = None
+            await client.aclose()
 
     # 组装 Gemini :streamGenerateContent?alt=sse 请求地址、JSON 载荷与 x-goog-api-key 鉴权头
     def _build_request(
@@ -188,13 +207,13 @@ class GoogleGenAIProvider:
         headers = {"x-goog-api-key": model.api_key}
         return url, payload, headers
 
-    # 发送原生 Gemini 流式请求并解析 SSE 分片吐出 12 种统一事件（异常收敛为 StreamError）
-    def stream(
+    # 异步发送原生 Gemini 流式请求并解析 SSE 分片吐出 12 种统一事件（普通异常收敛为 StreamError，CancelledError 原样穿透）
+    async def stream(
         self,
         model: ModelProfile,
         context: Context,
         options: StreamOptions | None = None,
-    ) -> Iterator[AssistantMessageEvent]:
+    ) -> AsyncIterator[AssistantMessageEvent]:
         t0 = time.perf_counter()
         blocks: list[AssistantBlock] = []
         usage: TokenUsage | None = None
@@ -216,35 +235,34 @@ class GoogleGenAIProvider:
         def snapshot() -> AssistantMessage:
             return AssistantMessage(blocks=tuple(blocks))
 
-        # 闭合当前打开的思维链内容块并产出 ThinkingEnd（同步清零当前块签名防泄漏至后续块）
-        def close_thinking() -> Iterator[AssistantMessageEvent]:
+        # 闭合当前打开的思维链内容块并返回 ThinkingEnd（同步清零当前块签名防泄漏至后续块）
+        def close_thinking() -> AssistantMessageEvent | None:
             nonlocal thinking_open, thinking_sig
             if thinking_open and thinking_idx is not None:
                 full = "".join(thinking_buf)
                 blocks[thinking_idx] = ThinkingBlock(text=full, signature=thinking_sig)
                 thinking_open = False
                 thinking_sig = ""
-                yield ThinkingEnd(content_index=thinking_idx, text=full, partial=snapshot())
+                return ThinkingEnd(content_index=thinking_idx, text=full, partial=snapshot())
+            return None
 
-        # 闭合当前打开的正文内容块并产出 TextEnd
-        def close_text() -> Iterator[AssistantMessageEvent]:
+        # 闭合当前打开的正文内容块并返回 TextEnd
+        def close_text() -> AssistantMessageEvent | None:
             nonlocal text_open
             if text_open and text_idx is not None:
                 full = "".join(text_buf)
                 blocks[text_idx] = TextBlock(text=full)
                 text_open = False
-                yield TextEnd(content_index=text_idx, text=full, partial=snapshot())
+                return TextEnd(content_index=text_idx, text=full, partial=snapshot())
+            return None
 
-        abort_signal = options.abort_signal if options is not None else None
         yield StreamStart(partial=snapshot())
 
-        line_iter: Iterator[str] | None = None
+        line_iter: AsyncIterator[str] | None = None
         try:
-            raise_if_aborted(abort_signal)
             url, payload, headers = self._build_request(model, context, options)
-            line_iter = self.post_stream(url, payload, headers, abort_signal=abort_signal)
-            for _, data_str in iter_sse_events(line_iter):
-                raise_if_aborted(abort_signal)
+            line_iter = self._resolve_post_stream()(url, payload, headers)
+            async for _, data_str in aiter_sse_events(line_iter):
                 if data_str == "[DONE]":
                     break
                 chunk = json.loads(data_str)
@@ -290,7 +308,9 @@ class GoogleGenAIProvider:
                             thinking_sig = sig
                         if not piece and not sig:
                             continue
-                        yield from close_text()
+                        closed_text = close_text()
+                        if closed_text is not None:
+                            yield closed_text
                         if not thinking_open:
                             thinking_idx = len(blocks)
                             thinking_buf = []
@@ -321,8 +341,12 @@ class GoogleGenAIProvider:
                     if "functionCall" in part and isinstance(part["functionCall"], dict):
                         if ttft_ms is None:
                             ttft_ms = round((time.perf_counter() - t0) * 1000, 3)
-                        yield from close_thinking()
-                        yield from close_text()
+                        closed_thinking = close_thinking()
+                        if closed_thinking is not None:
+                            yield closed_thinking
+                        closed_text = close_text()
+                        if closed_text is not None:
+                            yield closed_text
                         fc = part["functionCall"]
                         call_seq += 1
                         call_id = str(fc.get("id") or f"gemini_call_{call_seq}")
@@ -347,7 +371,9 @@ class GoogleGenAIProvider:
                     if isinstance(raw_text, str) and raw_text:
                         if ttft_ms is None:
                             ttft_ms = round((time.perf_counter() - t0) * 1000, 3)
-                        yield from close_thinking()
+                        closed_thinking = close_thinking()
+                        if closed_thinking is not None:
+                            yield closed_thinking
                         if not text_open:
                             text_idx = len(blocks)
                             text_buf = []
@@ -359,9 +385,12 @@ class GoogleGenAIProvider:
                         blocks[text_idx] = TextBlock(text="".join(text_buf))
                         yield TextDelta(content_index=text_idx, text=raw_text, partial=snapshot())
 
-            raise_if_aborted(abort_signal)
-            yield from close_thinking()
-            yield from close_text()
+            closed_thinking = close_thinking()
+            if closed_thinking is not None:
+                yield closed_thinking
+            closed_text = close_text()
+            if closed_text is not None:
+                yield closed_text
             has_tools = any(isinstance(b, ToolCall) for b in blocks)
             done_reason = _map_finish_reason(finish_reason_raw, has_tool_calls=has_tools)
             final_msg = AssistantMessage(blocks=tuple(blocks), stop_reason=done_reason, usage=usage)
@@ -378,10 +407,7 @@ class GoogleGenAIProvider:
                 blocks=blocks,
                 usage=usage,
                 started_at=t0,
-                abort_signal=abort_signal,
             )
         finally:
             if line_iter is not None:
-                close_fn = getattr(line_iter, "close", None)
-                if callable(close_fn):
-                    close_fn()
+                await _aclose_async_iter(line_iter)

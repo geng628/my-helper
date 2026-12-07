@@ -1,25 +1,23 @@
 """对抗性协议模糊测试、HTTP 传输边界、多线程并发竞态与跨重启端到端回归测试套件（Issue #123）。"""
 from __future__ import annotations
 
+import asyncio
 import json
 import random
-import socket
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from datetime import date
-from email.message import Message as EmailMessage
-from io import BytesIO
 from pathlib import Path
-from urllib.error import HTTPError, URLError
 
+import httpx
 import pytest
 
 from personal_assistant.ai import (
-    AbortController,
     AnthropicMessagesProvider,
     AssistantMessage,
     AssistantMessageEvent,
+    AsyncProviderHttpClient,
     Context,
     GoogleGenAIProvider,
     ModelClient,
@@ -27,7 +25,7 @@ from personal_assistant.ai import (
     ModelsConfig,
     OpenAICompletionsProvider,
     OpenAIReasoningProvider,
-    StreamAbortedError,
+    ProviderHttpStatusError,
     StreamDone,
     StreamError,
     StreamOptions,
@@ -43,11 +41,13 @@ from personal_assistant.ai import (
 )
 from personal_assistant.ai.providers import http as http_mod
 from personal_assistant.ai.providers.openai_completions import extract_openai_usage
-from personal_assistant.assistant.app import AssistantApp
-from personal_assistant.assistant.cli import _handle_repl_command
-from personal_assistant.assistant.compactor import CompactionPolicy
-from personal_assistant.assistant.consolidator import ConsolidationPolicy
 from personal_assistant.shared.primitives import REPO_ROOT
+
+
+# 将预设 SSE 行列表包装为异步行迭代器，供模糊测试复用
+async def _aiter_lines(lines: list[str]) -> AsyncIterator[str]:
+    for line in lines:
+        yield line
 
 SEED = 20261204
 
@@ -122,11 +122,11 @@ class _ScriptedModelInvoker:
         )
 
 
-# 从流式事件迭代器中消费全部事件，校验零未捕获异常、最终收口于 StreamDone/StreamError 且绝不泄漏 TypeError/KeyError
-def _consume_stream_strictly(
-    events: Iterator[AssistantMessageEvent],
+# 从异步流式事件迭代器中消费全部事件，校验零未捕获异常、最终收口于 StreamDone/StreamError 且绝不泄漏 TypeError/KeyError
+async def _consume_stream_strictly(
+    events: AsyncIterator[AssistantMessageEvent],
 ) -> tuple[list[AssistantMessageEvent], StreamDone | StreamError]:
-    collected = list(events)
+    collected = [ev async for ev in events]
     assert collected, "流式响应至少应产出 StreamStart 与终结事件"
     terminal = collected[-1]
     assert isinstance(terminal, (StreamDone, StreamError)), (
@@ -151,7 +151,7 @@ def _sse_lines(frames: list[str]) -> list[str]:
 
 
 # 1. 对抗性 SSE 协议模糊测试与 Bug #1/#2/#3 不变量验证
-def test_adversarial_provider_sse_fuzz_and_invariants() -> None:
+async def test_adversarial_provider_sse_fuzz_and_invariants() -> None:
     rng = random.Random(SEED)
     ctx = Context(system_prompt="sys", messages=(UserMessage(content="ping"),))
 
@@ -207,8 +207,8 @@ def test_adversarial_provider_sse_fuzz_and_invariants() -> None:
         '"usage": {"prompt_tokens": -5, "completion_tokens": -3, "prompt_tokens_details": {"cached_tokens": 999999}}}\n',
         "data: [DONE]\n",
     ]
-    oa_bug1 = OpenAICompletionsProvider(post_stream=lambda *a, _l=bug1_lines, **kw: iter(_l))
-    _, term_bug1 = _consume_stream_strictly(oa_bug1.stream(openai_profile, ctx))
+    oa_bug1 = OpenAICompletionsProvider(post_stream=lambda *a, _l=bug1_lines: _aiter_lines(_l))
+    _, term_bug1 = await _consume_stream_strictly(oa_bug1.stream(openai_profile, ctx))
     assert isinstance(term_bug1, StreamDone)
     assert term_bug1.usage == TokenUsage(prompt_tokens=0, cached_tokens=0, completion_tokens=0)
     assert (
@@ -224,8 +224,8 @@ def test_adversarial_provider_sse_fuzz_and_invariants() -> None:
         'data: {"choices": [{"delta": {}, "finish_reason": "stop"}]}\n',
         "data: [DONE]\n",
     ]
-    oa_ghost = OpenAICompletionsProvider(post_stream=lambda *a, _l=bug2_ghost_lines, **kw: iter(_l))
-    _, term_ghost = _consume_stream_strictly(oa_ghost.stream(openai_profile, ctx))
+    oa_ghost = OpenAICompletionsProvider(post_stream=lambda *a, _l=bug2_ghost_lines: _aiter_lines(_l))
+    _, term_ghost = await _consume_stream_strictly(oa_ghost.stream(openai_profile, ctx))
     assert isinstance(term_ghost, StreamDone)
     assert term_ghost.reason == "stop"
     assert term_ghost.message.tool_calls == ()
@@ -236,8 +236,8 @@ def test_adversarial_provider_sse_fuzz_and_invariants() -> None:
         'data: {"choices": [{"delta": {"tool_calls": [{"index": 5, "function": {"arguments": "\\"projects.md\\"}"}}]}, "finish_reason": "tool_calls"}]}\n',
         "data: [DONE]\n",
     ]
-    oa_ooo = OpenAICompletionsProvider(post_stream=lambda *a, _l=bug2_ooo_lines, **kw: iter(_l))
-    _, term_ooo = _consume_stream_strictly(oa_ooo.stream(openai_profile, ctx))
+    oa_ooo = OpenAICompletionsProvider(post_stream=lambda *a, _l=bug2_ooo_lines: _aiter_lines(_l))
+    _, term_ooo = await _consume_stream_strictly(oa_ooo.stream(openai_profile, ctx))
     assert isinstance(term_ooo, StreamDone)
     assert term_ooo.reason == "toolUse"
     assert term_ooo.message.tool_calls == (
@@ -263,8 +263,8 @@ def test_adversarial_provider_sse_fuzz_and_invariants() -> None:
             'event: message_stop\ndata: {"type": "message_stop"}\n\n',
         ]
     )
-    anth_bug3 = AnthropicMessagesProvider(post_stream=lambda *a, _l=bug3_lines, **kw: iter(_l))
-    _, term_bug3 = _consume_stream_strictly(anth_bug3.stream(anth_profile, ctx))
+    anth_bug3 = AnthropicMessagesProvider(post_stream=lambda *a, _l=bug3_lines: _aiter_lines(_l))
+    _, term_bug3 = await _consume_stream_strictly(anth_bug3.stream(anth_profile, ctx))
     assert isinstance(term_bug3, StreamDone)
     assert term_bug3.reason == "toolUse"
     assert term_bug3.message.blocks == (
@@ -280,8 +280,8 @@ def test_adversarial_provider_sse_fuzz_and_invariants() -> None:
             '"usageMetadata": {"promptTokenCount": 10, "cachedContentTokenCount": 999, "candidatesTokenCount": -7, "thoughtsTokenCount": -3}}\n\n',
         ]
     )
-    gem_prov = GoogleGenAIProvider(post_stream=lambda *a, _l=gem_clamp_lines, **kw: iter(_l))
-    _, term_gem = _consume_stream_strictly(gem_prov.stream(gem_profile, ctx))
+    gem_prov = GoogleGenAIProvider(post_stream=lambda *a, _l=gem_clamp_lines: _aiter_lines(_l))
+    _, term_gem = await _consume_stream_strictly(gem_prov.stream(gem_profile, ctx))
     assert isinstance(term_gem, StreamDone)
     assert term_gem.usage == TokenUsage(prompt_tokens=10, cached_tokens=10, completion_tokens=0)
     assert term_gem.message.text == "gemini-ok"
@@ -297,8 +297,8 @@ def test_adversarial_provider_sse_fuzz_and_invariants() -> None:
             'data: {"choices": [{"delta": {"reasoning_content": "想一想", "content": "答案"}}]}\n\n',
         ]
     )
-    rs_prov = OpenAIReasoningProvider(post_stream=lambda *a, _l=rs_bad_lines, **kw: iter(_l))
-    _, term_rs = _consume_stream_strictly(rs_prov.stream(reasoner_profile, ctx))
+    rs_prov = OpenAIReasoningProvider(post_stream=lambda *a, _l=rs_bad_lines: _aiter_lines(_l))
+    _, term_rs = await _consume_stream_strictly(rs_prov.stream(reasoner_profile, ctx))
     assert isinstance(term_rs, StreamDone)
     assert term_rs.message.thinking == "想一想"
     assert term_rs.message.text == "答案"
@@ -348,32 +348,32 @@ def test_adversarial_provider_sse_fuzz_and_invariants() -> None:
 
     for _ in range(25):
         oa_sample = _sse_lines(rng.choices(openai_frags, k=rng.randint(1, 6)))
-        _consume_stream_strictly(
-            OpenAICompletionsProvider(post_stream=lambda *a, _l=oa_sample, **kw: iter(_l)).stream(
+        await _consume_stream_strictly(
+            OpenAICompletionsProvider(post_stream=lambda *a, _l=oa_sample: _aiter_lines(_l)).stream(
                 openai_profile, ctx
             )
         )
-        _consume_stream_strictly(
-            OpenAIReasoningProvider(post_stream=lambda *a, _l=oa_sample, **kw: iter(_l)).stream(
+        await _consume_stream_strictly(
+            OpenAIReasoningProvider(post_stream=lambda *a, _l=oa_sample: _aiter_lines(_l)).stream(
                 reasoner_profile, ctx
             )
         )
         anth_sample = _sse_lines(rng.choices(anth_frags, k=rng.randint(1, 6)))
-        _consume_stream_strictly(
-            AnthropicMessagesProvider(post_stream=lambda *a, _l=anth_sample, **kw: iter(_l)).stream(
+        await _consume_stream_strictly(
+            AnthropicMessagesProvider(post_stream=lambda *a, _l=anth_sample: _aiter_lines(_l)).stream(
                 anth_profile, ctx
             )
         )
         gem_sample = _sse_lines(rng.choices(gem_frags, k=rng.randint(1, 6)))
-        _consume_stream_strictly(
-            GoogleGenAIProvider(post_stream=lambda *a, _l=gem_sample, **kw: iter(_l)).stream(
+        await _consume_stream_strictly(
+            GoogleGenAIProvider(post_stream=lambda *a, _l=gem_sample: _aiter_lines(_l)).stream(
                 gem_profile, ctx
             )
         )
 
 
-# 2. HTTP 传输层边界、Retry-After 解析、凭据脱敏、重试与取消边缘路径验证
-def test_http_transport_error_retry_after_redaction_and_abort_edge_cases(
+# 2. HTTP 传输层边界、Retry-After 解析、凭据脱敏、重试与原生 CancelledError 取消边缘路径验证
+async def test_http_transport_error_retry_after_redaction_and_abort_edge_cases(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # A. non_negative_int 覆盖 NaN / Inf / bool / 负数 / 非数字 / 浮点截断
@@ -399,278 +399,115 @@ def test_http_transport_error_retry_after_redaction_and_abort_edge_cases(
     assert http_mod.parse_retry_after_seconds({"Retry-After": "999"}) == 10.0
     assert http_mod.parse_retry_after_seconds({"Retry-After": "garbage"}) is None
 
-    # C. format_http_error 覆盖 read/close 抛 OSError、str 响应体返回、全凭据脱敏与干净透传
-    # 模拟 read 与 close 均抛 OSError 的 HTTPError 替身
-    class _BrokenErrStream:
-        # 模拟 read 抛出 OSError
-        def read(self, _n: int = -1) -> bytes:
-            raise OSError("broken pipe")
-
-        # 模拟 close 抛出 OSError
-        def close(self) -> None:
-            raise OSError("already closed")
-
-    hdrs = EmailMessage()
-    err_broken = HTTPError(
-        "https://api.example.com/v1?key=AIzaRawQuerySecret99",
-        502,
-        "Bad Gateway Bearer raw-bearer-secret",
-        hdrs,
-        _BrokenErrStream(),
+    # C. ProviderHttpStatusError 与 build_stream_error 全凭据脱敏覆盖（URL ?key= / 账密 / Bearer / sk- / x-api-key / x-goog-api-key / AIza）
+    status_err = ProviderHttpStatusError(
+        status_code=401,
+        reason="Unauthorized sk-reason999",
+        url="https://u:pw@api.example.com/chat?key=secretQueryKey",
+        body_preview=(
+            '{"err": "Bearer b1 sk-secret123 x-api-key: ant999 '
+            'x-goog-api-key=goog888 AIzaAbCdEf123456 ?key=q777"}'
+        ),
     )
-    fmt_broken, diag_broken = http_mod.format_http_error(err_broken)
-    assert "AIzaRawQuerySecret99" not in fmt_broken.url
-    assert "raw-bearer-secret" not in str(fmt_broken.reason)
-    assert "raw-bearer-secret" not in diag_broken
-
-    # 模拟 read 返回 str 类型响应体的自定义 HTTPError
-    class _StrBodyHTTPError(HTTPError):
-        # 覆盖 read 直接返回含敏感凭据的 str 文本
-        def read(self, amt: int | None = None) -> str:
-            del amt
-            return (
-                '{"err": "Bearer b1 sk-secret123 x-api-key: ant999 '
-                'x-goog-api-key=goog888 AIzaAbCdEf123456 ?key=q777"}'
-            )
-
-    err_str = _StrBodyHTTPError(
-        "https://api.example.com/chat?key=secretQueryKey",
-        401,
-        "Unauthorized sk-reason999",
-        hdrs,
-        None,
-    )
-    fmt_str, diag_str = http_mod.format_http_error(err_str)
-    for leaked in ("b1", "sk-secret123", "ant999", "goog888", "AIzaAbCdEf123456", "q777", "secretQueryKey", "sk-reason999"):
-        assert leaked not in fmt_str.url
-        assert leaked not in str(fmt_str.reason)
-        assert leaked not in diag_str
-
-    # 验证无敏感凭据且无响应体时直接透传原 HTTPError 实例
-    clean_err = HTTPError("https://api.example.com/v1", 500, "Server Error", hdrs, BytesIO(b""))
-    same_err, same_diag = http_mod.format_http_error(clean_err)
-    assert same_err is clean_err
-    assert same_diag == "Server Error"
-
-    # D. build_stream_error 覆盖协同取消 HTTPError、普通 HTTPError 与通用异常脱敏
-    closed_flags = [False]
-
-    # 可观测 close() 是否被调用的 HTTPError 子类
-    class _ClosableHTTPError(HTTPError):
-        # 记录 close 调用
-        def close(self) -> None:
-            closed_flags[0] = True
-
-    aborted_http_err = _ClosableHTTPError("https://api.example.com", 499, "Closed", hdrs, None)
-    ctrl = AbortController()
-    ctrl.abort("取消请求 Bearer secretAbortTok")
-    se_aborted = http_mod.build_stream_error(
-        aborted_http_err,
-        blocks=(TextBlock(text="partial"),),
-        usage=None,
-        started_at=time.perf_counter(),
-        abort_signal=ctrl.signal,
-    )
-    assert se_aborted.reason == "aborted"
-    assert se_aborted.message.stop_reason == "aborted"
-    assert closed_flags[0] is True
-    assert "secretAbortTok" not in se_aborted.error_message
+    for leaked in ("b1", "sk-secret123", "ant999", "goog888", "AIzaAbCdEf123456", "q777", "secretQueryKey", "sk-reason999", "u:pw"):
+        assert leaked not in status_err.url
+        assert leaked not in status_err.reason
+        assert leaked not in status_err.body_preview
+        assert leaked not in str(status_err)
 
     se_http = http_mod.build_stream_error(
-        HTTPError("https://x?key=AIza12345678", 429, "RateLimit sk-rate1", hdrs, BytesIO(b"")),
+        ProviderHttpStatusError(
+            status_code=429,
+            reason="RateLimit sk-rate1",
+            url="https://x?key=AIza12345678",
+        ),
         blocks=(),
         usage=None,
         started_at=time.perf_counter(),
     )
     assert se_http.reason == "error"
+    assert se_http.status_code == 429
+    assert se_http.error_kind == "http"
     assert se_http.error_message.startswith("HTTP 429:")
     assert "sk-rate1" not in se_http.error_message
 
-    # E. _abort_response 覆盖 direct response.sock、nested response.fp.raw._sock（含 shutdown 抛 OSError）与无 socket close() 回退
-    shutdown_calls: list[int] = []
-
-    # 模拟底层 socket 对象
-    class _FakeSock:
-        # 初始化是否抛出 OSError
-        def __init__(self, fail: bool = False) -> None:
-            self.fail = fail
-
-        # 记录 shutdown 参数或模拟 OSError
-        def shutdown(self, how: int) -> None:
-            shutdown_calls.append(how)
-            if self.fail:
-                raise OSError("not connected")
-
-    # 模拟带直连 sock 属性的响应对象
-    class _DirectSockResp:
-        sock = _FakeSock(fail=False)
-
-    # 模拟带嵌套 fp.raw._sock 的 HTTPResponse 结构
-    class _NestedSockResp:
-        # 初始化嵌套 raw 对象
-        def __init__(self) -> None:
-            # 模拟 BufferedReader.raw
-            class _Raw:
-                _sock = _FakeSock(fail=True)
-
-            # 模拟 fp 容器
-            class _Fp:
-                raw = _Raw()
-
-            self.fp = _Fp()
-
-    fallback_closed = [0]
-
-    # 模拟无底层 socket 仅提供 close() 的响应替身（且 close 抛出 RuntimeError 验证静默容错）
-    class _NoSockResp:
-        # 记录 close 调用次数
-        def close(self) -> None:
-            fallback_closed[0] += 1
-            raise RuntimeError("close fail")
-
-    http_mod._abort_response(_DirectSockResp())
-    http_mod._abort_response(_NestedSockResp())
-    http_mod._abort_response(_NoSockResp())
-    assert shutdown_calls == [socket.SHUT_RDWR, socket.SHUT_RDWR]
-    assert fallback_closed[0] == 1
-
-    # F. _read_utf8_body 与 _ManagedHTTPResponse 覆盖多字节 UTF-8 读取、幂等关闭与取消异常转化
-    mb_text = "你好世界🚀测试"
-    mb_bytes = mb_text.encode("utf-8")
-
-    # 模拟支持上下文、逐行迭代与读取的原始响应体
-    class _FakeRawResponse:
-        # 初始化原始字节载荷
-        def __init__(self, data: bytes) -> None:
-            self._buf = BytesIO(data)
-            self.entered = False
-            self.exited = False
-            self.closed_count = 0
-            self.custom_status = 200
-
-        # 进入上下文标记
-        def __enter__(self) -> "_FakeRawResponse":
-            self.entered = True
-            return self
-
-        # 退出上下文标记
-        def __exit__(self, *args: object) -> None:
-            self.exited = True
-
-        # 读取全部或指定长度字节
-        def read(self, amt: int | None = None) -> bytes:
-            return self._buf.read() if amt is None else self._buf.read(amt)
-
-        # 逐行迭代字节
-        def __iter__(self) -> Iterator[bytes]:
-            return iter(self._buf)
-
-        # 记录关闭次数
-        def close(self) -> None:
-            self.closed_count += 1
-
-    unsub_called = [0]
-    managed = http_mod._ManagedHTTPResponse(
-        _FakeRawResponse(mb_bytes),
-        on_close=lambda: unsub_called.__setitem__(0, unsub_called[0] + 1),
-    )
-    assert managed.custom_status == 200
-    decoded = http_mod._read_utf8_body(managed)
-    assert decoded == mb_text
-    assert unsub_called[0] == 1
-    managed.close()
-    assert unsub_called[0] == 1
-
-    # 读取期间取消触发 OSError 时应收敛为 StreamAbortedError
-    abort_read_ctrl = AbortController()
-
-    # 模拟阻塞读在收到 abort 后抛 OSError 的响应体
-    class _AbortingReadResp:
-        # 触发取消并抛 OSError 模拟 socket shutdown 唤醒
-        def __enter__(self) -> "_AbortingReadResp":
-            return self
-
-        # 退出上下文
-        def __exit__(self, *args: object) -> None:
-            return None
-
-        # 模拟读阻塞被取消打断
-        def read(self) -> bytes:
-            abort_read_ctrl.abort("读体中途取消")
-            raise OSError("socket shutdown")
-
-        # 静默关闭
-        def close(self) -> None:
-            return None
-
-    with pytest.raises(StreamAbortedError, match="读体中途取消"):
-        http_mod._read_utf8_body(_AbortingReadResp(), abort_signal=abort_read_ctrl.signal)
-
-    # G. _post_with_retry 覆盖 429 Retry-After（零真实 sleep）与 URLError 重试耗尽
+    # D. AsyncProviderHttpClient 重试：429 Retry-After（零真实 sleep）、ConnectError 指数退避、多字节 UTF-8 流与取消穿透
     recorded_sleeps: list[float] = []
-    monkeypatch.setattr(http_mod.time, "sleep", lambda sec: recorded_sleeps.append(sec))
 
-    retry_headers = EmailMessage()
-    retry_headers["Retry-After"] = "1.5"
+    # 零等待记录退避秒数
+    async def _rec_sleep(sec: float) -> None:
+        recorded_sleeps.append(sec)
+
+    monkeypatch.setattr(http_mod.asyncio, "sleep", _rec_sleep)
+
     attempt_count = [0]
 
-    # 模拟首次返回 429 Retry-After: 1.5、第二次成功的 open_http_request
-    def _fake_open_429(request: object, *, timeout: float = 60, abort_signal: object = None) -> object:
-        del request, timeout, abort_signal
+    # 模拟首次返回 429 Retry-After: 1.5、第二次成功
+    def _mock_429(request: httpx.Request) -> httpx.Response:
+        del request
         attempt_count[0] += 1
         if attempt_count[0] == 1:
-            raise HTTPError("https://api.example.com/v1", 429, "Too Many Requests", retry_headers, BytesIO(b""))
-        return _FakeRawResponse(b'{"ok": true}')
+            return httpx.Response(429, headers={"Retry-After": "1.5"}, content=b"")
+        return httpx.Response(200, json={"ok": True})
 
-    monkeypatch.setattr(http_mod, "open_http_request", _fake_open_429)
-    res_json = http_mod.default_post_json("https://api.example.com/v1", {"a": 1}, {"Authorization": "Bearer sk-1"})
+    async with AsyncProviderHttpClient(transport=httpx.MockTransport(_mock_429)) as client_429:
+        res_json = await client_429.post_json("https://api.example.com/v1", {"a": 1}, {"Authorization": "Bearer sk-1"})
     assert res_json == {"ok": True}
     assert recorded_sleeps == [1.5]
     assert attempt_count[0] == 2
 
-    # URLError 重试耗尽应按 0.5 / 1.0 退避两次后抛出 URLError
+    # ConnectError 重试耗尽应按 0.5 / 1.0 退避两次后抛出脱敏后的 ConnectError
     recorded_sleeps.clear()
-    url_attempts = [0]
+    net_attempts = [0]
 
-    # 模拟持续抛出 URLError 的网络故障
-    def _fake_open_urlerr(request: object, *, timeout: float = 60, abort_signal: object = None) -> object:
-        del request, timeout, abort_signal
-        url_attempts[0] += 1
-        raise URLError("dial tcp failed https://x?key=AIzaSecret999999")
+    # 模拟持续抛出 ConnectError 的网络故障
+    def _mock_net_err(request: httpx.Request) -> httpx.Response:
+        del request
+        net_attempts[0] += 1
+        raise httpx.ConnectError("dial tcp failed https://x?key=AIzaSecret999999")
 
-    monkeypatch.setattr(http_mod, "open_http_request", _fake_open_urlerr)
-    with pytest.raises(URLError):
-        http_mod.default_post_json("https://x?key=AIzaSecret999999", {}, {}, max_retries=2)
-    assert url_attempts[0] == 3
+    async with AsyncProviderHttpClient(transport=httpx.MockTransport(_mock_net_err)) as client_net:
+        with pytest.raises(httpx.ConnectError) as net_exc:
+            await client_net.post_json("https://x?key=AIzaSecret999999", {}, {}, max_retries=2)
+    assert net_attempts[0] == 3
     assert recorded_sleeps == [0.5, 1.0]
-    assert "AIzaSecret999999" not in http_mod.redact_error_tokens("dial tcp failed https://x?key=AIzaSecret999999")
+    assert "AIzaSecret999999" not in str(net_exc.value)
 
-    # default_post_stream 逐行解码多字节 UTF-8 分片与 AbortSignal 等待取消路径
-    # 模拟多字节 UTF-8 分行响应
-    def _fake_open_stream(request: object, *, timeout: float = 60, abort_signal: object = None) -> object:
-        del request, timeout, abort_signal
-        return _FakeRawResponse("data: {\"text\": \"中文\"}\n\n".encode("utf-8"))
-
-    monkeypatch.setattr(http_mod, "open_http_request", _fake_open_stream)
-    streamed = list(http_mod.default_post_stream("https://api.example.com/v1", {}, {}))
+    # post_stream 逐行解码多字节 UTF-8 分片
+    async with AsyncProviderHttpClient(
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(200, content='data: {"text": "中文"}\n\n'.encode("utf-8"))
+        )
+    ) as client_utf8:
+        streamed = [line async for line in client_utf8.post_stream("https://api.example.com/v1", {}, {})]
     assert streamed == ['data: {"text": "中文"}\n', "\n"]
 
-    # 带 abort_signal 时 429 退避等待被取消应立即抛出 StreamAbortedError
-    ctrl_wait = AbortController()
+    # 重试退避等待期被任务取消时，CancelledError 立即传播
+    in_wait = asyncio.Event()
 
-    # 模拟 429 后立即触发取消信号
-    def _fake_open_429_abort(request: object, *, timeout: float = 60, abort_signal: object = None) -> object:
-        del request, timeout, abort_signal
-        ctrl_wait.abort("重试等待期取消")
-        raise HTTPError("https://api.example.com/v1", 429, "Rate Limited", retry_headers, BytesIO(b""))
+    # 阻塞退避等待直到外部取消
+    async def _wait_forever(sec: float) -> None:
+        del sec
+        in_wait.set()
+        await asyncio.Event().wait()
 
-    monkeypatch.setattr(http_mod, "open_http_request", _fake_open_429_abort)
-    with pytest.raises(StreamAbortedError, match="重试等待期取消"):
-        http_mod.default_post_json("https://api.example.com/v1", {}, {}, abort_signal=ctrl_wait.signal)
+    monkeypatch.setattr(http_mod.asyncio, "sleep", _wait_forever)
+    async with AsyncProviderHttpClient(
+        transport=httpx.MockTransport(lambda _r: httpx.Response(429, headers={"Retry-After": "5"}))
+    ) as client_cancel:
+        t = asyncio.create_task(client_cancel.post_json("https://api.example.com/v1", {}, {}))
+        await asyncio.wait_for(in_wait.wait(), timeout=2.0)
+        t.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t
 
 
 # 3. 多线程并发 Fuzz 与 AssistantApp 生命周期竞态压测（无死锁、零撕裂消息、热重载与游标不变量）
 def test_multithread_concurrent_race_fuzz_app_lifecycle(tmp_path: Path) -> None:
+    from personal_assistant.assistant.app import AssistantApp
+    from personal_assistant.assistant.compactor import CompactionPolicy
+    from personal_assistant.assistant.consolidator import ConsolidationPolicy
+
     s2_inflight_entered = threading.Event()
     s2_abort_done = threading.Event()
     lock = threading.Lock()
@@ -873,6 +710,11 @@ def test_multithread_concurrent_race_fuzz_app_lifecycle(tmp_path: Path) -> None:
 
 # 4. 真实用户跨冷重启端到端完整旅程验证（正常沉淀冲突替换 + 中途取消回滚 + 压缩降级兜底 + /refresh 恢复 + 退出冲刷 + 冷重启查证）
 def test_real_user_cross_restart_e2e_journey(tmp_path: Path) -> None:
+    from personal_assistant.assistant.app import AssistantApp
+    from personal_assistant.assistant.cli import _handle_repl_command
+    from personal_assistant.assistant.compactor import CompactionPolicy
+    from personal_assistant.assistant.consolidator import ConsolidationPolicy
+
     data_root = tmp_path / "journey_data"
     fake_now = [1000.0]
     fixed_day = date(2026, 12, 4)

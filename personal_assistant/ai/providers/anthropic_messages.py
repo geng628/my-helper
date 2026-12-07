@@ -1,9 +1,9 @@
-"""Layer 1 原生 Anthropic Messages API 翻译器（api = "anthropic-messages"）：支持 Prompt Caching 与扩展思考。"""
+"""Layer 1 原生 Anthropic Messages API 纯异步翻译器（api = "anthropic-messages"）：支持 Prompt Caching 与扩展思考。"""
 from __future__ import annotations
 
 import json
 import time
-from collections.abc import Iterator
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 
 from personal_assistant.ai.protocol import (
@@ -37,12 +37,12 @@ from personal_assistant.ai.protocol import (
     clamp_thinking_level,
 )
 from personal_assistant.ai.providers.http import (
-    PostStream,
+    AsyncPostStream,
+    AsyncProviderHttpClient,
+    _aclose_async_iter,
+    aiter_sse_events,
     build_stream_error,
-    default_post_stream,
-    iter_sse_events,
     non_negative_int,
-    raise_if_aborted,
 )
 
 ANTHROPIC_API_VERSION = "2023-06-01"
@@ -188,11 +188,30 @@ class _AnthropicToolAcc:
     args: list[str] = field(default_factory=list)
 
 
-# 原生 Anthropic Messages API 翻译器（零第三方依赖）
+# 原生 Anthropic Messages API 纯异步翻译器
 @dataclass
 class AnthropicMessagesProvider:
     api: str = "anthropic-messages"
-    post_stream: PostStream = field(default=default_post_stream, kw_only=True)
+    http_client: AsyncProviderHttpClient | None = field(default=None, kw_only=True)
+    post_stream: AsyncPostStream | None = field(default=None, kw_only=True)
+    _owned_http_client: AsyncProviderHttpClient | None = field(default=None, init=False, repr=False)
+
+    # 解析实际使用的异步流式 POST 函数（优先显式注入，其次外部客户端，最后懒创建自有 httpx 连接池）
+    def _resolve_post_stream(self) -> AsyncPostStream:
+        if self.post_stream is not None:
+            return self.post_stream
+        if self.http_client is not None:
+            return self.http_client.post_stream
+        if self._owned_http_client is None:
+            self._owned_http_client = AsyncProviderHttpClient()
+        return self._owned_http_client.post_stream
+
+    # 异步关闭仅由本翻译器懒创建的底层 httpx 客户端
+    async def aclose(self) -> None:
+        if self._owned_http_client is not None:
+            client = self._owned_http_client
+            self._owned_http_client = None
+            await client.aclose()
 
     # 组装原生 /v1/messages 请求地址、载荷（含系统块/工具/思考预算/缓存断点）与鉴权头
     def _build_request(
@@ -252,13 +271,13 @@ class AnthropicMessagesProvider:
         }
         return url, payload, headers
 
-    # 发送原生 Anthropic 流式请求并将原生 SSE 事件翻译为 12 种统一事件（异常收敛为 StreamError）
-    def stream(
+    # 异步发送原生 Anthropic 流式请求并将原生 SSE 事件翻译为 12 种统一事件（普通异常收敛为 StreamError，CancelledError 原样穿透）
+    async def stream(
         self,
         model: ModelProfile,
         context: Context,
         options: StreamOptions | None = None,
-    ) -> Iterator[AssistantMessageEvent]:
+    ) -> AsyncIterator[AssistantMessageEvent]:
         t0 = time.perf_counter()
         blocks: list[AssistantBlock] = []
         block_map: dict[int, tuple[int, str]] = {}
@@ -294,22 +313,22 @@ class AnthropicMessagesProvider:
                 completion_tokens=output_tokens,
             )
 
-        # 闭合指定索引的活跃内容块并产出对应 End 事件
-        def close_block(anth_idx: int) -> Iterator[AssistantMessageEvent]:
+        # 闭合指定索引的活跃内容块并返回对应 End 事件（未打开时返回 None）
+        def close_block(anth_idx: int) -> AssistantMessageEvent | None:
             if anth_idx not in open_indices or anth_idx not in block_map:
-                return
+                return None
             open_indices.discard(anth_idx)
             cidx, cb_type = block_map[anth_idx]
             if cb_type == "text":
                 full = "".join(text_bufs.get(cidx, ()))
                 blocks[cidx] = TextBlock(text=full)
-                yield TextEnd(content_index=cidx, text=full, partial=snapshot())
-            elif cb_type == "thinking":
+                return TextEnd(content_index=cidx, text=full, partial=snapshot())
+            if cb_type == "thinking":
                 full = "".join(thinking_bufs.get(cidx, ()))
                 sig = "".join(signature_bufs.get(cidx, ()))
                 blocks[cidx] = ThinkingBlock(text=full, signature=sig)
-                yield ThinkingEnd(content_index=cidx, text=full, partial=snapshot())
-            elif cb_type == "tool_use":
+                return ThinkingEnd(content_index=cidx, text=full, partial=snapshot())
+            if cb_type == "tool_use":
                 acc = tool_accs[cidx]
                 final_call = ToolCall(
                     id=acc.id,
@@ -317,18 +336,16 @@ class AnthropicMessagesProvider:
                     arguments="".join(acc.args) or "{}",
                 )
                 blocks[cidx] = final_call
-                yield ToolCallEnd(content_index=cidx, tool_call=final_call, partial=snapshot())
+                return ToolCallEnd(content_index=cidx, tool_call=final_call, partial=snapshot())
+            return None
 
-        abort_signal = options.abort_signal if options is not None else None
         yield StreamStart(partial=snapshot())
 
-        line_iter: Iterator[str] | None = None
+        line_iter: AsyncIterator[str] | None = None
         try:
-            raise_if_aborted(abort_signal)
             url, payload, headers = self._build_request(model, context, options)
-            line_iter = self.post_stream(url, payload, headers, abort_signal=abort_signal)
-            for sse_event, data_str in iter_sse_events(line_iter):
-                raise_if_aborted(abort_signal)
+            line_iter = self._resolve_post_stream()(url, payload, headers)
+            async for sse_event, data_str in aiter_sse_events(line_iter):
                 data = json.loads(data_str)
                 if not isinstance(data, dict):
                     continue
@@ -455,7 +472,9 @@ class AnthropicMessagesProvider:
 
                 if ev_type == "content_block_stop":
                     anth_idx = non_negative_int(data.get("index"))
-                    yield from close_block(anth_idx)
+                    closed_ev = close_block(anth_idx)
+                    if closed_ev is not None:
+                        yield closed_ev
                     continue
 
                 if ev_type == "message_delta":
@@ -480,9 +499,10 @@ class AnthropicMessagesProvider:
                 if ev_type == "message_stop":
                     break
 
-            raise_if_aborted(abort_signal)
             for anth_idx in sorted(list(open_indices)):
-                yield from close_block(anth_idx)
+                closed_ev = close_block(anth_idx)
+                if closed_ev is not None:
+                    yield closed_ev
 
             usage = build_usage()
             has_tools = any(isinstance(b, ToolCall) for b in blocks)
@@ -501,10 +521,7 @@ class AnthropicMessagesProvider:
                 blocks=blocks,
                 usage=build_usage(),
                 started_at=t0,
-                abort_signal=abort_signal,
             )
         finally:
             if line_iter is not None:
-                close_fn = getattr(line_iter, "close", None)
-                if callable(close_fn):
-                    close_fn()
+                await _aclose_async_iter(line_iter)

@@ -1,10 +1,11 @@
-"""KV 缓存观测单元测试：验证各厂商 usage 解析、中立 Context 前缀复用率与多线程安全。"""
+"""KV 缓存观测纯异步单元测试：验证各厂商 usage 解析、中立 Context 前缀复用率、ContextVar 协程隔离与取消不污染不变量。"""
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
-import threading
-from collections.abc import Iterator
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import AsyncIterator
+from contextvars import ContextVar
 
 import pytest
 
@@ -20,7 +21,11 @@ from personal_assistant.ai import (
     NoopModelClient,
     OpenAICompletionsProvider,
     StreamDone,
+    StreamError,
     StreamOptions,
+    StreamStart,
+    TextDelta,
+    TextStart,
     TokenUsage,
     ToolSchema,
     UserMessage,
@@ -30,26 +35,26 @@ from personal_assistant.ai import (
 )
 
 
-# 带预设 usage 的假模型（实现 ModelInvoker），用于确定性验证服务端缓存命中与本地前缀统计
+# 带预设 usage 的纯异步假模型（实现 ModelInvoker），用于确定性验证服务端缓存命中与本地前缀统计
 class UsageScriptedLLM:
     # 保存预设回复与对应 usage 列表
     def __init__(self, items: list[tuple[AssistantMessage, TokenUsage | None]]) -> None:
         self._items = list(items)
         self.last_usage: TokenUsage | None = None
 
-    # 流式弹出下一条回复并同步更新 last_usage
-    def stream(
+    # 异步流式弹出下一条回复并更新 last_usage
+    async def stream(
         self,
         context: Context,
         options: StreamOptions | None = None,
-    ) -> Iterator[AssistantMessageEvent]:
+    ) -> AsyncIterator[AssistantMessageEvent]:
         del context, options
         reply, usage = self._items.pop(0)
         self.last_usage = usage
         yield StreamDone(reason="stop", message=reply, usage=usage)
 
-    # 同步弹出下一条回复并同步更新 last_usage
-    def complete(
+    # 异步弹出下一条回复并更新 last_usage
+    async def complete(
         self,
         context: Context,
         options: StreamOptions | None = None,
@@ -58,6 +63,10 @@ class UsageScriptedLLM:
         reply, usage = self._items.pop(0)
         self.last_usage = usage
         return reply
+
+    # 异步关闭句柄
+    async def aclose(self) -> None:
+        return None
 
 
 # 测试 extract_openai_usage 兼容 DeepSeek、OpenAI 与 Anthropic 代理响应格式
@@ -100,11 +109,11 @@ def test_extract_openai_usage_supports_deepseek_openai_and_anthropic_formats() -
     assert extract_openai_usage({"choices": []}) is None
 
 
-# 测试 ModelClient 在请求后自动记录响应中的 last_usage
-def test_model_client_records_last_usage() -> None:
-    # 模拟接口返回带 DeepSeek 缓存命中信息的 SSE 响应流
-    def fake_stream(url: str, payload: dict[str, object], headers: dict[str, str], *, abort_signal=None) -> Iterator[str]:
-        del url, payload, headers, abort_signal
+# 测试 ModelClient 在异步请求后自动记录响应中的 last_usage
+async def test_model_client_records_last_usage() -> None:
+    # 模拟接口返回带 DeepSeek 缓存命中信息的异步 SSE 响应流
+    async def fake_stream(url: str, payload: dict[str, object], headers: dict[str, str]) -> AsyncIterator[str]:
+        del url, payload, headers
         yield 'data: {"choices":[{"delta":{"role":"assistant","content":"ok"}}]}\n'
         yield 'data: {"choices":[],"usage":{"prompt_tokens":1200,"completion_tokens":30,"prompt_cache_hit_tokens":1024}}\n'
         yield "data: [DONE]\n"
@@ -121,13 +130,13 @@ def test_model_client_records_last_usage() -> None:
         ),
         registry=reg,
     )
-    reply = client.complete(Context(messages=(UserMessage("hi"),)))
+    reply = await client.complete(Context(messages=(UserMessage("hi"),)))
     assert reply.text == "ok"
     assert client.last_usage == TokenUsage(prompt_tokens=1200, cached_tokens=1024, completion_tokens=30)
 
 
-# 测试本地前缀复用率：追加式历史高命中、改动 system 前缀瞬间暴露失效、多会话隔离与异常安全
-def test_cache_monitor_prefix_reuse_regression_and_session_isolation() -> None:
+# 测试本地前缀复用率：追加式历史高命中、改动 system 前缀瞬间暴露失效、多会话隔离与异常/取消不污染
+async def test_cache_monitor_prefix_reuse_regression_and_session_isolation() -> None:
     monitor = CacheMonitor()
     tools = (ToolSchema(name="search_markdown", description="检索", parameters={"query": "词"}),)
     sys_prompt = "你是个人助手。" + "规则说明" * 80
@@ -143,7 +152,7 @@ def test_cache_monitor_prefix_reuse_regression_and_session_isolation() -> None:
 
     # 第 1 次冷启动：prefix_reuse_rate 为 None
     c1 = Context(system_prompt=sys_prompt, messages=(UserMessage("第一问"),), tools=tools)
-    tracked_a.complete(c1)
+    await tracked_a.complete(c1)
     assert monitor.records[0].prefix_reuse_rate is None
 
     # 第 2 次纯追加：前文完全复用，本地前缀复用率应很高（> 0.8）
@@ -152,7 +161,7 @@ def test_cache_monitor_prefix_reuse_regression_and_session_isolation() -> None:
         messages=(UserMessage("第一问"), AssistantMessage.from_text("回答1"), UserMessage("第二问")),
         tools=tools,
     )
-    tracked_a.complete(c2)
+    await tracked_a.complete(c2)
     assert monitor.records[1].prefix_chars == len(serialize_context(c1))
     assert monitor.records[1].prefix_reuse_rate is not None
     assert monitor.records[1].prefix_reuse_rate > 0.8
@@ -163,14 +172,14 @@ def test_cache_monitor_prefix_reuse_regression_and_session_isolation() -> None:
         messages=(UserMessage("第三问"),),
         tools=tools,
     )
-    tracked_a.complete(c3)
+    await tracked_a.complete(c3)
     assert monitor.records[2].prefix_reuse_rate is not None
     assert monitor.records[2].prefix_reuse_rate < 0.3
 
     # 未配置模型抛异常时，不应污染已有监控记录
     tracked_fail = monitor.wrap(NoopModelClient(), session_key="chat-a")
     with pytest.raises(LLMNotConfigured):
-        tracked_fail.complete(c2)
+        await tracked_fail.complete(c2)
     assert len(monitor.records) == 3
 
     # 另一会话 chat-b 独立冷启动，不与 chat-a 串前缀
@@ -200,28 +209,22 @@ def test_cache_monitor_prefix_reuse_regression_and_session_isolation() -> None:
     assert "首次冷启动" in cold_text
 
 
-# 测试多线程共享 ModelClient 与 CacheMonitor 时 last_usage 线程隔离、统计无丢数且失败自动清零
-def test_model_client_last_usage_and_cache_monitor_thread_safe() -> None:
-    n_threads = 8
-    enter_barrier = threading.Barrier(n_threads, timeout=5.0)
-    read_barrier = threading.Barrier(n_threads, timeout=5.0)
-    should_fail = threading.local()
+# 测试单线程多协程并发共享同一 ModelClient 与 TrackingModelClient 时，ContextVar 严格隔离 last_usage 且取消/出错绝不污染监控
+async def test_model_client_last_usage_and_cache_monitor_async_context_isolation() -> None:
+    n_tasks = 8
+    enter_barrier = asyncio.Barrier(n_tasks)
+    read_barrier = asyncio.Barrier(n_tasks)
+    should_fail: ContextVar[bool] = ContextVar("should_fail_flag", default=False)
 
-    # 强制 8 个并发请求交叠返回各线程专属 usage，验证不互相覆盖
-    def concurrent_stream(
-        url: str,
-        payload: dict[str, object],
-        headers: dict[str, str],
-        *,
-        abort_signal=None,
-    ) -> Iterator[str]:
-        del url, headers, abort_signal
-        if getattr(should_fail, "flag", False):
+    # 强制 8 个同线程并发协程交叠执行并返回各自专属 usage，若回退 threading.local() 必然互相覆盖
+    async def concurrent_stream(url: str, payload: dict[str, object], headers: dict[str, str]) -> AsyncIterator[str]:
+        del url, headers
+        if should_fail.get():
             raise RuntimeError("boom")
         msgs = payload["messages"]
         assert isinstance(msgs, list)
         tid = int(str(msgs[-1]["content"]).split("-")[-1])
-        enter_barrier.wait()
+        await enter_barrier.wait()
         yield f'data: {json.dumps({"choices": [{"delta": {"content": f"reply-{tid}"}}]})}\n'
         yield (
             "data: "
@@ -252,16 +255,14 @@ def test_model_client_last_usage_and_cache_monitor_thread_safe() -> None:
         registry=reg,
     )
 
-    # 先测裸 ModelClient：全部 8 线程均写完后再同时读 last_usage，绝不串台
-    def worker_direct(tid: int) -> TokenUsage | None:
-        reply = client.complete(Context(messages=(UserMessage(f"thread-{tid}"),)))
+    # 1) 裸 ModelClient：全部 8 个同线程 asyncio.Task 写完后同时读各自 last_usage，绝不串台
+    async def worker_direct(tid: int) -> TokenUsage | None:
+        reply = await client.complete(Context(messages=(UserMessage(f"task-{tid}"),)))
         assert reply.text == f"reply-{tid}"
-        read_barrier.wait()
+        await read_barrier.wait()
         return client.last_usage
 
-    with ThreadPoolExecutor(max_workers=n_threads) as pool:
-        observed = list(pool.map(worker_direct, range(n_threads)))
-
+    observed = await asyncio.gather(*(worker_direct(i) for i in range(n_tasks)))
     for tid, usage in enumerate(observed):
         assert usage == TokenUsage(
             prompt_tokens=1000 + tid,
@@ -269,18 +270,22 @@ def test_model_client_last_usage_and_cache_monitor_thread_safe() -> None:
             completion_tokens=10 + tid,
         )
 
-    # 再测共享 CacheMonitor + TrackingModelClient 并发记录，全量统计零丢失、会话键不混用
+    # 2) 共享 CacheMonitor + 同一个 TrackingModelClient 实例并发路由不同 session_id，last_usage 与统计零串台
+    enter_barrier = asyncio.Barrier(n_tasks)
+    read_barrier = asyncio.Barrier(n_tasks)
     monitor = CacheMonitor()
+    shared_tracked = monitor.wrap(client, session_key="fallback")
 
-    # 单线程并发触发 TrackingModelClient.complete 与 monitor.record
-    def worker_tracked(tid: int) -> TokenUsage | None:
-        tracked = monitor.wrap(client, session_key=f"chat-{tid}")
-        tracked.complete(Context(messages=(UserMessage(f"thread-{tid}"),)))
-        return tracked.last_usage
+    # 同线程多协程共用同一 TrackingModelClient 实例，验证 ContextVar 隔离与按 session_id 记账
+    async def worker_tracked(tid: int) -> TokenUsage | None:
+        await shared_tracked.complete(
+            Context(messages=(UserMessage(f"task-{tid}"),)),
+            StreamOptions(session_id=f"chat-{tid}"),
+        )
+        await read_barrier.wait()
+        return shared_tracked.last_usage
 
-    with ThreadPoolExecutor(max_workers=n_threads) as pool:
-        tracked_usages = list(pool.map(worker_tracked, range(n_threads)))
-
+    tracked_usages = await asyncio.gather(*(worker_tracked(i) for i in range(n_tasks)))
     for tid, usage in enumerate(tracked_usages):
         assert usage == TokenUsage(
             prompt_tokens=1000 + tid,
@@ -289,21 +294,91 @@ def test_model_client_last_usage_and_cache_monitor_thread_safe() -> None:
         )
 
     summary = monitor.summary()
-    assert summary["llm_calls"] == n_threads
-    assert summary["prompt_tokens"] == sum(1000 + i for i in range(n_threads))
-    assert summary["cached_tokens"] == sum(100 + i for i in range(n_threads))
-    assert summary["completion_tokens"] == sum(10 + i for i in range(n_threads))
+    assert summary["llm_calls"] == n_tasks
+    assert summary["prompt_tokens"] == sum(1000 + i for i in range(n_tasks))
+    assert summary["cached_tokens"] == sum(100 + i for i in range(n_tasks))
+    assert summary["completion_tokens"] == sum(10 + i for i in range(n_tasks))
     by_session = {rec.session_key: rec.usage for rec in monitor.records}
-    assert len(by_session) == n_threads
+    assert len(by_session) == n_tasks
 
-    # 同一线程随后一次调用失败抛异常时，last_usage 必须清零而非残留旧值
-    enter_barrier = threading.Barrier(1, timeout=5.0)
-    client.complete(Context(messages=(UserMessage("thread-0"),)))
-    assert client.last_usage == TokenUsage(prompt_tokens=1000, cached_tokens=100, completion_tokens=10)
-    should_fail.flag = True
-    with pytest.raises(RuntimeError, match="boom"):
-        client.complete(Context(messages=(UserMessage("thread-0"),)))
-    assert client.last_usage is None
+    # 3) 随后一次调用遇 StreamError 时，last_usage 必须清零且 CacheMonitor 不新增脏记录
+    enter_barrier = asyncio.Barrier(1)
+    await shared_tracked.complete(Context(messages=(UserMessage("task-0"),)), StreamOptions(session_id="chat-err"))
+    assert shared_tracked.last_usage == TokenUsage(prompt_tokens=1000, cached_tokens=100, completion_tokens=10)
+    before_err = monitor.snapshot_index()
+    token = should_fail.set(True)
+    try:
+        err_events = [ev async for ev in shared_tracked.stream(Context(messages=(UserMessage("task-0"),)), StreamOptions(session_id="chat-err"))]
+        assert isinstance(err_events[-1], StreamError)
+        assert shared_tracked.last_usage is None
+        assert client.last_usage is None
+        assert monitor.snapshot_index() == before_err
+    finally:
+        should_fail.reset(token)
+
+    # 4) 流式中途被 CancelledError 打断或提前 aclose() 时，CacheMonitor 绝不记录半截前缀污染 _last_serialized
+    block_evt = asyncio.Event()
+    started_evt = asyncio.Event()
+
+    # 模拟吐出首段文本后永久挂起的慢流，用于验证取消与早退零污染
+    class _SlowPartialInvoker:
+        last_usage: TokenUsage | None = None
+
+        # 异步产出半截事件后等待阻塞事件
+        async def stream(
+            self,
+            context: Context,
+            options: StreamOptions | None = None,
+        ) -> AsyncIterator[AssistantMessageEvent]:
+            del context, options
+            yield StreamStart(partial=AssistantMessage())
+            yield TextStart(content_index=0, partial=AssistantMessage())
+            yield TextDelta(content_index=0, text="半截", partial=AssistantMessage.from_text("半截"))
+            started_evt.set()
+            await block_evt.wait()
+            yield StreamDone(reason="stop", message=AssistantMessage.from_text("半截"), usage=TokenUsage(99, 0, 1))
+
+        # 异步完成入口
+        async def complete(
+            self,
+            context: Context,
+            options: StreamOptions | None = None,
+        ) -> AssistantMessage:
+            async with contextlib.aclosing(self.stream(context, options)) as it:
+                async for ev in it:
+                    if isinstance(ev, StreamDone):
+                        return ev.message
+            raise RuntimeError("no done")
+
+        # 关闭句柄
+        async def aclose(self) -> None:
+            return None
+
+    cancel_mon = CacheMonitor()
+    cancel_tracked = cancel_mon.wrap(_SlowPartialInvoker(), session_key="cancel-sess")
+
+    # 消费半截流直到被外部取消
+    async def _consume_until_cancel() -> None:
+        async with contextlib.aclosing(cancel_tracked.stream(Context(messages=(UserMessage("q"),)))) as it:
+            async for _ in it:
+                pass
+
+    t_cancel = asyncio.create_task(_consume_until_cancel())
+    await asyncio.wait_for(started_evt.wait(), timeout=2.0)
+    t_cancel.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t_cancel
+    assert cancel_mon.snapshot_index() == 0
+    assert cancel_mon.records == []
+    assert cancel_mon._last_serialized == {}
+
+    # 提前 aclose() 同样绝不记录
+    started_evt.clear()
+    async with contextlib.aclosing(cancel_tracked.stream(Context(messages=(UserMessage("q2"),)))) as it:
+        first_ev = await anext(it)
+        assert isinstance(first_ev, StreamStart)
+    assert cancel_mon.snapshot_index() == 0
+    assert cancel_mon._last_serialized == {}
 
 
 # 测试 CacheMonitor 的有界记录窗口、MRU 会话淘汰、单调游标增量汇总与非法容量校验
