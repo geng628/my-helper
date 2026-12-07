@@ -113,6 +113,19 @@ async def test_command_spec_async_exec_timeout_and_cancellation_cleanup(tmp_path
         os.kill(cancel_pid, 0)
 
 
+# 有界轮询确认目标 PID 已彻底消失（兼顾 Linux 上 SIGKILL 后内核关闭管道早于 PID 1 回收孤儿僵尸进程的毫秒窗口）
+async def _assert_pid_dead(pid: int, *, timeout: float = 2.0) -> None:
+    deadline = asyncio.get_running_loop().time() + timeout
+    while True:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        if asyncio.get_running_loop().time() >= deadline:
+            pytest.fail(f"进程 {pid} 在 {timeout:.1f}s 内仍存活，未被进程组 SIGKILL 回收")
+        await asyncio.sleep(0.02)
+
+
 # 回归测试：组长进程先退出（returncode=0）而孙进程仍持 stdout/stderr 管道时，超时与 CancelledError 仍须杀灭进程组
 async def test_command_spec_kills_orphan_grandchild_when_leader_exits_before_timeout_and_cancel(
     tmp_path: Path,
@@ -138,8 +151,7 @@ async def test_command_spec_kills_orphan_grandchild_when_leader_exits_before_tim
     assert timeout_gpid_file.exists()
     timeout_gpid = int(timeout_gpid_file.read_text(encoding="utf-8").strip())
     try:
-        with pytest.raises(ProcessLookupError):
-            os.kill(timeout_gpid, 0)
+        await _assert_pid_dead(timeout_gpid)
     finally:
         try:
             os.kill(timeout_gpid, 9)
@@ -168,8 +180,7 @@ async def test_command_spec_kills_orphan_grandchild_when_leader_exits_before_tim
     try:
         with pytest.raises(asyncio.CancelledError):
             await task
-        with pytest.raises(ProcessLookupError):
-            os.kill(cancel_gpid, 0)
+        await _assert_pid_dead(cancel_gpid)
     finally:
         try:
             os.kill(cancel_gpid, 9)
