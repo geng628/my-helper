@@ -1,4 +1,4 @@
-"""纯标准库确定性一键体检脚本：收敛单测、覆盖率、离线检索、5 树中文注释、4 树类型忽略、配置/Workflow 卫生、开源隐私防泄漏、隐形怪字符、测试卫生防假测试棘轮、Markdown 断链、核心文档体积上限与 git diff 守卫。"""
+"""确定性一键体检脚本（仅用 Python 标准库）：收敛单测、覆盖率、离线检索、依赖卫生白名单、5 树中文注释、4 树类型忽略、配置/Workflow 卫生、开源隐私防泄漏、隐形怪字符、测试卫生防假测试棘轮、Markdown 断链、核心文档体积上限与 git diff 守卫。"""
 from __future__ import annotations
 
 import argparse
@@ -25,6 +25,82 @@ DOC_SIZE_BUDGETS: tuple[tuple[str, int], ...] = (
     ("docs/dev-log.md", 6144),
     ("docs/architecture.md", 12288),
 )
+# ADR 0003 批准的精简纯 Python 运行期异步依赖白名单（新增运行期依赖须先过 ADR 评审并同步更新此白名单）
+ALLOWED_RUNTIME_DEPS: frozenset[str] = frozenset({"aiosqlite", "httpx", "starlette", "uvicorn"})
+# 明确禁止引入的重型 Agent 框架、外部中间件集群客户端与重型 Web/深度学习栈
+BANNED_HEAVY_DEPS: frozenset[str] = frozenset(
+    {
+        "aiokafka",
+        "aioredis",
+        "asyncpg",
+        "autogen",
+        "celery",
+        "chromadb",
+        "crewai",
+        "django",
+        "dramatiq",
+        "dspy",
+        "dspy-ai",
+        "faiss-cpu",
+        "faiss-gpu",
+        "fastapi",
+        "flask",
+        "kafka-python",
+        "kombu",
+        "langchain",
+        "langchain-anthropic",
+        "langchain-community",
+        "langchain-core",
+        "langchain-openai",
+        "langgraph",
+        "llama-index",
+        "llama-index-core",
+        "motor",
+        "pika",
+        "pinecone",
+        "pinecone-client",
+        "psycopg",
+        "psycopg2",
+        "psycopg2-binary",
+        "pyautogen",
+        "pymilvus",
+        "pymongo",
+        "qdrant-client",
+        "redis",
+        "semantic-kernel",
+        "sentence-transformers",
+        "sqlalchemy",
+        "tensorflow",
+        "torch",
+        "transformers",
+        "weaviate-client",
+    }
+)
+_BANNED_HEAVY_PREFIXES: tuple[str, ...] = ("langchain-", "langgraph-", "llama-index-", "psycopg-")
+_PKG_NAME_NORM_RE = re.compile(r"[-_.]+")
+_PEP508_HEAD_RE = re.compile(r"^\s*([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)\s*(?:\[([^\]]*)\])?")
+_DIRECT_SPEC_RE = re.compile(
+    r"@|(?:https?|file|ssh|ftp)://|\b(?:git|hg|svn|bzr)\+|^\s*(?:\./|\.\./|/|~/)"
+)
+_LOCK_FORBIDDEN_SOURCE_KEYS: frozenset[str] = frozenset({"git", "url", "path", "directory"})
+_ALLOWED_PYPI_REGISTRIES: frozenset[str] = frozenset(
+    {"https://pypi.org/simple", "https://pypi.org/simple/"}
+)
+_ALLOWED_PYPI_FILE_PREFIX: str = "https://files.pythonhosted.org/"
+_UV_FORBIDDEN_KEYS: frozenset[str] = frozenset(
+    {
+        "sources",
+        "default-groups",
+        "override-dependencies",
+        "constraint-dependencies",
+        "index",
+        "index-url",
+        "extra-index-url",
+        "find-links",
+        "workspace",
+    }
+)
+_UV_PIP_FORBIDDEN_KEYS: frozenset[str] = frozenset({"index-url", "extra-index-url", "find-links"})
 _CHINESE_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
 _TYPE_IGNORE_LABEL = "type" + ": " + "ignore"
 _TYPE_IGNORE_RE = re.compile(r"#\s*type:\s*" + r"ignore\b")
@@ -1663,7 +1739,492 @@ def check_test_hygiene(
     )
 
 
-# 守卫 9：执行 git diff --check 与 git diff --cached --check，拦截尾随空白与冲突标记
+# 按 PEP 503 归一化 Python 包名（统一小写并将连续 -/_/. 折叠为单个 -）
+def _normalize_pkg_name(name: str) -> str:
+    return _PKG_NAME_NORM_RE.sub("-", name.strip()).lower()
+
+
+# 判断归一化包名是否命中 ADR 0003 明确禁止的重型框架或外部中间件黑名单
+def _is_banned_heavy_dep(norm_name: str, banned: frozenset[str]) -> bool:
+    if norm_name in banned:
+        return True
+    return any(norm_name.startswith(prefix) for prefix in _BANNED_HEAVY_PREFIXES)
+
+
+# 解析单条 PEP 508 依赖声明，返回 (归一化包名, 归一化 extras 元组, 直接 VCS/URL/本地路径违规说明)
+def _parse_requirement_spec(raw_spec: str) -> tuple[str | None, tuple[str, ...], str | None]:
+    # 先剥离分号后的环境标记，避免标记表达式干扰包名与直链检测
+    base = raw_spec.split(";", 1)[0].strip()
+    if not base:
+        return None, (), "依赖声明为空字符串"
+    smuggling_match = _DIRECT_SPEC_RE.search(base)
+    direct_reason = (
+        f"禁止直接 VCS / URL / 本地路径依赖声明：{raw_spec!r}" if smuggling_match else None
+    )
+    head = _PEP508_HEAD_RE.match(base)
+    if not head:
+        return None, (), direct_reason or f"无法解析依赖包名：{raw_spec!r}"
+    pkg_name = _normalize_pkg_name(head.group(1))
+    raw_extras = head.group(2)
+    extras = (
+        tuple(_normalize_pkg_name(item) for item in raw_extras.split(",") if item.strip())
+        if raw_extras
+        else ()
+    )
+    return pkg_name, extras, direct_reason
+
+
+# 校验单个依赖条目列表（覆盖禁止直链、禁止重型框架、以及可选的运行期白名单与零 extras 限制）
+def _validate_dep_list(
+    specs: object,
+    *,
+    section_label: str,
+    allowed_runtime: frozenset[str] | None,
+    banned: frozenset[str],
+    forbid_extras: bool,
+    issues: list[CheckIssue],
+) -> list[str]:
+    if not isinstance(specs, list):
+        issues.append(
+            CheckIssue(
+                location="pyproject.toml",
+                detail=f"{section_label} 必须为字符串列表，实际类型：{type(specs).__name__}",
+                fix_hint=f"请修正 pyproject.toml 中 {section_label} 的 TOML 列表语法。",
+            )
+        )
+        return []
+
+    parsed_names: list[str] = []
+    for item in specs:
+        # PEP 735 dependency-groups 允许 {include-group = "..."} 引用字典，此处放行合法引用
+        if isinstance(item, dict) and set(item) == {"include-group"} and isinstance(item["include-group"], str):
+            continue
+        if not isinstance(item, str):
+            issues.append(
+                CheckIssue(
+                    location="pyproject.toml",
+                    detail=f"{section_label} 包含非字符串依赖项：{item!r}",
+                    fix_hint=f"请确保 pyproject.toml 中 {section_label} 仅包含合法 PEP 508 字符串。",
+                )
+            )
+            continue
+
+        pkg_name, extras, direct_err = _parse_requirement_spec(item)
+        if direct_err is not None:
+            issues.append(
+                CheckIssue(
+                    location="pyproject.toml",
+                    detail=f"{section_label} 违规：{direct_err}",
+                    fix_hint="所有依赖必须通过 PyPI 标准包名与版本区间声明，并由 uv.lock 锁定，严禁 git+/URL/本地路径直链。",
+                )
+            )
+        if pkg_name is None:
+            continue
+        parsed_names.append(pkg_name)
+
+        if _is_banned_heavy_dep(pkg_name, banned):
+            issues.append(
+                CheckIssue(
+                    location="pyproject.toml",
+                    detail=f"{section_label} 命中禁用重型框架/外部中间件黑名单：{pkg_name}（声明：{item!r}）",
+                    fix_hint="请遵循 ADR 0003 与 docs/non-goals.md 移除重型 Agent 框架与外部中间件客户端依赖。",
+                )
+            )
+            continue
+
+        if allowed_runtime is not None and pkg_name not in allowed_runtime:
+            issues.append(
+                CheckIssue(
+                    location="pyproject.toml",
+                    detail=(
+                        f"{section_label} 出现未获 ADR 0003 批准的运行期依赖：{pkg_name!r} "
+                        f"（当前白名单：{', '.join(sorted(allowed_runtime))}）"
+                    ),
+                    fix_hint="新增运行期第三方包前须先经 ADR 评审，通过后再同步更新 scripts/check.py 的 ALLOWED_RUNTIME_DEPS。",
+                )
+            )
+
+        if forbid_extras and extras:
+            issues.append(
+                CheckIssue(
+                    location="pyproject.toml",
+                    detail=(
+                        f"{section_label} 禁止为运行期白名单包启用未审 extras：{pkg_name}[{','.join(extras)}] "
+                        f"（声明：{item!r}）"
+                    ),
+                    fix_hint="请使用裸包名（如 uvicorn 而非 uvicorn[standard]），避免隐式拖入 C 扩展或未审重型依赖。",
+                )
+            )
+
+    return parsed_names
+
+
+# 守卫 9（依赖卫生）：按 ADR 0003 守卫运行期白名单、禁用重型框架、禁直链与 [tool.uv.sources] 偷渡及 uv.lock 一致性
+def check_dependency_hygiene(
+    repo_root: Path,
+    *,
+    allowed_runtime_deps: frozenset[str] = ALLOWED_RUNTIME_DEPS,
+    banned_heavy_deps: frozenset[str] = BANNED_HEAVY_DEPS,
+    require_files: bool | None = None,
+) -> CheckResult:
+    started = time.monotonic()
+    pyproject_path = repo_root / "pyproject.toml"
+    lock_path = repo_root / "uv.lock"
+    strict_missing = (repo_root.resolve() == REPO_ROOT.resolve()) if require_files is None else require_files
+
+    if not pyproject_path.is_file():
+        if not strict_missing:
+            return CheckResult(
+                name="依赖卫生与 ADR 0003 白名单守卫",
+                ok=True,
+                summary="无 pyproject.toml，已跳过",
+                skipped=True,
+                duration_sec=time.monotonic() - started,
+            )
+        return CheckResult(
+            name="依赖卫生与 ADR 0003 白名单守卫",
+            ok=False,
+            summary="缺少 pyproject.toml",
+            issues=(
+                CheckIssue(
+                    location="pyproject.toml",
+                    detail="仓库根目录缺少 pyproject.toml",
+                    fix_hint="请恢复 pyproject.toml 并通过 `uv lock` 同步锁定依赖。",
+                ),
+            ),
+            duration_sec=time.monotonic() - started,
+        )
+
+    issues: list[CheckIssue] = []
+    try:
+        pyproject_data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        return CheckResult(
+            name="依赖卫生与 ADR 0003 白名单守卫",
+            ok=False,
+            summary=f"pyproject.toml 解析失败：{exc}",
+            issues=(
+                CheckIssue(
+                    location="pyproject.toml",
+                    detail=f"TOML 解析失败：{exc}",
+                    fix_hint="请先修复 pyproject.toml 语法错误后重新运行体检。",
+                ),
+            ),
+            duration_sec=time.monotonic() - started,
+        )
+
+    project_tbl = pyproject_data.get("project")
+    if not isinstance(project_tbl, dict):
+        project_tbl = {}
+    project_name = _normalize_pkg_name(str(project_tbl.get("name", ""))) if project_tbl.get("name") else ""
+
+    # 1) 运行期 [project].dependencies：严守 ADR 0003 白名单、零 extras、零黑名单、零直链
+    raw_runtime = project_tbl.get("dependencies", [])
+    runtime_names = _validate_dep_list(
+        raw_runtime,
+        section_label="[project].dependencies",
+        allowed_runtime=allowed_runtime_deps,
+        banned=banned_heavy_deps,
+        forbid_extras=True,
+        issues=issues,
+    )
+
+    # 2) [project].optional-dependencies：防止借 extras 绕过运行期白名单或塞入禁用重型框架
+    opt_deps = project_tbl.get("optional-dependencies")
+    if isinstance(opt_deps, dict):
+        for group_name, group_specs in sorted(opt_deps.items()):
+            _validate_dep_list(
+                group_specs,
+                section_label=f"[project.optional-dependencies].{group_name}",
+                allowed_runtime=allowed_runtime_deps,
+                banned=banned_heavy_deps,
+                forbid_extras=True,
+                issues=issues,
+            )
+    elif opt_deps is not None:
+        issues.append(
+            CheckIssue(
+                location="pyproject.toml",
+                detail="[project.optional-dependencies] 必须为映射表",
+                fix_hint="请修复 pyproject.toml 中的 [project.optional-dependencies] 定义。",
+            )
+        )
+
+    # 3) [dependency-groups]（含 dev）与旧式 [tool.uv].dev-dependencies：禁重型框架、禁直链
+    dep_groups = pyproject_data.get("dependency-groups")
+    dev_count = 0
+    if isinstance(dep_groups, dict):
+        for group_name, group_specs in sorted(dep_groups.items()):
+            parsed_group = _validate_dep_list(
+                group_specs,
+                section_label=f"[dependency-groups].{group_name}",
+                allowed_runtime=None,
+                banned=banned_heavy_deps,
+                forbid_extras=False,
+                issues=issues,
+            )
+            dev_count += len(parsed_group)
+    elif dep_groups is not None:
+        issues.append(
+            CheckIssue(
+                location="pyproject.toml",
+                detail="[dependency-groups] 必须为映射表",
+                fix_hint="请修复 pyproject.toml 中的 [dependency-groups] 定义。",
+            )
+        )
+
+    tool_tbl = pyproject_data.get("tool")
+    uv_tbl = tool_tbl.get("uv") if isinstance(tool_tbl, dict) else None
+    if isinstance(uv_tbl, dict):
+        for bad_uv_key in sorted(_UV_FORBIDDEN_KEYS & set(uv_tbl)):
+            raw_val = uv_tbl[bad_uv_key]
+            preview = ", ".join(sorted(raw_val)) if isinstance(raw_val, dict) else repr(raw_val)
+            issues.append(
+                CheckIssue(
+                    location="pyproject.toml",
+                    detail=f"禁止通过 [tool.uv].{bad_uv_key} 绕过运行期白名单、切换镜像源或偷渡非 PyPI 依赖：{preview}",
+                    fix_hint=(
+                        f"请删除 pyproject.toml 中的 [tool.uv].{bad_uv_key} 配置；"
+                        "仅使用默认 dev 分组与官方 PyPI，并由 uv.lock 锁定。"
+                    ),
+                )
+            )
+        uv_pip_tbl = uv_tbl.get("pip")
+        if isinstance(uv_pip_tbl, dict):
+            for bad_pip_key in sorted(_UV_PIP_FORBIDDEN_KEYS & set(uv_pip_tbl)):
+                issues.append(
+                    CheckIssue(
+                        location="pyproject.toml",
+                        detail=f"禁止通过 [tool.uv.pip].{bad_pip_key} 覆写源地址或加载本地目录：{uv_pip_tbl[bad_pip_key]!r}",
+                        fix_hint=f"请删除 pyproject.toml 中的 [tool.uv.pip].{bad_pip_key} 配置。",
+                    )
+                )
+        if "dev-dependencies" in uv_tbl:
+            parsed_legacy_dev = _validate_dep_list(
+                uv_tbl["dev-dependencies"],
+                section_label="[tool.uv].dev-dependencies",
+                allowed_runtime=None,
+                banned=banned_heavy_deps,
+                forbid_extras=False,
+                issues=issues,
+            )
+            dev_count += len(parsed_legacy_dev)
+
+    # 4) 校验 uv.lock 存在性、官方 PyPI 源、传递黑名单与根项目运行期依赖精确一致性（防 --frozen 锁文件偷渡）
+    locked_pkg_count = 0
+    if not lock_path.is_file():
+        if strict_missing or runtime_names:
+            issues.append(
+                CheckIssue(
+                    location="uv.lock",
+                    detail="缺少 uv.lock 锁文件，无法确保构建与容器镜像的可复现依赖约束",
+                    fix_hint="请运行 `uv lock` 生成并提交 uv.lock。",
+                )
+            )
+    else:
+        try:
+            lock_data = tomllib.loads(lock_path.read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError) as exc:
+            issues.append(
+                CheckIssue(
+                    location="uv.lock",
+                    detail=f"uv.lock TOML 解析失败：{exc}",
+                    fix_hint="请重新运行 `uv lock` 生成合法的 uv.lock。",
+                )
+            )
+        else:
+            packages = lock_data.get("package", [])
+            if not isinstance(packages, list):
+                issues.append(
+                    CheckIssue(
+                        location="uv.lock",
+                        detail="uv.lock 缺少合法的 [[package]] 列表",
+                        fix_hint="请重新运行 `uv lock` 修复锁文件。",
+                    )
+                )
+            else:
+                locked_names: set[str] = set()
+                root_locked_deps: set[str] | None = None
+                root_blocks_found = 0
+                for pkg in packages:
+                    if not isinstance(pkg, dict):
+                        continue
+                    raw_name = pkg.get("name")
+                    if not isinstance(raw_name, str) or not raw_name.strip():
+                        continue
+                    norm_name = _normalize_pkg_name(raw_name)
+                    source = pkg.get("source")
+                    is_virtual_root = (
+                        isinstance(source, dict)
+                        and (source.get("virtual") == "." or source.get("editable") == ".")
+                        and (not project_name or norm_name == project_name)
+                    )
+                    if is_virtual_root:
+                        root_blocks_found += 1
+                        raw_root_deps = pkg.get("dependencies", [])
+                        if not isinstance(raw_root_deps, list):
+                            issues.append(
+                                CheckIssue(
+                                    location="uv.lock",
+                                    detail="uv.lock 根项目 dependencies 字段非列表，疑似锁文件损坏或被篡改",
+                                    fix_hint="请重新运行 `uv lock` 生成干净的锁文件。",
+                                )
+                            )
+                            root_locked_deps = set()
+                            continue
+                        cur_root_deps: set[str] = set()
+                        for dep in raw_root_deps:
+                            if not isinstance(dep, dict) or not isinstance(dep.get("name"), str):
+                                issues.append(
+                                    CheckIssue(
+                                        location="uv.lock",
+                                        detail=f"uv.lock 根项目存在非法依赖条目：{dep!r}",
+                                        fix_hint="请重新运行 `uv lock` 生成干净的锁文件。",
+                                    )
+                                )
+                                continue
+                            dep_name = _normalize_pkg_name(dep["name"])
+                            cur_root_deps.add(dep_name)
+                            raw_extra = dep.get("extra") if "extra" in dep else dep.get("extras")
+                            if raw_extra:
+                                issues.append(
+                                    CheckIssue(
+                                        location="uv.lock",
+                                        detail=f"uv.lock 根项目运行期依赖 {dep_name!r} 禁止携带未审 extra：{raw_extra!r}",
+                                        fix_hint="请移除运行期包 extra（如 uvicorn[standard]）并重新运行 `uv lock`。",
+                                    )
+                                )
+                        root_locked_deps = cur_root_deps
+                        if pkg.get("optional-dependencies") and not opt_deps:
+                            issues.append(
+                                CheckIssue(
+                                    location="uv.lock",
+                                    detail="uv.lock 根项目存在 pyproject.toml 未声明的 optional-dependencies",
+                                    fix_hint="请重新运行 `uv lock` 使锁文件与 pyproject.toml 严格一致。",
+                                )
+                            )
+                        continue
+
+                    locked_pkg_count += 1
+                    locked_names.add(norm_name)
+
+                    if _is_banned_heavy_dep(norm_name, banned_heavy_deps):
+                        issues.append(
+                            CheckIssue(
+                                location="uv.lock",
+                                detail=f"锁文件包含禁用重型框架/外部中间件传递依赖：{norm_name}",
+                                fix_hint="请排查引入该传递依赖的包并移除后重跑 `uv lock`。",
+                            )
+                        )
+
+                    registry_url = source.get("registry") if isinstance(source, dict) else None
+                    if not isinstance(registry_url, str) or registry_url not in _ALLOWED_PYPI_REGISTRIES:
+                        issues.append(
+                            CheckIssue(
+                                location="uv.lock",
+                                detail=f"锁文件包 {norm_name!r} 指向非官方 PyPI simple registry 来源：{source!r}",
+                                fix_hint="所有锁定包必须来自官方 PyPI（https://pypi.org/simple），请移除第三方源并重跑 `uv lock`。",
+                            )
+                        )
+                    else:
+                        bad_keys = sorted(_LOCK_FORBIDDEN_SOURCE_KEYS & set(source))
+                        if bad_keys:
+                            issues.append(
+                                CheckIssue(
+                                    location="uv.lock",
+                                    detail=f"锁文件包 {norm_name!r} 含有禁止的来源键 {bad_keys}：{source!r}",
+                                    fix_hint="请移除 git/url/path/directory 来源覆盖并重跑 `uv lock`。",
+                                )
+                            )
+                    # 同时核验锁文件内显式声明的 sdist / wheels 下载地址，拦截伪造官方 PyPI registry 字段后的包体投毒
+                    artifact_urls: list[str] = []
+                    sdist_entry = pkg.get("sdist")
+                    if isinstance(sdist_entry, dict) and isinstance(sdist_entry.get("url"), str):
+                        artifact_urls.append(sdist_entry["url"])
+                    wheels_entries = pkg.get("wheels")
+                    if isinstance(wheels_entries, list):
+                        for wheel_entry in wheels_entries:
+                            if isinstance(wheel_entry, dict) and isinstance(wheel_entry.get("url"), str):
+                                artifact_urls.append(wheel_entry["url"])
+                    for artifact_url in artifact_urls:
+                        if not artifact_url.startswith(_ALLOWED_PYPI_FILE_PREFIX):
+                            issues.append(
+                                CheckIssue(
+                                    location="uv.lock",
+                                    detail=f"锁文件包 {norm_name!r} 含非官方 PyPI 包体下载地址：{artifact_url!r}",
+                                    fix_hint="所有 sdist/wheel 均须来自 https://files.pythonhosted.org/，请重新运行 `uv lock`。",
+                                )
+                            )
+
+                expected_runtime_set = set(runtime_names)
+                if root_blocks_found == 0 and (expected_runtime_set or project_name):
+                    issues.append(
+                        CheckIssue(
+                            location="uv.lock",
+                            detail=f"uv.lock 缺少当前虚拟根项目条目（期望 {project_name or '<root>'}），无法核验 --frozen 安装边界",
+                            fix_hint="请重新运行 `uv lock` 恢复根项目锁文件声明。",
+                        )
+                    )
+                elif root_blocks_found > 1:
+                    issues.append(
+                        CheckIssue(
+                            location="uv.lock",
+                            detail=f"uv.lock 出现 {root_blocks_found} 个重复虚拟根项目条目，疑似锁文件异常",
+                            fix_hint="请重新运行 `uv lock` 生成干净的锁文件。",
+                        )
+                    )
+
+                for req_name in sorted(expected_runtime_set):
+                    if req_name not in locked_names:
+                        issues.append(
+                            CheckIssue(
+                                location="uv.lock",
+                                detail=f"运行期依赖 {req_name!r} 未锁定在 uv.lock 中",
+                                fix_hint="请运行 `uv lock` 同步更新 uv.lock。",
+                            )
+                        )
+                    elif root_locked_deps is not None and req_name not in root_locked_deps:
+                        issues.append(
+                            CheckIssue(
+                                location="uv.lock",
+                                detail=f"uv.lock 根项目未记录运行期依赖 {req_name!r}（可能修改 pyproject.toml 后未刷新锁文件）",
+                                fix_hint="请运行 `uv lock` 同步刷新 uv.lock。",
+                            )
+                        )
+
+                if root_locked_deps is not None:
+                    extra_locked_runtime = sorted(root_locked_deps - expected_runtime_set)
+                    for extra_name in extra_locked_runtime:
+                        issues.append(
+                            CheckIssue(
+                                location="uv.lock",
+                                detail=(
+                                    f"uv.lock 根项目包含 pyproject.toml 未声明的多余运行期依赖 {extra_name!r} "
+                                    "（可能经 uv sync --frozen 偷渡至生产容器）"
+                                ),
+                                fix_hint="请运行 `uv lock` 使 uv.lock 与 pyproject.toml 严格一致，严禁手改锁文件注入运行期依赖。",
+                            )
+                        )
+
+    duration = time.monotonic() - started
+    if issues:
+        return CheckResult(
+            name="依赖卫生与 ADR 0003 白名单守卫",
+            ok=False,
+            summary=f"发现 {len(issues)} 处依赖卫生或锁文件违规",
+            issues=tuple(issues),
+            duration_sec=duration,
+        )
+    runtime_label = ", ".join(sorted(set(runtime_names))) if runtime_names else "无"
+    return CheckResult(
+        name="依赖卫生与 ADR 0003 白名单守卫",
+        ok=True,
+        summary=f"运行期白名单 {len(set(runtime_names))} 项（{runtime_label}），开发组 {dev_count} 项，锁定 {locked_pkg_count} 个 PyPI 包，0 处违规",
+        duration_sec=duration,
+    )
+
+
+# 守卫 10：执行 git diff --check 与 git diff --cached --check，拦截尾随空白与冲突标记
 def check_git_diff(repo_root: Path) -> CheckResult:
     started = time.monotonic()
     git_bin = shutil.which("git")
@@ -1849,6 +2410,7 @@ def run_checks(
     results.append(check_chinese_comments(repo_root))
     results.append(check_type_ignore(repo_root))
     results.append(check_config_and_workflows(repo_root))
+    results.append(check_dependency_hygiene(repo_root))
     results.append(check_oss_privacy(repo_root))
     results.append(check_invisible_chars(repo_root))
     results.append(check_test_hygiene(repo_root))
@@ -1884,10 +2446,10 @@ def format_report(results: list[CheckResult]) -> str:
 
 # 解析命令行参数并执行一键体检，全部通过返回 0，任一项失败返回 1
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="My Helper v2 确定性一键体检脚本（零第三方依赖）。")
+    parser = argparse.ArgumentParser(description="My Helper v2 确定性一键体检脚本。")
     mode_group = parser.add_mutually_exclusive_group()
     mode_group.add_argument("--quick", action="store_true", help="快速模式：跳过覆盖率与离线检索，只跑 pytest 与全部静态检查。")
-    mode_group.add_argument("--static-only", action="store_true", help="纯静态模式：仅执行注释/类型忽略/配置/Workflow/隐私/隐形字符/测试卫生/断链/文档体积/git 守卫（供 CI 复用）。")
+    mode_group.add_argument("--static-only", action="store_true", help="纯静态模式：仅执行依赖卫生/注释/类型忽略/配置/Workflow/隐私/隐形字符/测试卫生/断链/文档体积/git 守卫（供 CI 复用）。")
     parser.add_argument("--repo-root", type=Path, default=REPO_ROOT, help="待检查的仓库根目录（默认为当前仓库）。")
     args = parser.parse_args(argv)
 
