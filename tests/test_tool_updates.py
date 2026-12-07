@@ -124,8 +124,21 @@ async def test_tool_update_live_streaming_auto_detach_and_telemetry_ignore() -> 
     observer = TelemetryObserver()
     updates: list[ToolUpdate] = []
     events: list[object] = []
+    upstream_received: list[str] = []
 
-    async with contextlib.aclosing(iter_react(llm, Context(messages=(UserMessage("开始构建"),)), reg)) as stream:
+    # 记录上游进度回调收到的片段以验证解绑后零滞后触发
+    def _record_upstream(chunk: str, *, stream: str = "stdout", details: object = None) -> None:
+        del details
+        upstream_received.append(f"{stream}:{chunk}")
+
+    async with contextlib.aclosing(
+        iter_react(
+            llm,
+            Context(messages=(UserMessage("开始构建"),)),
+            reg,
+            tool_context={"on_update": _record_upstream},
+        )
+    ) as stream:
         async for ev in stream:
             observer.on_event("s-upd", ev)
             events.append(ev)
@@ -151,9 +164,12 @@ async def test_tool_update_live_streaming_auto_detach_and_telemetry_ignore() -> 
     assert updates[0].details == {"stage": "init"}
     assert isinstance(events[-1], TurnEnd) and events[-1].reply == "构建完成"
 
-    # 工具执行结束后再调用残留的 on_update 引用必须是静默无副作用空操作（自动解绑）
+    # 工具执行结束后再调用残留的 on_update 引用必须是静默无副作用空操作（自动解绑，上游与队列均零滞后推送）
     assert len(leaked_callback) == 1
+    before_late = list(upstream_received)
+    assert len(before_late) == 4
     leaked_callback[0]("late-chunk-must-be-dropped", stream="stdout")
+    assert upstream_received == before_late
 
     # TelemetryObserver 忽略 ToolUpdate，回合统计精确无污染
     snap = observer.snapshot(session_key="s-upd")

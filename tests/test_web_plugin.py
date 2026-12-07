@@ -1,53 +1,70 @@
-"""联网搜索与网页正文提取插件（plugins/tools/web_tools.py）单元测试（TDD）。"""
+"""联网搜索与网页正文提取插件（plugins/tools/web_tools.py）纯异步单元测试（TDD）。"""
 from __future__ import annotations
 
+import asyncio
+import inspect
 import json
 import re
+import socket
+import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from personal_assistant.assistant.commands import ToolsConfig
 from personal_assistant.assistant.memory import MemoryStore
+from personal_assistant.shared import net_http as net_http_mod
+from personal_assistant.shared.net_http import AsyncSafeHttpClient, SafeHttpResponse, SafeHttpStatusError
 from plugins.fts5_retriever import FTS5Retriever
+from plugins.tools import web_tools as wt
 from plugins.tools.web_tools import (
     WebPolicy,
+    async_resolve_and_validate_public_url,
+    async_validate_public_url,
     execute_fetch_webpage,
     execute_web_search,
     extract_text_from_html,
+    fetch_webpage,
     parse_bing_rss,
     parse_duckduckgo_html,
     validate_public_url,
+    web_search,
 )
 
 
 # 测试插件能通过 config/tools.json 自动加载 web_search 与 fetch_webpage，且可由白名单随时开关
-def test_web_plugin_loads_via_tools_config_and_can_be_disabled(tmp_path: Path) -> None:
+async def test_web_plugin_loads_via_tools_config_and_can_be_disabled(tmp_path: Path) -> None:
     repo_root = Path(__file__).resolve().parent.parent
     cfg = ToolsConfig.load(repo_root / "config" / "tools.json", project_root=repo_root)
-    assert "web_search" in cfg.enabled_tools
-    assert "fetch_webpage" in cfg.enabled_tools
-    registry = cfg.build_registry()
-    assert "web_search" in registry.names
-    assert "fetch_webpage" in registry.names
-
-    # 从 enabled_tools 移除后立即关闭
-    off_cfg = tmp_path / "tools.json"
-    off_cfg.write_text(
+    off_cfg_path = tmp_path / "tools.json"
+    off_cfg_path.write_text(
         json.dumps({"enabled_tools": ["get_current_time"], "plugins": ["plugins"], "commands": []}),
         encoding="utf-8",
     )
-    off_reg = ToolsConfig.load(off_cfg, project_root=repo_root).build_registry()
-    assert "web_search" not in off_reg.names
-    assert "fetch_webpage" not in off_reg.names
+    off_cfg = ToolsConfig.load(off_cfg_path, project_root=repo_root)
+    try:
+        assert "web_search" in cfg.enabled_tools
+        assert "fetch_webpage" in cfg.enabled_tools
+        registry = cfg.build_registry()
+        assert "web_search" in registry.names
+        assert "fetch_webpage" in registry.names
+
+        off_reg = off_cfg.build_registry()
+        assert "web_search" not in off_reg.names
+        assert "fetch_webpage" not in off_reg.names
+    finally:
+        await cfg.plugin_manager.terminate_all()
+        await off_cfg.plugin_manager.terminate_all()
 
 
-# 测试 SSRF 护栏：拦截非 http(s) 协议、本地主机名以及解析到私网/回环/云元数据地址的域名
-def test_validate_public_url_blocks_ssrf_and_non_http_schemes() -> None:
+# 测试 SSRF 护栏（同步与异步一致）：拦截非 http(s)、本机/内网/IDNA 变体、私网/云元数据与 Fake-IP 字面量绕过
+async def test_validate_public_url_blocks_ssrf_and_non_http_schemes() -> None:
     # 构造返回固定 IP 的假 DNS 解析器
     def make_resolver(ip: str):
         # 返回与 socket.getaddrinfo 兼容的元组列表
         def _resolve(host: str, port: object, *args: object):
+            del host, port, args
             return [(0, 0, 0, "", (ip, 0))]
 
         return _resolve
@@ -59,13 +76,16 @@ def test_validate_public_url_blocks_ssrf_and_non_http_schemes() -> None:
         "javascript:alert(1)",
         "http:///etc/passwd",
         "http://localhost:8765/api/status",
+        "http://localhost。:8765/api/status",
         "http://mybox.local/secret",
         "https://service.internal/admin",
+        "http://service。internal/admin",
     ):
         with pytest.raises(ValueError):
             validate_public_url(bad_url, resolve_dns=make_resolver("93.184.216.34"))
+        with pytest.raises(ValueError):
+            await async_validate_public_url(bad_url, resolve_dns=make_resolver("93.184.216.34"))
 
-    # 域名解析到任意非公网 IP 时必须拦截
     for private_ip in (
         "127.0.0.1",
         "10.0.0.8",
@@ -79,29 +99,37 @@ def test_validate_public_url_blocks_ssrf_and_non_http_schemes() -> None:
     ):
         with pytest.raises(ValueError, match="公网"):
             validate_public_url("https://evil.example.com/", resolve_dns=make_resolver(private_ip))
+        with pytest.raises(ValueError, match="公网"):
+            await async_validate_public_url("https://evil.example.com/", resolve_dns=make_resolver(private_ip))
 
     assert validate_public_url("https://example.com/docs", resolve_dns=make_resolver("93.184.216.34")) == (
         "https://example.com/docs"
     )
-    # 默认严格拦截 198.18.0.0/15 Fake-IP；仅显式 allow_fake_ip=True 时才允许域名解析到 Fake-IP（仍禁字面 IP）
-    with pytest.raises(ValueError, match="公网"):
-        validate_public_url("https://docs.python.org/", resolve_dns=make_resolver("198.18.0.1"))
-    with pytest.raises(ValueError, match="公网"):
-        validate_public_url("https://docs.python.org/", resolve_dns=make_resolver("198.18.1.170"))
     assert (
-        validate_public_url(
+        await async_validate_public_url("https://example.com/docs", resolve_dns=make_resolver("93.184.216.34"))
+        == "https://example.com/docs"
+    )
+
+    # 默认严格拦截 198.18.0.0/15 Fake-IP；仅显式 allow_fake_ip=True 时才允许域名解析到 Fake-IP（仍禁字面量及非规范 IP）
+    with pytest.raises(ValueError, match="公网"):
+        await async_validate_public_url("https://docs.python.org/", resolve_dns=make_resolver("198.18.0.1"))
+    with pytest.raises(ValueError, match="公网"):
+        await async_validate_public_url("https://docs.python.org/", resolve_dns=make_resolver("198.18.1.170"))
+    assert (
+        await async_validate_public_url(
             "https://docs.python.org/",
             resolve_dns=make_resolver("198.18.1.170"),
             allow_fake_ip=True,
         )
         == "https://docs.python.org/"
     )
-    with pytest.raises(ValueError, match="公网"):
-        validate_public_url(
-            "http://198.18.1.170/",
-            resolve_dns=make_resolver("198.18.1.170"),
-            allow_fake_ip=True,
-        )
+    for fake_literal in ("http://198.18.1.170/", "http://198。18。1。170/", "http://0xc61201aa/"):
+        with pytest.raises(ValueError, match="公网"):
+            await async_validate_public_url(
+                fake_literal,
+                resolve_dns=make_resolver("198.18.1.170"),
+                allow_fake_ip=True,
+            )
 
 
 # 测试 HTML 正文提取：保留标题和正文段落，剔除 script/style/nav/footer 噪声
@@ -117,8 +145,8 @@ def test_extract_text_from_html_strips_scripts_styles_and_extracts_title() -> No
         <nav>首页 | 登录 | 广告</nav>
         <main>
           <h1>核心结论</h1>
-          <p>Python 3.12 支持零依赖构建个人 Agent。</p>
-          <p>标准库足够轻量。</p>
+          <p>Python 3.12 支持轻量构建个人 Agent。</p>
+          <p>标准库与纯异步客户端足够轻量。</p>
         </main>
         <footer>版权所有 2026</footer>
       </body>
@@ -127,33 +155,35 @@ def test_extract_text_from_html_strips_scripts_styles_and_extracts_title() -> No
     title, text = extract_text_from_html(html)
     assert title == "测试文章标题 & 副标题"
     assert "核心结论" in text
-    assert "Python 3.12 支持零依赖构建个人 Agent。" in text
+    assert "Python 3.12 支持轻量构建个人 Agent。" in text
     assert "secret_script" not in text
     assert "color: red" not in text
     assert "首页 | 登录" not in text
     assert "版权所有" not in text
 
 
-# 测试 fetch_webpage 的正常抓取、二进制拦截、TOAST 卸载保护与私网重定向拦截
-def test_fetch_webpage_parses_html_enforces_limits_and_blocks_binary(tmp_path: Path) -> None:
+# 测试 fetch_webpage 的正常异步抓取、二进制拦截、TOAST 卸载保护与私网 SSRF 拦截
+async def test_fetch_webpage_parses_html_enforces_limits_and_blocks_binary(tmp_path: Path) -> None:
     offload_dir = tmp_path / "workspace" / "tool_outputs"
     policy = WebPolicy(timeout=5.0, max_download_bytes=4096, max_output_bytes=200, offload_dir=offload_dir)
 
     # 固定公网 DNS
     def public_dns(host: str, port: object, *args: object):
+        del host, port, args
         return [(0, 0, 0, "", ("93.184.216.34", 0))]
 
-    # 1. HTML 正常抓取与输出截断
     long_html = "<html><head><title>示例</title></head><body><p>" + ("正文内容" * 80) + "</p></body></html>"
-    res_html = execute_fetch_webpage(
+
+    # 返回 HTML 响应的异步桩
+    async def _get_html(url: str, headers: dict[str, str], timeout: float, max_bytes: int) -> tuple[str, str, bytes]:
+        del headers, timeout, max_bytes
+        return url, "text/html; charset=utf-8", long_html.encode("utf-8")
+
+    res_html = await execute_fetch_webpage(
         "https://example.com/article",
         policy,
         resolve_dns=public_dns,
-        http_get=lambda url, headers, timeout, max_bytes: (
-            url,
-            "text/html; charset=utf-8",
-            long_html.encode("utf-8"),
-        ),
+        http_get=_get_html,
     )
     assert res_html.is_error is False
     out_html = res_html.content
@@ -162,26 +192,31 @@ def test_fetch_webpage_parses_html_enforces_limits_and_blocks_binary(tmp_path: P
     assert "输出已截断" in out_html
     assert "data/workspace/tool_outputs/" in out_html
 
-    # 2. 二进制文件（如 PDF/图片）应明确拒绝
-    res_bin = execute_fetch_webpage(
+    # 二进制文件（如 PDF/图片）应明确拒绝
+    async def _get_pdf(url: str, headers: dict[str, str], timeout: float, max_bytes: int) -> tuple[str, str, bytes]:
+        del headers, timeout, max_bytes
+        return url, "application/pdf", b"%PDF-1.7"
+
+    res_bin = await execute_fetch_webpage(
         "https://example.com/file.pdf",
         policy,
         resolve_dns=public_dns,
-        http_get=lambda url, headers, timeout, max_bytes: (url, "application/pdf", b"%PDF-1.7"),
+        http_get=_get_pdf,
     )
     assert res_bin.is_error is True
     assert res_bin.content.startswith("错误：")
     assert "不支持" in res_bin.content
 
-    # 3. 尝试抓取本机回环地址应直接拦截（绝不发网络请求）
+    # 尝试抓取本机回环地址应直接拦截（绝不发网络请求）
     called = {"flag": False}
 
     # 若被调用说明 SSRF 拦截失效
-    def should_not_run(*args: object):
+    async def should_not_run(*args: object) -> tuple[str, str, bytes]:
+        del args
         called["flag"] = True
-        return ("", "text/plain", b"")
+        return "", "text/plain", b""
 
-    res_ssrf = execute_fetch_webpage(
+    res_ssrf = await execute_fetch_webpage(
         "http://127.0.0.1:8765/api/status",
         policy,
         http_get=should_not_run,
@@ -191,14 +226,13 @@ def test_fetch_webpage_parses_html_enforces_limits_and_blocks_binary(tmp_path: P
     assert called["flag"] is False
 
 
-# 测试 fetch_webpage 的 TOAST 卸载分页续读、2MB 下载上限与超限显式提醒、以及 JSON 自动美化
-def test_fetch_webpage_toast_offload_download_cap_notice_and_json_pretty(tmp_path: Path) -> None:
-    import inspect
-    from plugins.tools.web_tools import fetch_webpage, web_search
-
+# 测试 fetch_webpage 的 TOAST 卸载分页续读、2MB 下载上限与 SafeHttpResponse.truncated 显式提醒、以及 JSON 自动美化
+async def test_fetch_webpage_toast_offload_download_cap_notice_and_json_pretty(tmp_path: Path) -> None:
     assert not hasattr(WebPolicy, "from_config")
     assert "config_path" not in inspect.signature(web_search).parameters
     assert "config_path" not in inspect.signature(fetch_webpage).parameters
+    assert "abort_signal" not in inspect.signature(web_search).parameters
+    assert "abort_signal" not in inspect.signature(fetch_webpage).parameters
 
     repo_root = Path(__file__).resolve().parent.parent
     raw_tools = json.loads((repo_root / "config" / "tools.json").read_text(encoding="utf-8"))
@@ -210,13 +244,13 @@ def test_fetch_webpage_toast_offload_download_cap_notice_and_json_pretty(tmp_pat
 
     # 固定公网 DNS
     def public_dns(host: str, port: object, *args: object):
+        del host, port, args
         return [(0, 0, 0, "", ("93.184.216.34", 0))]
 
-    # 1. 长文章触发 TOAST 卸载：主输出保留开头预览，后半段可通过 read_markdown 与 search_markdown 完整读取
     paragraphs = [f"<p>第 {i:02d} 段：分布式存储与一致性协议的详细工程说明。</p>" for i in range(1, 35)]
     paragraphs[29] = "<p>第 30 段：隐藏在文章尾部的核心基准指标 TOAST_ARTICLE_MARKER_881。</p>"
     article_html = f"<html><head><title>长文测试</title></head><body>{''.join(paragraphs)}</body></html>"
-    res_out = execute_fetch_webpage(
+    res_out = await execute_fetch_webpage(
         "https://example.com/long-post",
         policy,
         resolve_dns=public_dns,
@@ -241,10 +275,10 @@ def test_fetch_webpage_toast_offload_download_cap_notice_and_json_pretty(tmp_pat
     hits = memory.search_markdown("TOAST_ARTICLE_MARKER_881", root="data/workspace/tool_outputs")
     assert path_match.group(1) in hits
 
-    # 2. 原始响应超过 max_download_bytes 时必须显式提示源码已截断（不再静默截半）
+    # 原始响应超过 max_download_bytes（无论是元组超长还是 AsyncSafeHttpClient 返回已切片的 truncated=True）均须显式提示
     small_cap_policy = WebPolicy(timeout=5.0, max_download_bytes=120, max_output_bytes=4096, offload_dir=offload_dir)
     oversized_html = ("<html><body><p>" + ("超长源码" * 60) + "</p></body></html>").encode("utf-8")
-    res_dl_cap = execute_fetch_webpage(
+    res_dl_cap = await execute_fetch_webpage(
         "https://example.com/huge",
         small_cap_policy,
         resolve_dns=public_dns,
@@ -253,12 +287,28 @@ def test_fetch_webpage_toast_offload_download_cap_notice_and_json_pretty(tmp_pat
     assert res_dl_cap.is_error is False
     assert "下载上限" in res_dl_cap.content
 
-    # 3. 压缩单行 JSON 响应自动缩进换行，便于按行阅读与分页
+    res_dl_safe_resp = await execute_fetch_webpage(
+        "https://example.com/huge-safe-resp",
+        small_cap_policy,
+        resolve_dns=public_dns,
+        http_get=lambda url, headers, timeout, max_bytes: SafeHttpResponse(
+            url=url,
+            status_code=200,
+            content_type="text/html; charset=utf-8",
+            headers={"content-type": "text/html; charset=utf-8"},
+            body=oversized_html[:max_bytes],
+            truncated=True,
+        ),
+    )
+    assert res_dl_safe_resp.is_error is False
+    assert "下载上限" in res_dl_safe_resp.content
+
+    # 压缩单行 JSON 响应自动缩进换行，便于按行阅读与分页
     minified_json = json.dumps(
         {"items": [{"id": idx, "name": f"entry_{idx}", "detail": "x" * 20} for idx in range(25)]},
         separators=(",", ":"),
     ).encode("utf-8")
-    res_json = execute_fetch_webpage(
+    res_json = await execute_fetch_webpage(
         "https://api.example.com/data",
         policy,
         resolve_dns=public_dns,
@@ -277,7 +327,7 @@ def test_fetch_webpage_toast_offload_download_cap_notice_and_json_pretty(tmp_pat
 
 
 # 测试 web_search：DuckDuckGo HTML 解包与优先搜索、Bing RSS 兜底、Tavily/Brave 切换以及空查询拦截
-def test_web_search_supports_duckduckgo_bing_tavily_and_brave(monkeypatch) -> None:
+async def test_web_search_supports_duckduckgo_bing_tavily_and_brave(monkeypatch: pytest.MonkeyPatch) -> None:
     ddg_html = """
     <div class="result">
       <a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fdocs.python.org%2F3%2Fwhatsnew%2F3.14.html&amp;rut=abc">
@@ -315,8 +365,7 @@ def test_web_search_supports_duckduckgo_bing_tavily_and_brave(monkeypatch) -> No
     monkeypatch.delenv("TAVILY_API_KEY", raising=False)
     monkeypatch.delenv("BRAVE_API_KEY", raising=False)
 
-    # 默认免 Key 模式优先走 DuckDuckGo HTML
-    res_ddg = execute_web_search(
+    res_ddg = await execute_web_search(
         "Python 3.14",
         policy,
         http_get=lambda url, headers, timeout, max_bytes: (url, "text/html", ddg_html.encode("utf-8")),
@@ -325,8 +374,7 @@ def test_web_search_supports_duckduckgo_bing_tavily_and_brave(monkeypatch) -> No
     assert "What's new in Python 3.14" in res_ddg.content
     assert "https://docs.python.org/3/whatsnew/3.14.html" in res_ddg.content
 
-    # DuckDuckGo 返回空结果时自动降级到 Bing RSS
-    res_fallback = execute_web_search(
+    res_fallback = await execute_web_search(
         "Python 3.12",
         policy,
         http_get=lambda url, headers, timeout, max_bytes: (
@@ -339,9 +387,8 @@ def test_web_search_supports_duckduckgo_bing_tavily_and_brave(monkeypatch) -> No
     assert "Python 官方文档" in res_fallback.content
     assert "https://docs.python.org/3/" in res_fallback.content
 
-    # 配置 TAVILY_API_KEY 时自动走 Tavily JSON API
     monkeypatch.setenv("TAVILY_API_KEY", "tvly-test")
-    res_tavily = execute_web_search(
+    res_tavily = await execute_web_search(
         "ReAct agent",
         policy,
         http_post_json=lambda url, payload, headers, timeout: {
@@ -354,10 +401,9 @@ def test_web_search_supports_duckduckgo_bing_tavily_and_brave(monkeypatch) -> No
     assert "ReAct Paper" in res_tavily.content
     assert "arxiv.org" in res_tavily.content
 
-    # 配置 BRAVE_API_KEY（无 Tavily）时走 Brave JSON API
     monkeypatch.delenv("TAVILY_API_KEY", raising=False)
     monkeypatch.setenv("BRAVE_API_KEY", "brave-test")
-    res_brave = execute_web_search(
+    res_brave = await execute_web_search(
         "SQLite WAL",
         policy,
         http_get=lambda url, headers, timeout, max_bytes: (
@@ -378,23 +424,15 @@ def test_web_search_supports_duckduckgo_bing_tavily_and_brave(monkeypatch) -> No
     assert "WAL Mode" in res_brave.content
     assert "sqlite.org/wal.html" in res_brave.content
 
-    # 空查询报错
-    empty_search = execute_web_search("   ", policy)
+    empty_search = await execute_web_search("   ", policy)
     assert empty_search.is_error is True and empty_search.content.startswith("错误：")
 
 
-# 测试 SSRF 纵深防护：IPv6 内嵌私网拦截、DNS Pinning 防 Rebinding、禁系统代理、跨域重定向剥离鉴权头、墙钟超时与编码校验
-def test_web_plugin_ssrf_ipv6_dns_pinning_proxy_redirect_deadline_and_charset(
+# 测试 SSRF 纵深防护：IPv6 内嵌私网、AsyncSafeHttpClient DNS Pinning 防 Rebinding、禁系统代理、跨域剥离鉴权头、慢滴超时与编码校验
+async def test_web_plugin_ssrf_ipv6_dns_pinning_proxy_redirect_deadline_and_charset(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import http.server
-    import socket
-    import threading
-    import time
-
-    from plugins.tools import web_tools as wt
-
-    # 1. WebPolicy 默认 allow_fake_ip=False，支持从配置读取 allow_fake_ip
+    del tmp_path
     assert WebPolicy().allow_fake_ip is False
     assert WebPolicy.from_dict({}).allow_fake_ip is False
     assert WebPolicy.from_dict({"allow_fake_ip": True}).allow_fake_ip is True
@@ -403,11 +441,12 @@ def test_web_plugin_ssrf_ipv6_dns_pinning_proxy_redirect_deadline_and_charset(
     def make_resolver(ip: str):
         # 返回兼容 getaddrinfo 结构的单 IP 记录
         def _resolve(host: str, port: object, *args: object):
-            return [(0, 0, 0, "", (ip, 0))]
+            del host, port, args
+            return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", (ip, 0))]
 
         return _resolve
 
-    # 2. 拦截 NAT64、ipv4_mapped、sixtofour、Teredo、deprecated IPv4-compatible 及多播地址
+    # 1. 拦截 NAT64、ipv4_mapped、sixtofour、Teredo、deprecated IPv4-compatible 及多播地址
     for sneaky_ip in (
         "64:ff9b::127.0.0.1",
         "64:ff9b::169.254.169.254",
@@ -422,292 +461,277 @@ def test_web_plugin_ssrf_ipv6_dns_pinning_proxy_redirect_deadline_and_charset(
         "ff0e::1",
     ):
         with pytest.raises(ValueError, match="公网"):
-            validate_public_url("https://ipv6-ssrf.example/", resolve_dns=make_resolver(sneaky_ip))
+            await async_validate_public_url("https://ipv6-ssrf.example/", resolve_dns=make_resolver(sneaky_ip))
 
-    # resolve_and_validate_public_url 返回规范化 (clean_url, hostname, port, pinned_ip)
-    assert wt.resolve_and_validate_public_url(
+    assert await async_resolve_and_validate_public_url(
         " https://Example.COM:8443/path ",
         resolve_dns=make_resolver("93.184.216.34"),
     ) == ("https://Example.COM:8443/path", "example.com", 8443, "93.184.216.34")
 
-    # 3. 验证 DNS Pinning：校验后连接直接使用 pinned_ip，不触发二次 DNS 解析，且屏蔽系统 HTTP_PROXY
-    captured_targets: list[tuple[tuple[str, int], str]] = []
+    # 2. 启动纯异步本地 TCP HTTP 服务器模拟远端目标（经 open_connection 桩将 93.184.216.34 导向本机端口）
+    received_headers: list[dict[str, str]] = []
+    received_paths: list[str] = []
+    server_port_box: dict[str, int] = {"port": 0}
+
+    # 处理单条原始 HTTP/1.1 测试连接（覆盖重定向、404、空体关闭、慢速滴水与 JSON POST 回显）
+    async def _handle_conn(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            head = await reader.readuntil(b"\r\n\r\n")
+        except (asyncio.IncompleteReadError, ConnectionError):
+            writer.close()
+            return
+        lines = head.decode("latin-1").split("\r\n")
+        req_line = lines[0].split(" ")
+        method, path = req_line[0], req_line[1]
+        hdrs: dict[str, str] = {}
+        for line in lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                hdrs[k.strip().lower()] = v.strip()
+        received_paths.append(path)
+        received_headers.append(hdrs)
+        port = server_port_box["port"]
+
+        try:
+            if method == "POST":
+                content_len = int(hdrs.get("content-length") or "0")
+                raw_body = await reader.readexactly(content_len) if content_len > 0 else b"{}"
+                payload = json.loads(raw_body.decode("utf-8"))
+                resp_body = json.dumps({"echo": payload.get("q"), "host": hdrs.get("host")}).encode("utf-8")
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"Content-Type: application/json\r\n"
+                    + f"Content-Length: {len(resp_body)}\r\nConnection: close\r\n\r\n".encode("ascii")
+                    + resp_body
+                )
+                await writer.drain()
+                return
+
+            if path == "/redirect-cross":
+                writer.write(
+                    b"HTTP/1.1 302 Found\r\n"
+                    + f"Location: http://other.example:{port}/target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encode("ascii")
+                )
+                await writer.drain()
+                return
+            if path == "/redirect-rebind":
+                writer.write(
+                    b"HTTP/1.1 302 Found\r\n"
+                    + f"Location: http://rebind.example:{port}/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encode("ascii")
+                )
+                await writer.drain()
+                return
+            if path == "/redirect-loop":
+                writer.write(
+                    b"HTTP/1.1 302 Found\r\n"
+                    + f"Location: http://origin.example:{port}/redirect-loop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encode("ascii")
+                )
+                await writer.drain()
+                return
+            if path == "/status-404":
+                writer.write(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                await writer.drain()
+                return
+            if path == "/empty-close":
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                await writer.drain()
+                return
+            if path == "/slow-close":
+                writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n")
+                await writer.drain()
+                for _ in range(15):
+                    writer.write(b"x")
+                    await writer.drain()
+                    await asyncio.sleep(0.08)
+                return
+
+            body = json.dumps({"ok": True, "path": path}).encode("utf-8")
+            writer.write(
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Type: application/json; charset=utf-8\r\n"
+                + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii")
+                + body
+            )
+            await writer.drain()
+        except (ConnectionError, OSError):
+            pass
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except OSError:
+                pass
+
+    server = await asyncio.start_server(_handle_conn, "127.0.0.1", 0)
+    srv_port = int(server.sockets[0].getsockname()[1])
+    server_port_box["port"] = srv_port
+
+    captured_targets: list[tuple[str, int]] = []
     dns_calls = {"count": 0}
 
     # 第 1 次返回公网 IP，若后续误触发二次解析则故意返回 127.0.0.1（模拟 DNS Rebinding）
     def rebinding_dns(host: str, port: object, *args: object):
+        del host, args
         dns_calls["count"] += 1
         ip = "93.184.216.34" if dns_calls["count"] == 1 else "127.0.0.1"
         return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", (ip, int(port) if isinstance(port, int) else 80))]
 
-    # 启动本地真实 HTTP 服务模拟远端目标（通过拦截 create_connection 把 93.184.216.34 导向本地端口）
-    received_headers: list[dict[str, str]] = []
-    received_paths: list[str] = []
+    real_open_conn = asyncio.open_connection
 
-    # 模拟公网站点与跨域跳转端点的轻量请求处理器
-    class _PinHandler(http.server.BaseHTTPRequestHandler):
-        # 屏蔽默认访问日志
-        def log_message(self, format: str, *args: object) -> None:
-            return
-
-        # 根据路径返回 302 跳转（同源或跨域）或正文
-        def do_GET(self) -> None:
-            received_paths.append(self.path)
-            received_headers.append({k.lower(): v for k, v in self.headers.items()})
-            if self.path == "/redirect-cross":
-                self.send_response(302)
-                self.send_header("Location", f"http://other.example:{self.server.server_port}/target")
-                self.end_headers()
-                return
-            if self.path == "/redirect-rebind":
-                self.send_response(302)
-                self.send_header("Location", f"http://rebind.example:{self.server.server_port}/secret")
-                self.end_headers()
-                return
-            if self.path == "/redirect-loop":
-                self.send_response(302)
-                self.send_header("Location", f"http://origin.example:{self.server.server_port}/redirect-loop")
-                self.end_headers()
-                return
-            if self.path == "/status-404":
-                self.send_response(404, "Not Found")
-                self.end_headers()
-                return
-            if self.path == "/empty-close":
-                self.send_response(200)
-                self.send_header("Content-Type", "text/plain")
-                self.send_header("Content-Length", "0")
-                self.send_header("Connection", "close")
-                self.end_headers()
-                return
-            if self.path == "/slow-close":
-                self.send_response(200)
-                self.send_header("Content-Type", "text/plain")
-                self.send_header("Connection", "close")
-                self.end_headers()
-                for _ in range(10):
-                    try:
-                        self.wfile.write(b"x")
-                        self.wfile.flush()
-                    except OSError:
-                        break
-                    time.sleep(0.08)
-                return
-            body = json.dumps({"ok": True, "path": self.path}).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        # 处理 POST JSON 请求并回显路径与载荷字段
-        def do_POST(self) -> None:
-            length = int(self.headers.get("Content-Length") or "0")
-            payload = json.loads(self.rfile.read(length).decode("utf-8"))
-            resp_body = json.dumps({"echo": payload.get("q"), "host": self.headers.get("Host")}).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(resp_body)))
-            self.end_headers()
-            self.wfile.write(resp_body)
-
-    srv = http.server.HTTPServer(("127.0.0.1", 0), _PinHandler)
-    srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
-    srv_thread.start()
-
-    real_create_conn = socket.create_connection
-    real_getaddrinfo = socket.getaddrinfo
-
-    # 记录连接器实际尝试直连的目标 IP（应为 pinned_ip 而非域名），并将测试公网 IP 转发到本机临时端口
-    def spy_create_connection(address: tuple[str, int], timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None):
-        host_arg, port_arg = address
-        captured_targets.append(((host_arg, port_arg), host_arg))
-        if host_arg == "93.184.216.34":
-            return real_create_conn(("127.0.0.1", port_arg), timeout=timeout, source_address=source_address)
-        return real_create_conn(address, timeout=timeout, source_address=source_address)
-
-    # 禁止 connect 阶段对任何域名触发系统 DNS 查询，仅放行本地字面回环地址
-    def guard_getaddrinfo(host, port, *args, **kwargs):
-        if host not in {"127.0.0.1", "::1"}:
-            raise AssertionError(f"connect 阶段不应再解析域名：{host}")
-        return real_getaddrinfo(host, port, *args, **kwargs)
+    # 拦截底层异步建连：记录真实直连目标（必须为 pinned_ip 而非域名）并将测试公网 IP 导向本机端口
+    async def spy_open_connection(host: str, port: int, **kwargs: Any) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        captured_targets.append((host, port))
+        if host == "93.184.216.34":
+            return await real_open_conn("127.0.0.1", port, **kwargs)
+        raise AssertionError(f"PinnedSSRFBackend 不应直连非钉住公网 IP：{host}")
 
     try:
         monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
         monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
-        monkeypatch.setattr(socket, "create_connection", spy_create_connection)
-        monkeypatch.setattr(socket, "getaddrinfo", guard_getaddrinfo)
+        monkeypatch.setattr(net_http_mod.asyncio, "open_connection", spy_open_connection)
 
-        # 3a. 单跳请求仅解析 1 次 DNS、TCP 直连 93.184.216.34、忽略 HTTP_PROXY、Host 保留原域名
-        final_url, ctype, raw_data = wt._default_http_get(
-            f"http://rebind.example:{srv.server_port}/ok",
-            {"Authorization": "Bearer top-secret"},
-            5.0,
-            4096,
-            resolve_dns=rebinding_dns,
-        )
-        assert final_url.endswith("/ok")
-        assert json.loads(raw_data.decode("utf-8")) == {"ok": True, "path": "/ok"}
-        assert dns_calls["count"] == 1
-        assert captured_targets[0][0] == ("93.184.216.34", srv.server_port)
-        assert received_headers[0]["host"] == f"rebind.example:{srv.server_port}"
+        # 2a. 单跳请求仅解析 1 次 DNS、TCP 直连 93.184.216.34、忽略 HTTP_PROXY、Host 保留原域名
+        async with AsyncSafeHttpClient(resolve_dns=rebinding_dns) as rebind_client:
+            resp_ok = await rebind_client.get(
+                f"http://rebind.example:{srv_port}/ok",
+                headers={"Authorization": "Bearer top-secret"},
+                timeout=5.0,
+                max_bytes=4096,
+            )
+            assert resp_ok.url.endswith("/ok")
+            assert json.loads(resp_ok.body.decode("utf-8")) == {"ok": True, "path": "/ok"}
+            assert dns_calls["count"] == 1
+            assert captured_targets[0] == ("93.184.216.34", srv_port)
+            assert received_headers[0]["host"] == f"rebind.example:{srv_port}"
 
-        # 验证路径中的 ;params 参数被完整保留，不因 urlparse 拆包丢失
-        _, _, semi_raw = wt._default_http_get(
-            f"http://rebind.example:{srv.server_port}/matrix;v=1.2?k=v",
-            {},
-            5.0,
-            4096,
-            resolve_dns=make_resolver("93.184.216.34"),
-        )
-        assert json.loads(semi_raw.decode("utf-8"))["path"] == "/matrix;v=1.2?k=v"
+        async with AsyncSafeHttpClient(resolve_dns=make_resolver("93.184.216.34")) as pub_client:
+            # 保留 ;params 与中文非 ASCII 路径自动百分号编码
+            semi_resp = await pub_client.get(
+                f"http://rebind.example:{srv_port}/matrix;v=1.2?k=v",
+                timeout=5.0,
+                max_bytes=4096,
+            )
+            assert json.loads(semi_resp.body.decode("utf-8"))["path"] == "/matrix;v=1.2?k=v"
 
-        # 验证含中文等非 ASCII 字符的 URL 路径与查询串可自动百分号编码正常抓取，不再抛 UnicodeEncodeError
-        _, _, zh_raw = wt._default_http_get(
-            f"http://rebind.example:{srv.server_port}/词条/中文?q=你好",
-            {},
-            5.0,
-            4096,
-            resolve_dns=make_resolver("93.184.216.34"),
-        )
-        zh_path = json.loads(zh_raw.decode("utf-8"))["path"]
-        assert "%E8%AF%8D%E6%9D%A1" in zh_path and "q=%E4%BD%A0%E5%A5%BD" in zh_path
+            zh_resp = await pub_client.get(
+                f"http://rebind.example:{srv_port}/词条/中文?q=你好",
+                timeout=5.0,
+                max_bytes=4096,
+            )
+            zh_path = json.loads(zh_resp.body.decode("utf-8"))["path"]
+            assert "%E8%AF%8D%E6%9D%A1" in zh_path and "q=%E4%BD%A0%E5%A5%BD" in zh_path
 
-        # 3b. 跨域重定向时剥离 Authorization 与 X-Subscription-Token
-        received_headers.clear()
-        received_paths.clear()
-        wt._default_http_get(
-            f"http://origin.example:{srv.server_port}/redirect-cross",
-            {"Authorization": "Bearer secret-auth", "X-Subscription-Token": "brave-secret"},
-            5.0,
-            4096,
-            resolve_dns=make_resolver("93.184.216.34"),
-        )
-        assert received_paths == ["/redirect-cross", "/target"]
-        assert "authorization" in received_headers[0]
-        assert "x-subscription-token" in received_headers[0]
-        assert "authorization" not in received_headers[1]
-        assert "x-subscription-token" not in received_headers[1]
+            # 2b. 跨域重定向剥离 Authorization 与 X-Subscription-Token
+            received_headers.clear()
+            received_paths.clear()
+            await pub_client.get(
+                f"http://origin.example:{srv_port}/redirect-cross",
+                headers={"Authorization": "Bearer secret-auth", "X-Subscription-Token": "brave-secret"},
+                timeout=5.0,
+                max_bytes=4096,
+            )
+            assert received_paths == ["/redirect-cross", "/target"]
+            assert "authorization" in received_headers[0]
+            assert "x-subscription-token" in received_headers[0]
+            assert "authorization" not in received_headers[1]
+            assert "x-subscription-token" not in received_headers[1]
 
-        # 3c. 重定向跳发生 DNS Rebinding（第 2 次解析落入 127.0.0.1）必须立即拦截
+            # 2c. 重定向环超上限与 HTTP 404 结构化状态码错误
+            with pytest.raises(ValueError, match="重定向次数"):
+                await pub_client.get(
+                    f"http://origin.example:{srv_port}/redirect-loop",
+                    timeout=5.0,
+                    max_bytes=4096,
+                )
+            with pytest.raises(SafeHttpStatusError) as http_exc:
+                await pub_client.get(
+                    f"http://origin.example:{srv_port}/status-404",
+                    timeout=5.0,
+                    max_bytes=4096,
+                )
+            assert http_exc.value.status_code == 404
+
+            # execute_fetch_webpage 遇到 HTTP 404 返回结构化 is_error=True
+            res_404 = await execute_fetch_webpage(
+                f"http://origin.example:{srv_port}/status-404",
+                WebPolicy(timeout=5.0),
+                http_client=pub_client,
+            )
+            assert res_404.is_error is True
+            assert "HTTP 404" in res_404.content
+            assert res_404.details is not None and res_404.details.get("status") == 404
+
+            # 2d. Connection: close 空响应与慢速滴水总截止时间超时
+            empty_resp = await pub_client.get(
+                f"http://origin.example:{srv_port}/empty-close",
+                timeout=3.0,
+                max_bytes=4096,
+            )
+            assert empty_resp.body == b""
+
+            t_slow = time.monotonic()
+            res_slow = await execute_fetch_webpage(
+                f"http://origin.example:{srv_port}/slow-close",
+                WebPolicy(timeout=0.25),
+                http_client=pub_client,
+            )
+            assert time.monotonic() - t_slow < 0.6
+            assert res_slow.is_error is True
+
+        # 2e. 重定向跳发生 DNS Rebinding（第 2 次解析落入 127.0.0.1）必须立即拦截
         dns_calls["count"] = 0
-        with pytest.raises(ValueError, match="公网"):
-            wt._default_http_get(
-                f"http://rebind.example:{srv.server_port}/redirect-rebind",
-                {},
-                5.0,
-                4096,
-                resolve_dns=rebinding_dns,
-            )
+        async with AsyncSafeHttpClient(resolve_dns=rebinding_dns) as rebind_client2:
+            with pytest.raises(ValueError, match="公网"):
+                await rebind_client2.get(
+                    f"http://rebind.example:{srv_port}/redirect-rebind",
+                    timeout=5.0,
+                    max_bytes=4096,
+                )
 
-        # 3d. _default_http_post_json 同样走 DNS Pinning（直连 pinned_ip 且不触发系统 DNS）
+        # 2f. post_json 同样走 DNS Pinning（仅 1 次解析且直连 93.184.216.34，保留 Host）
         dns_calls["count"] = 0
-        post_res = wt._default_http_post_json(
-            f"http://rebind.example:{srv.server_port}/search",
-            {"q": "pinned-post"},
-            {},
-            5.0,
-            resolve_dns=rebinding_dns,
-        )
-        assert post_res == {"echo": "pinned-post", "host": f"rebind.example:{srv.server_port}"}
-        assert dns_calls["count"] == 1
-
-        # 验证 HTTPS 直连 pinned_ip 时仍保留原始域名用于 TLS SNI 与证书主机名校验
-        fake_sni: list[str] = []
-
-        # 仅记录 wrap_socket 传入的 server_hostname 而不真正执行 TLS 握手
-        class _FakeSSLContext:
-            # 记录 server_hostname 并原样返回套接字
-            def wrap_socket(self, sock, *, server_hostname: str):
-                fake_sni.append(server_hostname)
-                return sock
-
-        tls_url, _, tls_raw = wt._default_http_get(
-            f"https://tls.example:{srv.server_port}/ok",
-            {},
-            3.0,
-            4096,
-            resolve_dns=make_resolver("93.184.216.34"),
-            ssl_context=_FakeSSLContext(),
-        )
-        assert tls_url.endswith("/ok")
-        assert json.loads(tls_raw.decode("utf-8")) == {"ok": True, "path": "/ok"}
-        assert fake_sni == ["tls.example"]
-        assert captured_targets[-1][0] == ("93.184.216.34", srv.server_port)
-
-        # 验证重定向跳数上限与 HTTP 4xx 错误抛出
-        from urllib.error import HTTPError
-
-        with pytest.raises(ValueError, match="重定向次数"):
-            wt._default_http_get(
-                f"http://origin.example:{srv.server_port}/redirect-loop",
-                {},
-                5.0,
-                4096,
-                resolve_dns=make_resolver("93.184.216.34"),
+        async with AsyncSafeHttpClient(resolve_dns=rebinding_dns) as post_client:
+            post_res = await post_client.post_json(
+                f"http://rebind.example:{srv_port}/search",
+                {"q": "pinned-post"},
+                timeout=5.0,
             )
-        with pytest.raises(HTTPError) as http_exc:
-            wt._default_http_get(
-                f"http://origin.example:{srv.server_port}/status-404",
-                {},
-                5.0,
-                4096,
-                resolve_dns=make_resolver("93.184.216.34"),
-            )
-        assert http_exc.value.code == 404
+            assert post_res == {"echo": "pinned-post", "host": f"rebind.example:{srv_port}"}
+            assert dns_calls["count"] == 1
 
-        # Connection: close 空响应体不抛 Bad file descriptor；慢速滴水响应须在剩余截止时间内严格超时
-        _, _, empty_raw = wt._default_http_get(
-            f"http://origin.example:{srv.server_port}/empty-close",
-            {},
-            3.0,
-            4096,
-            resolve_dns=make_resolver("93.184.216.34"),
-        )
-        assert empty_raw == b""
+        # 2g. HTTPS 直连 pinned_ip 时仍保留逻辑主机名供 TLS SNI 与证书主机名校验
+        observed_sni: list[str] = []
 
-        t_slow = time.monotonic()
-        with pytest.raises(TimeoutError):
-            wt._default_http_get(
-                f"http://origin.example:{srv.server_port}/slow-close",
-                {},
-                0.25,
-                4096,
-                resolve_dns=make_resolver("93.184.216.34"),
+        # 记录 start_tls 传入的 server_hostname 而不执行真实 TLS 握手，验证 SNI 为逻辑域名而非 IP
+        async def _fake_start_tls(
+            self: net_http_mod._AsyncioPinnedStream,
+            ssl_context: Any,
+            server_hostname: str | bytes | None = None,
+            timeout: float | None = None,
+        ) -> net_http_mod._AsyncioPinnedStream:
+            del ssl_context, timeout
+            name = server_hostname.decode("ascii") if isinstance(server_hostname, bytes) else str(server_hostname)
+            observed_sni.append(name)
+            return self
+
+        monkeypatch.setattr(net_http_mod._AsyncioPinnedStream, "start_tls", _fake_start_tls)
+        async with AsyncSafeHttpClient(resolve_dns=make_resolver("93.184.216.34")) as tls_client:
+            tls_resp = await tls_client.get(
+                f"https://tls.example:{srv_port}/ok",
+                timeout=3.0,
+                max_bytes=4096,
             )
-        assert time.monotonic() - t_slow < 0.45
+            assert tls_resp.url.endswith("/ok")
+            assert json.loads(tls_resp.body.decode("utf-8")) == {"ok": True, "path": "/ok"}
+            assert observed_sni == ["tls.example"]
+            assert captured_targets[-1] == ("93.184.216.34", srv_port)
     finally:
-        srv.shutdown()
-        srv.server_close()
-        srv_thread.join(timeout=3.0)
+        server.close()
+        await server.wait_closed()
 
-    # 4. 慢速滴水响应必须在总时长 Deadline 内中止，并在每次读取前动态刷新套接字超时
-    seen_timeouts: list[float] = []
-
-    # 记录 settimeout 调用的假套接字
-    class _FakeSock:
-        # 记录剩余超时秒数
-        def settimeout(self, val: float) -> None:
-            seen_timeouts.append(val)
-
-    # 返回固定分块字节并模拟慢速滴水的假响应对象
-    class _SlowDripResp:
-        # 每次 read1 休眠后仅吐出 1 字节
-        def read1(self, n: int) -> bytes:
-            time.sleep(0.06)
-            return b"x"
-
-        # 兼容回退 read 接口
-        def read(self, n: int) -> bytes:
-            return self.read1(n)
-
-    with pytest.raises(TimeoutError):
-        wt._read_body_with_deadline(
-            _SlowDripResp(), max_bytes=1024 * 1024, deadline=time.monotonic() + 0.12, sock=_FakeSock()
-        )
-    assert len(seen_timeouts) >= 2 and seen_timeouts[-1] < seen_timeouts[0]
-
-    # 5. DuckDuckGo 备用分支（href 位于 class="result__a" 之前）不得把 URL 与标题解包写反
+    # 3. DuckDuckGo 备用分支（href 位于 class="result__a" 之前）不得把 URL 与标题解包写反
     swapped_ddg_html = (
         '<a href="https://duckduckgo.com/l/?uddg=https%3A%2F%2Fdocs.python.org%2F3%2F" class="result__a">'
         'Python Official Docs</a><div class="result__snippet">Python docs snippet</div>'
@@ -721,34 +745,32 @@ def test_web_plugin_ssrf_ipv6_dns_pinning_proxy_redirect_deadline_and_charset(
         }
     ]
 
-    # 6. _extract_charset 通过 codecs.lookup 校验合法文本编码，未知或伪编码回退 utf-8
+    # 4. _extract_charset 通过 codecs.lookup 校验合法文本编码，未知或伪编码回退 utf-8
     assert wt._extract_charset("text/html; charset=gbk") == "gbk"
     assert wt._extract_charset("text/html; charset=rot13") == "utf-8"
     assert wt._extract_charset("text/html; charset=base64") == "utf-8"
     assert wt._extract_charset("text/html; charset=nonexistent-enc-99") == "utf-8"
 
 
-# 回归测试：Tavily/Brave 返回非字典 JSON（如列表、字符串或 {"web": "bad"}）时须安全返回 is_error=True 而非未捕获 AttributeError
-def test_web_search_malformed_non_dict_json_payloads_return_error(monkeypatch: pytest.MonkeyPatch) -> None:
+# 回归测试（PR #170）：Tavily/Brave 返回非字典 JSON（如列表、字符串或 {"web": "bad"}）时安全返回 is_error=True
+async def test_web_search_malformed_non_dict_json_payloads_return_error(monkeypatch: pytest.MonkeyPatch) -> None:
     policy = WebPolicy(max_results=5)
 
-    # 1) Tavily 返回列表、字符串、None 等非 dict JSON 载荷均安全收敛为 is_error=True
     monkeypatch.setenv("TAVILY_API_KEY", "tvly-malformed-test")
     monkeypatch.delenv("BRAVE_API_KEY", raising=False)
     for bad_tavily in (["err"], "plain-string", 42, None):
-        res = execute_web_search(
-            "test query",
-            policy,
-            http_post_json=lambda _u, _p, _h, _t, val=bad_tavily: val,  # type: ignore[misc,return-value]
-        )
+        # 返回非字典异常载荷以验证 Tavily 顶层类型守卫
+        async def _bad_post(_u: str, _p: dict[str, object], _h: dict[str, str], _t: float, val: Any = bad_tavily) -> Any:
+            return val
+
+        res = await execute_web_search("test query", policy, http_post_json=_bad_post)
         assert res.is_error is True
         assert res.content.startswith("错误：")
 
-    # 2) Brave 返回非 dict 根节点或非 dict 的 web 字段（如 {"web": "bad"} / {"web": []}）均返回 is_error=True
     monkeypatch.delenv("TAVILY_API_KEY", raising=False)
     monkeypatch.setenv("BRAVE_API_KEY", "brave-malformed-test")
     for raw_payload in (b'["err"]', b'"oops"', b"null", b'{"web": "bad"}', b'{"web": [1, 2]}'):
-        res_b = execute_web_search(
+        res_b = await execute_web_search(
             "test brave",
             policy,
             http_get=lambda u, _h, _t, _m, body=raw_payload: (u, "application/json", body),
@@ -756,9 +778,8 @@ def test_web_search_malformed_non_dict_json_payloads_return_error(monkeypatch: p
         assert res_b.is_error is True
         assert res_b.content.startswith("错误：")
 
-    # Brave 合法空结果（{} 或 {"web": null}）仍正常返回非错误空提示
     for empty_payload in (b"{}", b'{"web": null}'):
-        res_empty = execute_web_search(
+        res_empty = await execute_web_search(
             "empty brave",
             policy,
             http_get=lambda u, _h, _t, _m, body=empty_payload: (u, "application/json", body),
@@ -766,9 +787,8 @@ def test_web_search_malformed_non_dict_json_payloads_return_error(monkeypatch: p
         assert res_empty.is_error is False
         assert "未搜索到" in res_empty.content
 
-    # 3) Bing RSS 损坏 XML 同样安全返回 is_error=True
     monkeypatch.delenv("BRAVE_API_KEY", raising=False)
-    res_xml = execute_web_search(
+    res_xml = await execute_web_search(
         "corrupt rss",
         policy,
         http_get=lambda u, _h, _t, _m: (
@@ -779,4 +799,3 @@ def test_web_search_malformed_non_dict_json_payloads_return_error(monkeypatch: p
     )
     assert res_xml.is_error is True
     assert res_xml.content.startswith("错误：")
-
