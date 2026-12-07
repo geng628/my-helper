@@ -5,8 +5,16 @@ import importlib
 
 _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "AssistantApp": ("personal_assistant.assistant.app", "AssistantApp"),
+    "AssistantRuntime": ("personal_assistant.assistant.runtime", "AssistantRuntime"),
     "build_app": ("personal_assistant.assistant.app", "build_app"),
+    "ChannelAdapter": ("personal_assistant.assistant.channels", "ChannelAdapter"),
+    "ChannelCapabilities": ("personal_assistant.assistant.channels", "ChannelCapabilities"),
+    "ChannelRegistry": ("personal_assistant.assistant.channels", "ChannelRegistry"),
+    "EventBus": ("personal_assistant.assistant.events", "EventBus"),
     "MemoryToolsetProvider": ("personal_assistant.assistant.builtin_tools", "MemoryToolsetProvider"),
+    "SchedulerService": ("personal_assistant.assistant.scheduler", "SchedulerService"),
+    "SessionMailboxManager": ("personal_assistant.assistant.mailbox", "SessionMailboxManager"),
+    "WatchmanService": ("personal_assistant.assistant.watchman", "WatchmanService"),
     "CommandSpec": ("personal_assistant.assistant.commands", "CommandSpec"),
     "ParamSpec": ("personal_assistant.assistant.commands", "ParamSpec"),
     "ToolsConfig": ("personal_assistant.assistant.commands", "ToolsConfig"),
