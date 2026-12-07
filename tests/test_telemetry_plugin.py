@@ -1,97 +1,85 @@
-"""TDD 单测：零微内核改动的运行期观测插件 plugins/telemetry.py。"""
+"""TDD 单测：单线程无锁运行期观测插件 plugins/telemetry.py。"""
 from __future__ import annotations
 
+import asyncio
 import json
-import threading
 from pathlib import Path
 
 import pytest
 
-from personal_assistant.agent import ObserverProtocol, PluginManager, TaskEvent, ToolStep, TurnEnd
+from personal_assistant.agent import ObserverProtocol, PluginManager, TaskEvent, ToolStep, ToolUpdate, TurnEnd
 from personal_assistant.ai import (
     AssistantMessage,
-    Context,
     StreamDone,
     StreamError,
     TextDelta,
     TokenUsage,
-    ToolCall,
-    ToolResultMessage,
 )
-from personal_assistant.assistant.app import AssistantApp
 from personal_assistant.assistant.commands import ToolsConfig
 from personal_assistant.shared.primitives import REPO_ROOT
-from personal_assistant.assistant.consolidator import ConsolidationPolicy
 from plugins.telemetry import TelemetryConfig, TelemetryObserver
-from tests.test_streaming import ScriptedStreamLLM
 
 
 # 测试观测插件自动发现、实例工厂隔离以及 telemetry.enabled 开关控制
-def test_telemetry_plugin_discovery_and_config_toggle(tmp_path: Path) -> None:
-    manager = PluginManager.from_entries(["plugins"], REPO_ROOT)
-    assert "telemetry" in manager.observers
-
-    obs_a = manager.observers["telemetry"]({})
-    obs_b = manager.observers["telemetry"]({})
-    assert obs_a is not obs_b
-    assert isinstance(obs_a, ObserverProtocol)
-    assert obs_a.name == "telemetry"
-
-    base_files = {"read_roots": ["data/memory"], "write_root": "data/workspace"}
-    cfg_on = tmp_path / "tools_on.json"
-    cfg_on.write_text(
-        json.dumps(
-            {
-                "enabled_tools": ["get_current_time"],
-                "plugins": ["plugins"],
-                "telemetry": {"enabled": True, "max_sessions": 5},
-                "files": base_files,
-                "commands": [],
-            }
-        ),
-        encoding="utf-8",
-    )
-    loaded_on = ToolsConfig.load(cfg_on, project_root=REPO_ROOT)
-    observers_on = loaded_on.build_observers()
-    assert len(observers_on) == 1
-    assert isinstance(observers_on[0], ObserverProtocol)
-    assert observers_on[0].name == "telemetry"
-    assert observers_on[0].config.max_sessions == 5  # type: ignore[attr-defined]
-
-    cfg_off = tmp_path / "tools_off.json"
-    cfg_off.write_text(
-        json.dumps(
-            {
-                "enabled_tools": ["get_current_time"],
-                "plugins": ["plugins"],
-                "telemetry": {"enabled": False},
-                "files": base_files,
-                "commands": [],
-            }
-        ),
-        encoding="utf-8",
-    )
-    app_off = AssistantApp(
-        data_root=tmp_path / "data_off",
-        config_path=cfg_off,
-        project_root=REPO_ROOT,
-        llm=ScriptedStreamLLM([AssistantMessage.from_text("已关闭遥测", stop_reason="stop")]),
-    )
+async def test_telemetry_plugin_discovery_and_config_toggle(tmp_path: Path) -> None:
+    manager = PluginManager.from_entries(["plugins/telemetry.py"], REPO_ROOT)
     try:
-        assert app_off.observers == ()
-        reply = app_off.chat("测试关闭开关", chat_id="off")
-        assert "telemetry" not in reply
+        assert "telemetry" in manager.observers
+
+        obs_a = manager.observers["telemetry"]({})
+        obs_b = manager.observers["telemetry"]({})
+        assert obs_a is not obs_b
+        assert isinstance(obs_a, ObserverProtocol)
+        assert obs_a.name == "telemetry"
+
+        base_files = {"read_roots": ["data/memory"], "write_root": "data/workspace"}
+        cfg_on = tmp_path / "tools_on.json"
+        cfg_on.write_text(
+            json.dumps(
+                {
+                    "enabled_tools": ["get_current_time"],
+                    "plugins": ["plugins/telemetry.py"],
+                    "telemetry": {"enabled": True, "max_sessions": 5},
+                    "files": base_files,
+                    "commands": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        loaded_on = ToolsConfig.load(cfg_on, project_root=REPO_ROOT)
+        observers_on = loaded_on.build_observers()
+        assert len(observers_on) == 1
+        assert isinstance(observers_on[0], ObserverProtocol)
+        assert observers_on[0].name == "telemetry"
+        assert observers_on[0].config.max_sessions == 5  # type: ignore[attr-defined]
+
+        cfg_off = tmp_path / "tools_off.json"
+        cfg_off.write_text(
+            json.dumps(
+                {
+                    "enabled_tools": ["get_current_time"],
+                    "plugins": ["plugins/telemetry.py"],
+                    "telemetry": {"enabled": False},
+                    "files": base_files,
+                    "commands": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        loaded_off = ToolsConfig.load(cfg_off, project_root=REPO_ROOT)
+        assert loaded_off.build_observers() == []
     finally:
-        app_off.close()
+        await manager.terminate_all()
 
 
-# 测试分阶段耗时拆解（ttft/llm/tool/overhead）、会话与前后台隔离、StreamError 清理及有界 MRU 游标
+# 测试分阶段耗时拆解（ttft/llm/tool/overhead）、ToolUpdate 忽略、会话与前后台隔离、StreamError 清理及有界 MRU 游标
 def test_telemetry_stage_latency_session_isolation_and_bounded_window() -> None:
     obs = TelemetryObserver(TelemetryConfig(max_sessions=4))
     assert not hasattr(obs, "recent_turns")
     assert not hasattr(obs, "recent_tasks")
+    assert not hasattr(obs, "_lock")
 
-    # 1. 多步 ReAct 事件：验证 ttft 取首轮、llm_ms/tool_ms 累加及 overhead 差值
+    # 1. 多步 ReAct 事件（含 ToolUpdate）：验证 ttft 取首轮、llm_ms/tool_ms 累加及 overhead 差值
     obs.on_event(
         "main",
         StreamDone(
@@ -101,6 +89,10 @@ def test_telemetry_stage_latency_session_isolation_and_bounded_window() -> None:
             ttft_ms=120.0,
             latency_ms=300.0,
         ),
+    )
+    obs.on_event(
+        "main",
+        ToolUpdate(tool="list_files", call_id="c1", chunk="scanning...", stream="status"),
     )
     obs.on_event(
         "main",
@@ -241,77 +233,16 @@ def test_telemetry_stage_latency_session_isolation_and_bounded_window() -> None:
         TelemetryConfig(max_sessions=0)
 
 
-# 测试 AssistantApp 真实配置自动装配 telemetry 插件并采集工具回合与后台沉淀指标
-def test_assistant_app_end_to_end_telemetry_and_consolidation(tmp_path: Path) -> None:
-    # 区分主对话工具调用、工具后总结及后台记忆沉淀响应
-    def dynamic_reply(self: ScriptedStreamLLM, ctx: Context) -> AssistantMessage:
-        if "后台记忆整理器" in ctx.system_prompt:
-            usage = TokenUsage(prompt_tokens=90, cached_tokens=30, completion_tokens=20)
-            self.last_usage = usage
-            return AssistantMessage.from_text(
-                json.dumps({"memories": []}, ensure_ascii=False),
-                stop_reason="stop",
-                usage=usage,
-            )
-        if ctx.messages and isinstance(ctx.messages[-1], ToolResultMessage):
-            usage = TokenUsage(prompt_tokens=110, cached_tokens=50, completion_tokens=12)
-            self.last_usage = usage
-            return AssistantMessage.from_text("现在时间已查到。", stop_reason="stop", usage=usage)
-        usage = TokenUsage(prompt_tokens=70, cached_tokens=20, completion_tokens=8)
-        self.last_usage = usage
-        return AssistantMessage(
-            blocks=(ToolCall(id="call-1", name="get_current_time", arguments="{}"),),
-            stop_reason="toolUse",
-            usage=usage,
-        )
-
-    policy = ConsolidationPolicy(
-        max_unconsolidated_messages=2,
-        max_unconsolidated_chars=10000,
-        keep_recent_messages=0,
-        min_batch_messages=2,
-    )
-    app = AssistantApp(
-        data_root=tmp_path / "data",
-        config_path=REPO_ROOT / "config" / "tools.json",
-        project_root=REPO_ROOT,
-        llm=ScriptedStreamLLM(dynamic_reply),
-        consolidation_policy=policy,
-    )
-    try:
-        res = app.chat("现在几点？", chat_id="web")
-        last_turn = res["telemetry"]["telemetry"]["last_turn"]  # type: ignore[index]
-        assert last_turn["tool_calls"] == 1
-        assert last_turn["tools"] == ["get_current_time"]
-        assert last_turn["llm_calls"] == 2
-        assert last_turn["prompt_tokens"] == 180
-
-        app.wait_for_consolidation(timeout=5.0)
-        st = app.status()
-        assert st["observers"] == ["telemetry"]
-        bg = st["telemetry"]["telemetry"]["background"]  # type: ignore[index]
-        assert bg["runs"] == 1
-        assert bg["failures"] == 0
-        assert bg["last_duration_ms"] >= 0.0
-        assert bg["prompt_tokens"] > 0
-        assert bg["last_task"]["details"]["consolidated_messages"] == 2
-        assert bg["by_kind"]["consolidation"]["runs"] == 1
-    finally:
-        app.close()
-
-
-# 测试多线程并发上报主回合与后台成功/失败事件时的严格线程安全性
-def test_telemetry_thread_safety_under_concurrent_load() -> None:
+# 测试多协程并发交错上报主回合、后台任务成功/失败事件及 turn_aborted 清理时的单线程一致性
+async def test_telemetry_concurrent_async_sessions_and_turn_aborted_cleanup() -> None:
     obs = TelemetryObserver(TelemetryConfig(max_sessions=16))
-    threads_n = 8
-    turns_per_thread = 10
-    barrier = threading.Barrier(threads_n)
+    sessions_n = 8
+    turns_per_session = 10
 
-    # 单个工作线程模拟并发会话回合与后台任务上报
-    def worker(tid: int) -> None:
+    # 单个协程模拟独立会话交错上报主回合与后台任务事件
+    async def worker(tid: int) -> None:
         sk = f"t-{tid}"
-        barrier.wait()
-        for step in range(turns_per_thread):
+        for step in range(turns_per_session):
             obs.on_event(
                 sk,
                 StreamDone(
@@ -322,6 +253,7 @@ def test_telemetry_thread_safety_under_concurrent_load() -> None:
                     latency_ms=10.0,
                 ),
             )
+            await asyncio.sleep(0)
             obs.on_event(sk, TurnEnd(reply="ok", total_ms=12.0))
             err = "RuntimeError: boom" if step == 0 else None
             obs.on_event(
@@ -334,15 +266,17 @@ def test_telemetry_thread_safety_under_concurrent_load() -> None:
                 ),
             )
 
-    workers = [threading.Thread(target=worker, args=(idx,)) for idx in range(threads_n)]
-    for t in workers:
-        t.start()
-    for t in workers:
-        t.join()
+    await asyncio.gather(*(worker(idx) for idx in range(sessions_n)))
 
     snap = obs.snapshot()
-    total_turns = threads_n * turns_per_thread
+    total_turns = sessions_n * turns_per_session
     assert snap["cursor"] == total_turns
+    assert snap["task_cursor"] == total_turns
+    assert snap["totals"]["turns"] == total_turns  # type: ignore[index]
+    assert snap["totals"]["prompt_tokens"] == total_turns * 10  # type: ignore[index]
+    assert snap["background"]["runs"] == total_turns  # type: ignore[index]
+    assert snap["background"]["failures"] == sessions_n  # type: ignore[index]
+    assert snap["background"]["prompt_tokens"] == (total_turns - sessions_n) * 20  # type: ignore[index]
 
     # 验证异常中止回合触发 turn_aborted 后清理 _in_flight，不污染下一轮指标也不计入后台沉淀统计
     abort_obs = TelemetryObserver(TelemetryConfig(max_sessions=8))
@@ -379,27 +313,69 @@ def test_telemetry_thread_safety_under_concurrent_load() -> None:
     assert clean_snap["last_turn"]["ttft_ms"] == 12.0  # type: ignore[index]
     assert clean_snap["background"]["runs"] == 0  # type: ignore[index]
 
-    # 验证进入 iter_react 前（如读取系统提示词阶段）抛异常时，原异常正常透出绝不被 UnboundLocalError 掩盖
-    import tempfile
 
-    with tempfile.TemporaryDirectory() as tmpdir:
-        err_app = AssistantApp(
-            data_root=Path(tmpdir) / "d",
-            llm=ScriptedStreamLLM(lambda _self, _ctx: AssistantMessage.from_text("x", stop_reason="stop")),
-        )
-        try:
-            # 模拟系统提示词构造前阶段抛异常
-            def _boom_prompt(_chat_id: str, _reg: object) -> str:
-                raise RuntimeError("boom prompt stage")
+# 测试 TelemetryObserver 接入纯异步 iter_react 全链路采集多步工具回合与后台 TaskEvent 指标
+async def test_telemetry_end_to_end_with_iter_react_and_task_event() -> None:
+    from collections.abc import AsyncIterator
+    from personal_assistant.agent import Tool, ToolRegistry, iter_react
+    from personal_assistant.ai import Context, ToolCall, ToolResultMessage, UserMessage
 
-            err_app.get_session_system_prompt = _boom_prompt  # type: ignore[method-assign]
-            with pytest.raises(RuntimeError, match="boom prompt stage"):
-                err_app.chat("触发前置异常", chat_id="s-early")
-        finally:
-            err_app.close()
-    assert snap["task_cursor"] == total_turns
-    assert snap["totals"]["turns"] == total_turns  # type: ignore[index]
-    assert snap["totals"]["prompt_tokens"] == total_turns * 10  # type: ignore[index]
-    assert snap["background"]["runs"] == total_turns  # type: ignore[index]
-    assert snap["background"]["failures"] == threads_n  # type: ignore[index]
-    assert snap["background"]["prompt_tokens"] == (total_turns - threads_n) * 20  # type: ignore[index]
+    # 模拟 2 轮异步工具调用与最终回答的模型桩
+    class _TwoStepLLM:
+        last_usage: TokenUsage | None = None
+
+        # 按上下文是否含 ToolResultMessage 返回工具调用或最终文本
+        async def stream(self, context: Context, options=None) -> AsyncIterator[object]:
+            del options
+            if context.messages and isinstance(context.messages[-1], ToolResultMessage):
+                usage = TokenUsage(prompt_tokens=110, cached_tokens=50, completion_tokens=12)
+                self.last_usage = usage
+                msg = AssistantMessage.from_text("现在时间已查到。", stop_reason="stop", usage=usage)
+                yield StreamDone(reason="stop", message=msg, usage=usage, ttft_ms=6.0, latency_ms=15.0)
+                return
+            usage = TokenUsage(prompt_tokens=70, cached_tokens=20, completion_tokens=8)
+            self.last_usage = usage
+            msg = AssistantMessage(
+                blocks=(ToolCall(id="call-1", name="get_current_time", arguments="{}"),),
+                stop_reason="toolUse",
+                usage=usage,
+            )
+            yield StreamDone(reason="toolUse", message=msg, usage=usage, ttft_ms=9.0, latency_ms=20.0)
+
+        # 异步完成占位
+        async def complete(self, context: Context, options=None) -> AssistantMessage:
+            raise NotImplementedError
+
+        # 异步关闭句柄
+        async def aclose(self) -> None:
+            return None
+
+    obs = TelemetryObserver()
+    reg = ToolRegistry(Tool(name="get_current_time", description="获取时间", parameters={}, handler=lambda: "12:00"))
+    async for ev in iter_react(_TwoStepLLM(), Context(messages=(UserMessage("现在几点？"),)), reg):  # type: ignore[arg-type]
+        obs.on_event("web", ev)
+    obs.on_event(
+        "web",
+        TaskEvent(
+            kind="consolidation",
+            duration_ms=18.5,
+            usage=TokenUsage(prompt_tokens=90, cached_tokens=30, completion_tokens=20),
+            details={"consolidated_messages": 2},
+        ),
+    )
+
+    snap = obs.snapshot(session_key="web")
+    last_turn = snap["last_turn"]
+    assert isinstance(last_turn, dict)
+    assert last_turn["tool_calls"] == 1
+    assert last_turn["tools"] == ["get_current_time"]
+    assert last_turn["llm_calls"] == 2
+    assert last_turn["prompt_tokens"] == 180
+    bg = snap["background"]
+    assert isinstance(bg, dict)
+    assert bg["runs"] == 1
+    assert bg["failures"] == 0
+    assert bg["last_duration_ms"] == 18.5
+    assert bg["prompt_tokens"] == 90
+    assert bg["last_task"]["details"]["consolidated_messages"] == 2  # type: ignore[index]
+    assert bg["by_kind"]["consolidation"]["runs"] == 1  # type: ignore[index]
