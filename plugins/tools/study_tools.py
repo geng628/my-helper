@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import re
-import threading
 from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
@@ -11,7 +10,6 @@ from personal_assistant.agent.tools import tool
 from personal_assistant.shared.primitives import atomic_write_text, parse_iso_date, today_shanghai
 
 VALID_GRADES = frozenset({"again", "hard", "good", "easy"})
-_STUDY_LOCK = threading.Lock()
 _TOPIC_PREFIX = "# 学习卡片："
 _EMPTY_MSG = "学习卡片目录为空（data/workspace/study 暂无卡片），请先使用 save_study_card 记录知识点。"
 _DISALLOWED_SLUG_RE = re.compile(r"[^\u4e00-\u9fffA-Za-z0-9_-]+")
@@ -175,27 +173,26 @@ def save_study_card(topic: str, concept: str, summary: str, grade: str, *, data_
     if (clean_grade := grade.strip().lower() if isinstance(grade, str) else "") not in VALID_GRADES:
         raise ValueError("掌握度 grade 必须是 again、hard、good 或 easy 之一。")
     ref_day = _resolve_today(today)
-    with _STUDY_LOCK:
-        study_dir = _resolve_study_dir(data_root)
-        target_file = study_dir / f"{slug}.md"
-        _assert_safe_target(study_dir, target_file)
-        cards: list[StudyCard] = []
-        if target_file.exists():
-            raw_text = target_file.read_text(encoding="utf-8")
-            existing_title, cards = parse_study_file(raw_text, default_title=topic_title)
-            if raw_text.strip() and not raw_text.startswith(_TOPIC_PREFIX) and not cards:
-                raise ValueError(f"目标文件 {target_file.name} 不是有效学习卡片格式，拒绝覆盖非卡片笔记。")
-            topic_title = existing_title or topic_title
-        idx = next((i for i, c in enumerate(cards) if c.concept.casefold() == norm_concept.casefold()), -1)
-        prev = cards[idx] if idx >= 0 else None
-        reps, interval, due = _compute_schedule(clean_grade, prev.reps if prev else 0, prev.interval_days if prev else 0, ref_day)
-        card = StudyCard(norm_concept, clean_grade, reps, interval, due, ref_day, clean_summary)
-        if idx >= 0:
-            cards[idx] = card
-        else:
-            cards.append(card)
-        action = "更新" if idx >= 0 else "创建"
-        _atomic_write(study_dir, target_file, render_study_file(topic_title, cards))
+    study_dir = _resolve_study_dir(data_root)
+    target_file = study_dir / f"{slug}.md"
+    _assert_safe_target(study_dir, target_file)
+    cards: list[StudyCard] = []
+    if target_file.exists():
+        raw_text = target_file.read_text(encoding="utf-8")
+        existing_title, cards = parse_study_file(raw_text, default_title=topic_title)
+        if raw_text.strip() and not raw_text.startswith(_TOPIC_PREFIX) and not cards:
+            raise ValueError(f"目标文件 {target_file.name} 不是有效学习卡片格式，拒绝覆盖非卡片笔记。")
+        topic_title = existing_title or topic_title
+    idx = next((i for i, c in enumerate(cards) if c.concept.casefold() == norm_concept.casefold()), -1)
+    prev = cards[idx] if idx >= 0 else None
+    reps, interval, due = _compute_schedule(clean_grade, prev.reps if prev else 0, prev.interval_days if prev else 0, ref_day)
+    card = StudyCard(norm_concept, clean_grade, reps, interval, due, ref_day, clean_summary)
+    if idx >= 0:
+        cards[idx] = card
+    else:
+        cards.append(card)
+    action = "更新" if idx >= 0 else "创建"
+    _atomic_write(study_dir, target_file, render_study_file(topic_title, cards))
     return f"已{action}学习卡片：data/workspace/study/{slug}.md\n- 专题: {topic_title} | 知识点: {norm_concept}\n- 掌握度: {clean_grade} | 复习次数: {reps} | 间隔天数: {interval} 天 | 下次复习: {due.isoformat()}"
 
 
@@ -210,22 +207,21 @@ def list_due_reviews(scope: str, *, data_root: Path | None = None, today: date |
     ref_day = _resolve_today(today)
     probe_slug = ""
     topics: list[tuple[str, str, list[StudyCard]]] = []
-    with _STUDY_LOCK:
-        study_dir = _resolve_study_dir(data_root)
-        if study_dir.exists():
-            if mode not in {"due", "all"}:
-                try:
-                    probe_slug, _ = _slugify_topic(raw_scope)
-                    _assert_safe_target(study_dir, study_dir / f"{probe_slug}.md")
-                except ValueError as error:
-                    if any(k in str(error) for k in ("符号链接", "越出", "非普通文件")):
-                        raise
-            for entry in sorted(study_dir.iterdir(), key=lambda p: p.name):
-                if not entry.name.startswith(".") and entry.suffix.lower() == ".md":
-                    _assert_safe_target(study_dir, entry)
-                    title, cards = parse_study_file(entry.read_text(encoding="utf-8"), default_title=entry.stem)
-                    if cards:
-                        topics.append((entry.stem, title or entry.stem, cards))
+    study_dir = _resolve_study_dir(data_root)
+    if study_dir.exists():
+        if mode not in {"due", "all"}:
+            try:
+                probe_slug, _ = _slugify_topic(raw_scope)
+                _assert_safe_target(study_dir, study_dir / f"{probe_slug}.md")
+            except ValueError as error:
+                if any(k in str(error) for k in ("符号链接", "越出", "非普通文件")):
+                    raise
+        for entry in sorted(study_dir.iterdir(), key=lambda p: p.name):
+            if not entry.name.startswith(".") and entry.suffix.lower() == ".md":
+                _assert_safe_target(study_dir, entry)
+                title, cards = parse_study_file(entry.read_text(encoding="utf-8"), default_title=entry.stem)
+                if cards:
+                    topics.append((entry.stem, title or entry.stem, cards))
     if not (all_items := [(slug, title, c) for slug, title, cs in topics for c in cs]):
         return _EMPTY_MSG
     if mode == "due":

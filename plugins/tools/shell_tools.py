@@ -1,24 +1,24 @@
-"""受控白名单 Shell 命令插件（档位 1）：shlex 解析 + shell=False + 程序/路径/子命令白名单。"""
+"""受控白名单 Shell 命令与 Docker 沙箱进程插件（纯原生 asyncio.create_subprocess_exec + ToolUpdate 实时流）。"""
 from __future__ import annotations
 
+import asyncio
+import codecs
 import fnmatch
+import inspect
 import os
 import re
 import shlex
 import shutil
 import signal
-import subprocess
 import sys
 import tempfile
-import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import IO, Literal
+from typing import Literal
 
-from personal_assistant.agent.tools import ToolExecutionResult, tool
-from personal_assistant.ai.protocol import AbortSignal
+from personal_assistant.agent.tools import ToolExecutionResult, ToolUpdateCallback, ToolUpdateStream, tool
 from personal_assistant.shared.files_policy import (
     DEFAULT_REJECT_PATHS,
     DEFAULT_REJECT_SEGMENTS,
@@ -34,8 +34,6 @@ from personal_assistant.shared.primitives import (
     REPO_ROOT,
     is_sandbox_shell_enabled,
     require_non_negative_float,
-    supports_nonreaping_wait,
-    wait_process_exit_without_reaping,
 )
 
 DEFAULT_ALLOWED_EXECUTABLES = ("ls", "find", "grep", "rg", "wc", "head", "tail", "cat", "pwd", "date", "df", "git", "pytest")
@@ -895,138 +893,340 @@ def _build_isolated_env(safe_path: str, isolated_home: str) -> dict[str, str]:
     }
 
 
-# 在守护线程中用底层 os.read 流式读取管道字节，超过硬上限即停止缓冲并唤醒主线程强杀进程组
-def _read_pipe_limited(
-    pipe: IO[bytes] | None, limit: int, chunks: list[bytes], overflow: threading.Event, wake: threading.Event
-) -> None:
-    if pipe is None:
-        return
-    fd = pipe.fileno()
-    total = 0
-    try:
-        while True:
-            try:
-                block = os.read(fd, 16384)
-            except InterruptedError:
+_LIVE_UPDATE_INTERVAL_S = 0.2
+_LIVE_UPDATE_MAX_CHUNK_CHARS = 4096
+
+
+# 增量 UTF-8 节流实时进度发射器（Pipe A fail-open）：无损拼接跨块中文多字节、~200ms 节流合并并在结束/转后台时确定性解绑
+class _ThrottledUtf8Emitter:
+    # 初始化增量解码器、节流窗口与可解绑回调句柄
+    def __init__(
+        self,
+        callback: ToolUpdateCallback | None,
+        *,
+        stream: ToolUpdateStream = "stdout",
+        interval_s: float = _LIVE_UPDATE_INTERVAL_S,
+        max_chunk_chars: int = _LIVE_UPDATE_MAX_CHUNK_CHARS,
+    ) -> None:
+        self._callback: ToolUpdateCallback | None = callback
+        self._stream: ToolUpdateStream = stream
+        self._interval_s = max(0.0, float(interval_s))
+        self._max_chunk_chars = max(64, int(max_chunk_chars))
+        self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self._pending: list[str] = []
+        self._pending_chars = 0
+        self._last_emit_at = 0.0
+        self._flush_handle: asyncio.TimerHandle | None = None
+
+    # 取消挂起的延迟冲刷定时器
+    def _cancel_flush_timer(self) -> None:
+        if self._flush_handle is not None:
+            self._flush_handle.cancel()
+            self._flush_handle = None
+
+    # 按单块上限切片推送缓冲文本（Pipe A fail-open：吞掉回调普通异常，绝不中断子进程管道读取）
+    def _emit_pending(self, now: float) -> None:
+        self._cancel_flush_timer()
+        cb = self._callback
+        if cb is None or not self._pending:
+            self._pending.clear()
+            self._pending_chars = 0
+            return
+        combined = "".join(self._pending)
+        self._pending.clear()
+        self._pending_chars = 0
+        self._last_emit_at = now
+        for start in range(0, len(combined), self._max_chunk_chars):
+            part = combined[start : start + self._max_chunk_chars]
+            if not part:
                 continue
-            if not block:
-                break
-            remaining = limit - total
-            if remaining > 0:
-                chunks.append(block[:remaining])
-                total += min(len(block), remaining)
-            if len(block) > remaining:
-                overflow.set()
-                wake.set()
-                break
-    except OSError:
-        pass
-    finally:
-        try:
-            pipe.close()
-        except OSError:
-            pass
+            try:
+                cb(part, stream=self._stream)
+            except Exception:
+                return
+
+    # 喂入管道原始字节块：经增量 UTF-8 解码后按节流窗口立即推送或挂起短定时冲刷
+    def feed(self, data: bytes) -> None:
+        if self._callback is None or not data:
+            return
+        text = self._decoder.decode(data, final=False)
+        if not text:
+            return
+        self._pending.append(text)
+        self._pending_chars += len(text)
+        now = time.monotonic()
+        if (
+            self._last_emit_at == 0.0
+            or (now - self._last_emit_at) >= self._interval_s
+            or self._pending_chars >= self._max_chunk_chars
+        ):
+            self._emit_pending(now)
+        elif self._flush_handle is None:
+            delay = max(0.01, self._interval_s - (now - self._last_emit_at))
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                self._emit_pending(now)
+            else:
+                self._flush_handle = loop.call_later(delay, self.flush)
+
+    # 冲刷缓冲中的未发片段；final=True 时额外吐出不完整 UTF-8 尾字节替代符
+    def flush(self, *, final: bool = False) -> None:
+        self._cancel_flush_timer()
+        if self._callback is None:
+            self._pending.clear()
+            self._pending_chars = 0
+            return
+        if final:
+            tail = self._decoder.decode(b"", final=True)
+            if tail:
+                self._pending.append(tail)
+                self._pending_chars += len(tail)
+        if self._pending:
+            self._emit_pending(time.monotonic())
+
+    # 永久解绑实时回调并清理挂起定时器（用于任务完成、取消或移交后台 execution_id 后杜绝滞后事件）
+    def detach(self) -> None:
+        self._cancel_flush_timer()
+        self._callback = None
+        self._pending.clear()
+        self._pending_chars = 0
 
 
-# 强制向未回收子进程所属进程组发送 SIGTERM/SIGKILL 并回收：优雅等待期绝不提前 reap，确保 SIGKILL 发出时 PID 仍钉住防复用误杀
-def _kill_process_group(proc: subprocess.Popen[bytes], *, graceful_timeout: float = 0.0) -> None:
-    if proc.returncode is not None:
-        return
-    if graceful_timeout > 0.0:
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except OSError:
-            if proc.returncode is None:
-                try:
-                    proc.terminate()
-                except OSError:
-                    pass
-        wait_process_exit_without_reaping(proc.pid, timeout=graceful_timeout)
-    if proc.returncode is not None:
-        return
+# 同步向子进程组发信号：仅在主进程未回收或管道未 EOF（后代仍钉住 PGID）时调用 os.killpg，彻底杜绝 PID 复用误杀
+def _signal_process_group_sync(
+    proc: asyncio.subprocess.Process,
+    sig: int,
+    *,
+    pipe_eof: bool,
+) -> bool:
+    if proc.returncode is not None and pipe_eof:
+        return False
     try:
-        os.killpg(proc.pid, signal.SIGKILL)
+        os.killpg(proc.pid, sig)
+        return True
+    except ProcessLookupError:
+        return False
     except OSError:
         if proc.returncode is None:
             try:
-                proc.kill()
+                if sig == signal.SIGTERM:
+                    proc.terminate()
+                else:
+                    proc.kill()
+                return True
             except OSError:
-                pass
+                return False
+        return False
+
+
+# 异步按进程组终止子进程树：支持可选优雅 SIGTERM 窗口，严格以 (returncode is None or not pipe_eof) 防 PID 复用误杀
+async def _kill_process_group(
+    proc: asyncio.subprocess.Process,
+    *,
+    pipe_eof_event: asyncio.Event | None = None,
+    graceful_timeout: float = 0.0,
+) -> None:
+    is_eof = True if pipe_eof_event is None else pipe_eof_event.is_set()
+    if proc.returncode is not None and is_eof:
+        return
     try:
-        proc.wait(timeout=2.0)
-    except subprocess.TimeoutExpired:
+        if graceful_timeout > 0.0:
+            _signal_process_group_sync(proc, signal.SIGTERM, pipe_eof=is_eof)
+            try:
+                async with asyncio.timeout(graceful_timeout):
+                    if pipe_eof_event is not None:
+                        await pipe_eof_event.wait()
+                    if proc.returncode is None:
+                        await proc.wait()
+            except TimeoutError:
+                pass
+    except BaseException:
+        is_eof = True if pipe_eof_event is None else pipe_eof_event.is_set()
+        _signal_process_group_sync(proc, signal.SIGKILL, pipe_eof=is_eof)
+        raise
+    is_eof = True if pipe_eof_event is None else pipe_eof_event.is_set()
+    if proc.returncode is not None and is_eof:
+        return
+    _signal_process_group_sync(proc, signal.SIGKILL, pipe_eof=is_eof)
+    try:
+        async with asyncio.timeout(2.0):
+            if pipe_eof_event is not None and not pipe_eof_event.is_set():
+                await pipe_eof_event.wait()
+            await proc.wait()
+    except TimeoutError:
         pass
 
 
-# 以独立进程组、限长流式管道读取、超时强杀与协同取消机制执行单个子进程命令
-def _run_subprocess_limited(
+# 等待子进程组长退出（绕开 CPython asyncio.Process.wait 需等待全部管道 EOF 才返回、导致孙进程持管道挂死的问题）
+async def _wait_leader_exit(proc: asyncio.subprocess.Process) -> int:
+    wait_coro = asyncio.create_task(proc.wait())
+    try:
+        while proc.returncode is None:
+            done, _ = await asyncio.wait({wait_coro}, timeout=0.05)
+            if done:
+                return wait_coro.result()
+        return proc.returncode
+    finally:
+        if not wait_coro.done():
+            wait_coro.cancel()
+            await asyncio.gather(wait_coro, return_exceptions=True)
+
+
+# 以原生 asyncio.create_subprocess_exec、独立进程组、限长增量 UTF-8 实时流、总超时强杀与即时 CancelledError 清理执行受控子进程
+async def _run_subprocess_limited(
     cmd_argv: tuple[str, ...],
     *,
     cwd: Path,
     timeout: float,
     env: Mapping[str, str],
     max_capture_bytes: int,
-    abort_signal: AbortSignal | None = None,
+    on_update: ToolUpdateCallback | None = None,
 ) -> tuple[int, str, str, str | None]:
-    if abort_signal is not None and abort_signal.aborted:
-        return -1, "", "", "错误：命令执行已取消。"
-    proc = subprocess.Popen(
-        cmd_argv, shell=False, cwd=cwd, stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=dict(env), start_new_session=True,
+    proc = await asyncio.create_subprocess_exec(
+        *cmd_argv,
+        cwd=cwd,
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        env=dict(env),
+        start_new_session=True,
     )
     out_chunks: list[bytes] = []
     err_chunks: list[bytes] = []
-    overflow, wake = threading.Event(), threading.Event()
-    unsub: object = None
-    threads: tuple[threading.Thread, ...] = ()
-    started_flags = [False, False, False]
+    overflow_event = asyncio.Event()
+    stdout_eof = asyncio.Event()
+    stderr_eof = asyncio.Event()
+    pipes_eof = asyncio.Event()
+    out_emitter = _ThrottledUtf8Emitter(on_update, stream="stdout") if on_update is not None else None
+    err_emitter = _ThrottledUtf8Emitter(on_update, stream="stderr") if on_update is not None else None
 
-    # 等待子进程退出并唤醒主线程（优先非回收等待以保 PID 钉住，确保孙进程持有管道时仍可安全按 PGID 清理）
-    def _wait_proc() -> None:
+    # 标记单管道真实到达 EOF；仅当 stdout 与 stderr 均真实 EOF 时置位 pipes_eof
+    def _mark_eof(ev: asyncio.Event) -> None:
+        ev.set()
+        if stdout_eof.is_set() and stderr_eof.is_set():
+            pipes_eof.set()
+
+    # 异步有界读取单个子进程管道并实时喂给增量 UTF-8 发射器；超限时置位 overflow 且不伪造 EOF
+    async def _drain_stream(
+        stream: asyncio.StreamReader | None,
+        chunks: list[bytes],
+        eof_ev: asyncio.Event,
+        emitter: _ThrottledUtf8Emitter | None,
+    ) -> None:
+        total = 0
+        eof_seen = False
         try:
-            if supports_nonreaping_wait():
-                wait_process_exit_without_reaping(proc.pid, timeout=None)
-            else:
-                proc.wait()
+            if stream is None:
+                eof_seen = True
+                return
+            while True:
+                block = await stream.read(16384)
+                if not block:
+                    eof_seen = True
+                    break
+                remaining = max_capture_bytes - total
+                if remaining > 0:
+                    keep = block[:remaining]
+                    chunks.append(keep)
+                    total += len(keep)
+                    if emitter is not None:
+                        emitter.feed(keep)
+                if len(block) > remaining:
+                    overflow_event.set()
+                    break
         finally:
-            wake.set()
+            if eof_seen:
+                if emitter is not None:
+                    emitter.flush(final=True)
+                _mark_eof(eof_ev)
+
+    stdout_task = asyncio.create_task(_drain_stream(proc.stdout, out_chunks, stdout_eof, out_emitter))
+    stderr_task = asyncio.create_task(_drain_stream(proc.stderr, err_chunks, stderr_eof, err_emitter))
+    wait_task = asyncio.create_task(_wait_leader_exit(proc))
+    overflow_task = asyncio.create_task(overflow_event.wait())
+
+    # 同步解绑全部实时流发射器，取消任何残留节流定时器
+    def _detach_emitters() -> None:
+        if out_emitter is not None:
+            out_emitter.detach()
+        if err_emitter is not None:
+            err_emitter.detach()
+
+    # 丢弃式排空单个管道直至 EOF，确保已 SIGKILL 子进程的 _UnixReadPipeTransport 确定性关闭不漏 FD
+    async def _discard_until_eof(stream: asyncio.StreamReader | None) -> None:
+        if stream is None:
+            return
+        while True:
+            chunk = await stream.read(65536)
+            if not chunk:
+                return
+
+    # 有界回收子进程（确保已强杀进程排空残余管道缓冲并完成 transport 释放）与全部读写辅助任务
+    async def _teardown_all() -> None:
+        await asyncio.gather(stdout_task, stderr_task, wait_task, overflow_task, return_exceptions=True)
+        await asyncio.gather(
+            _discard_until_eof(proc.stdout),
+            _discard_until_eof(proc.stderr),
+            return_exceptions=True,
+        )
+        await proc.wait()
 
     try:
-        unsub = abort_signal.subscribe(wake.set) if abort_signal is not None else None
-        threads = (
-            threading.Thread(target=_read_pipe_limited, args=(proc.stdout, max_capture_bytes, out_chunks, overflow, wake), daemon=True),
-            threading.Thread(target=_read_pipe_limited, args=(proc.stderr, max_capture_bytes, err_chunks, overflow, wake), daemon=True),
-            threading.Thread(target=_wait_proc, daemon=True),
-        )
-        for idx, th in enumerate(threads):
-            th.start()
-            started_flags[idx] = True
-
-        waited = wake.wait(timeout=timeout)
-        if abort_signal is not None and abort_signal.aborted:
-            _kill_process_group(proc)
-            for th in threads:
-                th.join(timeout=1.0)
-            return -1, "", "", "错误：命令执行已取消。"
-        if not waited:
-            _kill_process_group(proc)
-            for th in threads:
-                th.join(timeout=1.0)
+        try:
+            async with asyncio.timeout(timeout):
+                await asyncio.wait({wait_task, overflow_task}, return_when=asyncio.FIRST_COMPLETED)
+        except TimeoutError:
+            _detach_emitters()
+            _signal_process_group_sync(proc, signal.SIGKILL, pipe_eof=pipes_eof.is_set())
+            for task in (overflow_task, stdout_task, stderr_task):
+                if not task.done():
+                    task.cancel()
+            try:
+                await asyncio.wait_for(_teardown_all(), timeout=1.0)
+            except TimeoutError:
+                pass
             return -1, "", "", f"错误：命令执行超时（>{timeout:g}s）。"
 
-        # 共享短截止窗口等待管道读尽，超时仍存活说明有孙进程占住管道，趁 PID 仍钉住立即按 PGID 强杀
-        join_deadline = time.monotonic() + 0.25
-        for th in threads:
-            rem = max(0.0, join_deadline - time.monotonic())
-            if th.is_alive():
-                th.join(timeout=rem)
-        if any(th.is_alive() for th in threads[:2]) or proc.returncode is None:
-            _kill_process_group(proc)
-            for th in threads:
-                th.join(timeout=1.0)
-        if abort_signal is not None and abort_signal.aborted:
-            return -1, "", "", "错误：命令执行已取消。"
-        if overflow.is_set():
+        if overflow_event.is_set():
+            _detach_emitters()
+            _signal_process_group_sync(proc, signal.SIGKILL, pipe_eof=pipes_eof.is_set())
+            for task in (stdout_task, stderr_task, wait_task):
+                if not task.done():
+                    task.cancel()
+            try:
+                await asyncio.wait_for(_teardown_all(), timeout=1.0)
+            except TimeoutError:
+                pass
+            return -1, "", "", f"错误：命令输出超过单流硬上限（>{max_capture_bytes} 字节），已强制终止。"
+
+        # 组长退出后共享短窗口等待管道排空；超时未 EOF 说明存在孙进程占住管道，PGID 仍被内核钉住可安全按组强杀
+        if not pipes_eof.is_set():
+            try:
+                async with asyncio.timeout(0.25):
+                    await pipes_eof.wait()
+            except TimeoutError:
+                pass
+        if not pipes_eof.is_set() or proc.returncode is None:
+            _signal_process_group_sync(proc, signal.SIGKILL, pipe_eof=pipes_eof.is_set())
+            try:
+                async with asyncio.timeout(1.0):
+                    await asyncio.gather(stdout_task, stderr_task, wait_task, return_exceptions=True)
+                    await proc.wait()
+            except TimeoutError:
+                for task in (stdout_task, stderr_task):
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
+        else:
+            await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
+            await proc.wait()
+
+        if not overflow_task.done():
+            overflow_task.cancel()
+            await asyncio.gather(overflow_task, return_exceptions=True)
+
+        if overflow_event.is_set():
             return -1, "", "", f"错误：命令输出超过单流硬上限（>{max_capture_bytes} 字节），已强制终止。"
         return (
             proc.returncode if proc.returncode is not None else 0,
@@ -1035,41 +1235,32 @@ def _run_subprocess_limited(
             None,
         )
     except BaseException:
-        _kill_process_group(proc)
-        for idx, th in enumerate(threads):
-            if started_flags[idx] and th.is_alive():
-                th.join(timeout=1.0)
+        # 遇 CancelledError 时必须先同步强杀进程组、取消子任务，再有界 shield 回收并原样重抛
+        _detach_emitters()
+        _signal_process_group_sync(proc, signal.SIGKILL, pipe_eof=pipes_eof.is_set())
+        for task in (overflow_task, stdout_task, stderr_task):
+            if not task.done():
+                task.cancel()
+        teardown = asyncio.create_task(_teardown_all())
+        try:
+            await asyncio.wait_for(asyncio.shield(teardown), timeout=1.0)
+        except BaseException:
+            if not teardown.done():
+                teardown.cancel()
         raise
     finally:
-        if callable(unsub):
-            unsub()
-        if proc.returncode is None:
-            _kill_process_group(proc)
-        if not started_flags[0] and proc.stdout is not None:
-            try:
-                proc.stdout.close()
-            except OSError:
-                pass
-        if not started_flags[1] and proc.stderr is not None:
-            try:
-                proc.stderr.close()
-            except OSError:
-                pass
+        _detach_emitters()
+        if not overflow_task.done():
+            overflow_task.cancel()
 
 
-# 在安全策略护栏内执行单条受控命令，返回结构化 ToolExecutionResult（非法策略、超时、溢出与非零退出均标为 is_error）
-def execute_safe_command(
+# 在安全策略护栏内异步执行单条受控命令，支持实时 ToolUpdate 推送并返回结构化 ToolExecutionResult
+async def execute_safe_command(
     command: str,
     policy: ShellPolicy,
     *,
-    abort_signal: AbortSignal | None = None,
+    on_update: ToolUpdateCallback | None = None,
 ) -> ToolExecutionResult:
-    if abort_signal is not None and abort_signal.aborted:
-        return ToolExecutionResult(
-            content="错误：命令执行已取消。",
-            is_error=True,
-            details={"command": command},
-        )
     try:
         argv = _parse_single_command(command)
         if "/" in argv[0] or "\\" in argv[0]:
@@ -1095,13 +1286,13 @@ def execute_safe_command(
 
     with tempfile.TemporaryDirectory(prefix="my_helper_home_") as isolated_home:
         try:
-            returncode, stdout_text, stderr_text, run_err = _run_subprocess_limited(
+            returncode, stdout_text, stderr_text, run_err = await _run_subprocess_limited(
                 (executable, *final_argv[1:]),
                 cwd=policy.cwd,
                 timeout=policy.timeout,
                 env=_build_isolated_env(safe_path, isolated_home),
                 max_capture_bytes=_MAX_CAPTURE_BYTES,
-                abort_signal=abort_signal,
+                on_update=on_update,
             )
         except OSError as error:
             return ToolExecutionResult(
@@ -1141,7 +1332,7 @@ _SECRET_ENV_KEY_RE = re.compile(
 )
 SandboxStatus = Literal["running", "completed", "failed", "timeout", "stopped"]
 SandboxFinishReason = Literal["", "natural", "timeout", "stopped", "shutdown", "evicted"]
-TaskCompleteCallback = Callable[[dict[str, object]], None]
+TaskCompleteCallback = Callable[[dict[str, object]], None | Awaitable[None]]
 
 
 # 沙箱统一执行协议结构化返回结果（覆盖短命令终态、长命令 execution_id 句柄与终止结果）
@@ -1213,19 +1404,20 @@ def _resolve_sandbox_cwd(
     return resolved
 
 
-# 单个受管沙箱进程执行记录：维护有界尾部环形缓冲、增量读游标、完成事件与超时定时器
+# 单个受管异步沙箱进程执行记录：零线程无锁维护有界环形缓冲、增量读游标、实时流发射器与事件循环超时句柄
 class _ExecutionRecord:
-    # 初始化进程记录与线程同步原语
+    # 初始化异步进程记录、asyncio 同步原语与可选前台实时输出发射器
     def __init__(
         self,
         *,
         execution_id: int,
         command: str,
         cwd: str,
-        proc: subprocess.Popen[bytes],
+        proc: asyncio.subprocess.Process,
         run_in_background: bool,
         max_buffer_bytes: int,
         on_complete: TaskCompleteCallback | None,
+        on_update: ToolUpdateCallback | None = None,
     ) -> None:
         self.execution_id = execution_id
         self.command = command
@@ -1236,7 +1428,7 @@ class _ExecutionRecord:
         self._max_buffer_bytes = max(64, max_buffer_bytes)
         self.started_at = time.monotonic()
         self.last_accessed = self.started_at
-        self._cond = threading.Condition(threading.Lock())
+        self._update_cond = asyncio.Condition()
         self._buffer = bytearray()
         self._buffer_start_offset = 0
         self._total_bytes_received = 0
@@ -1245,36 +1437,58 @@ class _ExecutionRecord:
         self.exit_code: int | None = None
         self.finish_reason: SandboxFinishReason = ""
         self.finished_at: float | None = None
-        self.done_event = threading.Event()
-        self.timer: threading.Timer | None = None
-        self.reader_thread: threading.Thread | None = None
+        self.done_event = asyncio.Event()
+        self.pipe_eof_event = asyncio.Event()
+        self.timeout_handle: asyncio.TimerHandle | None = None
+        self.timeout_kill_task: asyncio.Task[None] | None = None
+        self.pump_task: asyncio.Task[None] | None = None
+        self._live_emitter: _ThrottledUtf8Emitter | None = (
+            _ThrottledUtf8Emitter(on_update, stream="stdout") if on_update is not None else None
+        )
 
-    # 追加新到达的输出字节并按有界上限滚动裁掉最旧头部，同时唤醒等待增量输出的线程
-    def append_bytes(self, data: bytes) -> None:
+    # 取消挂起的事件循环超时回调句柄
+    def cancel_timeout(self) -> None:
+        if self.timeout_handle is not None:
+            self.timeout_handle.cancel()
+            self.timeout_handle = None
+
+    # 解绑前台实时 ToolUpdate 发射器（支持移交后台前先冲刷前台窗口已收字节，解绑后零滞后回调）
+    def detach_live_callback(self, *, flush: bool = False, final: bool = False) -> None:
+        emitter = self._live_emitter
+        if emitter is None:
+            return
+        if flush:
+            emitter.flush(final=final)
+        emitter.detach()
+        self._live_emitter = None
+
+    # 追加新到达的输出字节并按有界上限滚动裁掉最旧头部，同时喂给前台实时流并唤醒等待协程
+    async def append_bytes(self, data: bytes) -> None:
         if not data:
             return
-        with self._cond:
+        async with self._update_cond:
             self._buffer.extend(data)
             self._total_bytes_received += len(data)
             overflow = len(self._buffer) - self._max_buffer_bytes
             if overflow > 0:
                 del self._buffer[:overflow]
                 self._buffer_start_offset += overflow
-            self._cond.notify_all()
+            if self._live_emitter is not None:
+                self._live_emitter.feed(data)
+            self._update_cond.notify_all()
 
-    # 标记外部触发的终止原因（仅在尚未记录原因时生效，防止退出线程覆盖 timeout/stopped 标记）
+    # 标记外部触发的终止原因（仅在尚未记录原因时生效，防止退出协程覆盖 timeout/stopped 标记）
     def mark_finish_reason(self, reason: SandboxFinishReason) -> bool:
-        with self._cond:
-            if self.done_event.is_set() or self.finish_reason:
-                return False
-            self.finish_reason = reason
-            return True
+        if self.done_event.is_set() or self.finish_reason:
+            return False
+        self.finish_reason = reason
+        return True
 
-    # 在子进程退出且管道读尽后收敛终态、取消定时器并唤醒全部等待方
-    def mark_finished(self, exit_code: int) -> dict[str, object]:
-        with self._cond:
-            timer = self.timer
-            self.timer = None
+    # 在子进程退出且管道读尽后收敛终态、取消定时器、冲刷并解绑实时流并唤醒全部等待协程
+    async def mark_finished(self, exit_code: int) -> dict[str, object]:
+        self.cancel_timeout()
+        self.detach_live_callback(flush=True, final=True)
+        async with self._update_cond:
             self.exit_code = exit_code
             self.finished_at = time.monotonic()
             if not self.finish_reason:
@@ -1298,59 +1512,45 @@ class _ExecutionRecord:
                 "output_tail": tail_bytes.decode("utf-8", errors="replace").strip(),
             }
             self.done_event.set()
-            self._cond.notify_all()
-        if timer is not None:
-            timer.cancel()
+            self._update_cond.notify_all()
         return payload
 
-    # 唤醒阻塞在条件变量上的等待线程（供 AbortSignal 协同取消回调使用）
-    def wake_waiters(self) -> None:
-        with self._cond:
-            self._cond.notify_all()
-
-    # 等待新输出到达、进程退出或取消信号触发（最多阻塞 wait_seconds 秒）
-    def wait_for_update(
+    # 异步等待新输出到达或进程退出（最多等待 wait_seconds 秒；绝不吞掉 CancelledError）
+    async def wait_for_update(
         self,
         wait_seconds: float,
         *,
-        abort_signal: AbortSignal | None = None,
         wait_until_exit: bool = False,
     ) -> None:
         if wait_seconds <= 0.0:
             return
-        deadline = time.monotonic() + wait_seconds
-        unsub = abort_signal.subscribe(self.wake_waiters) if abort_signal is not None else None
+        if self.done_event.is_set():
+            return
+        if not wait_until_exit and self._total_bytes_received > self._read_offset:
+            return
         try:
-            with self._cond:
-                while True:
-                    if self.done_event.is_set():
-                        return
-                    if abort_signal is not None and abort_signal.aborted:
-                        return
-                    if not wait_until_exit and self._total_bytes_received > self._read_offset:
-                        return
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0.0:
-                        return
-                    self._cond.wait(timeout=remaining)
-        finally:
-            if unsub is not None:
-                unsub()
+            async with asyncio.timeout(wait_seconds):
+                async with self._update_cond:
+                    await self._update_cond.wait_for(
+                        lambda: self.done_event.is_set()
+                        or (not wait_until_exit and self._total_bytes_received > self._read_offset)
+                    )
+        except TimeoutError:
+            return
 
-    # 原子消费自上次读取以来的新增字节并同锁采样终态标志（防游标与 done_event 竞态丢输出）
+    # 同步原子消费自上次读取以来的新增字节并同帧采样终态标志（单线程事件循环天然无锁防竞态）
     def consume_new_output(self) -> tuple[str, SandboxStatus, int | None, SandboxFinishReason, float, bool]:
-        with self._cond:
-            omitted = max(0, self._buffer_start_offset - self._read_offset)
-            rel_start = max(0, self._read_offset - self._buffer_start_offset)
-            raw = bytes(self._buffer[rel_start:])
-            self._read_offset = self._total_bytes_received
-            self.last_accessed = time.monotonic()
-            end_ts = self.finished_at if self.finished_at is not None else self.last_accessed
-            duration_ms = round((end_ts - self.started_at) * 1000.0, 1)
-            status = self.status
-            exit_code = self.exit_code
-            reason = self.finish_reason
-            is_finished = self.done_event.is_set()
+        omitted = max(0, self._buffer_start_offset - self._read_offset)
+        rel_start = max(0, self._read_offset - self._buffer_start_offset)
+        raw = bytes(self._buffer[rel_start:])
+        self._read_offset = self._total_bytes_received
+        self.last_accessed = time.monotonic()
+        end_ts = self.finished_at if self.finished_at is not None else self.last_accessed
+        duration_ms = round((end_ts - self.started_at) * 1000.0, 1)
+        status = self.status
+        exit_code = self.exit_code
+        reason = self.finish_reason
+        is_finished = self.done_event.is_set()
         text = raw.decode("utf-8", errors="replace")
         if omitted > 0:
             prefix = f"[输出缓冲区溢出，已省略 {omitted} 字节较早输出]\n"
@@ -1358,7 +1558,7 @@ class _ExecutionRecord:
         return text, status, exit_code, reason, duration_ms, is_finished
 
 
-# 纯标准库沙箱统一进程管理器（对齐 Akashic 统一执行协议）：进程组隔离、增量游标、容量淘汰与优雅停机
+# 纯异步沙箱统一进程管理器（零线程零锁，大幅节省 Docker pids_limit）：进程组隔离、实时流、增量游标与优雅停机
 class SandboxProcessManager:
     # 初始化最大并发/驻留执行数与单任务内存缓冲上限
     def __init__(
@@ -1369,54 +1569,74 @@ class SandboxProcessManager:
     ) -> None:
         self._max_executions = max(1, int(max_executions))
         self._max_buffer_bytes = max(64, int(max_buffer_bytes))
-        self._lock = threading.Lock()
         self._records: dict[int, _ExecutionRecord] = {}
         self._next_id = 1
         self._closed = False
 
-    # 后台流式读取子进程合并输出管道直至 EOF，回收退出码并在后台任务结束时触发完成回调
-    def _pump_and_reap(self, rec: _ExecutionRecord) -> None:
-        pipe = rec.proc.stdout
-        if pipe is not None:
-            fd = pipe.fileno()
-            try:
+    # 异步流式读取子进程合并输出管道直至真实 EOF，回收退出码并在后台任务结束时触发同步/异步完成回调
+    async def _pump_and_reap(self, rec: _ExecutionRecord) -> None:
+        stream = rec.proc.stdout
+        try:
+            if stream is not None:
                 while True:
-                    try:
-                        chunk = os.read(fd, 8192)
-                    except InterruptedError:
-                        continue
-                    except OSError:
-                        break
+                    chunk = await stream.read(8192)
                     if not chunk:
                         break
-                    rec.append_bytes(chunk)
-            finally:
-                try:
-                    pipe.close()
-                except OSError:
-                    pass
+                    await rec.append_bytes(chunk)
+        finally:
+            rec.pipe_eof_event.set()
         try:
-            code = rec.proc.wait()
+            code = await rec.proc.wait()
         except OSError:
             code = -1
-        payload = rec.mark_finished(code)
+        if rec.timeout_kill_task is not None and not rec.timeout_kill_task.done():
+            rec.timeout_kill_task.cancel()
+            await asyncio.gather(rec.timeout_kill_task, return_exceptions=True)
+        payload = await rec.mark_finished(code)
         if (
             rec.run_in_background
             and rec.on_complete is not None
             and payload.get("finish_reason") != "shutdown"
         ):
             try:
-                rec.on_complete(payload)
-            except Exception:  # noqa: BLE001
+                cb_res = rec.on_complete(payload)
+                if inspect.isawaitable(cb_res):
+                    await cb_res
+            except Exception:
                 pass
 
-    # 硬超时回调：标记 timeout 原因并整组回收目标进程树
+    # 硬超时事件循环回调：标记 timeout 原因并异步整组回收目标进程树
     def _on_hard_timeout(self, rec: _ExecutionRecord) -> None:
+        rec.timeout_handle = None
         if rec.mark_finish_reason("timeout"):
-            _kill_process_group(rec.proc, graceful_timeout=0.2)
+            rec.timeout_kill_task = asyncio.create_task(
+                _kill_process_group(
+                    rec.proc,
+                    pipe_eof_event=rec.pipe_eof_event,
+                    graceful_timeout=0.2,
+                )
+            )
 
-    # 启动一条沙箱命令：同锁完成容量淘汰、计时器/读线程挂载与入表，等待 yield_time_ms 后返回终态或 execution_id
-    def start_command(
+    # 安全回收单条被淘汰或中途关闭的记录（取消定时器、按组强杀并有界等待 pump_task 退出）
+    async def _reap_record(self, rec: _ExecutionRecord, *, graceful_timeout: float = 0.15) -> None:
+        rec.cancel_timeout()
+        rec.detach_live_callback(flush=False)
+        await _kill_process_group(
+            rec.proc,
+            pipe_eof_event=rec.pipe_eof_event,
+            graceful_timeout=graceful_timeout,
+        )
+        if rec.timeout_kill_task is not None and not rec.timeout_kill_task.done():
+            rec.timeout_kill_task.cancel()
+            await asyncio.gather(rec.timeout_kill_task, return_exceptions=True)
+        if rec.pump_task is not None and not rec.pump_task.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(rec.pump_task), timeout=1.5)
+            except BaseException:
+                pass
+
+    # 启动一条异步沙箱命令：原子完成容量淘汰、超时句柄/读协程挂载与入表，前台窗口推送 ToolUpdate，转后台时自动解绑
+    async def start_command(
         self,
         command: str,
         *,
@@ -1424,124 +1644,116 @@ class SandboxProcessManager:
         yield_time_ms: int = DEFAULT_SANDBOX_YIELD_MS,
         hard_timeout_s: float = DEFAULT_SANDBOX_FOREGROUND_TIMEOUT_S,
         run_in_background: bool = False,
-        abort_signal: AbortSignal | None = None,
         on_complete: TaskCompleteCallback | None = None,
+        on_update: ToolUpdateCallback | None = None,
     ) -> SandboxExecutionResult:
         if not isinstance(command, str) or not command.strip() or "\x00" in command:
             raise ValueError("command 必须是非空有效命令且不能包含 NUL。")
-        if abort_signal is not None and abort_signal.aborted:
-            raise ValueError("命令执行已取消。")
-        with self._lock:
-            if self._closed:
-                raise RuntimeError("沙箱进程管理器已关闭，无法启动新命令。")
+        if self._closed:
+            raise RuntimeError("沙箱进程管理器已关闭，无法启动新命令。")
 
         argv = _resolve_sandbox_shell_argv(command)
         env = _build_sandbox_env()
-        proc = subprocess.Popen(
-            argv,
-            shell=False,
+        proc = await asyncio.create_subprocess_exec(
+            *argv,
             cwd=cwd,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
             env=env,
             start_new_session=True,
         )
 
-        evicted_running: list[_ExecutionRecord] = []
-        rec: _ExecutionRecord | None = None
-        reader: threading.Thread | None = None
-        timer: threading.Timer | None = None
-        reader_started = False
-        try:
-            with self._lock:
-                if not self._closed:
-                    exec_id = self._next_id
-                    self._next_id += 1
-                    rec = _ExecutionRecord(
-                        execution_id=exec_id,
-                        command=command,
-                        cwd=str(cwd),
-                        proc=proc,
-                        run_in_background=run_in_background,
-                        max_buffer_bytes=self._max_buffer_bytes,
-                        on_complete=on_complete,
-                    )
-                    if hard_timeout_s > 0.0:
-                        timer = threading.Timer(hard_timeout_s, self._on_hard_timeout, args=(rec,))
-                        timer.daemon = True
-                        rec.timer = timer
-                        timer.start()
-                    reader = threading.Thread(
-                        target=self._pump_and_reap,
-                        args=(rec,),
-                        name=f"sandbox-shell-{exec_id}",
-                        daemon=True,
-                    )
-                    rec.reader_thread = reader
-                    reader.start()
-                    reader_started = True
-                    while len(self._records) >= self._max_executions:
-                        finished = [r for r in self._records.values() if r.done_event.is_set()]
-                        if finished:
-                            oldest = min(finished, key=lambda r: r.last_accessed)
-                            self._records.pop(oldest.execution_id, None)
-                        else:
-                            oldest_running = min(self._records.values(), key=lambda r: r.last_accessed)
-                            victim = self._records.pop(oldest_running.execution_id, None)
-                            if victim is not None:
-                                evicted_running.append(victim)
-                    self._records[exec_id] = rec
-        except BaseException:
-            if rec is not None:
-                rec.mark_finish_reason("stopped")
-            if timer is not None:
-                timer.cancel()
-            if not reader_started and proc.stdout is not None:
-                try:
-                    proc.stdout.close()
-                except OSError:
-                    pass
-            _kill_process_group(proc)
-            if reader_started and reader is not None and reader.is_alive():
-                reader.join(timeout=1.5)
-            raise
-
-        if rec is None or reader is None:
+        # 若并发 aclose() 在 create_subprocess_exec 挂起期间已发生，立即按组强杀并排空管道防 FD 与孤儿泄漏
+        if self._closed:
+            _signal_process_group_sync(proc, signal.SIGKILL, pipe_eof=False)
             if proc.stdout is not None:
                 try:
-                    proc.stdout.close()
-                except OSError:
+                    async with asyncio.timeout(1.0):
+                        await proc.stdout.read()
+                except (OSError, TimeoutError):
                     pass
-            _kill_process_group(proc)
+            try:
+                async with asyncio.timeout(1.0):
+                    await proc.wait()
+            except TimeoutError:
+                pass
             raise RuntimeError("沙箱进程管理器已关闭，无法启动新命令。")
 
-        for victim in evicted_running:
-            if victim.mark_finish_reason("evicted"):
-                _kill_process_group(victim.proc, graceful_timeout=0.15)
-            timer_v = victim.timer
-            if timer_v is not None:
-                timer_v.cancel()
-            if victim.reader_thread is not None and victim.reader_thread.is_alive():
-                victim.reader_thread.join(timeout=1.5)
+        # 同步无 await 段内完成入表与 LRU 容量淘汰，严格保证 len(self._records) <= self._max_executions 不变量
+        exec_id = self._next_id
+        self._next_id += 1
+        rec = _ExecutionRecord(
+            execution_id=exec_id,
+            command=command,
+            cwd=str(cwd),
+            proc=proc,
+            run_in_background=run_in_background,
+            max_buffer_bytes=self._max_buffer_bytes,
+            on_complete=on_complete,
+            on_update=on_update,
+        )
+        loop = asyncio.get_running_loop()
+        if hard_timeout_s > 0.0:
+            rec.timeout_handle = loop.call_later(hard_timeout_s, self._on_hard_timeout, rec)
+        rec.pump_task = asyncio.create_task(self._pump_and_reap(rec))
+
+        evicted_running: list[_ExecutionRecord] = []
+        while len(self._records) >= self._max_executions:
+            finished = [r for r in self._records.values() if r.done_event.is_set()]
+            if finished:
+                oldest = min(finished, key=lambda r: r.last_accessed)
+                self._records.pop(oldest.execution_id, None)
+            else:
+                oldest_running = min(self._records.values(), key=lambda r: r.last_accessed)
+                victim = self._records.pop(oldest_running.execution_id, None)
+                if victim is not None:
+                    evicted_running.append(victim)
+        self._records[exec_id] = rec
 
         clamped_ms = max(0, min(int(yield_time_ms), MAX_SANDBOX_YIELD_MS))
-        rec.wait_for_update(clamped_ms / 1000.0, abort_signal=abort_signal, wait_until_exit=True)
-        if not run_in_background and abort_signal is not None and abort_signal.aborted and not rec.done_event.is_set():
-            if rec.mark_finish_reason("stopped"):
-                _kill_process_group(rec.proc, graceful_timeout=0.15)
-            timer_ab = rec.timer
-            if timer_ab is not None:
-                timer_ab.cancel()
-            reader.join(timeout=1.5)
+        try:
+            for victim in evicted_running:
+                victim.mark_finish_reason("evicted")
+                await self._reap_record(victim, graceful_timeout=0.15)
+            await rec.wait_for_update(clamped_ms / 1000.0, wait_until_exit=True)
+        except BaseException:
+            # 遇 CancelledError：同步解绑实时流；前台任务与未回收被淘汰任务先同步强杀进程组，再有界 shield 回收并原样重抛
+            rec.detach_live_callback(flush=False)
+            for victim in evicted_running:
+                victim.cancel_timeout()
+                victim.detach_live_callback(flush=False)
+                _signal_process_group_sync(
+                    victim.proc,
+                    signal.SIGKILL,
+                    pipe_eof=victim.pipe_eof_event.is_set(),
+                )
+            if not run_in_background and not rec.done_event.is_set():
+                rec.mark_finish_reason("stopped")
+                rec.cancel_timeout()
+                _signal_process_group_sync(
+                    rec.proc,
+                    signal.SIGKILL,
+                    pipe_eof=rec.pipe_eof_event.is_set(),
+                )
+                self._records.pop(rec.execution_id, None)
+                if rec.pump_task is not None and not rec.pump_task.done():
+                    try:
+                        await asyncio.wait_for(asyncio.shield(rec.pump_task), timeout=1.0)
+                    except BaseException:
+                        pass
+            raise
+        finally:
+            # 离开前台窗口（自然完成或转入后台 execution_id）时冲刷前台缓存并彻底解绑 ToolUpdate 回调
+            rec.detach_live_callback(flush=True, final=rec.done_event.is_set())
+
         return self._collect_result(rec)
 
-    # 统一消费单条任务的新增输出：严格依据同锁采样的 is_finished 决定出表与终态，杜绝末尾丢字节
+    # 统一消费单条任务的新增输出：严格依据同帧采样的 is_finished 决定出表与终态，杜绝末尾丢字节
     def _collect_result(self, rec: _ExecutionRecord) -> SandboxExecutionResult:
         output, status, exit_code, reason, duration_ms, is_finished = rec.consume_new_output()
         if is_finished:
-            with self._lock:
-                self._records.pop(rec.execution_id, None)
+            self._records.pop(rec.execution_id, None)
             return SandboxExecutionResult(
                 execution_id=None,
                 status=status,
@@ -1559,35 +1771,41 @@ class SandboxProcessManager:
             finish_reason="",
         )
 
-    # 增量读取指定 execution_id 的新增输出：有新数据立即返回，否则最多等待 wait_seconds 秒
-    def read_output(
+    # 增量读取指定 execution_id 的新增输出：有新数据立即返回，否则最多等待 wait_seconds 秒（取消等待绝不杀后台进程）
+    async def read_output(
         self,
         execution_id: int,
         *,
         wait_seconds: float = DEFAULT_SANDBOX_READ_WAIT_S,
-        abort_signal: AbortSignal | None = None,
     ) -> SandboxExecutionResult:
-        with self._lock:
-            rec = self._records.get(execution_id)
+        rec = self._records.get(execution_id)
         if rec is None:
             raise KeyError(f"未找到 execution_id={execution_id} 对应的运行任务。")
         clamped_wait = max(0.0, min(float(wait_seconds), MAX_SANDBOX_READ_WAIT_S))
-        rec.wait_for_update(clamped_wait, abort_signal=abort_signal, wait_until_exit=False)
+        await rec.wait_for_update(clamped_wait, wait_until_exit=False)
         return self._collect_result(rec)
 
-    # 按 POSIX 进程组终止指定 execution_id 的全部子孙进程并回收句柄（已结束进程跳过 killpg 防 PID 复用）
-    def stop_execution(self, execution_id: int) -> SandboxExecutionResult:
-        with self._lock:
-            rec = self._records.pop(execution_id, None)
+    # 按 POSIX 进程组异步终止指定 execution_id 的全部子孙进程并回收句柄（已结束+EOF 进程跳过 killpg 防 PID 复用）
+    async def stop_execution(self, execution_id: int) -> SandboxExecutionResult:
+        rec = self._records.pop(execution_id, None)
         if rec is None:
             raise KeyError(f"未找到 execution_id={execution_id} 对应的运行任务。")
+        rec.cancel_timeout()
+        rec.detach_live_callback(flush=False)
         if rec.mark_finish_reason("stopped"):
-            _kill_process_group(rec.proc, graceful_timeout=0.2)
-        timer = rec.timer
-        if timer is not None:
-            timer.cancel()
-        if rec.reader_thread is not None and rec.reader_thread.is_alive():
-            rec.reader_thread.join(timeout=2.0)
+            await _kill_process_group(
+                rec.proc,
+                pipe_eof_event=rec.pipe_eof_event,
+                graceful_timeout=0.2,
+            )
+        if rec.timeout_kill_task is not None and not rec.timeout_kill_task.done():
+            rec.timeout_kill_task.cancel()
+            await asyncio.gather(rec.timeout_kill_task, return_exceptions=True)
+        if rec.pump_task is not None and not rec.pump_task.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(rec.pump_task), timeout=2.0)
+            except BaseException:
+                pass
         output, status, exit_code, reason, duration_ms, _ = rec.consume_new_output()
         return SandboxExecutionResult(
             execution_id=execution_id,
@@ -1598,29 +1816,40 @@ class SandboxProcessManager:
             finish_reason=reason,
         )
 
-    # 终止并回收管理器内全部活跃进程组，返回被终止的运行中任务数（管理器仍可继续接收新任务）
-    def terminate_all(self, *, reason: SandboxFinishReason = "stopped") -> int:
-        with self._lock:
-            records = list(self._records.values())
-            self._records.clear()
-        terminated = 0
+    # 异步终止并回收管理器内全部活跃进程组，返回被终止的运行中任务数（管理器仍可继续接收新任务）
+    async def terminate_all(self, *, reason: SandboxFinishReason = "stopped") -> int:
+        records = list(self._records.values())
+        self._records.clear()
+        to_kill: list[_ExecutionRecord] = []
         for rec in records:
+            rec.cancel_timeout()
+            rec.detach_live_callback(flush=False)
             if rec.mark_finish_reason(reason):
-                terminated += 1
-                _kill_process_group(rec.proc, graceful_timeout=0.15)
-            timer = rec.timer
-            if timer is not None:
-                timer.cancel()
-        for rec in records:
-            if rec.reader_thread is not None and rec.reader_thread.is_alive():
-                rec.reader_thread.join(timeout=1.5)
-        return terminated
+                to_kill.append(rec)
+        if to_kill:
+            await asyncio.gather(
+                *(self._reap_record(rec, graceful_timeout=0.15) for rec in to_kill),
+                return_exceptions=True,
+            )
+        remaining_pumps = [
+            rec.pump_task
+            for rec in records
+            if rec.pump_task is not None and not rec.pump_task.done()
+        ]
+        if remaining_pumps:
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*remaining_pumps, return_exceptions=True),
+                    timeout=1.5,
+                )
+            except TimeoutError:
+                pass
+        return len(to_kill)
 
-    # 永久关闭沙箱进程管理器：拒绝新任务并按进程组彻底清理所有残留作业
-    def close(self) -> None:
-        with self._lock:
-            self._closed = True
-        self.terminate_all(reason="shutdown")
+    # 永久异步关闭沙箱进程管理器：拒绝新任务并按进程组彻底清理所有残留作业
+    async def aclose(self) -> None:
+        self._closed = True
+        await self.terminate_all(reason="shutdown")
 
 
 # 解析并校验工具入参中的布尔开关字符串或布尔值（仅允许 true/false）
@@ -1753,7 +1982,7 @@ def _prepare_task_id_args(raw: Mapping[str, object]) -> Mapping[str, object]:
     return cleaned
 
 
-# 插件工具入口：宿主机默认执行只读白名单，开启 MY_HELPER_SANDBOX_SHELL=1 时启用完整沙箱 bash/后台执行协议
+# 插件异步工具入口：宿主机默认执行只读白名单，开启 MY_HELPER_SANDBOX_SHELL=1 时启用完整沙箱 bash/后台执行协议并实时推送 ToolUpdate
 @tool(
     name="run_command",
     description=(
@@ -1773,7 +2002,7 @@ def _prepare_task_id_args(raw: Mapping[str, object]) -> Mapping[str, object]:
     risk="exec",
     prepare_arguments=_prepare_run_command_args,
 )
-def run_command(
+async def run_command(
     command: str,
     cwd: str | None = None,
     timeout: str | int | float | None = None,
@@ -1784,9 +2013,9 @@ def run_command(
     data_root: Path | None = None,
     offload_dir: Path | None = None,
     shell_config: Mapping[str, object] | None = None,
-    abort_signal: AbortSignal | None = None,
     sandbox_manager: SandboxProcessManager | None = None,
     on_task_complete: TaskCompleteCallback | None = None,
+    on_update: ToolUpdateCallback | None = None,
 ) -> ToolExecutionResult:
     try:
         is_bg = _parse_bool_flag(run_in_background, "run_in_background", default=False)
@@ -1807,7 +2036,7 @@ def run_command(
             project_root=project_root or REPO_ROOT,
             offload_dir=offload_dir,
         )
-        return execute_safe_command(command, policy, abort_signal=abort_signal)
+        return await execute_safe_command(command, policy, on_update=on_update)
 
     try:
         parsed_timeout = _parse_optional_non_negative_float(timeout, "timeout")
@@ -1838,21 +2067,21 @@ def run_command(
             is_error=True,
         )
     try:
-        res = sandbox_manager.start_command(
+        res = await sandbox_manager.start_command(
             command,
             cwd=resolved_cwd,
             yield_time_ms=eff_yield_ms,
             hard_timeout_s=eff_timeout,
             run_in_background=is_bg,
-            abort_signal=abort_signal,
             on_complete=on_task_complete if is_bg else None,
+            on_update=on_update,
         )
     except (ValueError, RuntimeError, OSError) as error:
         return ToolExecutionResult(content=f"错误：{error}", is_error=True)
     return _format_sandbox_result(res, max_output_bytes=max_out, offload_dir=offload_dir)
 
 
-# 插件工具入口：按 execution_id 增量读取沙箱运行中任务的新增输出与最终退出状态
+# 插件异步工具入口：按 execution_id 增量读取沙箱运行中任务的新增输出与最终退出状态
 @tool(
     name="read_task_output",
     description=(
@@ -1868,13 +2097,12 @@ def run_command(
     parallel=True,
     prepare_arguments=_prepare_task_id_args,
 )
-def read_task_output(
+async def read_task_output(
     execution_id: str | int,
     wait_seconds: str | int | float | None = None,
     *,
     offload_dir: Path | None = None,
     shell_config: Mapping[str, object] | None = None,
-    abort_signal: AbortSignal | None = None,
     sandbox_manager: SandboxProcessManager | None = None,
 ) -> ToolExecutionResult:
     if not is_sandbox_shell_enabled(shell_config):
@@ -1894,17 +2122,16 @@ def read_task_output(
             is_error=True,
         )
     try:
-        res = sandbox_manager.read_output(
+        res = await sandbox_manager.read_output(
             exec_id,
             wait_seconds=parsed_wait if parsed_wait is not None else DEFAULT_SANDBOX_READ_WAIT_S,
-            abort_signal=abort_signal,
         )
     except KeyError as error:
         return ToolExecutionResult(content=f"错误：{error.args[0]}", is_error=True)
     return _format_sandbox_result(res, max_output_bytes=max_out, offload_dir=offload_dir)
 
 
-# 插件工具入口：按 execution_id 沿 POSIX 进程组终止沙箱任务及全部派生子孙进程
+# 插件异步工具入口：按 execution_id 沿 POSIX 进程组终止沙箱任务及全部派生子孙进程
 @tool(
     name="stop_task",
     description="按 execution_id 终止沙箱中运行中的命令及其整个进程组（父进程与子孙进程一并回收）并释放句柄。",
@@ -1913,7 +2140,7 @@ def read_task_output(
     risk="exec",
     prepare_arguments=_prepare_task_id_args,
 )
-def stop_task(
+async def stop_task(
     execution_id: str | int,
     *,
     offload_dir: Path | None = None,
@@ -1936,7 +2163,7 @@ def stop_task(
             is_error=True,
         )
     try:
-        res = sandbox_manager.stop_execution(exec_id)
+        res = await sandbox_manager.stop_execution(exec_id)
     except KeyError as error:
         return ToolExecutionResult(content=f"错误：{error.args[0]}", is_error=True)
     return _format_sandbox_result(res, max_output_bytes=max_out, offload_dir=offload_dir)
