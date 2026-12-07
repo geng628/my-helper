@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 import re
-import threading
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -280,7 +279,7 @@ def format_jobs_list(jobs: list[ScheduledJob], *, include_inactive: bool = False
     return "\n".join(lines)
 
 
-# 线程安全的候选提交持久化调度存储（严格遵循 SCH-001 损坏 fail-loud 与 SCH-002 先落盘后替换内存）
+# 单线程无锁候选提交持久化调度存储（严格遵循 SCH-001 损坏 fail-loud 与 SCH-002 先落盘后替换内存）
 class ScheduleStore:
     # 初始化存储路径、逻辑时钟与活跃任务上限，并在启动期严格校验既有磁盘状态
     def __init__(
@@ -293,7 +292,6 @@ class ScheduleStore:
         self.path = Path(path)
         self._now_fn = now_fn if now_fn is not None else now_shanghai
         self._max_active_jobs = require_positive_int(max_active_jobs, "max_active_jobs")
-        self._lock = threading.RLock()
         self._jobs: list[ScheduledJob] = self._load_from_disk()
 
     # 解析并严格校验单条磁盘任务记录：严禁静默强转类型，并将全部时间戳与规则归一化为标准北京时间串
@@ -388,7 +386,7 @@ class ScheduleStore:
         return loaded
 
     # 候选提交：先校验候选快照唯一性并原子落盘，成功后才替换内存中的 _jobs（SCH-002）
-    def _commit_candidate_locked(self, candidate: list[ScheduledJob]) -> None:
+    def _commit_candidate(self, candidate: list[ScheduledJob]) -> None:
         if len({j.job_id for j in candidate}) != len(candidate):
             raise ScheduleStoreError("候选调度快照存在重复 job_id，拒绝提交。")
         serialized = json.dumps({"version": 1, "jobs": [j.to_dict() for j in candidate]}, ensure_ascii=False, indent=2) + "\n"
@@ -403,24 +401,22 @@ class ScheduleStore:
         *,
         missing_exc: type[Exception] = KeyError,
     ) -> ScheduledJob:
-        with self._lock:
-            candidate: list[ScheduledJob] = []
-            updated: ScheduledJob | None = None
-            for job in self._jobs:
-                if job.job_id == job_id:
-                    updated = updater(job)
-                    candidate.append(updated)
-                else:
-                    candidate.append(job)
-            if updated is None:
-                raise missing_exc(f"未找到定时任务：{job_id!r}")
-            self._commit_candidate_locked(candidate)
-            return updated
+        candidate: list[ScheduledJob] = []
+        updated: ScheduledJob | None = None
+        for job in self._jobs:
+            if job.job_id == job_id:
+                updated = updater(job)
+                candidate.append(updated)
+            else:
+                candidate.append(job)
+        if updated is None:
+            raise missing_exc(f"未找到定时任务：{job_id!r}")
+        self._commit_candidate(candidate)
+        return updated
 
     # 返回全部或指定会话的任务列表快照
     def list_jobs(self, *, chat_id: str | None = None, active_only: bool = False) -> list[ScheduledJob]:
-        with self._lock:
-            result = list(self._jobs)
+        result = list(self._jobs)
         if chat_id is not None:
             result = [j for j in result if j.chat_id == chat_id]
         if active_only:
@@ -429,10 +425,9 @@ class ScheduleStore:
 
     # 按 job_id 精确查询单条任务，不存在时抛 KeyError
     def get_job(self, job_id: str) -> ScheduledJob:
-        with self._lock:
-            for job in self._jobs:
-                if job.job_id == job_id:
-                    return job
+        for job in self._jobs:
+            if job.job_id == job_id:
+                return job
         raise KeyError(f"未找到定时任务：{job_id!r}")
 
     # 新建定时任务并按候选提交落盘，返回新创建的 ScheduledJob
@@ -459,28 +454,27 @@ class ScheduleStore:
         ref_now = to_shanghai_datetime(now if now is not None else self._now_fn())
         canonical_spec, next_dt = normalize_schedule_spec(clean_type, spec, now=ref_now)
 
-        with self._lock:
-            if sum(1 for j in self._jobs if j.status == "active") >= self._max_active_jobs:
-                raise ValueError(f"活跃定时任务数量已达上限（{self._max_active_jobs}），请先取消过期或无用任务。")
-            existing_ids = {j.job_id for j in self._jobs}
+        if sum(1 for j in self._jobs if j.status == "active") >= self._max_active_jobs:
+            raise ValueError(f"活跃定时任务数量已达上限（{self._max_active_jobs}），请先取消过期或无用任务。")
+        existing_ids = {j.job_id for j in self._jobs}
+        job_id = f"job-{uuid.uuid4().hex[:8]}"
+        while job_id in existing_ids:
             job_id = f"job-{uuid.uuid4().hex[:8]}"
-            while job_id in existing_ids:
-                job_id = f"job-{uuid.uuid4().hex[:8]}"
-            typed_kind = _narrow_job_kind(clean_kind)
-            typed_stype = _narrow_schedule_type(clean_type)
-            new_job = ScheduledJob(
-                job_id=job_id,
-                chat_id=clean_chat,
-                kind=typed_kind,
-                schedule_type=typed_stype,
-                spec=canonical_spec,
-                payload=clean_payload,
-                next_run_at=next_dt.isoformat(),
-                status="active",
-                created_at=ref_now.isoformat(),
-            )
-            self._commit_candidate_locked([*self._jobs, new_job])
-            return new_job
+        typed_kind = _narrow_job_kind(clean_kind)
+        typed_stype = _narrow_schedule_type(clean_type)
+        new_job = ScheduledJob(
+            job_id=job_id,
+            chat_id=clean_chat,
+            kind=typed_kind,
+            schedule_type=typed_stype,
+            spec=canonical_spec,
+            payload=clean_payload,
+            next_run_at=next_dt.isoformat(),
+            status="active",
+            created_at=ref_now.isoformat(),
+        )
+        self._commit_candidate([*self._jobs, new_job])
+        return new_job
 
     # 取消指定会话拥有的活跃定时任务（严格校验 chat_id 归属权并按候选提交落盘）
     def cancel_job(self, job_id: str, *, chat_id: str) -> ScheduledJob:

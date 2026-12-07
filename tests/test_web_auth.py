@@ -1,11 +1,15 @@
 """纯标准库一次性登录票据与 HttpOnly Cookie 会话原语（web_auth.py）TDD 单元测试。"""
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
 import stat
+import subprocess
+import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -288,7 +292,56 @@ def test_symlink_and_corrupt_file_rejection(tmp_path: Path) -> None:
     d_cross = tmp_path / "d_cross"
     srv_store = WebAuthStore(d_cross)
     cli_store = WebAuthStore(d_cross)
+    assert not hasattr(srv_store, "_lock")
     tkt = cli_store.issue_ticket()
     sess = srv_store.redeem_ticket(tkt)
     assert sess is not None
     assert cli_store.verify_session_cookie(f"{SESSION_COOKIE_NAME}={sess}") is True
+
+
+# 验证去线程锁后仍严格保留 POSIX fcntl.flock 跨进程目录排他锁：独立子进程持有 LOCK_EX 时，主进程 issue_ticket 阻塞直至释放
+def test_cross_process_posix_flock_serializes_login_url_and_server(tmp_path: Path) -> None:
+    data_root = tmp_path / "flock_data"
+    state_dir = data_root / "state"
+    state_dir.mkdir(parents=True, mode=0o700)
+    store = WebAuthStore(data_root)
+    assert not hasattr(store, "_lock")
+
+    # 启动独立子进程对 state_dir 持有 fcntl.LOCK_EX 0.35 秒，模拟 --login-url 与运行中服务端跨进程并发写盘
+    ready_file = tmp_path / "lock_ready"
+    holder_code = (
+        "import fcntl, os, sys, time\n"
+        "from pathlib import Path\n"
+        "state_dir, ready_path = Path(sys.argv[1]), Path(sys.argv[2])\n"
+        "fd = os.open(state_dir, os.O_RDONLY)\n"
+        "try:\n"
+        "    fcntl.flock(fd, fcntl.LOCK_EX)\n"
+        "    ready_path.write_text('locked', encoding='utf-8')\n"
+        "    time.sleep(0.35)\n"
+        "finally:\n"
+        "    fcntl.flock(fd, fcntl.LOCK_UN)\n"
+        "    os.close(fd)\n"
+    )
+    proc = subprocess.Popen([sys.executable, "-c", holder_code, str(state_dir), str(ready_file)])
+    try:
+        deadline = time.monotonic() + 5.0
+        while not ready_file.exists():
+            assert proc.poll() is None, "持锁子进程意外提前退出"
+            assert time.monotonic() < deadline, "等待子进程拿到 flock 超时"
+            time.sleep(0.01)
+
+        # 验证子进程确实持有非阻塞排他锁，随后主进程 issue_ticket 必须等待子进程释放后才落盘返回
+        probe_fd = os.open(state_dir, os.O_RDONLY)
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(probe_fd)
+
+        t0 = time.monotonic()
+        ticket = store.issue_ticket()
+        elapsed = time.monotonic() - t0
+        assert elapsed >= 0.25, f"issue_ticket 未被跨进程 fcntl.flock 串行阻塞（elapsed={elapsed:.3f}s）"
+        assert store.redeem_ticket(ticket) is not None
+    finally:
+        proc.wait(timeout=5.0)

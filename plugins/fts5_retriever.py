@@ -1,8 +1,9 @@
-"""SQLite FTS5 + BM25 检索插件（零第三方依赖）：中英双语分词、停用词与词干归一化、SQL 级过期过滤及增量同步。"""
+"""SQLite FTS5 + BM25 检索插件（去线程锁版）：中英双语分词、SQL 级过期过滤、增量同步与异步线程池卸载重索引。"""
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import sqlite3
-import threading
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date
@@ -57,6 +58,10 @@ class _RootFTSIndex:
         self.fingerprints: dict[str, tuple[int, int, int]] = {}
         self.file_lines: dict[str, tuple[list[str], list[str]]] = {}
 
+    # 关闭内存 SQLite FTS5 连接释放资源
+    def close(self) -> None:
+        self.conn.close()
+
     # 增量同步目录中的 Markdown/文本文件，仅重建新增、变更或被删除的文件索引
     def sync(self, searchable: list[tuple[Path, str, bool]], *, is_archive_root: bool) -> None:
         current_paths: set[str] = set()
@@ -76,28 +81,33 @@ class _RootFTSIndex:
         if not removed_paths and not to_reindex:
             return
 
+        pending_fingerprints = dict(self.fingerprints)
+        pending_file_lines = dict(self.file_lines)
         with self.conn:
             for old_path in removed_paths:
                 self._delete_path(old_path)
-                self.fingerprints.pop(old_path, None)
-                self.file_lines.pop(old_path, None)
+                pending_fingerprints.pop(old_path, None)
+                pending_file_lines.pop(old_path, None)
 
             for resolved, display_path, is_memory, fp in to_reindex:
                 try:
                     text = resolved.read_text(encoding="utf-8")
                 except (OSError, UnicodeDecodeError):
                     self._delete_path(display_path)
-                    self.fingerprints.pop(display_path, None)
-                    self.file_lines.pop(display_path, None)
+                    pending_fingerprints.pop(display_path, None)
+                    pending_file_lines.pop(display_path, None)
                     continue
                 self._delete_path(display_path)
-                self._index_file(
+                pending_file_lines[display_path] = self._index_file(
                     display_path,
                     text,
                     track_expiry=is_memory,
                     is_archive=1 if is_archive_root else 0,
                 )
-                self.fingerprints[display_path] = fp
+                pending_fingerprints[display_path] = fp
+        # 仅在 SQLite 事务提交成功后才交换内存元数据缓存，避免异常回滚造成指纹与索引失配
+        self.fingerprints = pending_fingerprints
+        self.file_lines = pending_file_lines
 
     # 删除指定文件路径对应的全部元数据与 FTS5 倒排条目
     def _delete_path(self, display_path: str) -> None:
@@ -111,7 +121,7 @@ class _RootFTSIndex:
         self.conn.executemany("DELETE FROM chunks_fts WHERE rowid = ?", ids)
         self.conn.execute("DELETE FROM chunks_meta WHERE path = ?", (display_path,))
 
-    # 按行索引单篇笔记：标题归入所属正文行的 section_tokens，常驻相邻行归入低权 context_tokens
+    # 按行索引单篇笔记并返回 (原文行列表, 过期日期列表)：由 sync() 事务提交后统一落入缓存
     def _index_file(
         self,
         display_path: str,
@@ -119,12 +129,11 @@ class _RootFTSIndex:
         *,
         track_expiry: bool,
         is_archive: int,
-    ) -> None:
+    ) -> tuple[list[str], list[str]]:
         lines = text.splitlines()
         until_dates = [extract_until_date(line) if track_expiry else "" for line in lines]
-        self.file_lines[display_path] = (lines, until_dates)
         if not lines:
-            return
+            return lines, until_dates
 
         path_tok = " ".join(tokenize_text(display_path, for_query=False))
         sections: list[str] = []
@@ -178,6 +187,7 @@ class _RootFTSIndex:
                 """,
                 (rowid, path_tok, sec_tok, body_tok, ctx_tok),
             )
+        return lines, until_dates
 
 
 # SQLite FTS5 + BM25 检索插件配置项（从 config/tools.json 的 retrieval 段读取）
@@ -210,15 +220,86 @@ class FTS5Config:
         )
 
 
-# SQLite FTS5 + BM25 检索后端插件（线程安全，按根目录隔离并支持只读内存索引）
+# SQLite FTS5 + BM25 检索后端插件（无内部线程锁，按根目录隔离并支持按 ADR 0003 红线 #3 异步卸载重索引）
 class FTS5Retriever:
     name = RETRIEVER_NAME
 
-    # 初始化检索配置、线程锁与按目录划分的 FTS5 索引缓存
+    # 初始化检索配置与按目录划分的 FTS5 索引缓存（无内部线程锁，异步调用由 asyncio.Lock + 单在途 Future 串行卸载至工作线程）
     def __init__(self, config: FTS5Config | None = None) -> None:
         self.config = config or FTS5Config()
-        self._lock = threading.RLock()
         self._indices: dict[tuple[Path, Path], _RootFTSIndex] = {}
+        self._async_lock: asyncio.Lock | None = None
+        self._async_lock_loop: asyncio.AbstractEventLoop | None = None
+        self._inflight: asyncio.Future[list[SearchHit]] | None = None
+        self._inflight_loop: asyncio.AbstractEventLoop | None = None
+        self._close_pending = False
+
+    # 在当前运行事件循环中按需创建协程串行锁（跨新事件循环自动重建，保证至多一个工作线程访问共享内存索引）
+    def _get_async_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._async_lock is None or self._async_lock_loop is not loop:
+            self._async_lock = asyncio.Lock()
+            self._async_lock_loop = loop
+        return self._async_lock
+
+    # 立即关闭全部已缓存的根目录内存 FTS5 连接并清除延迟关闭标记
+    def _close_indices_now(self) -> None:
+        self._close_pending = False
+        for index in self._indices.values():
+            index.close()
+        self._indices.clear()
+
+    # 在途工作线程 Future 结束回调：消费被取消调用方遗弃的异常，并在存在挂起关闭请求时安全关库
+    def _on_inflight_done(self, fut: asyncio.Future[list[SearchHit]]) -> None:
+        if not fut.cancelled():
+            with contextlib.suppress(BaseException):
+                fut.exception()
+        if self._inflight is fut:
+            self._inflight = None
+            self._inflight_loop = None
+        if self._close_pending:
+            self._close_indices_now()
+
+    # 关闭全部已缓存的根目录内存 FTS5 连接；若仍有被取消遗留的在途工作线程，延后至其结束后由回调安全关闭
+    def close(self) -> None:
+        if self._inflight is not None and not self._inflight.done():
+            self._close_pending = True
+            return
+        self._close_indices_now()
+
+    # 异步检索入口（ADR 0003 红线 #3）：通过 asyncio.Lock + 单在途 Future 严格串行卸载本地 FTS5 增量重建与查询，绝不冻住主事件循环或双线程撞库
+    async def async_search_hits(
+        self,
+        memory: "MemoryStore",
+        query: str,
+        root: str = "data/memory",
+        limit: int = 10,
+        today: date | None = None,
+    ) -> list[SearchHit]:
+        loop = asyncio.get_running_loop()
+        async with self._get_async_lock():
+            # 若前序调用在工作线程中途被取消，先隔离等待其收尾后再派发新任务，彻底避免双线程并发写同一 SQLite 连接
+            prev = self._inflight
+            if prev is not None and not prev.done() and self._inflight_loop is loop:
+                try:
+                    await asyncio.shield(prev)
+                except Exception:  # noqa: BLE001
+                    pass
+            if self._close_pending and (self._inflight is None or self._inflight.done()):
+                self._close_indices_now()
+            fut = loop.run_in_executor(
+                None,
+                self.search_hits,
+                memory,
+                query,
+                root,
+                limit,
+                today,
+            )
+            self._inflight = fut
+            self._inflight_loop = loop
+            fut.add_done_callback(self._on_inflight_done)
+            return await asyncio.shield(fut)
 
     # 生成当前命中行上下各 2 行的上下文片段，并自动隐藏在 ref_day 已过期的相邻行
     @staticmethod
@@ -261,110 +342,109 @@ class FTS5Retriever:
         min_matched = 2 if len(query_set) >= 4 else 1
         candidate_limit = max(limit * 16, 80)
 
-        with self._lock:
-            cache_key = (memory.data_root, target_dir)
-            index = self._indices.get(cache_key)
-            if index is None:
-                index = _RootFTSIndex()
-                self._indices[cache_key] = index
-            index.sync(searchable, is_archive_root=searching_archive)
+        cache_key = (memory.data_root, target_dir)
+        index = self._indices.get(cache_key)
+        if index is None:
+            index = _RootFTSIndex()
+            self._indices[cache_key] = index
+        index.sync(searchable, is_archive_root=searching_archive)
 
-            rows = index.conn.execute(
-                """
-                SELECT
-                    m.path,
-                    m.line_no,
-                    m.section,
-                    -bm25(chunks_fts, 0.4, 1.5, 3.0, 0.4) AS bm25_score,
-                    f.path_tokens,
-                    f.section_tokens,
-                    f.body_tokens,
-                    f.context_tokens
-                FROM chunks_fts AS f
-                JOIN chunks_meta AS m ON m.id = f.rowid
-                WHERE chunks_fts MATCH ?
-                  AND (? = 1 OR m.is_archive = 0)
-                  AND (m.until_date = '' OR m.until_date >= ?)
-                ORDER BY bm25(chunks_fts, 0.4, 1.5, 3.0, 0.4)
-                LIMIT ?
-                """,
-                (fts_expr, 1 if searching_archive else 0, ref_day_iso, candidate_limit),
-            ).fetchall()
+        rows = index.conn.execute(
+            """
+            SELECT
+                m.path,
+                m.line_no,
+                m.section,
+                -bm25(chunks_fts, 0.4, 1.5, 3.0, 0.4) AS bm25_score,
+                f.path_tokens,
+                f.section_tokens,
+                f.body_tokens,
+                f.context_tokens
+            FROM chunks_fts AS f
+            JOIN chunks_meta AS m ON m.id = f.rowid
+            WHERE chunks_fts MATCH ?
+              AND (? = 1 OR m.is_archive = 0)
+              AND (m.until_date = '' OR m.until_date >= ?)
+            ORDER BY bm25(chunks_fts, 0.4, 1.5, 3.0, 0.4)
+            LIMIT ?
+            """,
+            (fts_expr, 1 if searching_archive else 0, ref_day_iso, candidate_limit),
+        ).fetchall()
 
-            total_chunks = int(
-                index.conn.execute("SELECT COUNT(*) FROM chunks_meta").fetchone()[0]
-            )
-            scored: list[tuple[float, str, int, str]] = []
-            for path, line_no, section, bm25_score, p_tok, s_tok, b_tok, c_tok in rows:
-                bm25_val = max(0.0, float(bm25_score))
-                core_terms = set(f"{p_tok} {s_tok} {b_tok}".split())
-                all_terms = core_terms | set(c_tok.split())
-                matched_all = query_set & all_terms
-                matched_core = query_set & core_terms
-                if not matched_core:
-                    continue
-                if len(matched_all) < min_matched:
-                    continue
-                coverage = len(matched_all) / len(query_set)
-                # 语料达规模后启用 BM25 下限，但在高频聚焦主题文档（IDF 钳位到 ~1e-6）下对 >=0.6 高覆盖查询放行
-                high_coverage = coverage >= 0.6
-                if total_chunks >= 10 and bm25_val < self.config.min_bm25_score and not high_coverage:
-                    continue
-                # 长查询上若同时命中 >=3 个词且 BM25 显著高（>=10），即使中文 bigram 分母偏大也应放行
-                high_conf_bm25 = len(matched_all) >= 3 and bm25_val >= 10.0
-                if coverage < self.config.min_term_coverage and not high_conf_bm25:
-                    continue
-                body_terms = set(b_tok.split())
-                body_ratio = len(query_set & body_terms) / len(query_set)
-                # 对 IDF 钳位导致的极小正 bm25 值（~1e-6）同步托底，防止 round 后坍缩成 0.0 丢失排序
-                base_score = max(bm25_val, self.config.min_bm25_score, 0.1)
-                final_score = round(base_score * (1.0 + 0.6 * coverage + 0.4 * body_ratio), 4)
-                scored.append((final_score, str(path), int(line_no), str(section)))
+        total_chunks = int(
+            index.conn.execute("SELECT COUNT(*) FROM chunks_meta").fetchone()[0]
+        )
+        scored: list[tuple[float, str, int, str]] = []
+        for path, line_no, section, bm25_score, p_tok, s_tok, b_tok, c_tok in rows:
+            bm25_val = max(0.0, float(bm25_score))
+            core_terms = set(f"{p_tok} {s_tok} {b_tok}".split())
+            all_terms = core_terms | set(c_tok.split())
+            matched_all = query_set & all_terms
+            matched_core = query_set & core_terms
+            if not matched_core:
+                continue
+            if len(matched_all) < min_matched:
+                continue
+            coverage = len(matched_all) / len(query_set)
+            # 语料达规模后启用 BM25 下限，但在高频聚焦主题文档（IDF 钳位到 ~1e-6）下对 >=0.6 高覆盖查询放行
+            high_coverage = coverage >= 0.6
+            if total_chunks >= 10 and bm25_val < self.config.min_bm25_score and not high_coverage:
+                continue
+            # 长查询上若同时命中 >=3 个词且 BM25 显著高（>=10），即使中文 bigram 分母偏大也应放行
+            high_conf_bm25 = len(matched_all) >= 3 and bm25_val >= 10.0
+            if coverage < self.config.min_term_coverage and not high_conf_bm25:
+                continue
+            body_terms = set(b_tok.split())
+            body_ratio = len(query_set & body_terms) / len(query_set)
+            # 对 IDF 钳位导致的极小正 bm25 值（~1e-6）同步托底，防止 round 后坍缩成 0.0 丢失排序
+            base_score = max(bm25_val, self.config.min_bm25_score, 0.1)
+            final_score = round(base_score * (1.0 + 0.6 * coverage + 0.4 * body_ratio), 4)
+            scored.append((final_score, str(path), int(line_no), str(section)))
 
-            scored.sort(key=lambda item: (-item[0], item[1], item[2]))
+        scored.sort(key=lambda item: (-item[0], item[1], item[2]))
 
-            # 1. 同文件内仅跳过已落在前一条 5 行摘要窗口 [prev-2, prev+2] 内的重复命中
-            deduped: list[tuple[float, str, int, str]] = []
-            used_lines_by_file: dict[str, list[int]] = {}
-            for item in scored:
-                _, path, line_no, _ = item
-                prev_lines = used_lines_by_file.setdefault(path, [])
-                if any(abs(line_no - prev) <= 2 for prev in prev_lines):
-                    continue
-                prev_lines.append(line_no)
-                deduped.append(item)
+        # 1. 同文件内仅跳过已落在前一条 5 行摘要窗口 [prev-2, prev+2] 内的重复命中
+        deduped: list[tuple[float, str, int, str]] = []
+        used_lines_by_file: dict[str, list[int]] = {}
+        for item in scored:
+            _, path, line_no, _ = item
+            prev_lines = used_lines_by_file.setdefault(path, [])
+            if any(abs(line_no - prev) <= 2 for prev in prev_lines):
+                continue
+            prev_lines.append(line_no)
+            deduped.append(item)
 
-            # 2. 按 max_hits_per_file 做多文件多样性优先挑选，剩余名额再从溢出候选中补齐
-            primary_picks: list[tuple[float, str, int, str]] = []
-            overflow: list[tuple[float, str, int, str]] = []
-            per_file_counts: dict[str, int] = {}
-            cap = self.config.max_hits_per_file if limit >= 4 else limit
-            for item in deduped:
-                path = item[1]
-                count = per_file_counts.get(path, 0)
-                if count < cap:
-                    primary_picks.append(item)
-                    per_file_counts[path] = count + 1
-                else:
-                    overflow.append(item)
+        # 2. 按 max_hits_per_file 做多文件多样性优先挑选，剩余名额再从溢出候选中补齐
+        primary_picks: list[tuple[float, str, int, str]] = []
+        overflow: list[tuple[float, str, int, str]] = []
+        per_file_counts: dict[str, int] = {}
+        cap = self.config.max_hits_per_file if limit >= 4 else limit
+        for item in deduped:
+            path = item[1]
+            count = per_file_counts.get(path, 0)
+            if count < cap:
+                primary_picks.append(item)
+                per_file_counts[path] = count + 1
+            else:
+                overflow.append(item)
 
-            chosen = (primary_picks + overflow)[:limit]
-            hits: list[SearchHit] = []
-            for score, path, line_no, section in chosen:
-                lines, until_dates = index.file_lines.get(path, ([], []))
-                if not lines or line_no > len(lines):
-                    continue
-                snippet = self._build_snippet(lines, until_dates, line_no, ref_day_iso)
-                hits.append(
-                    SearchHit(
-                        path=path,
-                        line=line_no,
-                        section=section,
-                        snippet=snippet,
-                        score=score,
-                    )
+        chosen = (primary_picks + overflow)[:limit]
+        hits: list[SearchHit] = []
+        for score, path, line_no, section in chosen:
+            lines, until_dates = index.file_lines.get(path, ([], []))
+            if not lines or line_no > len(lines):
+                continue
+            snippet = self._build_snippet(lines, until_dates, line_no, ref_day_iso)
+            hits.append(
+                SearchHit(
+                    path=path,
+                    line=line_no,
+                    section=section,
+                    snippet=snippet,
+                    score=score,
                 )
-            return hits
+            )
+        return hits
 
 
 # 检索插件工厂函数：按 config/tools.json 的 retrieval 段装配实现 RetrieverProtocol 的 FTS5Retriever

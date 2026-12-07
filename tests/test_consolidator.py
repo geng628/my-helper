@@ -1,9 +1,9 @@
 """自动记忆沉淀与后台上下文压缩单元测试。"""
 from __future__ import annotations
 
+import asyncio
 import json
-import threading
-from collections.abc import Iterator
+from collections.abc import AsyncIterator
 from datetime import date
 from pathlib import Path
 
@@ -22,9 +22,7 @@ from personal_assistant.ai import (
     TokenUsage,
     UserMessage,
 )
-from personal_assistant.assistant.app import AssistantApp
 from personal_assistant.assistant.common import parse_json_object
-from personal_assistant.assistant.compactor import CompactionPolicy
 from personal_assistant.shared.primitives import format_date_with_weekday
 from personal_assistant.assistant.consolidator import (
     CONSOLIDATION_SYSTEM_PROMPT,
@@ -41,15 +39,15 @@ from personal_assistant.assistant.prompts import (
 )
 
 
-# 可录制请求并按预设回复（支持门控同步）的假模型（实现 ModelInvoker）
+# 可录制请求并按预设异步回复（支持异步门控同步）的假模型（实现异步 ModelInvoker）
 class ControlledLLM:
-    # 保存预设文本列表、可选门控事件与请求历史
+    # 保存预设文本列表、可选异步门控事件与请求历史
     def __init__(
         self,
         contents: list[str],
         *,
-        gate: threading.Event | None = None,
-        started: threading.Event | None = None,
+        gate: asyncio.Event | None = None,
+        started: asyncio.Event | None = None,
     ) -> None:
         self._contents = list(contents)
         self._gate = gate
@@ -57,8 +55,8 @@ class ControlledLLM:
         self.requests: list[Context] = []
         self.last_usage: TokenUsage | None = None
 
-    # 记录请求，在设置了门控事件时等待放行后再返回下一条回复
-    def complete(
+    # 异步记录请求，在设置了门控事件时等待放行后再返回下一条回复
+    async def complete(
         self,
         context: Context,
         options: StreamOptions | None = None,
@@ -74,33 +72,41 @@ class ControlledLLM:
         if self._started is not None:
             self._started.set()
         if self._gate is not None:
-            self._gate.wait(timeout=5.0)
-        return AssistantMessage.from_text(self._contents.pop(0), stop_reason="stop")
+            await asyncio.wait_for(self._gate.wait(), timeout=5.0)
+        return AssistantMessage.from_text(
+            self._contents.pop(0),
+            stop_reason="stop",
+            usage=self.last_usage,
+        )
 
-    # 流式调用入口：基于 complete 产出标准流式事件
-    def stream(
+    # 异步流式调用入口：基于 complete 产出标准流式事件
+    async def stream(
         self,
         context: Context,
         options: StreamOptions | None = None,
-    ) -> Iterator[AssistantMessageEvent]:
-        msg = self.complete(context, options)
+    ) -> AsyncIterator[AssistantMessageEvent]:
+        msg = await self.complete(context, options)
         text = msg.text
         yield StreamStart(partial=AssistantMessage())
         if text:
             yield TextStart(content_index=0, partial=AssistantMessage())
             yield TextDelta(content_index=0, text=text, partial=msg)
             yield TextEnd(content_index=0, text=text, partial=msg)
-        yield StreamDone(reason="stop", message=msg, usage=self.last_usage)
+        yield StreamDone(reason="stop", message=msg, usage=msg.usage or self.last_usage)
+
+    # 异步关闭句柄
+    async def aclose(self) -> None:
+        return None
 
 
-# 测试同步沉淀核心：达阈值提炼长期记忆写盘、去重、更新索引并原子缩减活跃上下文
-def test_consolidator_distills_memories_deduplicates_and_compacts_context(tmp_path: Path) -> None:
-    state = StateStore(tmp_path / "data" / "state" / "chat.sqlite3")
+# 测试全异步沉淀核心：达阈值提炼长期记忆写盘、去重、更新索引并原子推进独立写游标
+async def test_consolidator_distills_memories_deduplicates_and_compacts_context(tmp_path: Path) -> None:
+    state = await StateStore.open(tmp_path / "data" / "state" / "chat.sqlite3")
     memory = MemoryStore(tmp_path / "data")
     try:
         for i in range(2):
-            state.append_message("s1", "user", f"早期提问 {i}")
-            state.append_message("s1", "assistant", f"早期回答 {i}")
+            await state.append_message("s1", "user", f"早期提问 {i}")
+            await state.append_message("s1", "assistant", f"早期回答 {i}")
 
         policy = ConsolidationPolicy(
             max_unconsolidated_messages=6,
@@ -157,14 +163,14 @@ def test_consolidator_distills_memories_deduplicates_and_compacts_context(tmp_pa
         consolidator = MemoryConsolidator(state, memory, llm, policy=policy)
 
         # 未达 6 条消息阈值时不触发
-        assert consolidator.select_batch("s1") is None
-        assert consolidator.consolidate_once("s1") is None
+        assert await consolidator.select_batch("s1") is None
+        assert await consolidator.consolidate_once("s1") is None
 
         # 再加 2 条达到阈值（共 6 条：应沉淀前 4 条，保留最近 2 条未沉淀消息）
-        state.append_message("s1", "user", "最近提问")
-        state.append_message("s1", "assistant", "最近回答")
+        await state.append_message("s1", "user", "最近提问")
+        await state.append_message("s1", "assistant", "最近回答")
 
-        res1 = consolidator.consolidate_once("s1")
+        res1 = await consolidator.consolidate_once("s1")
         assert res1 is not None
         assert res1.consolidated_messages == 4
         assert res1.saved_files == ("data/memory/projects.md",)
@@ -172,48 +178,54 @@ def test_consolidator_distills_memories_deduplicates_and_compacts_context(tmp_pa
         assert "data/memory/projects.md" in memory.read_memory_index()
         assert "不应写入" not in memory.read_memory_index()
         # 未沉淀消息从 6 条缩减为 2 条，而原始表与未压缩读游标保持完整
-        assert len(state.unconsolidated_messages("s1")) == 2
-        assert state.count_messages("s1") == 6
+        assert len(await state.unconsolidated_messages("s1")) == 2
+        assert await state.count_messages("s1") == 6
 
         # 再追加 4 条再次达到阈值，验证写游标推进与记忆条目去重
         for i in range(2):
-            state.append_message("s1", "user", f"后续提问 {i}")
-            state.append_message("s1", "assistant", f"后续回答 {i}")
-        res2 = consolidator.consolidate_once("s1")
+            await state.append_message("s1", "user", f"后续提问 {i}")
+            await state.append_message("s1", "assistant", f"后续回答 {i}")
+        res2 = await consolidator.consolidate_once("s1")
         assert res2 is not None
         projects_body = (memory.memory_dir / "projects.md").read_text(encoding="utf-8")
         assert projects_body.count("使用纯 Python 标准库搭建个人 Agent") == 1
         assert "启用阈值触发的后台自动沉淀" in projects_body
         assert memory.read_memory_index().count("data/memory/projects.md") == 1
     finally:
-        state.close()
+        await state.close()
 
 
-# 测试沉淀解析失败时绝不推进写游标，后台线程捕获异常不崩溃主流程
-def test_consolidator_failure_never_advances_cursor_or_loses_context(tmp_path: Path) -> None:
-    state = StateStore(tmp_path / "data" / "state" / "chat.sqlite3")
+# 测试沉淀解析失败时绝不推进写游标，纯异步后台协程捕获异常不崩溃主流程
+async def test_consolidator_failure_never_advances_cursor_or_loses_context(tmp_path: Path) -> None:
+    state = await StateStore.open(tmp_path / "data" / "state" / "chat.sqlite3")
     memory = MemoryStore(tmp_path / "data")
     try:
         for i in range(3):
-            state.append_message("s2", "user", f"u-{i}")
-            state.append_message("s2", "assistant", f"a-{i}")
+            await state.append_message("s2", "user", f"u-{i}")
+            await state.append_message("s2", "assistant", f"a-{i}")
         policy = ConsolidationPolicy(max_unconsolidated_messages=6, keep_recent_messages=2, min_batch_messages=4)
         bad_llm = ControlledLLM(["这不是合法 JSON"])
         bg = BackgroundConsolidator(MemoryConsolidator(state, memory, bad_llm, policy=policy))
+        assert not hasattr(bg, "_activity_lock")
 
-        assert bg.maybe_schedule("s2") is True
-        bg.wait(timeout=5.0)
+        assert await bg.maybe_schedule("s2") is True
+        await bg.wait(timeout=5.0)
 
         # 游标保持 0，所有 6 条未沉淀消息完整保留，且错误记录在状态中
-        assert state.get_consolidation_cursor("s2")["consolidated_until_id"] == 0
-        assert len(state.unconsolidated_messages("s2")) == 6
+        assert (await state.get_consolidation_cursor("s2"))["consolidated_until_id"] == 0
+        assert len(await state.unconsolidated_messages("s2")) == 6
         assert bg.status()["last_error"] is not None
+        await bg.aclose()
     finally:
-        state.close()
+        await state.close()
 
 
 # 测试 AssistantApp 端到端自动后台沉淀与压缩：不阻塞当前回复、后台落盘后下一轮上下文明显缩减
 def test_assistant_app_auto_background_consolidation_and_context_shrinking(tmp_path: Path) -> None:
+    import threading
+    from personal_assistant.assistant.app import AssistantApp
+    from personal_assistant.assistant.compactor import CompactionPolicy
+
     started = threading.Event()
     gate = threading.Event()
 
@@ -340,7 +352,7 @@ def test_parse_json_object_tolerates_trailing_text_and_duplicate_json() -> None:
 
 
 # 测试对话系统提示词与后台记忆沉淀器均统一注入带中文星期几的北京时间日期
-def test_weekday_injected_consistently_in_system_prompt_and_consolidator(tmp_path: Path) -> None:
+async def test_weekday_injected_consistently_in_system_prompt_and_consolidator(tmp_path: Path) -> None:
     monday = date(2026, 11, 16)
     sunday = date(2026, 11, 22)
     assert format_date_with_weekday(monday) == "2026-11-16（星期一，北京时间）"
@@ -352,19 +364,19 @@ def test_weekday_injected_consistently_in_system_prompt_and_consolidator(tmp_pat
     envelope = format_user_envelope("你好", today=monday)
     assert "[当前日期：2026-11-16（星期一，北京时间）]" in envelope
 
-    state = StateStore(tmp_path / "data" / "state" / "chat.sqlite3")
+    state = await StateStore.open(tmp_path / "data" / "state" / "chat.sqlite3")
     try:
-        state.append_message("s-day", "user", "下周三提交季度架构评审报告。")
-        state.append_message("s-day", "assistant", "收到。")
+        await state.append_message("s-day", "user", "下周三提交季度架构评审报告。")
+        await state.append_message("s-day", "assistant", "收到。")
         llm = ControlledLLM([json.dumps({"memories": []})])
         policy = ConsolidationPolicy(max_unconsolidated_messages=2, keep_recent_messages=0, min_batch_messages=2)
         runner = MemoryConsolidator(state, memory, llm, policy=policy)
-        runner.consolidate_once("s-day", today=monday)
+        await runner.consolidate_once("s-day", today=monday)
         first_msg = llm.requests[0].messages[0]
         assert isinstance(first_msg, UserMessage)
         assert "【当前日期】2026-11-16（星期一，北京时间）" in first_msg.content
     finally:
-        state.close()
+        await state.close()
 
 
 # 守卫系统提示词字数硬上限（<= 300 字符，原基线 261 字符）、防幻觉红线与沉淀洁净通用规范
@@ -382,14 +394,14 @@ def test_prompt_and_consolidation_hygiene_guardrails() -> None:
 
 
 # 测试 CONSOLIDATION_SYSTEM_PROMPT 正式声明 op=merge 且沉淀器端到端无损合并互补维度，不覆盖也不触发 archive
-def test_consolidator_executes_op_merge_end_to_end_and_prompt_declares_merge(
+async def test_consolidator_executes_op_merge_end_to_end_and_prompt_declares_merge(
     tmp_path: Path,
 ) -> None:
     assert '"op": "merge"' in CONSOLIDATION_SYSTEM_PROMPT
     assert "优先用 op=merge" in CONSOLIDATION_SYSTEM_PROMPT
     assert len(CONSOLIDATION_SYSTEM_PROMPT) <= 1350
 
-    state = StateStore(tmp_path / "data" / "state" / "chat.sqlite3")
+    state = await StateStore.open(tmp_path / "data" / "state" / "chat.sqlite3")
     memory = MemoryStore(tmp_path / "data")
     try:
         memory.apply_memory_operations(
@@ -399,8 +411,8 @@ def test_consolidator_executes_op_merge_end_to_end_and_prompt_declares_merge(
             [{"op": "add", "text": "Completed first full marathon in 4:22:00."}],
             today=date(2023, 5, 21),
         )
-        state.append_message("m-merge", "user", "By the way, my marathon target time was 4:10:00.")
-        state.append_message("m-merge", "assistant", "Got it, thanks for sharing your target time.")
+        await state.append_message("m-merge", "user", "By the way, my marathon target time was 4:10:00.")
+        await state.append_message("m-merge", "assistant", "Got it, thanks for sharing your target time.")
 
         llm = ControlledLLM(
             [
@@ -426,7 +438,7 @@ def test_consolidator_executes_op_merge_end_to_end_and_prompt_declares_merge(
         )
         policy = ConsolidationPolicy(max_unconsolidated_messages=2, keep_recent_messages=0, min_batch_messages=2)
         runner = MemoryConsolidator(state, memory, llm, policy=policy)
-        result = runner.consolidate_once("m-merge", today=date(2023, 5, 24))
+        result = await runner.consolidate_once("m-merge", today=date(2023, 5, 24))
         assert result is not None
         assert result.saved_files == ("data/memory/fitness.md",)
 
@@ -435,12 +447,12 @@ def test_consolidator_executes_op_merge_end_to_end_and_prompt_declares_merge(
         assert "4:10:00" in content
         assert not (memory.memory_dir / "archive").exists()
     finally:
-        state.close()
+        await state.close()
 
 
 # 测试 op=merge 沉淀后同样触发 prune_consolidated_raw_facts 清理裸原话幽灵，且 written_texts 与 text/new 优先级一致
-def test_consolidator_op_merge_prunes_consolidated_raw_facts_ghost(tmp_path: Path) -> None:
-    state = StateStore(tmp_path / "data" / "state" / "chat.sqlite3")
+async def test_consolidator_op_merge_prunes_consolidated_raw_facts_ghost(tmp_path: Path) -> None:
+    state = await StateStore.open(tmp_path / "data" / "state" / "chat.sqlite3")
     memory = MemoryStore(tmp_path / "data")
     try:
         memory.apply_memory_operations(
@@ -450,12 +462,12 @@ def test_consolidator_op_merge_prunes_consolidated_raw_facts_ghost(tmp_path: Pat
             [{"op": "add", "text": "Completed first full marathon in 4:22:00."}],
             today=date(2023, 5, 21),
         )
-        m1 = state.append_message("merge-prune", "user", "记住，我养了一只橘猫。")
+        m1 = await state.append_message("merge-prune", "user", "记住，我养了一只橘猫。")
         memory.remember_user_statement("记住，我养了一只橘猫。", message_id=m1)
-        state.append_message("merge-prune", "assistant", "好的，记下了。")
-        m3 = state.append_message("merge-prune", "user", "记住，我的马拉松目标成绩是 4:10:00。")
+        await state.append_message("merge-prune", "assistant", "好的，记下了。")
+        m3 = await state.append_message("merge-prune", "user", "记住，我的马拉松目标成绩是 4:10:00。")
         memory.remember_user_statement("记住，我的马拉松目标成绩是 4:10:00。", message_id=m3)
-        state.append_message("merge-prune", "assistant", "记下了。")
+        await state.append_message("merge-prune", "assistant", "记下了。")
 
         llm = ControlledLLM(
             [
@@ -483,7 +495,7 @@ def test_consolidator_op_merge_prunes_consolidated_raw_facts_ghost(tmp_path: Pat
         )
         policy = ConsolidationPolicy(max_unconsolidated_messages=4, keep_recent_messages=0, min_batch_messages=4)
         runner = MemoryConsolidator(state, memory, llm, policy=policy)
-        runner.consolidate_once("merge-prune", today=date(2023, 5, 24))
+        await runner.consolidate_once("merge-prune", today=date(2023, 5, 24))
 
         fitness_text = (memory.memory_dir / "fitness.md").read_text(encoding="utf-8")
         assert "Completed first full marathon in 4:22:00；马拉松目标成绩是 4:10:00。" in fitness_text
@@ -492,16 +504,16 @@ def test_consolidator_op_merge_prunes_consolidated_raw_facts_ghost(tmp_path: Pat
         assert "橘猫" in facts_text
         assert f"(msg#{m1})" in facts_text
     finally:
-        state.close()
+        await state.close()
 
 
 # 测试记忆沉淀仅接受结构化 operations 协议，忽略旧版 items 兼容格式
-def test_consolidator_ignores_legacy_items_format(tmp_path: Path) -> None:
-    state = StateStore(tmp_path / "data" / "state" / "chat.sqlite3")
+async def test_consolidator_ignores_legacy_items_format(tmp_path: Path) -> None:
+    state = await StateStore.open(tmp_path / "data" / "state" / "chat.sqlite3")
     memory = MemoryStore(tmp_path / "data")
     try:
-        state.append_message("legacy-items", "user", "我喜欢乌龙茶。")
-        state.append_message("legacy-items", "assistant", "记下了。")
+        await state.append_message("legacy-items", "user", "我喜欢乌龙茶。")
+        await state.append_message("legacy-items", "assistant", "记下了。")
         llm = ControlledLLM(
             [
                 json.dumps(
@@ -521,27 +533,27 @@ def test_consolidator_ignores_legacy_items_format(tmp_path: Path) -> None:
         )
         policy = ConsolidationPolicy(max_unconsolidated_messages=2, keep_recent_messages=0, min_batch_messages=2)
         runner = MemoryConsolidator(state, memory, llm, policy=policy)
-        result = runner.consolidate_once("legacy-items", today=date(2026, 11, 20))
+        result = await runner.consolidate_once("legacy-items", today=date(2026, 11, 20))
         assert result is not None
         assert result.saved_files == ()
         assert not (memory.memory_dir / "preferences.md").exists()
     finally:
-        state.close()
+        await state.close()
 
 
-# 测试沉淀分批上限与偶数对对齐、today_fn 逻辑日期注入、保护在途 (turn#...) 暂存行以及失败指数退避与恢复
-def test_consolidator_batch_cap_today_fn_turn_tag_protection_and_backoff(tmp_path: Path) -> None:
-    state = StateStore(tmp_path / "data" / "state" / "chat.sqlite3")
+# 测试沉淀分批上限与偶数对对齐、today_fn 逻辑日期注入、保护在途 (turn#...) 暂存行以及失败指数退避与 ContextVar 并发隔离
+async def test_consolidator_batch_cap_today_fn_turn_tag_protection_and_backoff(tmp_path: Path) -> None:
+    state = await StateStore.open(tmp_path / "data" / "state" / "chat.sqlite3")
     memory = MemoryStore(tmp_path / "data")
     try:
         # 1. 验证 max_batch_messages=24（默认）与奇数配额时均按偶数对截取且不劈开 user+assistant
         for i in range(18):
-            state.append_turn("s-batch", f"u-{i}", f"a-{i}")
+            await state.append_turn("s-batch", f"u-{i}", f"a-{i}")
         policy_default = ConsolidationPolicy(max_unconsolidated_messages=16, keep_recent_messages=6, min_batch_messages=4)
         assert policy_default.max_batch_messages == 24
         llm_noop = ControlledLLM([])
         cons_default = MemoryConsolidator(state, memory, llm_noop, policy=policy_default)
-        selected_default = cons_default.select_batch("s-batch")
+        selected_default = await cons_default.select_batch("s-batch")
         assert selected_default is not None
         assert len(selected_default) == 24
         assert selected_default[0]["role"] == "user"
@@ -554,7 +566,7 @@ def test_consolidator_batch_cap_today_fn_turn_tag_protection_and_backoff(tmp_pat
             max_batch_messages=7,
         )
         cons_odd = MemoryConsolidator(state, memory, llm_noop, policy=policy_odd)
-        selected_odd = cons_odd.select_batch("s-batch")
+        selected_odd = await cons_odd.select_batch("s-batch")
         assert selected_odd is not None
         assert len(selected_odd) == 6
         assert selected_odd[-1]["role"] == "assistant"
@@ -564,8 +576,8 @@ def test_consolidator_batch_cap_today_fn_turn_tag_protection_and_backoff(tmp_pat
         only_inflight_mem.remember_user_statement("仅在途未提交的唯一条目", turn_tag="onlyturn01")
         assert only_inflight_mem.read_topic_snapshots() == ""
 
-        m_mouse, _ = state.append_turn("s-turn-protect", "前天买过旧鼠标", "记下了。")
-        state.append_turn("s-turn-protect", "昨天我买了新键盘", "记下了。")
+        m_mouse, _ = await state.append_turn("s-turn-protect", "前天买过旧鼠标", "记下了。")
+        await state.append_turn("s-turn-protect", "昨天我买了新键盘", "记下了。")
         memory.remember_user_statement("前天买过旧鼠标", message_id=m_mouse)
         memory.remember_user_statement("前台尚未落库的在途事实，顺便引用 (msg#37) 昨天我买了新键盘", turn_tag="deadbeef1234")
 
@@ -603,7 +615,7 @@ def test_consolidator_batch_cap_today_fn_turn_tag_protection_and_backoff(tmp_pat
             policy=ConsolidationPolicy(max_unconsolidated_messages=4, keep_recent_messages=0, min_batch_messages=4),
             today_fn=lambda: logical_day,
         )
-        res_day = cons_day.consolidate_once("s-turn-protect")
+        res_day = await cons_day.consolidate_once("s-turn-protect")
         assert res_day is not None
         first_msg = cons_llm.requests[0].messages[0]
         assert isinstance(first_msg, UserMessage)
@@ -629,12 +641,12 @@ def test_consolidator_batch_cap_today_fn_turn_tag_protection_and_backoff(tmp_pat
 
         # 3. 验证 BackgroundConsolidator 按 chat_id 失败计数与指数退避（注入确定性时钟零等待）
         for i in range(3):
-            state.append_turn("s-backoff", f"bu-{i}", f"ba-{i}")
-            state.append_turn("s-other", f"ou-{i}", f"oa-{i}")
+            await state.append_turn("s-backoff", f"bu-{i}", f"ba-{i}")
+            await state.append_turn("s-other", f"ou-{i}", f"oa-{i}")
 
         now_ts = [1000.0]
 
-        # 记录并响应不同会话请求的受控模型：s-backoff 前两次失败、第三次成功；s-other 立即成功
+        # 记录并响应不同会话请求的异步受控模型：s-backoff 前两次失败、第三次成功；s-other 立即成功
         class BackoffProbeLLM:
             last_usage: TokenUsage | None = None
 
@@ -643,7 +655,7 @@ def test_consolidator_batch_cap_today_fn_turn_tag_protection_and_backoff(tmp_pat
                 self.calls: list[str] = []
 
             # 根据批次内容决定抛错或返回合法 JSON
-            def complete(
+            async def complete(
                 self,
                 context: Context,
                 options: StreamOptions | None = None,
@@ -659,21 +671,27 @@ def test_consolidator_batch_cap_today_fn_turn_tag_protection_and_backoff(tmp_pat
                     return AssistantMessage.from_text(
                         json.dumps({"memories": []}),
                         stop_reason="stop",
+                        usage=TokenUsage(prompt_tokens=88, completion_tokens=11),
                     )
                 self.calls.append("s-other")
                 return AssistantMessage.from_text(
                     json.dumps({"memories": []}),
                     stop_reason="stop",
+                    usage=TokenUsage(prompt_tokens=44, completion_tokens=7),
                 )
 
-            # 流式接口委派 complete
-            def stream(
+            # 异步流式接口委派 complete
+            async def stream(
                 self,
                 context: Context,
                 options: StreamOptions | None = None,
-            ) -> Iterator[AssistantMessageEvent]:
-                msg = self.complete(context, options)
-                yield StreamDone(reason="stop", message=msg)
+            ) -> AsyncIterator[AssistantMessageEvent]:
+                msg = await self.complete(context, options)
+                yield StreamDone(reason="stop", message=msg, usage=msg.usage)
+
+            # 空关闭
+            async def aclose(self) -> None:
+                return None
 
         probe_llm = BackoffProbeLLM()
         bg = BackgroundConsolidator(
@@ -689,32 +707,33 @@ def test_consolidator_batch_cap_today_fn_turn_tag_protection_and_backoff(tmp_pat
         assert bg.status()["backoff_sessions"] == 0
 
         # 第 1 次失败：退避 2.0s（1000 -> 1002）
-        assert bg.maybe_schedule("s-backoff") is True
-        bg.wait(timeout=5.0)
+        assert await bg.maybe_schedule("s-backoff") is True
+        await bg.wait(timeout=5.0)
         assert bg.status()["backoff_sessions"] == 1
         assert probe_llm.calls == ["s-backoff"]
 
         # 冷却期内同会话直接跳过，但另一会话 s-other 不受任何影响可正常调度
         now_ts[0] = 1001.5
-        assert bg.maybe_schedule("s-backoff") is False
-        assert bg.maybe_schedule("s-other") is True
-        bg.wait(timeout=5.0)
+        assert await bg.maybe_schedule("s-backoff") is False
+        assert await bg.maybe_schedule("s-other") is True
+        await bg.wait(timeout=5.0)
         assert probe_llm.calls == ["s-backoff", "s-other"]
 
         # 到达 1002.0s 后第 2 次重试仍失败：退避翻倍至 4.0s（1002 -> 1006）
         now_ts[0] = 1002.0
-        assert bg.maybe_schedule("s-backoff") is True
-        bg.wait(timeout=5.0)
+        assert await bg.maybe_schedule("s-backoff") is True
+        await bg.wait(timeout=5.0)
         assert bg.status()["backoff_sessions"] == 1
 
         now_ts[0] = 1005.9
-        assert bg.maybe_schedule("s-backoff") is False
+        assert await bg.maybe_schedule("s-backoff") is False
 
         # 到达 1006.0s 后第 3 次重试成功：立即清除失败计数
         now_ts[0] = 1006.0
-        assert bg.maybe_schedule("s-backoff") is True
-        bg.wait(timeout=5.0)
+        assert await bg.maybe_schedule("s-backoff") is True
+        await bg.wait(timeout=5.0)
         assert bg.status()["backoff_sessions"] == 0
         assert bg.status()["last_error"] is None
+        await bg.aclose()
     finally:
-        state.close()
+        await state.close()

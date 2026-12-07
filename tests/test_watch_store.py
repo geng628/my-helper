@@ -26,6 +26,7 @@ def _sh(year: int, month: int, day: int, hour: int, minute: int, second: int = 0
 def test_watch_workspace_markdown_lifecycle_archive_inbox_and_log(tmp_path: Path) -> None:
     now = _sh(2026, 12, 5, 10, 30)
     store = WatchStore(tmp_path / "data", now_fn=lambda: now)
+    assert not hasattr(store, "_lock")
     store.ensure_workspace()
 
     assert store.watch_file.is_file()

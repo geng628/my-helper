@@ -1,37 +1,27 @@
 """纯 Markdown 记忆、规则存储以及受目录白名单保护的文件读写核心存储层。"""
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
 import shutil
 import stat
-import threading
 import uuid
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from personal_assistant.agent.plugins import RetrieverProtocol
-from personal_assistant.shared.output_truncation import (
-    read_bounded_utf8_file,
-    read_text_file_page,
-)
-from personal_assistant.shared.primitives import (
-    atomic_write_text,
-    now_shanghai,
-    today_shanghai,
-)
+if TYPE_CHECKING:
+    from personal_assistant.agent.plugins import RetrieverProtocol
+from personal_assistant.shared.output_truncation import read_bounded_utf8_file, read_text_file_page
+from personal_assistant.shared.primitives import atomic_write_text, now_shanghai, today_shanghai
 from personal_assistant.shared.files_policy import FilesPolicy, is_sensitive_segment
-from personal_assistant.assistant.linear_search import (
-    extract_linear_terms,
-    score_markdown_file,
-)
+from personal_assistant.assistant.linear_search import extract_linear_terms, score_markdown_file
 from personal_assistant.assistant.memory_lifecycle import (
-    apply_topic_operations,
-    archive_expired_topics,
-    prune_raw_facts_for_batch,
+    apply_topic_operations, archive_expired_topics, prune_raw_facts_for_batch,
     read_topic_snapshots as _read_topic_snapshots,
 )
 
@@ -97,7 +87,6 @@ class MemoryStore:
     ) -> None:
         self.data_root = Path(data_root).resolve()
         self.retriever: RetrieverProtocol = retriever if retriever is not None else LinearRetriever()
-        self._write_lock = threading.RLock()
         if policy is None:
             proj = self.data_root.parent
             self.policy = FilesPolicy(
@@ -341,16 +330,38 @@ class MemoryStore:
         ref_day = today or today_shanghai()
         return list(self.retriever.search_hits(self, query, root=root, limit=limit, today=ref_day))
 
-    # 对外搜索接口：将 search_hits 命中结果格式化为带路径、行号与章节的文本片段
-    def search_markdown(
-        self, query: str, root: str = "data/memory", limit: int = 10, *, today: date | None = None
-    ) -> str:
-        hits = self.search_hits(query, root=root, limit=limit, today=today)
+    # 将命中列表格式化为带路径、行号与章节的文本片段
+    @staticmethod
+    def _format_search_hits(hits: list[SearchHit], query: str, root: str) -> str:
         if not hits:
             return f"未在 {root} 下找到匹配「{query}」的 Markdown 内容。"
         return "\n\n".join(
             f"{hit.path}:{hit.line} [章节: {hit.section or '正文'}]\n{hit.snippet}" for hit in hits
         )
+
+    # 对外搜索接口：将 search_hits 命中结果格式化为带路径、行号与章节的文本片段
+    def search_markdown(
+        self, query: str, root: str = "data/memory", limit: int = 10, *, today: date | None = None
+    ) -> str:
+        return self._format_search_hits(self.search_hits(query, root=root, limit=limit, today=today), query, root)
+
+    # 异步检索接口（遵循 ADR 0003 红线 #3）：优先调用检索器的 async_search_hits 将重索引移出事件循环，否则回退至 to_thread
+    async def async_search_hits(
+        self, query: str, root: str = "data/memory", limit: int = 10, *, today: date | None = None
+    ) -> list[SearchHit]:
+        if not isinstance(query, str) or not query.strip():
+            raise ValueError("搜索关键词不能为空。")
+        ref_day = today or today_shanghai()
+        async_fn = getattr(self.retriever, "async_search_hits", None)
+        if callable(async_fn):
+            return list(await async_fn(self, query, root=root, limit=limit, today=ref_day))
+        return await asyncio.to_thread(self.search_hits, query, root=root, limit=limit, today=ref_day)
+
+    # 异步 Markdown 搜索接口：复用 async_search_hits 并格式化输出片段
+    async def async_search_markdown(
+        self, query: str, root: str = "data/memory", limit: int = 10, *, today: date | None = None
+    ) -> str:
+        return self._format_search_hits(await self.async_search_hits(query, root=root, limit=limit, today=today), query, root)
 
     # 按 start_line/end_line（1-based）或 offset/limit（0-based + N→ 行号）流式分页读取允许目录下的文本文件
     def read_markdown(
@@ -391,26 +402,25 @@ class MemoryStore:
         if len(content.encode("utf-8")) > self.policy.max_write_bytes:
             raise ValueError(f"内容超过 {self.policy.max_write_bytes} 字节写入上限。")
         target = self.resolve_path(path, write=True)
-        with self._write_lock:
-            try:
-                st = target.lstat()
-            except FileNotFoundError:
-                st = None
-            if st is not None:
-                if stat.S_ISDIR(st.st_mode):
-                    raise ValueError("目标路径是目录，不能写入文件。")
-                if not stat.S_ISREG(st.st_mode):
-                    raise ValueError("目标路径不是普通文件，拒绝操作符号链接、管道或设备文件。")
-                if mode == "create":
-                    raise ValueError("目标文件已存在；create 模式不会覆盖，请换路径或使用 overwrite。")
-            backup_rel = self._backup_workspace_file(target) if (mode == "overwrite" and st is not None) else None
-            atomic_write_text(target, content)
-            rel_path = self.display_path(target)
-            self.record_audit(
-                action="write_file", actor="agent", target=rel_path,
-                old_value=backup_rel, new_value=f"{len(content)} chars ({mode})",
-            )
-            return rel_path
+        try:
+            st = target.lstat()
+        except FileNotFoundError:
+            st = None
+        if st is not None:
+            if stat.S_ISDIR(st.st_mode):
+                raise ValueError("目标路径是目录，不能写入文件。")
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError("目标路径不是普通文件，拒绝操作符号链接、管道或设备文件。")
+            if mode == "create":
+                raise ValueError("目标文件已存在；create 模式不会覆盖，请换路径或使用 overwrite。")
+        backup_rel = self._backup_workspace_file(target) if (mode == "overwrite" and st is not None) else None
+        atomic_write_text(target, content)
+        rel_path = self.display_path(target)
+        self.record_audit(
+            action="write_file", actor="agent", target=rel_path,
+            old_value=backup_rel, new_value=f"{len(content)} chars ({mode})",
+        )
+        return rel_path
 
     # 在 data/workspace 内对已有 UTF-8 文本文件执行精确片段替换（未命中或歧义不改文件，改前自动备份）
     def edit_workspace_file(
@@ -423,27 +433,26 @@ class MemoryStore:
         if not isinstance(replace_all, bool):
             raise ValueError("replace_all 必须是布尔值。")
         target = self.resolve_path(path, write=True)
-        with self._write_lock:
-            content = read_bounded_utf8_file(target, path=path, max_bytes=self.policy.max_write_bytes)
-            count = content.count(old_text)
-            if count == 0:
-                raise ValueError("未在文件中找到完全匹配的 old_text（请核对缩进换行，且不要包含行号前缀）。")
-            if count > 1 and not replace_all:
-                raise ValueError(
-                    f"old_text 在文件中出现 {count} 次，存在歧义；请补充上下文唯一匹配或设置 replace_all=true。"
-                )
-            updated = content.replace(old_text, new_text) if replace_all else content.replace(old_text, new_text, 1)
-            if len(updated.encode("utf-8")) > self.policy.max_write_bytes:
-                raise ValueError(f"编辑后内容超过 {self.policy.max_write_bytes} 字节写入上限。")
-            backup_rel = self._backup_workspace_file(target)
-            atomic_write_text(target, updated)
-            rel_path = self.display_path(target)
-            replaced = count if replace_all else 1
-            self.record_audit(
-                action="edit_file", actor="agent", target=rel_path,
-                old_value=backup_rel, new_value=f"{replaced} occurrence(s)",
+        content = read_bounded_utf8_file(target, path=path, max_bytes=self.policy.max_write_bytes)
+        count = content.count(old_text)
+        if count == 0:
+            raise ValueError("未在文件中找到完全匹配的 old_text（请核对缩进换行，且不要包含行号前缀）。")
+        if count > 1 and not replace_all:
+            raise ValueError(
+                f"old_text 在文件中出现 {count} 次，存在歧义；请补充上下文唯一匹配或设置 replace_all=true。"
             )
-            return rel_path, replaced
+        updated = content.replace(old_text, new_text) if replace_all else content.replace(old_text, new_text, 1)
+        if len(updated.encode("utf-8")) > self.policy.max_write_bytes:
+            raise ValueError(f"编辑后内容超过 {self.policy.max_write_bytes} 字节写入上限。")
+        backup_rel = self._backup_workspace_file(target)
+        atomic_write_text(target, updated)
+        rel_path = self.display_path(target)
+        replaced = count if replace_all else 1
+        self.record_audit(
+            action="edit_file", actor="agent", target=rel_path,
+            old_value=backup_rel, new_value=f"{replaced} occurrence(s)",
+        )
+        return rel_path, replaced
 
     # 读取已有 UTF-8 文本，文件不存在时返回默认表头
     @staticmethod
@@ -452,12 +461,11 @@ class MemoryStore:
 
     # 确保指定记忆文件已在 MEMORY.md 索引中登记一次，避免重复改写索引破坏 KV Cache
     def _ensure_index_entry(self, target_path: str, entry_line: str) -> None:
-        with self._write_lock:
-            existing = self._read_or_default(self.memory_file, "# 记忆索引 (MEMORY.md)\n\n")
-            if target_path in existing or f"/{Path(target_path).name})" in existing:
-                return
-            sep = "" if not existing or existing.endswith("\n") else "\n"
-            atomic_write_text(self.memory_file, f"{existing}{sep}{entry_line}\n")
+        existing = self._read_or_default(self.memory_file, "# 记忆索引 (MEMORY.md)\n\n")
+        if target_path in existing or f"/{Path(target_path).name})" in existing:
+            return
+        sep = "" if not existing or existing.endswith("\n") else "\n"
+        atomic_write_text(self.memory_file, f"{existing}{sep}{entry_line}\n")
 
     # 将用户原话按时间戳与消息/回合编号幂等追加到 data/memory/facts.md，不撑大 MEMORY.md 索引
     def remember_user_statement(
@@ -466,40 +474,38 @@ class MemoryStore:
         clean = " ".join(user_text.split())
         if not clean:
             raise ValueError("要记住的内容不能为空。")
-        with self._write_lock:
-            self.memory_dir.mkdir(parents=True, exist_ok=True)
-            existing = self._read_or_default(self.facts_file, "# 事实备忘 (facts.md)\n\n")
-            if message_id is not None and f"(msg#{message_id})" in existing:
-                return "data/memory/facts.md"
-            if message_id is None and turn_tag and f"(turn#{turn_tag})" in existing:
-                return "data/memory/facts.md"
-            stamp = now_shanghai().strftime("%Y-%m-%d %H:%M")
-            tag = f" (msg#{message_id})" if message_id is not None else (f" (turn#{turn_tag})" if turn_tag else "")
-            sep = "" if not existing or existing.endswith("\n") else "\n"
-            atomic_write_text(self.facts_file, f"{existing}{sep}- [{stamp}]{tag} {clean}\n")
-            self._ensure_index_entry(
-                "data/memory/facts.md",
-                "- [事实备忘](data/memory/facts.md) — 通过 remember_fact 记录的长期事实，需要时请按需检索",
-            )
-            self.record_audit(action="remember_fact", actor="user", target="data/memory/facts.md", old_value=None, new_value=clean)
+        self.memory_dir.mkdir(parents=True, exist_ok=True)
+        existing = self._read_or_default(self.facts_file, "# 事实备忘 (facts.md)\n\n")
+        if message_id is not None and f"(msg#{message_id})" in existing:
             return "data/memory/facts.md"
+        if message_id is None and turn_tag and f"(turn#{turn_tag})" in existing:
+            return "data/memory/facts.md"
+        stamp = now_shanghai().strftime("%Y-%m-%d %H:%M")
+        tag = f" (msg#{message_id})" if message_id is not None else (f" (turn#{turn_tag})" if turn_tag else "")
+        sep = "" if not existing or existing.endswith("\n") else "\n"
+        atomic_write_text(self.facts_file, f"{existing}{sep}- [{stamp}]{tag} {clean}\n")
+        self._ensure_index_entry(
+            "data/memory/facts.md",
+            "- [事实备忘](data/memory/facts.md) — 通过 remember_fact 记录的长期事实，需要时请按需检索",
+        )
+        self.record_audit(action="remember_fact", actor="user", target="data/memory/facts.md", old_value=None, new_value=clean)
+        return "data/memory/facts.md"
 
     # 提交或回滚流内暂存的 (turn#...) 事实标记：成功时绑定正式 (msg#<id>)，失败中断时移除未提交行
     def finalize_turn_fact(self, turn_tag: str, *, message_id: int | None) -> None:
         if not turn_tag:
             return
         marker = f"(turn#{turn_tag})"
-        with self._write_lock:
-            if not self.facts_file.is_file():
-                return
-            content = self.facts_file.read_text(encoding="utf-8")
-            if marker not in content:
-                return
-            if message_id is not None:
-                atomic_write_text(self.facts_file, content.replace(marker, f"(msg#{message_id})"))
-                return
-            rebuilt = "\n".join(line for line in content.splitlines() if marker not in line).rstrip()
-            atomic_write_text(self.facts_file, f"{rebuilt}\n" if rebuilt else "")
+        if not self.facts_file.is_file():
+            return
+        content = self.facts_file.read_text(encoding="utf-8")
+        if marker not in content:
+            return
+        if message_id is not None:
+            atomic_write_text(self.facts_file, content.replace(marker, f"(msg#{message_id})"))
+            return
+        rebuilt = "\n".join(line for line in content.splitlines() if marker not in line).rstrip()
+        atomic_write_text(self.facts_file, f"{rebuilt}\n" if rebuilt else "")
 
     # 对指定主题记忆文件执行 add / merge / replace / remove 操作，写入期直接消解冲突、软退休旧事实并登记 MEMORY.md 索引
     def apply_memory_operations(
@@ -513,56 +519,52 @@ class MemoryStore:
         applied_texts: list[str] | None = None,
         source_raw_ids: Iterable[int] = (),
     ) -> str | None:
-        with self._write_lock:
-            return apply_topic_operations(
-                self.memory_dir,
-                topic=topic,
-                title=title,
-                index_summary=index_summary,
-                operations=operations,
-                write_fn=atomic_write_text,
-                ensure_index_fn=self._ensure_index_entry,
-                audit_fn=self.record_audit,
-                archive_dir=self.archive_dir,
-                today=today,
-                applied_texts=applied_texts,
-                source_raw_ids=source_raw_ids,
-            )
+        return apply_topic_operations(
+            self.memory_dir,
+            topic=topic,
+            title=title,
+            index_summary=index_summary,
+            operations=operations,
+            write_fn=atomic_write_text,
+            ensure_index_fn=self._ensure_index_entry,
+            audit_fn=self.record_audit,
+            archive_dir=self.archive_dir,
+            today=today,
+            applied_texts=applied_texts,
+            source_raw_ids=source_raw_ids,
+        )
 
     # 扫描活跃主题记忆文件，将 (until: YYYY-MM-DD) 已过期的条目原子归档至 data/memory/archive/YYYY-MM.md
     def archive_expired_memories(self, today: date | None = None) -> dict[str, int]:
-        with self._write_lock:
-            return archive_expired_topics(
-                self.memory_dir, self.archive_dir, write_fn=atomic_write_text,
-                audit_fn=self.record_audit, ensure_index_fn=self._ensure_index_entry, today=today,
-            )
+        return archive_expired_topics(
+            self.memory_dir, self.archive_dir, write_fn=atomic_write_text,
+            audit_fn=self.record_audit, ensure_index_fn=self._ensure_index_entry, today=today,
+        )
 
     # 清理 facts.md 中已被本次沉淀规范化吸收的原始 (msg#...) 裸行，防止残留无有效期副本
     def prune_consolidated_raw_facts(self, batch_msg_ids: set[int], written_texts: list[str]) -> int:
-        with self._write_lock:
-            return prune_raw_facts_for_batch(
-                self.memory_dir, batch_msg_ids, written_texts,
-                write_fn=atomic_write_text, audit_fn=self.record_audit,
-            )
+        return prune_raw_facts_for_batch(
+            self.memory_dir, batch_msg_ids, written_texts,
+            write_fn=atomic_write_text, audit_fn=self.record_audit,
+        )
 
     # 将一条行为规则保存为 data/memory/rules/ 下独立可读的 Markdown 文件
     def save_rule(self, statement: str, source: str = "agent") -> Path:
         clean = " ".join(statement.split())
         if not clean:
             raise ValueError("规则内容不能为空。")
-        with self._write_lock:
-            self.rules_dir.mkdir(parents=True, exist_ok=True)
-            timestamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
-            slug = re.sub(r"[^\w]+", "-", clean).strip("-").lower() or "rule"
-            path = self.rules_dir / f"{timestamp}-{slug[:40]}.md"
-            counter = 2
-            while path.exists():
-                path = self.rules_dir / f"{timestamp}-{slug[:36]}-{counter}.md"
-                counter += 1
-            body = f"# Rule: {clean}\n\n- Statement: {clean}\n- Source: {source}\n- Created: {datetime.now(UTC).isoformat()}\n"
-            atomic_write_text(path, body)
-            self.record_audit(action="save_rule", actor=source, target=f"data/memory/rules/{path.name}", old_value=None, new_value=clean)
-            return path
+        self.rules_dir.mkdir(parents=True, exist_ok=True)
+        timestamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+        slug = re.sub(r"[^\w]+", "-", clean).strip("-").lower() or "rule"
+        path = self.rules_dir / f"{timestamp}-{slug[:40]}.md"
+        counter = 2
+        while path.exists():
+            path = self.rules_dir / f"{timestamp}-{slug[:36]}-{counter}.md"
+            counter += 1
+        body = f"# Rule: {clean}\n\n- Statement: {clean}\n- Source: {source}\n- Created: {datetime.now(UTC).isoformat()}\n"
+        atomic_write_text(path, body)
+        self.record_audit(action="save_rule", actor=source, target=f"data/memory/rules/{path.name}", old_value=None, new_value=clean)
+        return path
 
     # 向 data/memory/audit.jsonl 追加一条写入或记忆变更审计日志
     def record_audit(
@@ -573,16 +575,14 @@ class MemoryStore:
             "actor": actor, "action": action, "target": target,
             "old_value": old_value, "new_value": new_value,
         }
-        with self._write_lock:
-            self.audit_path.parent.mkdir(parents=True, exist_ok=True)
-            with self.audit_path.open("a", encoding="utf-8") as stream:
-                stream.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        self.audit_path.parent.mkdir(parents=True, exist_ok=True)
+        with self.audit_path.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(entry, ensure_ascii=False) + "\n")
         return entry
 
     # 读取最近 limit 条记忆与文件操作审计记录
     def audit_entries(self, limit: int = 50) -> list[dict[str, object]]:
-        with self._write_lock:
-            if not self.audit_path.is_file():
-                return []
-            lines = [line for line in self.audit_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        if not self.audit_path.is_file():
+            return []
+        lines = [line for line in self.audit_path.read_text(encoding="utf-8").splitlines() if line.strip()]
         return [json.loads(line) for line in lines[-limit:]]

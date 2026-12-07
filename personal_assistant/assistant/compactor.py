@@ -1,9 +1,9 @@
-"""后台会话上下文压缩读路径模块：独立生成滚动前情摘要并推进 compacted_until_id，绝不触碰长期记忆写路径。"""
+"""后台会话上下文压缩读路径模块：全异步生成滚动前情摘要并推进 compacted_until_id，绝不触碰长期记忆写路径。"""
 from __future__ import annotations
 
-import threading
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from dataclasses import dataclass
 
 from personal_assistant.agent.plugins import TaskEvent
@@ -16,7 +16,10 @@ from personal_assistant.ai import (
     TokenUsage,
     UserMessage,
 )
-from personal_assistant.assistant.bg_runner import BackgroundSessionRunner
+from personal_assistant.assistant.async_bg_runner import (
+    AsyncBackgroundRunner,
+    complete_via_stream,
+)
 from personal_assistant.assistant.common import (
     format_message_transcript,
     parse_json_object,
@@ -137,9 +140,9 @@ class CompactionResult:
         }
 
 
-# 纯同步会话压缩读路径核心（严禁导入 consolidator 或 memory，仅更新 session_compactions）
+# 纯异步无锁会话压缩读路径核心（严禁导入 consolidator 或 memory，仅更新 session_compactions，ContextVar 隔离并发用量）
 class SessionCompactor:
-    # 绑定状态存储、模型调用句柄、压缩策略与可选前台模型档案（用于计算动态 token 红线）
+    # 绑定异步状态存储、异步模型调用句柄、压缩策略与可选前台模型档案（用于计算动态 token 红线）
     def __init__(
         self,
         state: StateStore,
@@ -151,21 +154,21 @@ class SessionCompactor:
         self.state = state
         self.llm = llm
         self.policy = policy or CompactionPolicy()
-        self._state_lock = threading.RLock()
         self._model_profile = model_profile
         self._observed_tokens: dict[str, tuple[int, int]] = {}
-        self._usage_local = threading.local()
+        self._usage_var: ContextVar[TokenUsage | None] = ContextVar(
+            f"session_compactor_usage_{id(self)}",
+            default=None,
+        )
 
-    # 线程安全读取当前关联的前台模型档案
+    # 读取当前关联的前台模型档案
     @property
     def model_profile(self) -> ModelProfile | None:
-        with self._state_lock:
-            return self._model_profile
+        return self._model_profile
 
-    # 线程安全更新当前关联的前台模型档案（供 reload_llm 热切换调用）
+    # 更新当前关联的前台模型档案（供 reload_llm 热切换调用）
     def set_model_profile(self, profile: ModelProfile | None) -> None:
-        with self._state_lock:
-            self._model_profile = profile
+        self._model_profile = profile
 
     # 记录指定会话最近一次回合观测到的服务端真实 prompt_tokens 与快照游标（防止迟到陈旧覆盖，超上限执行 LRU 淘汰）
     def observe_prompt_tokens(
@@ -182,22 +185,20 @@ class SessionCompactor:
             or compacted_until_id < 0
         ):
             raise ValueError("compacted_until_id 必须是非负整数。")
-        with self._state_lock:
-            existing = self._observed_tokens.get(chat_id)
-            if existing is not None and compacted_until_id < existing[1]:
-                return
-            self._observed_tokens.pop(chat_id, None)
-            while len(self._observed_tokens) >= MAX_OBSERVED_SESSIONS:
-                self._observed_tokens.pop(next(iter(self._observed_tokens)))
-            self._observed_tokens[chat_id] = (valid_tokens, compacted_until_id)
+        existing = self._observed_tokens.get(chat_id)
+        if existing is not None and compacted_until_id < existing[1]:
+            return
+        self._observed_tokens.pop(chat_id, None)
+        while len(self._observed_tokens) >= MAX_OBSERVED_SESSIONS:
+            self._observed_tokens.pop(next(iter(self._observed_tokens)))
+        self._observed_tokens[chat_id] = (valid_tokens, compacted_until_id)
 
     # 清理指定会话（或全部会话）已记录的服务端 prompt_tokens 观测值，避免压缩后陈旧触发
     def clear_observed_prompt_tokens(self, chat_id: str | None = None) -> None:
-        with self._state_lock:
-            if chat_id is None:
-                self._observed_tokens.clear()
-            else:
-                self._observed_tokens.pop(chat_id, None)
+        if chat_id is None:
+            self._observed_tokens.clear()
+        else:
+            self._observed_tokens.pop(chat_id, None)
 
     # 返回当前生效的动态上下文窗口预算快照，供 /status 观测展示
     def budget_snapshot(self) -> dict[str, int | None]:
@@ -214,26 +215,25 @@ class SessionCompactor:
             "redline_tokens": budget[2],
         }
 
-    # 读取当前线程最近一次压缩调用记录的 TokenUsage（隔离热重载与并发调用）
+    # 读取当前协程上下文最近一次压缩调用记录的 TokenUsage（隔离热重载与并发会话压缩）
     @property
     def last_usage(self) -> TokenUsage | None:
-        value = getattr(self._usage_local, "value", None)
+        value = self._usage_var.get()
         return value if isinstance(value, TokenUsage) else None
 
-    # 检查指定会话是否达到条数/字符或动态 token 红线；小窗口超限时按轮次边界应急选批并至少保留最新一轮
-    def select_batch(
+    # 异步检查指定会话是否达到条数/字符或动态 token 红线；小窗口超限时按轮次边界应急选批并至少保留最新一轮
+    async def select_batch(
         self,
         chat_id: str,
     ) -> tuple[str, list[dict[str, object]]] | None:
-        compaction, active = self.state.get_context_snapshot(chat_id)
+        compaction, active = await self.state.get_context_snapshot(chat_id)
         if bool(compaction.get("degraded")) or not active:
             return None
         summary = str(compaction.get("summary") or "")
-        current_until = int(compaction.get("compacted_until_id") or 0)
+        current_until = int(str(compaction.get("compacted_until_id") or 0))
 
-        with self._state_lock:
-            profile = self._model_profile
-            observed = self._observed_tokens.get(chat_id)
+        profile = self._model_profile
+        observed = self._observed_tokens.get(chat_id)
 
         token_triggered = False
         budget = compute_compaction_budget(profile, self.policy)
@@ -268,16 +268,16 @@ class SessionCompactor:
             return None
         return summary, batch
 
-    # 对指定会话执行一次滚动前情压缩；成功后清理已观测 token 并推进游标，异常计入 retry_budget
-    def compact_once(
+    # 异步对指定会话执行一次滚动前情压缩；成功后清理已观测 token 并推进游标，普通异常计入 retry_budget（取消不扣预算）
+    async def compact_once(
         self,
         chat_id: str,
     ) -> CompactionResult | None:
         llm = self.llm
-        self._usage_local.value = None
+        self._usage_var.set(None)
         if isinstance(llm, NoopModelClient):
             return None
-        selected = self.select_batch(chat_id)
+        selected = await self.select_batch(chat_id)
         if selected is None:
             return None
         existing_summary, batch = selected
@@ -291,22 +291,21 @@ class SessionCompactor:
         )
 
         try:
-            reply_msg = llm.complete(context)
-            raw_usage = reply_msg.usage if isinstance(reply_msg.usage, TokenUsage) else llm.last_usage
-            self._usage_local.value = raw_usage if isinstance(raw_usage, TokenUsage) else None
+            reply_msg, usage = await complete_via_stream(llm, context)
+            self._usage_var.set(usage)
             parsed = parse_json_object(reply_msg.text)
             summary = str(parsed.get("session_summary") or "").strip()
             if not summary:
                 raise ValueError("模型未返回有效的 session_summary，取消推进压缩游标。")
         except Exception:
-            self.state.record_compaction_failure(
+            await self.state.record_compaction_failure(
                 chat_id, retry_budget=self.policy.retry_budget
             )
             raise
 
         last_id = batch[-1].get("id")
         assert isinstance(last_id, int)
-        self.state.save_compaction(chat_id, summary, last_id)
+        await self.state.save_compaction(chat_id, summary, last_id)
         self.clear_observed_prompt_tokens(chat_id)
         return CompactionResult(
             chat_id=chat_id,
@@ -316,23 +315,28 @@ class SessionCompactor:
         )
 
 
-# 进程内后台上下文压缩调度器：基于 BackgroundSessionRunner 异步压缩活跃窗口
+# 进程内纯异步后台上下文压缩调度器：基于 AsyncBackgroundRunner 以原生 asyncio.Task 压缩活跃窗口
 class BackgroundCompactor:
-    # 初始化共享后台调度器并绑定 SessionCompactor
+    # 初始化共享纯异步后台调度器并绑定 SessionCompactor
     def __init__(
         self,
         compactor: SessionCompactor,
         *,
-        on_event: Callable[[str, TaskEvent], None] | None = None,
+        on_event: Callable[[str, TaskEvent], Awaitable[None] | None] | None = None,
         clock: Callable[[], float] = time.monotonic,
         base_backoff_seconds: float = 2.0,
         max_failures_tracked: int = 256,
     ) -> None:
         self.compactor = compactor
-        self._runner: BackgroundSessionRunner[CompactionResult] = BackgroundSessionRunner(
+
+        # 异步检测目标会话是否存在待压缩批次
+        async def _has_work(cid: str) -> bool:
+            return await self.compactor.select_batch(cid) is not None
+
+        self._runner: AsyncBackgroundRunner[CompactionResult] = AsyncBackgroundRunner(
             kind="compaction",
-            thread_prefix="compact",
-            has_work_fn=lambda cid: self.compactor.select_batch(cid) is not None,
+            task_prefix="compact",
+            has_work_fn=_has_work,
             run_fn=self.compactor.compact_once,
             result_to_dict=lambda res: res.to_dict(),
             result_details=lambda res: {
@@ -347,20 +351,24 @@ class BackgroundCompactor:
             max_failures_tracked=max_failures_tracked,
         )
 
-    # 检查模型就绪状态、压缩阈值与冷却期后按需拉起后台压缩线程
-    def maybe_schedule(
+    # 异步检查模型就绪状态、压缩阈值与冷却期后按需拉起后台压缩协程
+    async def maybe_schedule(
         self,
         chat_id: str,
         *,
-        on_complete: Callable[[CompactionResult], None] | None = None,
+        on_complete: Callable[[CompactionResult], Awaitable[None] | None] | None = None,
     ) -> bool:
         if isinstance(self.compactor.llm, NoopModelClient):
             return False
-        return self._runner.maybe_schedule(chat_id, on_complete=on_complete)
+        return await self._runner.maybe_schedule(chat_id, on_complete=on_complete)
 
-    # 等待当前所有在途后台压缩线程结束
-    def wait(self, timeout: float = 15.0) -> None:
-        self._runner.wait(timeout=timeout)
+    # 等待当前所有在途后台压缩协程结束
+    async def wait(self, timeout: float = 15.0) -> None:
+        await self._runner.wait(timeout=timeout)
+
+    # 有界取消并关闭全部在途后台压缩协程
+    async def aclose(self, *, timeout: float = 5.0) -> None:
+        await self._runner.aclose(timeout=timeout)
 
     # 返回当前后台压缩运行状态、冷却中会话数、最近结果与生效的动态预算红线
     def status(self) -> dict[str, object]:

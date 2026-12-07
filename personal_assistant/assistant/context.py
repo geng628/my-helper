@@ -1,12 +1,13 @@
 """Layer 3 上下文装配与 KV Cache 生命周期引擎：动静分层组装、空闲 TTL 冻结、粘性按块裁剪、信源隔离与轮内非破坏性投影。"""
 from __future__ import annotations
 
-import threading
 import time
 from collections.abc import Callable
 from datetime import date, datetime
+from typing import TYPE_CHECKING
 
-from personal_assistant.agent.tools import ToolRegistry
+if TYPE_CHECKING:
+    from personal_assistant.agent.tools import ToolRegistry
 from personal_assistant.ai import (
     AssistantMessage,
     Context,
@@ -344,7 +345,6 @@ class ContextAssembler:
         self._clock: Callable[[], float] = clock or time.monotonic
         self.tool_catalog = tool_catalog
         self._runtime_identity_provider = runtime_identity_provider
-        self._lock = threading.Lock()
         self._session_prompts: dict[str, tuple[str, float]] = {}
         self._history_trim_floors: dict[str, int] = {}
         self._last_archive_day = ""
@@ -375,48 +375,44 @@ class ContextAssembler:
     # 获取指定会话冻结的系统提示词：热聊期（空闲 < TTL）死锁复用，空闲超时后零代价刷新最新记忆索引
     def get_session_system_prompt(self, chat_id: str, registry: ToolRegistry) -> str:
         cap = self._session_cap()
-        with self._lock:
-            now = self._clock()
-            cached = self._session_prompts.pop(chat_id, None)
-            if (
-                cached is not None
-                and self.prompt_cache_ttl_seconds > 0
-                and (now - cached[1]) < self.prompt_cache_ttl_seconds
-            ):
-                prompt = cached[0]
-            else:
-                prompt = self.build_system_prompt(registry)
-            while len(self._session_prompts) >= cap:
-                self._session_prompts.pop(next(iter(self._session_prompts)))
-            self._session_prompts[chat_id] = (prompt, now)
-            return prompt
+        now = self._clock()
+        cached = self._session_prompts.pop(chat_id, None)
+        if (
+            cached is not None
+            and self.prompt_cache_ttl_seconds > 0
+            and (now - cached[1]) < self.prompt_cache_ttl_seconds
+        ):
+            prompt = cached[0]
+        else:
+            prompt = self.build_system_prompt(registry)
+        while len(self._session_prompts) >= cap:
+            self._session_prompts.pop(next(iter(self._session_prompts)))
+        self._session_prompts[chat_id] = (prompt, now)
+        return prompt
 
     # 主动重置指定会话（或全部会话）冻结的系统提示词与历史切块边界，用于沉淀改写索引或手动刷新
     def reset_session(self, chat_id: str | None = None) -> None:
-        with self._lock:
-            if chat_id is None:
-                self._session_prompts.clear()
-                self._history_trim_floors.clear()
-            else:
-                self._session_prompts.pop(chat_id, None)
-                self._history_trim_floors.pop(chat_id, None)
+        if chat_id is None:
+            self._session_prompts.clear()
+            self._history_trim_floors.clear()
+        else:
+            self._session_prompts.pop(chat_id, None)
+            self._history_trim_floors.pop(chat_id, None)
 
     # 仅重置指定会话的历史切块游标（例如后台沉淀推进了压缩边界但未改写 MEMORY.md 时保留热 system_prompt）
     def clear_history_floor(self, chat_id: str) -> None:
-        with self._lock:
-            self._history_trim_floors.pop(chat_id, None)
+        self._history_trim_floors.pop(chat_id, None)
 
-    # 每个自然日首次对话时原子执行过期归档：持锁防止并发跨午夜读到过期旧前缀，并单调推进日期防迟到线程回退
+    # 每个自然日首次对话时原子执行过期归档：单线程事件循环内无锁归档并单调推进日期
     def maybe_archive_expired(self, today: date) -> dict[str, int]:
         today_str = today.isoformat()
-        with self._lock:
-            if self._last_archive_day >= today_str:
-                return {}
-            archived = self._memory.archive_expired_memories(today=today)
-            if archived:
-                self._session_prompts.clear()
-            self._last_archive_day = max(self._last_archive_day, today_str)
-            return archived
+        if self._last_archive_day >= today_str:
+            return {}
+        archived = self._memory.archive_expired_memories(today=today)
+        if archived:
+            self._session_prompts.clear()
+        self._last_archive_day = max(self._last_archive_day, today_str)
+        return archived
 
     # 按会话粘性边界裁剪活跃历史并返回确定性省略提示，按真 LRU 刷新命中会话热度（保持两次切块之间字节级稳定）
     def select_history(
@@ -425,20 +421,19 @@ class ContextAssembler:
         active_all: list[dict[str, object]],
     ) -> tuple[list[dict[str, object]], str]:
         cap = self._session_cap()
-        with self._lock:
-            existing = self._history_trim_floors.pop(chat_id, None)
-            if existing is not None:
-                self._history_trim_floors[chat_id] = existing
-                floor_id = existing
-            else:
-                floor_id = 0
-            selected, new_floor = select_chunked_history(active_all, floor_id=floor_id)
-            if new_floor != floor_id:
-                self._history_trim_floors.pop(chat_id, None)
-                while len(self._history_trim_floors) >= cap:
-                    self._history_trim_floors.pop(next(iter(self._history_trim_floors)))
-                self._history_trim_floors[chat_id] = new_floor
-            active_floor = new_floor
+        existing = self._history_trim_floors.pop(chat_id, None)
+        if existing is not None:
+            self._history_trim_floors[chat_id] = existing
+            floor_id = existing
+        else:
+            floor_id = 0
+        selected, new_floor = select_chunked_history(active_all, floor_id=floor_id)
+        if new_floor != floor_id:
+            self._history_trim_floors.pop(chat_id, None)
+            while len(self._history_trim_floors) >= cap:
+                self._history_trim_floors.pop(next(iter(self._history_trim_floors)))
+            self._history_trim_floors[chat_id] = new_floor
+        active_floor = new_floor
         elision_notice = (
             build_deterministic_elision_notice(
                 [

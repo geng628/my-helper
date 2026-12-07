@@ -1,11 +1,13 @@
 """固定 argv 白名单命令加载器、子进程执行器与总配置解析。"""
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
 import os
 import re
 import shutil
-import subprocess
+import signal
 import tempfile
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
@@ -56,6 +58,49 @@ _API_KEY_URL_PREFIXES = (
     "wss://",
 )
 _TELEGRAM_BOT_TOKEN_RE = re.compile(r"^\d{6,}:[A-Za-z0-9_-]{20,}$")
+
+
+# 判断子进程 stdout/stderr 管道是否全部到达 EOF（只要未 EOF 即表明仍有后代进程持管钉住 PGID）
+def _pipes_at_eof(proc: asyncio.subprocess.Process) -> bool:
+    stdout_eof = proc.stdout is None or proc.stdout.at_eof()
+    stderr_eof = proc.stderr is None or proc.stderr.at_eof()
+    return stdout_eof and stderr_eof
+
+
+# 进程未退出或管道未 EOF（后代仍钉住独立 PGID）时立即终止进程组，既灭活孤儿孙进程又防已退出且 EOF 后的 PID 复用误杀
+def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
+    if proc.returncode is not None and _pipes_at_eof(proc):
+        return
+    pid = proc.pid
+    if pid is not None and hasattr(os, "killpg"):
+        try:
+            os.killpg(pid, signal.SIGKILL)
+            return
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    if proc.returncode is None:
+        with contextlib.suppress(ProcessLookupError, OSError):
+            proc.kill()
+
+
+# 强杀进程组后有界排空标准输出/错误管道并回收子进程，避免超时或取消触发管道 ResourceWarning
+async def _reap_process_and_pipes(proc: asyncio.subprocess.Process) -> None:
+    # 排空单条管道剩余字节直至 EOF，确保底层 transport 干净关闭
+    async def _drain(stream: asyncio.StreamReader | None) -> None:
+        if stream is None:
+            return
+        with contextlib.suppress(Exception):
+            while not stream.at_eof():
+                chunk = await stream.read(4096)
+                if not chunk:
+                    break
+
+    # 并发排空双管道并等待主进程退出回收
+    async def _reap() -> None:
+        await asyncio.gather(_drain(proc.stdout), _drain(proc.stderr), proc.wait())
+
+    with contextlib.suppress(Exception):
+        await asyncio.wait_for(_reap(), timeout=1.0)
 
 
 # 单源校验模型 API Key（供配置保存与连通测试共用）：拦截网址/代理地址、Telegram 机器人 Token 及空白/控制字符
@@ -125,8 +170,8 @@ class CommandSpec:
             final.append(resolved[match.group(1)] if match else part)
         return tuple(final)
 
-    # 以 shell=False 和精简环境变量白名单安全执行命令，返回结构化 ToolExecutionResult（非零退出码标为 is_error）
-    def run(self, **values: str) -> ToolExecutionResult:
+    # 以原生 asyncio.create_subprocess_exec 和精简环境变量白名单异步安全执行命令，超时或取消时立即终止进程组
+    async def run(self, **values: str) -> ToolExecutionResult:
         try:
             argv = self.build_argv(values)
         except ValueError as error:
@@ -144,30 +189,45 @@ class CommandSpec:
             "TMPDIR": tempfile.gettempdir(),
         }
         try:
-            done = subprocess.run(
-                (executable, *argv[1:]),
-                shell=False,
+            proc = await asyncio.create_subprocess_exec(
+                executable,
+                *argv[1:],
                 cwd=self.cwd,
-                timeout=self.timeout,
-                capture_output=True,
-                text=True,
-                stdin=subprocess.DEVNULL,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
                 env=env,
+                start_new_session=True,
             )
-        except subprocess.TimeoutExpired:
-            return ToolExecutionResult(content=f"错误：命令执行超时（>{self.timeout:g}s）。", is_error=True)
         except OSError as error:
             return ToolExecutionResult(content=f"错误：命令启动失败（{error}）。", is_error=True)
 
-        clean_out = (done.stdout or "").strip()
-        clean_err = (done.stderr or "").strip()
+        try:
+            stdout_bytes, stderr_bytes = await asyncio.wait_for(
+                proc.communicate(),
+                timeout=self.timeout,
+            )
+        except TimeoutError:
+            _kill_process_group(proc)
+            await _reap_process_and_pipes(proc)
+            return ToolExecutionResult(content=f"错误：命令执行超时（>{self.timeout:g}s）。", is_error=True)
+        except asyncio.CancelledError:
+            # 同步先杀进程组再有界排空管道与回收子进程，防止事件循环取消留下孤儿孙进程或 ResourceWarning
+            _kill_process_group(proc)
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(asyncio.shield(_reap_process_and_pipes(proc)), timeout=1.0)
+            raise
+
+        returncode = proc.returncode if proc.returncode is not None else -1
+        clean_out = stdout_bytes.decode("utf-8", errors="replace").strip()
+        clean_err = stderr_bytes.decode("utf-8", errors="replace").strip()
         sections: list[str] = []
         if clean_out:
             sections.append(clean_out)
         if clean_err:
             sections.append(f"stderr:\n{clean_err}")
         if not sections:
-            content = f"退出码：{done.returncode}"
+            content = f"退出码：{returncode}"
         else:
             body = truncate_or_offload(
                 "\n".join(sections),
@@ -176,11 +236,11 @@ class CommandSpec:
                 mode="head_tail",
                 offload_dir=self.offload_dir,
             )
-            content = f"退出码：{done.returncode}\n{body}"
+            content = f"退出码：{returncode}\n{body}"
         return ToolExecutionResult(
             content=content,
-            is_error=(done.returncode != 0),
-            details={"returncode": done.returncode},
+            is_error=(returncode != 0),
+            details={"returncode": returncode},
         )
 
     # 统一通过 build_tool 将当前命令规格包装成纯净 Tool 值对象（隔离执行期上下文，支持绑定专属 offload_dir）
