@@ -1,10 +1,10 @@
-"""Layer 1 KV 缓存观测模块：面向中立 Context 与 TokenUsage 统计服务端真实命中率、本地前缀复用率、失配归因与上下文构成。"""
+"""Layer 1 无锁 KV 缓存观测模块：面向中立 Context 与 TokenUsage 统计服务端真实命中率、本地前缀复用率、失配归因与上下文构成。"""
 from __future__ import annotations
 
 import json
-import threading
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import AsyncIterator
+from contextvars import ContextVar
 from dataclasses import dataclass
 from fractions import Fraction
 
@@ -23,6 +23,13 @@ from personal_assistant.ai.protocol import (
     ToolResultMessage,
     UserMessage,
 )
+
+
+# 确定性异步关闭底层事件流迭代器，防止早退、异常或取消泄漏连接
+async def _aclose_async_iterator(iterator: AsyncIterator[AssistantMessageEvent]) -> None:
+    aclose_fn = getattr(iterator, "aclose", None)
+    if callable(aclose_fn):
+        await aclose_fn()
 
 
 # 将单条中立消息转为稳定可序列化的规范字典，供前缀复用率与失配归因计算使用
@@ -293,13 +300,12 @@ def format_cache_summary(summary: dict[str, object]) -> str:
     return base
 
 
-# 缓存监控器：按会话隔离记录上一次请求前缀与段结构，并线程安全地维护有界窗口与全生命周期累计统计
+# 无锁单线程事件循环缓存监控器：按会话隔离记录上一次请求前缀与段结构，维护有界窗口与全生命周期累计统计
 class CacheMonitor:
-    # 初始化线程互斥锁、有界会话前缀缓存、有界记录窗口与全量累计账本
+    # 初始化有界会话前缀缓存、有界记录窗口与全量累计账本
     def __init__(self, *, max_records: int = 2000, max_sessions: int = 256) -> None:
         self.max_records = _validate_positive_int(max_records, "max_records")
         self.max_sessions = _validate_positive_int(max_sessions, "max_sessions")
-        self._lock = threading.Lock()
         self._last_serialized: dict[str, str] = {}
         self._last_segments: dict[str, tuple[tuple[str, str], ...]] = {}
         self._records: deque[CallCacheRecord] = deque(maxlen=self.max_records)
@@ -318,13 +324,11 @@ class CacheMonitor:
     # 返回当前窗口内调用记录的只读列表快照
     @property
     def records(self) -> list[CallCacheRecord]:
-        with self._lock:
-            return list(self._records)
+        return list(self._records)
 
     # 返回单调递增的累计调用游标，用于截取单轮或单题区间的增量统计
     def snapshot_index(self) -> int:
-        with self._lock:
-            return self._total_recorded
+        return self._total_recorded
 
     # 记录一次成功完成的模型调用，计算本地前缀复用率、失配归因并累加全量统计
     def record(
@@ -336,61 +340,60 @@ class CacheMonitor:
         segments: tuple[tuple[str, str], ...] | None = None,
         composition: dict[str, int] | None = None,
     ) -> CallCacheRecord:
-        with self._lock:
-            prev = self._last_serialized.pop(session_key, None)
-            prev_segments = self._last_segments.pop(session_key, None)
-            total = len(serialized)
-            if prev is None or total == 0:
-                prefix_len = 0
-                reuse_rate = None
-                break_section = "cold_start"
+        prev = self._last_serialized.pop(session_key, None)
+        prev_segments = self._last_segments.pop(session_key, None)
+        total = len(serialized)
+        if prev is None or total == 0:
+            prefix_len = 0
+            reuse_rate = None
+            break_section = "cold_start"
+        else:
+            prefix_len = _common_prefix_len(prev, serialized)
+            reuse_rate = round(prefix_len / total, 4)
+            if segments is not None and prev_segments is not None:
+                break_section = _locate_prefix_break(prev_segments, segments)
             else:
-                prefix_len = _common_prefix_len(prev, serialized)
-                reuse_rate = round(prefix_len / total, 4)
-                if segments is not None and prev_segments is not None:
-                    break_section = _locate_prefix_break(prev_segments, segments)
-                else:
-                    break_section = "append" if serialized.startswith(prev) else "prefix"
+                break_section = "append" if serialized.startswith(prev) else "prefix"
 
-            if total > 0:
-                if len(self._last_serialized) >= self.max_sessions:
-                    evicted = next(iter(self._last_serialized))
-                    self._last_serialized.pop(evicted, None)
-                    self._last_segments.pop(evicted, None)
-                self._last_serialized[session_key] = serialized
-                if segments is not None:
-                    self._last_segments[session_key] = segments
+        if total > 0:
+            if len(self._last_serialized) >= self.max_sessions:
+                evicted = next(iter(self._last_serialized))
+                self._last_serialized.pop(evicted, None)
+                self._last_segments.pop(evicted, None)
+            self._last_serialized[session_key] = serialized
+            if segments is not None:
+                self._last_segments[session_key] = segments
 
-            record_comp = dict(composition) if composition is not None else None
-            cache_write = usage.cache_write_tokens if usage is not None else 0
-            uncached_input = usage.uncached_input_tokens if usage is not None else 0
-            entry = CallCacheRecord(
-                session_key=session_key,
-                prefix_chars=prefix_len,
-                total_chars=total,
-                prefix_reuse_rate=reuse_rate,
-                usage=usage,
-                break_section=break_section,
-                composition=record_comp,
-                cache_write_tokens=cache_write,
-                uncached_input_tokens=uncached_input,
-            )
-            self._records.append(entry)
-            self._total_recorded += 1
-            if usage is not None:
-                self._total_prompt_tokens += usage.prompt_tokens
-                self._total_cached_tokens += usage.cached_tokens
-                self._total_cache_write_tokens += cache_write
-                self._total_uncached_input_tokens += uncached_input
-                self._total_completion_tokens += usage.completion_tokens
-            if reuse_rate is not None:
-                self._total_warm_calls += 1
-                self._total_prefix_rate_sum += Fraction(reuse_rate)
-            if _is_prefix_break(break_section):
-                self._total_prefix_breaks += 1
-            self._last_break_section = break_section
-            self._last_composition = dict(composition) if composition is not None else None
-            return entry
+        record_comp = dict(composition) if composition is not None else None
+        cache_write = usage.cache_write_tokens if usage is not None else 0
+        uncached_input = usage.uncached_input_tokens if usage is not None else 0
+        entry = CallCacheRecord(
+            session_key=session_key,
+            prefix_chars=prefix_len,
+            total_chars=total,
+            prefix_reuse_rate=reuse_rate,
+            usage=usage,
+            break_section=break_section,
+            composition=record_comp,
+            cache_write_tokens=cache_write,
+            uncached_input_tokens=uncached_input,
+        )
+        self._records.append(entry)
+        self._total_recorded += 1
+        if usage is not None:
+            self._total_prompt_tokens += usage.prompt_tokens
+            self._total_cached_tokens += usage.cached_tokens
+            self._total_cache_write_tokens += cache_write
+            self._total_uncached_input_tokens += uncached_input
+            self._total_completion_tokens += usage.completion_tokens
+        if reuse_rate is not None:
+            self._total_warm_calls += 1
+            self._total_prefix_rate_sum += Fraction(reuse_rate)
+        if _is_prefix_break(break_section):
+            self._total_prefix_breaks += 1
+        self._last_break_section = break_section
+        self._last_composition = dict(composition) if composition is not None else None
+        return entry
 
     # 汇总从非负游标 since 位置起的调用统计（支持按 session_key 切片隔离；since=0 且未指定会话时走 O(1) 全局累计）
     def summary(
@@ -399,27 +402,26 @@ class CacheMonitor:
         *,
         session_key: str | None = None,
     ) -> dict[str, object]:
-        with self._lock:
-            if since == 0 and session_key is None:
-                return _build_summary(
-                    llm_calls=self._total_recorded,
-                    prompt_tokens=self._total_prompt_tokens,
-                    cached_tokens=self._total_cached_tokens,
-                    cache_write_tokens=self._total_cache_write_tokens,
-                    uncached_input_tokens=self._total_uncached_input_tokens,
-                    completion_tokens=self._total_completion_tokens,
-                    warm_calls=self._total_warm_calls,
-                    prefix_rate_sum=self._total_prefix_rate_sum,
-                    prefix_breaks=self._total_prefix_breaks,
-                    last_break_section=self._last_break_section,
-                    last_composition=self._last_composition,
-                )
-            if since <= 0:
-                snapshot = list(self._records)
-            else:
-                window_start = self._total_recorded - len(self._records)
-                offset = max(0, since - window_start)
-                snapshot = list(self._records)[offset:]
+        if since == 0 and session_key is None:
+            return _build_summary(
+                llm_calls=self._total_recorded,
+                prompt_tokens=self._total_prompt_tokens,
+                cached_tokens=self._total_cached_tokens,
+                cache_write_tokens=self._total_cache_write_tokens,
+                uncached_input_tokens=self._total_uncached_input_tokens,
+                completion_tokens=self._total_completion_tokens,
+                warm_calls=self._total_warm_calls,
+                prefix_rate_sum=self._total_prefix_rate_sum,
+                prefix_breaks=self._total_prefix_breaks,
+                last_break_section=self._last_break_section,
+                last_composition=self._last_composition,
+            )
+        if since <= 0:
+            snapshot = list(self._records)
+        else:
+            window_start = self._total_recorded - len(self._records)
+            offset = max(0, since - window_start)
+            snapshot = list(self._records)[offset:]
         if session_key is not None:
             snapshot = [rec for rec in snapshot if rec.session_key == session_key]
         return summarize_records(snapshot)
@@ -429,9 +431,9 @@ class CacheMonitor:
         return TrackingModelClient(invoker, self, session_key=session_key)
 
 
-# 透明代理客户端（实现 ModelInvoker）：在每次 stream/complete 前后采样中立 Context 前缀、失配归因与服务端 usage
+# 透明纯异步代理客户端（实现 ModelInvoker）：在每次 stream/complete 成功完成后单次采样前缀与服务端 usage
 class TrackingModelClient:
-    # 绑定底层 ModelInvoker、监控器与默认所属会话标识
+    # 绑定底层 ModelInvoker、监控器、默认所属会话标识与协程隔离的 last_usage ContextVar
     def __init__(
         self,
         inner: ModelInvoker,
@@ -442,18 +444,21 @@ class TrackingModelClient:
         self.inner = inner
         self.monitor = monitor
         self.session_key = session_key
-        self._usage_local = threading.local()
+        self._usage_var: ContextVar[TokenUsage | None] = ContextVar(
+            f"tracking_client_last_usage_{id(self)}",
+            default=None,
+        )
 
-    # 读取当前线程最近一次被监控调用的 Token 统计
+    # 读取当前协程上下文最近一次被监控调用的 Token 统计
     @property
     def last_usage(self) -> TokenUsage | None:
-        value = getattr(self._usage_local, "value", None)
+        value = self._usage_var.get()
         return value if isinstance(value, TokenUsage) else None
 
-    # 设置当前线程最近一次被监控调用的 Token 统计
+    # 设置当前协程上下文最近一次被监控调用的 Token 统计
     @last_usage.setter
     def last_usage(self, value: TokenUsage | None) -> None:
-        self._usage_local.value = value
+        self._usage_var.set(value)
 
     # 优先使用非空白 StreamOptions.session_id 路由缓存统计会话（保留原始字符避免与外层 chat_id 键错配），缺省回退默认 session_key
     def _resolve_session_key(self, options: StreamOptions | None) -> str:
@@ -461,12 +466,12 @@ class TrackingModelClient:
             return options.session_id
         return self.session_key
 
-    # 流式转发中立上下文给底层模型，并在 StreamDone 时单次记录本地前缀复用率、失配归因与服务端 usage
+    # 异步流式转发中立上下文给底层模型，仅在收到 StreamDone 时单次记账（StreamError / CancelledError / 提前关闭绝不污染监控）
     def stream(
         self,
         context: Context,
         options: StreamOptions | None = None,
-    ) -> Iterator[AssistantMessageEvent]:
+    ) -> AsyncIterator[AssistantMessageEvent]:
         segments = _context_segments(context)
         serialized = _join_segments(segments)
         composition = _composition_from_segments(context, len(segments[0][1]))
@@ -474,11 +479,11 @@ class TrackingModelClient:
         self.last_usage = None
         raw_iter = self.inner.stream(context, options)
 
-        # 消费底层事件流并在流完成时记录缓存指标，异常或 StreamError 不污染统计
-        def _iter() -> Iterator[AssistantMessageEvent]:
+        # 消费底层异步事件流并仅在 StreamDone 时记录缓存指标，绝不污染半截取消或异常流
+        async def _aiter() -> AsyncIterator[AssistantMessageEvent]:
             recorded = False
             try:
-                for event in raw_iter:
+                async for event in raw_iter:
                     if isinstance(event, StreamDone) and not recorded:
                         raw_usage = event.usage if isinstance(event.usage, TokenUsage) else self.inner.last_usage
                         usage = raw_usage if isinstance(raw_usage, TokenUsage) else None
@@ -495,14 +500,12 @@ class TrackingModelClient:
                         self.last_usage = None
                     yield event
             finally:
-                close_fn = getattr(raw_iter, "close", None)
-                if callable(close_fn):
-                    close_fn()
+                await _aclose_async_iterator(raw_iter)
 
-        return _iter()
+        return _aiter()
 
-    # 同步转发中立上下文给底层模型，并在成功返回后记录本地前缀复用率、失配归因与服务端 usage
-    def complete(
+    # 异步转发中立上下文给底层模型，并在正常返回后记录本地前缀复用率、失配归因与服务端 usage
+    async def complete(
         self,
         context: Context,
         options: StreamOptions | None = None,
@@ -512,7 +515,7 @@ class TrackingModelClient:
         composition = _composition_from_segments(context, len(segments[0][1]))
         effective_session = self._resolve_session_key(options)
         self.last_usage = None
-        reply = self.inner.complete(context, options)
+        reply = await self.inner.complete(context, options)
         raw_usage = reply.usage if isinstance(reply.usage, TokenUsage) else self.inner.last_usage
         usage = raw_usage if isinstance(raw_usage, TokenUsage) else None
         self.last_usage = usage
@@ -524,6 +527,10 @@ class TrackingModelClient:
             composition=composition,
         )
         return reply
+
+    # 异步透传释放底层被包装句柄资源
+    async def aclose(self) -> None:
+        await self.inner.aclose()
 
 
 # 剥离多层 TrackingModelClient 包装，返回最底层原始 ModelInvoker
