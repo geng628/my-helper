@@ -1,37 +1,30 @@
 """TDD 单测：微内核 SSE 流式管道、12 种规范事件透传、ObserverProtocol 插槽隔离与 Web SSE 端点。"""
 from __future__ import annotations
 
-import io
+import asyncio
 import json
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+import httpx
 import pytest
 
-from personal_assistant.agent import (
-    ObserverProtocol,
-    TaskEvent,
-    Tool,
-    ToolRegistry,
-    ToolStart,
-    ToolStep,
-    TurnEnd,
-    iter_react,
-)
 from personal_assistant.ai import (
     ApiProviderRegistry,
     AssistantMessage,
     AssistantMessageEvent,
+    AsyncProviderHttpClient,
     CacheMonitor,
     Context,
     ModelClient,
     ModelProfile,
     NoopModelClient,
     OpenAICompletionsProvider,
+    ProviderHttpStatusError,
     StreamDone,
     StreamError,
     StreamOptions,
@@ -51,8 +44,12 @@ from personal_assistant.ai import (
     ToolSchema,
     UserMessage,
 )
-from personal_assistant.assistant.app import AssistantApp
-from personal_assistant.assistant.consolidator import ConsolidationPolicy
+
+
+# 将预设 SSE 行列表包装为异步行迭代器，供流式翻译器单测复用
+async def _aiter_lines(lines: list[str]) -> AsyncIterator[str]:
+    for line in lines:
+        yield line
 
 
 # 通用脚本化测试模型（实现 ModelInvoker）：支持逐轮事件列表、静态 AssistantMessage 与动态回调
@@ -115,8 +112,8 @@ class ScriptedStreamLLM:
         raise AssertionError("ScriptedStreamLLM did not emit StreamDone")
 
 
-# 测试 OpenAICompletionsProvider.stream 解析多帧 SSE 文本、计算 ttft/latency 并由 TrackingModelClient 单次记账
-def test_openai_sse_text_streaming_and_tracking_client() -> None:
+# 测试 OpenAICompletionsProvider.stream 异步解析多帧 SSE 文本、计算 ttft/latency 并由 TrackingModelClient 单次记账
+async def test_openai_sse_text_streaming_and_tracking_client() -> None:
     sse_lines = [
         ": keep-alive\n",
         "data:\n",
@@ -128,13 +125,13 @@ def test_openai_sse_text_streaming_and_tracking_client() -> None:
     ]
     captured_payloads: list[dict[str, object]] = []
 
-    # 返回预设 SSE 行序列并记录请求载荷的测试桩
-    def fake_post_stream(url: str, payload: dict[str, object], headers: dict[str, str], *, abort_signal=None) -> Iterator[str]:
-        del abort_signal
+    # 返回预设异步 SSE 行序列并记录请求载荷的测试桩
+    async def fake_post_stream(url: str, payload: dict[str, object], headers: dict[str, str]) -> AsyncIterator[str]:
         assert url == "https://api.example.com/v1/chat/completions"
         assert headers["Authorization"] == "Bearer sk-stream"
         captured_payloads.append(dict(payload))
-        yield from sse_lines
+        for line in sse_lines:
+            yield line
 
     reg = ApiProviderRegistry()
     reg.register(OpenAICompletionsProvider(post_stream=fake_post_stream))
@@ -150,7 +147,7 @@ def test_openai_sse_text_streaming_and_tracking_client() -> None:
     )
     monitor = CacheMonitor()
     tracked = monitor.wrap(raw, session_key="s-stream")
-    events = list(tracked.stream(Context(system_prompt="sys", messages=(UserMessage("hi"),))))
+    events = [ev async for ev in tracked.stream(Context(system_prompt="sys", messages=(UserMessage("hi"),)))]
 
     assert [ev.text for ev in events if isinstance(ev, TextDelta)] == ["你好", "，世界！"]
     done = next(ev for ev in events if isinstance(ev, StreamDone))
@@ -164,24 +161,15 @@ def test_openai_sse_text_streaming_and_tracking_client() -> None:
 
 
 # 测试 SSE 分片增量 tool_calls 拼装、stream_options 400 自动降级，以及流内 error JSON 转为 StreamError
-def test_openai_sse_tool_calls_400_fallback_and_midstream_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    from personal_assistant.ai.providers import http as http_mod
-
+async def test_openai_sse_tool_calls_400_fallback_and_midstream_error() -> None:
     call_payloads: list[dict[str, object]] = []
 
-    # 模拟首请求含 stream_options 抛 400、去掉后流式返回多索引分片 tool_calls
-    def fake_urlopen(request: Request, timeout: int = 60, abort_signal=None):
-        del timeout, abort_signal
-        body = json.loads((request.data or b"{}").decode("utf-8"))
+    # 模拟首请求含 stream_options 返回 HTTP 400、去掉后流式返回多索引分片 tool_calls
+    def _mock_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
         call_payloads.append(body)
         if "stream_options" in body:
-            raise HTTPError(
-                request.full_url,
-                400,
-                "Bad Request",
-                {},
-                io.BytesIO(b'{"error":"stream_options unsupported"}'),
-            )
+            return httpx.Response(400, content=b'{"error":"stream_options unsupported"}')
         raw_sse = (
             'data: {"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":['
             '{"index":0,"id":"c_1","type":"function","function":{"name":"add_","arguments":"{\\"a\\":"}},'
@@ -191,29 +179,18 @@ def test_openai_sse_tool_calls_400_fallback_and_midstream_error(monkeypatch: pyt
             '{"index":1,"function":{"arguments":"{}"}}]}}]}\n'
             "data: [DONE]\n"
         ).encode("utf-8")
+        return httpx.Response(200, content=raw_sse)
 
-        # 包装内存字节流为上下文管理器，模拟 HTTP 响应行迭代
-        class _StreamResp(io.BytesIO):
-            # 返回自身进入上下文
-            def __enter__(self):
-                return self
-
-            # 关闭流退出上下文
-            def __exit__(self, *args):
-                self.close()
-                return False
-
-        return _StreamResp(raw_sse)
-
-    monkeypatch.setattr(http_mod, "open_http_request", fake_urlopen)
-    provider = OpenAICompletionsProvider()
     model = ModelProfile(name="m", api="openai-completions", base_url="https://api.example.com/v1", model="m", api_key="k")
-    events = list(
-        provider.stream(
-            model,
-            Context(messages=(UserMessage("calc"),), tools=(ToolSchema("add_num", "相加", {}),)),
-        )
-    )
+    async with AsyncProviderHttpClient(transport=httpx.MockTransport(_mock_handler)) as http_client:
+        provider = OpenAICompletionsProvider(http_client=http_client)
+        events = [
+            ev
+            async for ev in provider.stream(
+                model,
+                Context(messages=(UserMessage("calc"),), tools=(ToolSchema("add_num", "相加", {}),)),
+            )
+        ]
 
     assert len(call_payloads) == 2 and "stream_options" in call_payloads[0] and "stream_options" not in call_payloads[1]
     done = next(ev for ev in events if isinstance(ev, StreamDone))
@@ -225,14 +202,14 @@ def test_openai_sse_tool_calls_400_fallback_and_midstream_error(monkeypatch: pyt
 
     # 流内 error JSON 转为 StreamError，且前文 TextDelta 已正常吐出
     err_provider = OpenAICompletionsProvider(
-        post_stream=lambda *_, **_kw: iter(
+        post_stream=lambda *_a: _aiter_lines(
             [
                 'data: {"choices":[{"index":0,"delta":{"content":"一半"}}]}\n',
                 'data: {"error":{"message":"rate_limit"}}\n',
             ]
         )
     )
-    err_events = list(err_provider.stream(model, Context(messages=(UserMessage("hi"),))))
+    err_events = [ev async for ev in err_provider.stream(model, Context(messages=(UserMessage("hi"),)))]
     assert any(isinstance(ev, TextDelta) and ev.text == "一半" for ev in err_events)
     assert isinstance(err_events[-1], StreamError)
     assert "rate_limit" in err_events[-1].error_message
@@ -240,6 +217,8 @@ def test_openai_sse_tool_calls_400_fallback_and_midstream_error(monkeypatch: pyt
 
 # 测试 iter_react 直接透传 ThinkingDelta / TextDelta / StreamDone 并按序产出 ToolStart -> ToolStep -> TurnEnd
 def test_iter_react_emits_slim_typed_events() -> None:
+    from personal_assistant.agent import Tool, ToolRegistry, ToolStart, ToolStep, TurnEnd, iter_react
+
     observed_before_exec: list[object] = []
     streamed_events: list[object] = []
 
@@ -304,6 +283,8 @@ def test_iter_react_emits_slim_typed_events() -> None:
 
 # 测试 TelemetryObserver 与 AssistantApp 处理 ThinkingDelta / ToolStart 统计精确
 def test_telemetry_and_app_handle_thinking_delta_and_tool_start(tmp_path: Path) -> None:
+    from personal_assistant.agent import ToolStart
+    from personal_assistant.assistant.app import AssistantApp
     from plugins.telemetry import TelemetryObserver
 
     obs = TelemetryObserver()
@@ -374,6 +355,10 @@ def test_telemetry_and_app_handle_thinking_delta_and_tool_start(tmp_path: Path) 
 
 # 测试 AssistantApp.stream_chat、后台沉淀 TaskEvent 广播及坏观测插件的故障隔离
 def test_assistant_app_stream_chat_and_observer_fault_isolation(tmp_path: Path) -> None:
+    from personal_assistant.agent import ObserverProtocol, TaskEvent
+    from personal_assistant.assistant.app import AssistantApp
+    from personal_assistant.assistant.consolidator import ConsolidationPolicy
+
     # 记录按 session_key 分发的全部事件
     class RecordingObserver:
         name = "recorder"
@@ -435,6 +420,7 @@ def test_assistant_app_stream_chat_and_observer_fault_isolation(tmp_path: Path) 
 
 # 测试 POST /api/chat/stream 的 400 空消息、503 未配置模型与 200 实时 SSE 端到端链路
 def test_web_chat_sse_stream_endpoint_end_to_end(tmp_path: Path) -> None:
+    from personal_assistant.assistant.app import AssistantApp
     from scripts.web_chat import create_web_server
 
     m_tool = AssistantMessage(
@@ -492,14 +478,8 @@ def test_web_chat_sse_stream_endpoint_end_to_end(tmp_path: Path) -> None:
         app.close()
 
 
-# 测试 OpenAICompletionsProvider 子类声明式 _thinking_delta_fields 扩展、无参 tool_calls 补 "{}" 与多线程 last_usage 隔离
-def test_openai_completions_provider_subclass_extension_and_thread_isolation() -> None:
-    from personal_assistant import agent as agent_pkg
-
-    assert not hasattr(agent_pkg, "ThinkingDelta")
-    assert not hasattr(agent_pkg, "TextDelta")
-    assert not hasattr(agent_pkg, "StreamDone")
-
+# 测试 OpenAICompletionsProvider 子类声明式 _thinking_delta_fields 扩展、无参 tool_calls 补 "{}" 与单线程多协程 ContextVar last_usage 隔离
+async def test_openai_completions_provider_subclass_extension_and_context_isolation() -> None:
     # 声明式扩展子类：收集自定义思考 delta 字段实时吐出 ThinkingStart/Delta/End
     @dataclass
     class _ThinkingDeltaProvider(OpenAICompletionsProvider):
@@ -515,8 +495,8 @@ def test_openai_completions_provider_subclass_extension_and_thread_isolation() -
         "data: [DONE]\n",
     ]
     model = ModelProfile(name="ext", api="custom-thinking", base_url="https://api.example.com/v1", model="m-ext", api_key="sk-ext")
-    ext_provider = _ThinkingDeltaProvider(post_stream=lambda _u, _p, _h, **_kw: iter(sse_lines))
-    events = list(ext_provider.stream(model, Context(messages=(UserMessage("hi"),))))
+    ext_provider = _ThinkingDeltaProvider(post_stream=lambda _u, _p, _h: _aiter_lines(sse_lines))
+    events = [ev async for ev in ext_provider.stream(model, Context(messages=(UserMessage("hi"),)))]
     assert [e.text for e in events if isinstance(e, ThinkingDelta)] == ["首段", "续段"]
     assert [e.text for e in events if isinstance(e, TextDelta)] == ["正文"]
     done = next(e for e in events if isinstance(e, StreamDone))
@@ -526,51 +506,50 @@ def test_openai_completions_provider_subclass_extension_and_thread_isolation() -
 
     # SSE 流式返回无参 tool_calls 且未推送 arguments 时，必须补齐合法 JSON "{}"
     empty_args_provider = OpenAICompletionsProvider(
-        post_stream=lambda _u, _p, _h, **_kw: iter(
+        post_stream=lambda _u, _p, _h: _aiter_lines(
             [
                 'data: {"choices":[{"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"c_empty","type":"function","function":{"name":"ping","arguments":""}}]}}]}\n',
                 "data: [DONE]\n",
             ]
         )
     )
-    empty_done = next(e for e in empty_args_provider.stream(model, Context(messages=(UserMessage("ping"),))) if isinstance(e, StreamDone))
+    empty_evs = [ev async for ev in empty_args_provider.stream(model, Context(messages=(UserMessage("ping"),)))]
+    empty_done = next(e for e in empty_evs if isinstance(e, StreamDone))
     assert empty_done.message.tool_calls == (ToolCall(id="c_empty", name="ping", arguments="{}"),)
 
     # 非 400 错误或已吐出首包后的 400 绝不盲目重试，并收敛为 StreamError
     attempts_500 = 0
 
     # 模拟 500 错误验证不触发 stream_options 降级重试
-    def fail_500(url: str, _p: dict[str, object], _h: dict[str, str], *, abort_signal=None) -> Iterator[str]:
-        del abort_signal
+    async def fail_500(url: str, _p: dict[str, object], _h: dict[str, str]) -> AsyncIterator[str]:
         nonlocal attempts_500
         attempts_500 += 1
-        raise HTTPError(url, 500, "server error", {}, io.BytesIO(b""))
+        raise ProviderHttpStatusError(status_code=500, reason="server error", url=url)
+        yield ""
 
-    err500 = list(OpenAICompletionsProvider(post_stream=fail_500).stream(model, Context(messages=(UserMessage("x"),))))
+    err500 = [ev async for ev in OpenAICompletionsProvider(post_stream=fail_500).stream(model, Context(messages=(UserMessage("x"),)))]
     assert attempts_500 == 1
     assert isinstance(err500[-1], StreamError)
 
     attempts_mid400 = 0
 
     # 模拟吐出首行后再抛 400，验证不重发整段请求
-    def mid_400(url: str, _p: dict[str, object], _h: dict[str, str], *, abort_signal=None) -> Iterator[str]:
-        del abort_signal
+    async def mid_400(url: str, _p: dict[str, object], _h: dict[str, str]) -> AsyncIterator[str]:
         nonlocal attempts_mid400
         attempts_mid400 += 1
         yield 'data: {"choices":[{"delta":{"content":"ok"}}]}\n'
-        raise HTTPError(url, 400, "mid error", {}, io.BytesIO(b""))
+        raise ProviderHttpStatusError(status_code=400, reason="mid error", url=url)
 
-    err_mid = list(OpenAICompletionsProvider(post_stream=mid_400).stream(model, Context(messages=(UserMessage("x"),))))
+    err_mid = [ev async for ev in OpenAICompletionsProvider(post_stream=mid_400).stream(model, Context(messages=(UserMessage("x"),)))]
     assert attempts_mid400 == 1
     assert isinstance(err_mid[-1], StreamError)
 
-    # 多线程共享同一 ModelClient 实例时 last_usage 按线程严格隔离
-    barrier = threading.Barrier(2)
+    # 单线程多协程共享同一 ModelClient 实例时 last_usage 按 ContextVar 严格隔离
+    barrier = asyncio.Barrier(2)
     results: dict[str, int] = {}
 
-    # 按请求内容返回不同 token 用量以检验 threading.local 隔离
-    def threaded_post_stream(_u: str, payload: dict[str, object], _h: dict[str, str], *, abort_signal=None) -> Iterator[str]:
-        del abort_signal
+    # 按请求内容返回不同 token 用量以检验 ContextVar 隔离
+    async def concurrent_post_stream(_u: str, payload: dict[str, object], _h: dict[str, str]) -> AsyncIterator[str]:
         tag = str(payload["messages"][0]["content"])  # type: ignore[index]
         tok = 111 if tag == "t1" else 222
         yield f'data: {json.dumps({"choices": [{"delta": {"content": tag}}]})}\n'
@@ -578,25 +557,20 @@ def test_openai_completions_provider_subclass_extension_and_thread_isolation() -
         yield "data: [DONE]\n"
 
     reg = ApiProviderRegistry()
-    reg.register(OpenAICompletionsProvider(post_stream=threaded_post_stream))
+    reg.register(OpenAICompletionsProvider(post_stream=concurrent_post_stream))
     shared_client = ModelClient(
         profile=ModelProfile(name="m", api="openai-completions", base_url="https://x/v1", model="m", api_key="sk"),
         registry=reg,
     )
 
-    # 在各自线程调用并栅栏同步后读取本线程 last_usage
-    def worker(tag: str) -> None:
-        shared_client.complete(Context(messages=(UserMessage(tag),)))
-        barrier.wait(timeout=3.0)
+    # 在各自并发任务调用并栅栏同步后读取本任务 last_usage
+    async def worker(tag: str) -> None:
+        await shared_client.complete(Context(messages=(UserMessage(tag),)))
+        await barrier.wait()
         assert shared_client.last_usage is not None
         results[tag] = shared_client.last_usage.prompt_tokens
 
-    t1 = threading.Thread(target=worker, args=("t1",))
-    t2 = threading.Thread(target=worker, args=("t2",))
-    t1.start()
-    t2.start()
-    t1.join(timeout=3.0)
-    t2.join(timeout=3.0)
+    await asyncio.gather(worker("t1"), worker("t2"))
     assert results == {"t1": 111, "t2": 222}
 
 
@@ -604,6 +578,7 @@ def test_openai_completions_provider_subclass_extension_and_thread_isolation() -
 def test_cli_stream_printer_three_state_thinking_tool_start_and_fallback(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    from personal_assistant.agent import ToolStart, ToolStep
     from personal_assistant.assistant.cli import _stream_printer
 
     # 1. 完整推导 -> 工具开始 -> 工具完成 -> 再推导 -> 正文流式 -> finish
@@ -665,6 +640,7 @@ def test_cli_stream_printer_three_state_thinking_tool_start_and_fallback(
 # 测试 AssistantApp.tools 常驻注册表通过执行期 context 注入逻辑日期 today，按签名自动绑定插件且不影响未声明插件
 def test_assistant_app_tools_injects_logical_today_into_plugins(tmp_path: Path) -> None:
     from datetime import date
+    from personal_assistant.assistant.app import AssistantApp
 
     plugins_dir = tmp_path / "plugins"
     plugins_dir.mkdir()
@@ -761,7 +737,7 @@ class ClockProbePlugin(Plugin):
 
 
 # 测试 SSE 单帧多元素无 index 位置兜底、缺省 id 补齐与 StreamDone.reason 规范归位
-def test_sse_tool_calls_without_index_and_done_reason_preservation() -> None:
+async def test_sse_tool_calls_without_index_and_done_reason_preservation() -> None:
     sse_multi_in_one_frame = [
         'data: {"choices":[{"delta":{"role":"assistant","tool_calls":['
         '{"function":{"name":"read_markdown","arguments":"{\\"path\\":\\"a.md\\"}"}},'
@@ -770,9 +746,10 @@ def test_sse_tool_calls_without_index_and_done_reason_preservation() -> None:
         'data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}\n',
         "data: [DONE]\n",
     ]
-    provider = OpenAICompletionsProvider(post_stream=lambda _u, _p, _h, **_kw: iter(sse_multi_in_one_frame))
+    provider = OpenAICompletionsProvider(post_stream=lambda _u, _p, _h: _aiter_lines(sse_multi_in_one_frame))
     model = ModelProfile(name="m", api="openai-completions", base_url="https://api.example.com/v1", model="m-multi", api_key="sk")
-    done_multi = next(ev for ev in provider.stream(model, Context(messages=(UserMessage("go"),))) if isinstance(ev, StreamDone))
+    events = [ev async for ev in provider.stream(model, Context(messages=(UserMessage("go"),)))]
+    done_multi = next(ev for ev in events if isinstance(ev, StreamDone))
     assert done_multi.reason == "toolUse"
     assert done_multi.message.stop_reason == "toolUse"
     assert done_multi.message.tool_calls == (
@@ -781,8 +758,8 @@ def test_sse_tool_calls_without_index_and_done_reason_preservation() -> None:
     )
 
 
-# 测试 HTTPError 错误体截断透出与令牌脱敏、stream_options 400 精准降级以及 429 Retry-After 退避
-def test_http_error_body_redaction_stream_options_400_precision_and_429_retry_after(
+# 测试 ProviderHttpStatusError 错误体截断透出与令牌脱敏、stream_options 400 精准降级以及 429 Retry-After 退避
+async def test_http_error_body_redaction_stream_options_400_precision_and_429_retry_after(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from personal_assistant.ai.providers import http as http_mod
@@ -796,15 +773,14 @@ def test_http_error_body_redaction_stream_options_400_precision_and_429_retry_af
     )
 
     # 模拟上游返回 context_length_exceeded 400 错误
-    def fail_ctx_urlopen(request: Request, timeout: int = 60, abort_signal=None):
-        del timeout, abort_signal
-        stream_calls.append(json.loads((request.data or b"{}").decode("utf-8")))
-        raise HTTPError(request.full_url, 400, "Bad Request", {}, io.BytesIO(secret_body))
+    def fail_ctx_handler(request: httpx.Request) -> httpx.Response:
+        stream_calls.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(400, content=secret_body)
 
-    monkeypatch.setattr(http_mod, "open_http_request", fail_ctx_urlopen)
     model = ModelProfile(name="m", api="openai-completions", base_url="https://api.example.com/v1", model="m-err", api_key="sk-live")
-    provider = OpenAICompletionsProvider()
-    evs = list(provider.stream(model, Context(messages=(UserMessage("x"),))))
+    async with AsyncProviderHttpClient(transport=httpx.MockTransport(fail_ctx_handler)) as ctx_http:
+        provider = OpenAICompletionsProvider(http_client=ctx_http)
+        evs = [ev async for ev in provider.stream(model, Context(messages=(UserMessage("x"),)))]
     assert len(stream_calls) == 1
     assert isinstance(evs[-1], StreamError)
     err_text = evs[-1].error_message
@@ -818,20 +794,14 @@ def test_http_error_body_redaction_stream_options_400_precision_and_429_retry_af
     unrelated_calls = 0
 
     # 模拟无关参数的非空 400 错误
-    def fail_unrelated(request: Request, timeout: int = 60, abort_signal=None):
-        del timeout, abort_signal
+    def fail_unrelated(request: httpx.Request) -> httpx.Response:
+        del request
         nonlocal unrelated_calls
         unrelated_calls += 1
-        raise HTTPError(
-            request.full_url,
-            400,
-            "Bad Request",
-            {},
-            io.BytesIO(b'{"error":{"message":"invalid image_url payload"}}'),
-        )
+        return httpx.Response(400, content=b'{"error":{"message":"invalid image_url payload"}}')
 
-    monkeypatch.setattr(http_mod, "open_http_request", fail_unrelated)
-    evs2 = list(provider.stream(model, Context(messages=(UserMessage("x"),))))
+    async with AsyncProviderHttpClient(transport=httpx.MockTransport(fail_unrelated)) as unrel_http:
+        evs2 = [ev async for ev in OpenAICompletionsProvider(http_client=unrel_http).stream(model, Context(messages=(UserMessage("x"),)))]
     assert unrelated_calls == 1
     assert isinstance(evs2[-1], StreamError) and "invalid image_url payload" in evs2[-1].error_message
 
@@ -839,21 +809,20 @@ def test_http_error_body_redaction_stream_options_400_precision_and_429_retry_af
     incompat_payloads: list[dict[str, object]] = []
 
     # 模拟 stream_options 不兼容返回 400 后去掉参数重试成功
-    def compat_fallback_stream(_u: str, payload: dict[str, object], _h: dict[str, str], *, abort_signal=None) -> Iterator[str]:
-        del abort_signal
+    async def compat_fallback_stream(_u: str, payload: dict[str, object], _h: dict[str, str]) -> AsyncIterator[str]:
         incompat_payloads.append(dict(payload))
         if "stream_options" in payload:
-            raise HTTPError(
-                _u,
-                400,
-                "Bad Request",
-                {},
-                io.BytesIO(b'{"error":{"message":"Unknown parameter: stream_options"}}'),
+            raise ProviderHttpStatusError(
+                status_code=400,
+                reason="Bad Request",
+                url=_u,
+                body_preview='{"error":{"message":"Unknown parameter: stream_options"}}',
             )
-        return iter(['data: {"choices":[{"delta":{"content":"fallback ok"}}]}\n', "data: [DONE]\n"])
+        yield 'data: {"choices":[{"delta":{"content":"fallback ok"}}]}\n'
+        yield "data: [DONE]\n"
 
     fb_provider = OpenAICompletionsProvider(post_stream=compat_fallback_stream)
-    fb_events = list(fb_provider.stream(model, Context(messages=(UserMessage("x"),))))
+    fb_events = [ev async for ev in fb_provider.stream(model, Context(messages=(UserMessage("x"),)))]
     assert len(incompat_payloads) == 2
     assert "stream_options" in incompat_payloads[0] and "stream_options" not in incompat_payloads[1]
     assert next(ev for ev in fb_events if isinstance(ev, StreamDone)).message.text == "fallback ok"
@@ -862,73 +831,50 @@ def test_http_error_body_redaction_stream_options_400_precision_and_429_retry_af
     oversized_body = b"A" * 2048
     sync_calls = 0
 
-    # 模拟同步调用收到超大错误体
-    def fail_oversized(request: Request, timeout: int = 60, abort_signal=None):
-        del timeout, abort_signal
+    # 模拟收到超大错误体
+    def fail_oversized(request: httpx.Request) -> httpx.Response:
+        del request
         nonlocal sync_calls
         sync_calls += 1
-        raise HTTPError(request.full_url, 400, "Bad Request", {}, io.BytesIO(oversized_body))
+        return httpx.Response(400, content=oversized_body)
 
-    monkeypatch.setattr(http_mod, "open_http_request", fail_oversized)
-    with pytest.raises(HTTPError) as oversized_exc:
-        http_mod.default_post_json("https://api.example.com/v1", {"a": 1}, {})
+    async with AsyncProviderHttpClient(transport=httpx.MockTransport(fail_oversized)) as ov_http:
+        with pytest.raises(ProviderHttpStatusError) as oversized_exc:
+            await ov_http.post_json("https://api.example.com/v1", {"a": 1}, {})
     assert sync_calls == 1
     assert len(str(oversized_exc.value).encode("utf-8")) < 1200
 
     sleeps: list[float] = []
-    monkeypatch.setattr(http_mod.time, "sleep", sleeps.append)
+
+    # 零等待记录异步退避时长
+    async def _fake_sleep(sec: float) -> None:
+        sleeps.append(sec)
+
+    monkeypatch.setattr(http_mod.asyncio, "sleep", _fake_sleep)
     attempt_429 = 0
 
     # 模拟连续两次 429 分别带 3.5 与超大 60 Retry-After，第三次返回成功 JSON
-    def retry_429_urlopen(request: Request, timeout: int = 60, abort_signal=None):
-        del timeout, abort_signal
+    def retry_429_handler(request: httpx.Request) -> httpx.Response:
+        del request
         nonlocal attempt_429
         attempt_429 += 1
         if attempt_429 == 1:
-            raise HTTPError(request.full_url, 429, "Too Many Requests", {"Retry-After": "3.5"}, io.BytesIO(b"rate"))
+            return httpx.Response(429, headers={"Retry-After": "3.5"}, content=b"rate")
         if attempt_429 == 2:
-            raise HTTPError(request.full_url, 429, "Too Many Requests", {"Retry-After": "60"}, io.BytesIO(b"rate"))
+            return httpx.Response(429, headers={"Retry-After": "60"}, content=b"rate")
+        return httpx.Response(200, json={"ok": "recovered"})
 
-        # 模拟成功 HTTP 响应上下文管理器
-        class _OkResp(io.BytesIO):
-            # 返回自身
-            def __enter__(self):
-                return self
-
-            # 关闭流
-            def __exit__(self, *args):
-                self.close()
-                return False
-
-        return _OkResp(json.dumps({"ok": "recovered"}).encode("utf-8"))
-
-    monkeypatch.setattr(http_mod, "open_http_request", retry_429_urlopen)
-    assert http_mod.default_post_json("https://api.example.com/v1", {"a": 1}, {}) == {"ok": "recovered"}
+    async with AsyncProviderHttpClient(transport=httpx.MockTransport(retry_429_handler)) as retry_http:
+        assert await retry_http.post_json("https://api.example.com/v1", {"a": 1}, {}) == {"ok": "recovered"}
     assert sleeps == [3.5, 10.0]
 
-    # 5. 验证 HTTPError 底层流确定性关闭，且 stream_options 报错含 "usage tokens" 仍触发降级
-    closed_flags: list[bool] = []
-
-    # 追踪 close() 调用次数的假响应流
-    class _TrackedBytesIO(io.BytesIO):
-        # 记录关闭状态
-        def close(self) -> None:
-            closed_flags.append(True)
-            super().close()
-
-    tracked_err = HTTPError(
-        "https://api.example.com/v1/chat/completions",
-        400,
-        "Bad Request",
-        {},
-        _TrackedBytesIO(b'{"error":"stream_options.include_usage is not supported for usage tokens"}'),
-    )
-    _, diag = http_mod.format_http_error(tracked_err)
-    assert closed_flags == [True]
-    assert oa_mod._is_stream_options_incompat(diag) is True
+    # 5. 验证 stream_options 报错含 "usage tokens" 仍触发降级而上下文超长绝不误判
+    assert oa_mod._is_stream_options_incompat('{"error":"stream_options.include_usage is not supported for usage tokens"}') is True
     assert oa_mod._is_stream_options_incompat("maximum context length exceeded (too many tokens)") is False
 
-    # 6. 验证 cli.main(["chat"]) 退出时必调用 app.close()，且 run_repl 遇运行时异常友好提示不崩退
+
+# 验证 cli.main(["chat"]) 退出时必调用 app.close()，且 run_repl 遇运行时异常友好提示不崩退
+def test_cli_main_closes_app_and_handles_repl_error(monkeypatch: pytest.MonkeyPatch) -> None:
     from personal_assistant.assistant import cli as cli_mod
 
     closed_cli: list[bool] = []

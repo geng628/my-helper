@@ -1,15 +1,12 @@
 """内建推理模型协议翻译器（personal_assistant/ai/providers/openai_reasoning.py）单元测试与多轮 ReAct 集成测试。"""
 from __future__ import annotations
 
-import io
 import json
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
-from urllib.error import HTTPError
 
 import pytest
 
-from personal_assistant.agent import ToolStart, ToolStep, TurnEnd
 from personal_assistant.ai import (
     ApiProvider,
     ApiProviderRegistry,
@@ -19,6 +16,7 @@ from personal_assistant.ai import (
     ModelInvoker,
     ModelProfile,
     OpenAIReasoningProvider,
+    ProviderHttpStatusError,
     StreamDone,
     StreamError,
     StreamStart,
@@ -38,17 +36,24 @@ from personal_assistant.ai import (
     default_registry,
     from_model_profile,
 )
-from personal_assistant.assistant.app import AssistantApp, build_app
-from personal_assistant.assistant.commands import ToolsConfig
 from personal_assistant.shared.primitives import REPO_ROOT
 
 API_NAME = "openai-reasoning"
+
+
+# 将预设 SSE 行列表包装为异步行迭代器，供推理翻译器单测复用
+async def _aiter_lines(lines: list[str]) -> AsyncIterator[str]:
+    for line in lines:
+        yield line
 
 
 # 测试 openai-reasoning 内建自动注册（无需加载 plugins/）与 models_dsl 一键切换 DeepSeek Reasoner（零环境变量）
 def test_builtin_openai_reasoning_provider_registers_and_builds_llm(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from personal_assistant.assistant.app import build_app
+    from personal_assistant.assistant.commands import ToolsConfig
+
     monkeypatch.delenv("LLM_MODE", raising=False)
     monkeypatch.delenv("LLM_API_KEY", raising=False)
     monkeypatch.delenv("LLM_API", raising=False)
@@ -106,13 +111,12 @@ def test_builtin_openai_reasoning_provider_registers_and_builds_llm(
 
 
 # 测试 OpenAIReasoningProvider 的请求报文规则（禁发 temperature/reasoning_effort、显式透传 max_tokens、跨轮剥离/轮内透传 reasoning_content）与 12 事件流解析
-def test_openai_reasoning_provider_wire_protocol_and_sse_parsing() -> None:
+async def test_openai_reasoning_provider_wire_protocol_and_sse_parsing() -> None:
     captured_requests: list[dict[str, object]] = []
     stream_attempts = 0
 
-    # 模拟首包因 stream_options 返回 HTTP 400、去参数重试后流式吐出 reasoning_content + content + usage
-    def fake_post_stream(url: str, payload: dict[str, object], headers: dict[str, str], *, abort_signal=None) -> Iterator[str]:
-        del abort_signal
+    # 模拟首包因 stream_options 返回 HTTP 400、去参数重试后异步流式吐出 reasoning_content + content + usage
+    async def fake_post_stream(url: str, payload: dict[str, object], headers: dict[str, str]) -> AsyncIterator[str]:
         nonlocal stream_attempts
         stream_attempts += 1
         assert url == "https://api.deepseek.com/v1/chat/completions"
@@ -120,7 +124,12 @@ def test_openai_reasoning_provider_wire_protocol_and_sse_parsing() -> None:
         captured_requests.append(payload)
         if stream_attempts == 1:
             assert "stream_options" in payload
-            raise HTTPError(url, 400, "Bad Request", {}, io.BytesIO(b'{"error":"stream_options unsupported"}'))
+            raise ProviderHttpStatusError(
+                status_code=400,
+                reason="Bad Request",
+                url=url,
+                body_preview='{"error":"stream_options unsupported"}',
+            )
         assert "stream_options" not in payload
         lines = [
             'data: {"choices":[{"delta":{"role":"assistant","reasoning_content":"先梳理步骤"}}]}\n',
@@ -130,7 +139,8 @@ def test_openai_reasoning_provider_wire_protocol_and_sse_parsing() -> None:
             'data: {"choices":[],"usage":{"prompt_tokens":120,"prompt_cache_hit_tokens":64,"completion_tokens":30}}\n',
             "data: [DONE]\n",
         ]
-        return iter(lines)
+        for ln in lines:
+            yield ln
 
     provider = OpenAIReasoningProvider(post_stream=fake_post_stream)
     assert provider.api == API_NAME
@@ -173,7 +183,7 @@ def test_openai_reasoning_provider_wire_protocol_and_sse_parsing() -> None:
         ),
     )
 
-    events = list(client.stream(ctx))
+    events = [ev async for ev in client.stream(ctx)]
     assert stream_attempts == 2
     sent_payload = captured_requests[-1]
     assert "temperature" not in sent_payload
@@ -215,6 +225,9 @@ def test_openai_reasoning_provider_wire_protocol_and_sse_parsing() -> None:
 
 # 测试 AssistantApp 双轮端到端推理 + 工具调用：轮内透传 reasoning_content、跨轮剥离、观测指标与历史干净持久化
 def test_assistant_app_two_turn_reasoning_tool_loop_and_telemetry(tmp_path: Path) -> None:
+    from personal_assistant.agent import ToolStart, ToolStep, TurnEnd
+    from personal_assistant.assistant.app import AssistantApp
+
     wire_history: list[list[dict[str, object]]] = []
     turn_streams = [
         # Turn 1 Step 1：思考后发起 get_current_time 工具调用
@@ -302,7 +315,7 @@ def test_assistant_app_two_turn_reasoning_tool_loop_and_telemetry(tmp_path: Path
 
 
 # 测试推理翻译器边界条件：空白归一化、无思考工具调用轮内补 reasoning_content=""、分片 tool_calls 与流中错误收敛为 StreamError
-def test_reasoning_provider_edge_cases_and_stream_errors() -> None:
+async def test_reasoning_provider_edge_cases_and_stream_errors() -> None:
     # 1. ModelProfile.from_dict + from_model_profile 归一化字段后直通 ModelClient + ApiProviderRegistry
     profile = ModelProfile.from_dict(
         "r1",
@@ -325,13 +338,14 @@ def test_reasoning_provider_edge_cases_and_stream_errors() -> None:
     # 2. 轮内无思维链但带 tool_calls 时，序列化仍补齐 reasoning_content="" 以满足 DeepSeek Reasoner 协议要求
     wire_captured: list[dict[str, object]] = []
     provider = OpenAIReasoningProvider(
-        post_stream=lambda _u, p, _h, **_kw: (
+        post_stream=lambda _u, p, _h: (
             wire_captured.append(p)
-            or iter(['data: {"choices":[{"delta":{"content":"done"}}]}\n', "data: [DONE]\n"])
+            or _aiter_lines(['data: {"choices":[{"delta":{"content":"done"}}]}\n', "data: [DONE]\n"])
         )
     )
-    list(
-        provider.stream(
+    _ = [
+        ev
+        async for ev in provider.stream(
             profile,
             Context(
                 messages=(
@@ -341,14 +355,14 @@ def test_reasoning_provider_edge_cases_and_stream_errors() -> None:
                 )
             ),
         )
-    )
+    ]
     sent_msgs = wire_captured[0]["messages"]
     assert isinstance(sent_msgs, list)
     assert sent_msgs[1]["reasoning_content"] == ""
 
     # 3. 多分片 tool_calls 拼接
     frag_provider = OpenAIReasoningProvider(
-        post_stream=lambda _u, _p, _h, **_kw: iter(
+        post_stream=lambda _u, _p, _h: _aiter_lines(
             [
                 'data: {"choices":[{"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"c_frag","type":"function","function":{"name":"read_","arguments":"{\\"pa"}}]}}]}\n',
                 'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"file","arguments":"th\\":\\"a\\"}"}}]}}]}\n',
@@ -356,7 +370,7 @@ def test_reasoning_provider_edge_cases_and_stream_errors() -> None:
             ]
         )
     )
-    frag_events = list(frag_provider.stream(profile, Context(messages=(UserMessage("x"),))))
+    frag_events = [ev async for ev in frag_provider.stream(profile, Context(messages=(UserMessage("x"),)))]
     assert not any(isinstance(e, ThinkingDelta) for e in frag_events)
     frag_done = next(e for e in frag_events if isinstance(e, StreamDone))
     assert frag_done.reason == "toolUse"
@@ -366,12 +380,12 @@ def test_reasoning_provider_edge_cases_and_stream_errors() -> None:
     err_reg = ApiProviderRegistry()
     err_reg.register(
         OpenAIReasoningProvider(
-            post_stream=lambda _u, _p, _h, **_kw: iter(['data: {"error":{"message":"bad upstream"}}\n'])
+            post_stream=lambda _u, _p, _h: _aiter_lines(['data: {"error":{"message":"bad upstream"}}\n'])
         )
     )
     err_client = ModelClient(profile=profile, registry=err_reg)
-    err_events = list(err_client.stream(Context(messages=(UserMessage("x"),))))
+    err_events = [ev async for ev in err_client.stream(Context(messages=(UserMessage("x"),)))]
     assert isinstance(err_events[-1], StreamError)
     assert "bad upstream" in err_events[-1].error_message
     with pytest.raises(RuntimeError, match="bad upstream"):
-        err_client.complete(Context(messages=(UserMessage("x"),)))
+        await err_client.complete(Context(messages=(UserMessage("x"),)))
