@@ -1,16 +1,17 @@
-"""Telegram 文档/图片收发闭环、multipart 编码、流式大小上限与全链路脱敏离线测试（TDD）。"""
+"""纯异步 Telegram 文档/图片收发闭环、原生 httpx multipart 上传、有界下载与全链路脱敏离线测试。"""
 from __future__ import annotations
 
+import asyncio
+import io
 import json
 import os
-import threading
 import time
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Callable
 from email.parser import BytesParser
 from email.policy import default as email_default_policy
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import httpx
 import pytest
 
 from personal_assistant.ai import (
@@ -25,16 +26,16 @@ from personal_assistant.ai import (
 )
 from personal_assistant.assistant.app import AssistantApp
 from personal_assistant.assistant.attachments import MAX_ATTACHMENT_BYTES
-from personal_assistant.assistant.telegram_bot import (
-    TelegramBotConfig,
-    TelegramBotRunner,
+from personal_assistant.assistant.channels.telegram import (
+    TelegramChannel,
     parse_telegram_incoming_message,
 )
+from personal_assistant.assistant.channels.telegram_config import TelegramStoredConfig
+from personal_assistant.assistant.runtime import AssistantRuntime
 from personal_assistant.assistant.telegram_client import (
     TELEGRAM_MAX_PHOTO_BYTES,
     TelegramAPIError,
     TelegramClient,
-    encode_multipart_form,
 )
 from personal_assistant.shared.primitives import REPO_ROOT
 
@@ -42,19 +43,21 @@ _PNG_BYTES = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR-telegram-test-png"
 _JPEG_BYTES = b"\xff\xd8\xff\xe0\x00\x10JFIF-telegram-test-jpg"
 
 
-# 轮询等待条件成立（避免盲目 sleep）
-def _wait_until(predicate: object, *, timeout: float = 4.0) -> bool:
-    assert callable(predicate)
+# 异步轮询等待条件成立（避免盲目 sleep）
+async def _wait_until(predicate: Callable[[], bool], *, timeout: float = 4.0) -> bool:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if predicate():
             return True
-        time.sleep(0.01)
+        await asyncio.sleep(0.01)
     return bool(predicate())
 
 
 # 解析标准 HTTP multipart/form-data 请求体为字段字典与文件信息字典
-def _parse_multipart_body(content_type: str, body: bytes) -> tuple[dict[str, str], dict[str, dict[str, object]]]:
+def _parse_multipart_body(
+    content_type: str,
+    body: bytes,
+) -> tuple[dict[str, str], dict[str, dict[str, object]]]:
     raw_msg = f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("utf-8") + body
     msg = BytesParser(policy=email_default_policy).parsebytes(raw_msg)
     fields: dict[str, str] = {}
@@ -77,14 +80,16 @@ def _parse_multipart_body(content_type: str, body: bytes) -> tuple[dict[str, str
     return fields, files
 
 
-# 本地回环假 Telegram 媒体 API 服务器：支持 getFile、/file/bot<token>/ 下载、sendDocument、sendPhoto 与故障注入
-class _MockTelegramMediaServer:
-    # 启动回环 HTTP 服务并初始化文件仓库、发送记录与故障注入标志
+# 纯 asyncio 本地回环假 Telegram 媒体服务器：支持 getMe、getFile、流式下载、3xx 重定向、sendDocument 与 sendPhoto
+class _AsyncMockTelegramMediaServer:
+    # 初始化文件仓库、发送记录与故障注入标志
     def __init__(self, expected_token: str) -> None:
         self.expected_token = expected_token
         self.files_by_id: dict[str, dict[str, object]] = {}
         self.file_bytes_by_path: dict[str, bytes] = {}
         self.stream_oversized_path: str | None = None
+        self.redirect_download_path: str | None = None
+        self.redirect_target_url: str = ""
         self.fail_download_500 = False
         self.fail_send_photo_status: int | None = None
         self.fail_send_document_500 = False
@@ -93,146 +98,211 @@ class _MockTelegramMediaServer:
         self.sent_messages: list[dict[str, object]] = []
         self.sent_documents: list[dict[str, object]] = []
         self.sent_photos: list[dict[str, object]] = []
-        self._lock = threading.Lock()
-        parent = self
+        self._server: asyncio.AbstractServer | None = None
+        self.base_url = ""
 
-        # 处理 Telegram JSON/Multipart POST 与 /file/bot<token>/ GET 请求
-        class _Handler(BaseHTTPRequestHandler):
-            # 静音标准访问日志
-            def log_message(self, format: str, *args: object) -> None:
-                del format, args
+    # 启动回环异步媒体服务器
+    async def start(self) -> None:
+        self._server = await asyncio.start_server(self._handle_client, "127.0.0.1", 0)
+        port = self._server.sockets[0].getsockname()[1]
+        self.base_url = f"http://127.0.0.1:{port}"
 
-            # 处理文件下载 GET 请求
-            def do_GET(self) -> None:
-                prefix = f"/file/bot{parent.expected_token}/"
-                if not self.path.startswith(prefix):
-                    self._send_json(401, {"ok": False, "description": "Unauthorized"})
+    # 关闭回环异步媒体服务器
+    async def aclose(self) -> None:
+        if self._server is not None:
+            self._server.close()
+            await self._server.wait_closed()
+            self._server = None
+
+    # 写入 JSON HTTP/1.1 响应
+    async def _write_json(
+        self,
+        writer: asyncio.StreamWriter,
+        status: int,
+        body: dict[str, object],
+        *,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
+        encoded = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        lines = [
+            f"HTTP/1.1 {status} Status",
+            "Content-Type: application/json",
+            f"Content-Length: {len(encoded)}",
+            "Connection: close",
+        ]
+        for k, v in (extra_headers or {}).items():
+            lines.append(f"{k}: {v}")
+        writer.write(("\r\n".join(lines) + "\r\n\r\n").encode("ascii") + encoded)
+        await writer.drain()
+
+    # 处理 HTTP GET 文件下载与 POST JSON/Multipart 请求
+    async def _handle_client(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        try:
+            head = await reader.readuntil(b"\r\n\r\n")
+        except (asyncio.IncompleteReadError, ConnectionError, OSError):
+            writer.close()
+            return
+        try:
+            header_lines = head.decode("latin-1").split("\r\n")
+            req_parts = header_lines[0].split(" ")
+            http_method = req_parts[0] if req_parts else "GET"
+            path = req_parts[1] if len(req_parts) >= 2 else "/"
+            headers: dict[str, str] = {}
+            for line in header_lines[1:]:
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    headers[k.strip().lower()] = v.strip()
+
+            if http_method == "GET":
+                prefix = f"/file/bot{self.expected_token}/"
+                if not path.startswith(prefix):
+                    await self._write_json(writer, 401, {"ok": False, "description": "Unauthorized"})
                     return
-                rel = self.path[len(prefix) :]
-                with parent._lock:
-                    parent.download_calls += 1
-                    fail_500 = parent.fail_download_500
-                    oversized_target = parent.stream_oversized_path
-                    data = parent.file_bytes_by_path.get(rel)
-                if fail_500:
-                    self._send_json(
-                        500,
-                        {"ok": False, "description": f"download boom {parent.expected_token}"},
+                rel = path[len(prefix) :]
+                self.download_calls += 1
+                if self.redirect_download_path is not None and rel == self.redirect_download_path:
+                    await self._write_json(
+                        writer,
+                        302,
+                        {"ok": False, "description": "redirect"},
+                        extra_headers={"Location": self.redirect_target_url},
                     )
                     return
-                if oversized_target is not None and rel == oversized_target:
-                    # 省略 Content-Length 并持续流式输出超过上限的字节，验证客户端有界流式早停
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/octet-stream")
-                    self.end_headers()
+                if self.fail_download_500:
+                    await self._write_json(
+                        writer,
+                        500,
+                        {"ok": False, "description": f"download boom {self.expected_token}"},
+                    )
+                    return
+                if self.stream_oversized_path is not None and rel == self.stream_oversized_path:
+                    writer.write(
+                        b"HTTP/1.1 200 OK\r\n"
+                        b"Content-Type: application/octet-stream\r\n"
+                        b"Connection: close\r\n\r\n"
+                    )
+                    await writer.drain()
                     chunk = b"Z" * 16384
-                    try:
-                        for _ in range(32):
-                            self.wfile.write(chunk)
-                            self.wfile.flush()
-                    except OSError:
-                        pass
+                    for _ in range(32):
+                        writer.write(chunk)
+                        await writer.drain()
                     return
+                data = self.file_bytes_by_path.get(rel)
                 if data is None:
-                    self._send_json(404, {"ok": False, "description": f"missing {rel} {parent.expected_token}"})
+                    await self._write_json(
+                        writer,
+                        404,
+                        {"ok": False, "description": f"missing {rel} {self.expected_token}"},
+                    )
                     return
-                self.send_response(200)
-                self.send_header("Content-Type", "application/octet-stream")
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
+                writer.write(
+                    (
+                        "HTTP/1.1 200 OK\r\n"
+                        "Content-Type: application/octet-stream\r\n"
+                        f"Content-Length: {len(data)}\r\n"
+                        "Connection: close\r\n\r\n"
+                    ).encode("ascii")
+                    + data
+                )
+                await writer.drain()
+                return
 
-            # 处理 Bot API JSON 与 Multipart POST 请求
-            def do_POST(self) -> None:
-                prefix = f"/bot{parent.expected_token}/"
-                if not self.path.startswith(prefix):
-                    self._send_json(401, {"ok": False, "description": "Unauthorized"})
+            # POST 请求读取完整 body（兼容 Content-Length 与 chunked 传输）
+            if headers.get("transfer-encoding", "").lower() == "chunked":
+                buf = bytearray()
+                while True:
+                    size_line = await reader.readuntil(b"\r\n")
+                    chunk_len = int(size_line.strip().split(b";", 1)[0], 16)
+                    if chunk_len == 0:
+                        await reader.readuntil(b"\r\n")
+                        break
+                    buf.extend(await reader.readexactly(chunk_len))
+                    await reader.readexactly(2)
+                raw = bytes(buf)
+            else:
+                length = int(headers.get("content-length") or "0")
+                raw = await reader.readexactly(length) if length > 0 else b""
+
+            prefix = f"/bot{self.expected_token}/"
+            if not path.startswith(prefix):
+                await self._write_json(writer, 401, {"ok": False, "description": "Unauthorized"})
+                return
+            method = path[len(prefix) :]
+            ct = headers.get("content-type", "")
+
+            if ct.lower().startswith("multipart/form-data"):
+                fields, files = _parse_multipart_body(ct, raw)
+                if method == "sendPhoto":
+                    if self.fail_send_photo_status is not None:
+                        st_code = self.fail_send_photo_status
+                        desc = (
+                            f"Bad Request: PHOTO_INVALID_DIMENSIONS ({self.expected_token})"
+                            if st_code == 400
+                            else f"Rate limited or server error ({self.expected_token})"
+                        )
+                        await self._write_json(writer, st_code, {"ok": False, "description": desc})
+                        return
+                    self.sent_photos.append({"fields": fields, "files": files})
+                    await self._write_json(writer, 200, {"ok": True, "result": {"message_id": len(self.sent_photos)}})
                     return
-                method = self.path[len(prefix) :]
-                length = int(self.headers.get("Content-Length", "0"))
-                raw = self.rfile.read(length) if length > 0 else b""
-                ct = self.headers.get("Content-Type", "")
-
-                if ct.lower().startswith("multipart/form-data"):
-                    fields, files = _parse_multipart_body(ct, raw)
-                    with parent._lock:
-                        if method == "sendPhoto":
-                            if parent.fail_send_photo_status is not None:
-                                st_code = parent.fail_send_photo_status
-                                desc = (
-                                    f"Bad Request: PHOTO_INVALID_DIMENSIONS ({parent.expected_token})"
-                                    if st_code == 400
-                                    else f"Rate limited or server error ({parent.expected_token})"
-                                )
-                                self._send_json(st_code, {"ok": False, "description": desc})
-                                return
-                            record = {"fields": fields, "files": files}
-                            parent.sent_photos.append(record)
-                            self._send_json(200, {"ok": True, "result": {"message_id": len(parent.sent_photos)}})
-                            return
-                        if method == "sendDocument":
-                            if parent.fail_send_document_500:
-                                self._send_json(
-                                    500,
-                                    {
-                                        "ok": False,
-                                        "description": f"upload boom {parent.expected_token}",
-                                    },
-                                )
-                                return
-                            record = {"fields": fields, "files": files, "raw_body": raw}
-                            parent.sent_documents.append(record)
-                            self._send_json(200, {"ok": True, "result": {"message_id": len(parent.sent_documents)}})
-                            return
-                    self._send_json(404, {"ok": False, "description": f"Unknown multipart method {method}"})
+                if method == "sendDocument":
+                    if self.fail_send_document_500:
+                        await self._write_json(
+                            writer,
+                            500,
+                            {"ok": False, "description": f"upload boom {self.expected_token}"},
+                        )
+                        return
+                    self.sent_documents.append({"fields": fields, "files": files, "raw_body": raw})
+                    await self._write_json(
+                        writer,
+                        200,
+                        {"ok": True, "result": {"message_id": len(self.sent_documents)}},
+                    )
                     return
+                await self._write_json(writer, 404, {"ok": False, "description": f"Unknown multipart {method}"})
+                return
 
-                payload = json.loads(raw.decode("utf-8") or "{}")
-                with parent._lock:
-                    if method == "getFile":
-                        parent.get_file_calls += 1
-                        fid = str(payload.get("file_id") or "")
-                        info = parent.files_by_id.get(fid)
-                        if info is None:
-                            self._send_json(
-                                400,
-                                {"ok": False, "description": f"Bad file_id {fid} {parent.expected_token}"},
-                            )
-                            return
-                        self._send_json(200, {"ok": True, "result": info})
-                        return
-                    if method == "sendMessage":
-                        parent.sent_messages.append(payload)
-                        self._send_json(200, {"ok": True, "result": {"message_id": len(parent.sent_messages)}})
-                        return
-                    if method == "sendChatAction":
-                        self._send_json(200, {"ok": True, "result": True})
-                        return
-                self._send_json(404, {"ok": False, "description": f"Unknown method {method}"})
-
-            # 发送标准 JSON 响应
-            def _send_json(self, status: int, body: dict[str, object]) -> None:
-                encoded = json.dumps(body, ensure_ascii=False).encode("utf-8")
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(encoded)))
-                self.end_headers()
-                self.wfile.write(encoded)
-
-        self._server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-        self.base_url = f"http://127.0.0.1:{self._server.server_address[1]}"
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
-        self._thread.start()
-
-    # 关闭本地回环测试服务器
-    def close(self) -> None:
-        self._server.shutdown()
-        self._server.server_close()
-        self._thread.join(timeout=2.0)
+            payload = json.loads(raw.decode("utf-8") or "{}")
+            if method == "getMe":
+                await self._write_json(writer, 200, {"ok": True, "result": {"id": 42, "username": "media_bot"}})
+                return
+            if method == "getUpdates":
+                await self._write_json(writer, 200, {"ok": True, "result": []})
+                return
+            if method == "getFile":
+                self.get_file_calls += 1
+                fid = str(payload.get("file_id") or "")
+                info = self.files_by_id.get(fid)
+                if info is None:
+                    await self._write_json(
+                        writer,
+                        400,
+                        {"ok": False, "description": f"Bad file_id {fid} {self.expected_token}"},
+                    )
+                    return
+                await self._write_json(writer, 200, {"ok": True, "result": info})
+                return
+            if method == "sendMessage":
+                self.sent_messages.append(payload)
+                await self._write_json(writer, 200, {"ok": True, "result": {"message_id": len(self.sent_messages)}})
+                return
+            if method == "sendChatAction":
+                await self._write_json(writer, 200, {"ok": True, "result": True})
+                return
+            await self._write_json(writer, 404, {"ok": False, "description": f"Unknown method {method}"})
+        except (ConnectionError, OSError, asyncio.CancelledError):
+            pass
+        finally:
+            writer.close()
 
 
-# 记录每轮模型输入并按剧本调用 send_file 或返回文本的假模型
-class _ScriptedAttachmentLLM:
+# 记录每轮模型输入并按剧本调用 send_file 或返回文本的纯异步假模型
+class _ScriptedAsyncAttachmentLLM:
     # 保存预设每轮响应剧本与捕获的用户消息列表
     def __init__(self, script: list[list[tuple[str, list[ToolCall]]]]) -> None:
         self._script = [list(turn) for turn in script]
@@ -241,11 +311,11 @@ class _ScriptedAttachmentLLM:
         self.last_usage = None
 
     # 弹出下一条预设流式回复并记录首步用户消息
-    def stream(
+    async def stream(
         self,
         context: Context,
         options: StreamOptions | None = None,
-    ) -> Iterator[AssistantMessageEvent]:
+    ) -> AsyncIterator[AssistantMessageEvent]:
         del options
         if not self._current_turn:
             self._current_turn = self._script.pop(0)
@@ -262,11 +332,32 @@ class _ScriptedAttachmentLLM:
         yield TextDelta(content_index=0, text=text, partial=msg)
         yield StreamDone(reason="stop", message=msg)
 
+    # 兼容异步资源释放协议
+    async def aclose(self) -> None:
+        return None
 
-# 测试 TelegramClient 的 get_file、有界流式 download_file、multipart 编码与 send_document/send_photo 及全链路脱敏
-def test_telegram_client_file_download_upload_multipart_and_redaction(tmp_path: Path) -> None:
-    secret_token = "987654:XYZ-TOP-SECRET-TOKEN-12345"
-    mock = _MockTelegramMediaServer(secret_token)
+
+# 测试纯异步 TelegramClient 的 get_file、有界流式 download_file、3xx 重定向拒绝、原生 httpx multipart 上传与全链路脱敏
+async def test_telegram_client_async_file_download_upload_and_redaction(tmp_path: Path) -> None:
+    secret_token = "987654:AA-TOP-SECRET-TOKEN-12345"
+    mock = _AsyncMockTelegramMediaServer(secret_token)
+    await mock.start()
+
+    # 独立内网诱饵服务，用于证明 download_file 收到 302 跨源重定向时绝不发起二次请求
+    decoy_hits = 0
+
+    # 记录任何误跟随跳转的非法请求
+    async def _decoy_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal decoy_hits
+        decoy_hits += 1
+        del reader
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nLEAK")
+        await writer.drain()
+        writer.close()
+
+    decoy_server = await asyncio.start_server(_decoy_handler, "127.0.0.1", 0)
+    decoy_port = decoy_server.sockets[0].getsockname()[1]
+
     try:
         mock.files_by_id["doc-1"] = {
             "file_id": "doc-1",
@@ -275,110 +366,119 @@ def test_telegram_client_file_download_upload_multipart_and_redaction(tmp_path: 
         }
         mock.file_bytes_by_path["documents/report.txt"] = b"hello report"
         mock.stream_oversized_path = "documents/huge.bin"
+        mock.redirect_download_path = "documents/redir.bin"
+        mock.redirect_target_url = f"http://127.0.0.1:{decoy_port}/secret"
 
-        client = TelegramClient(secret_token, api_base=mock.base_url, timeout=5.0)
-        info = client.get_file("doc-1")
-        assert info["file_path"] == "documents/report.txt"
-        assert client.download_file("documents/report.txt") == b"hello report"
+        async with TelegramClient(secret_token, api_base=mock.base_url, timeout=5.0) as client:
+            info = await client.get_file("doc-1")
+            assert info["file_path"] == "documents/report.txt"
+            assert await client.download_file("documents/report.txt") == b"hello report"
 
-        # 路径穿越、空路径与查询注入拒绝
-        for bad_remote in ("", "   ", "../secret", "documents/../../etc/passwd", "a?b=1", "http://evil/x"):
-            with pytest.raises(ValueError):
-                client.download_file(bad_remote)
+            # 3xx 跨源重定向必须故障关闭拒绝且零访问诱饵端口
+            with pytest.raises(TelegramAPIError, match="重定向") as exc_redir:
+                await client.download_file("documents/redir.bin")
+            assert exc_redir.value.status_code == 302
+            assert decoy_hits == 0
 
-        # 超限流式下载立即截停报错且不 OOM
-        with pytest.raises(ValueError, match="上限"):
-            client.download_file("documents/huge.bin", max_bytes=1024)
+            # 路径穿越、空路径与查询注入拒绝
+            for bad_remote in ("", "   ", "../secret", "documents/../../etc/passwd", "a?b=1", "http://evil/x"):
+                with pytest.raises(ValueError):
+                    await client.download_file(bad_remote)
 
-        # 下载 500 错误必须彻底脱敏 bot_token
-        mock.fail_download_500 = True
-        with pytest.raises(TelegramAPIError) as exc_dl:
-            client.download_file("documents/report.txt")
-        assert secret_token not in str(exc_dl.value)
-        mock.fail_download_500 = False
+            # 超限流式下载立即截停报错且不 OOM
+            with pytest.raises(ValueError, match="上限"):
+                await client.download_file("documents/huge.bin", max_bytes=1024)
 
-        # multipart 编码器支持 UTF-8 文件名且不注入 CRLF
-        body, ct = encode_multipart_form(
-            {"chat_id": "12345", "caption": "中文说明"},
-            file_field="document",
-            filename='年度 报告"2026\r\n.pdf',
-            file_bytes=b"%PDF-1.4\nbody",
-            media_type="application/pdf",
-        )
-        assert ct.startswith("multipart/form-data; boundary=")
-        fields, files = _parse_multipart_body(ct, body)
-        assert fields == {"chat_id": "12345", "caption": "中文说明"}
-        assert files["document"]["content"] == b"%PDF-1.4\nbody"
-        assert files["document"]["content_type"] == "application/pdf"
-        assert "年度_报告_2026.pdf" in str(files["document"]["filename"])
+            # 下载 500 错误必须彻底脱敏 bot_token
+            mock.fail_download_500 = True
+            with pytest.raises(TelegramAPIError) as exc_dl:
+                await client.download_file("documents/report.txt")
+            assert secret_token not in str(exc_dl.value)
+            mock.fail_download_500 = False
 
-        # send_document 与 send_photo 真实走本地回环 multipart 上传
-        doc_path = tmp_path / "中文报告.txt"
-        doc_path.write_text("测试文档正文", encoding="utf-8")
-        pic_path = tmp_path / "chart.png"
-        pic_path.write_bytes(_PNG_BYTES)
+            # 原生 httpx multipart 上传（含中文与含特殊字符文件名净化）
+            doc_path = tmp_path / "中文报告.txt"
+            doc_path.write_text("测试文档正文", encoding="utf-8")
+            pic_path = tmp_path / "chart.png"
+            pic_path.write_bytes(_PNG_BYTES)
 
-        res_doc = client.send_document("12345", doc_path, caption="请查收报告")
-        assert res_doc["message_id"] == 1
-        assert mock.sent_documents[0]["fields"] == {"chat_id": "12345", "caption": "请查收报告"}
-        doc_part = mock.sent_documents[0]["files"]["document"]
-        assert doc_part["content"] == "测试文档正文".encode("utf-8")
-        assert doc_part["filename"] == "中文报告.txt"
-        assert b"filename*=UTF-8''" in mock.sent_documents[0]["raw_body"]
+            res_doc = await client.send_document(
+                "12345",
+                doc_path,
+                caption="请查收报告",
+                filename='年度 报告"2026\r\n.txt',
+            )
+            assert res_doc["message_id"] == 1
+            assert mock.sent_documents[0]["fields"] == {"chat_id": "12345", "caption": "请查收报告"}
+            doc_part = mock.sent_documents[0]["files"]["document"]
+            assert doc_part["content"] == "测试文档正文".encode("utf-8")
+            assert doc_part["filename"] == "年度_报告_2026.txt"
 
-        res_pic = client.send_photo("12345", pic_path, caption="统计图表")
-        assert res_pic["message_id"] == 1
-        pic_part = mock.sent_photos[0]["files"]["photo"]
-        assert pic_part["content"] == _PNG_BYTES
-        assert pic_part["content_type"] == "image/png"
+            res_pic = await client.send_photo("12345", pic_path, caption="统计图表")
+            assert res_pic["message_id"] == 1
+            pic_part = mock.sent_photos[0]["files"]["photo"]
+            assert pic_part["content"] == _PNG_BYTES
+            assert pic_part["content_type"] == "image/png"
 
-        # 拒绝空文件、符号链接、FIFO 与超限图片
-        empty_file = tmp_path / "empty.txt"
-        empty_file.write_bytes(b"")
-        sym_file = tmp_path / "sym.txt"
-        os.symlink(doc_path, sym_file)
-        fifo_file = tmp_path / "pipe.fifo"
-        os.mkfifo(fifo_file)
-        for bad_local in (empty_file, sym_file, fifo_file, tmp_path):
-            with pytest.raises(ValueError):
-                client.send_document("12345", bad_local)
+            # 拒绝空文件、符号链接、FIFO 与目录
+            empty_file = tmp_path / "empty.txt"
+            empty_file.write_bytes(b"")
+            sym_file = tmp_path / "sym.txt"
+            os.symlink(doc_path, sym_file)
+            fifo_file = tmp_path / "pipe.fifo"
+            os.mkfifo(fifo_file)
+            for bad_local in (empty_file, sym_file, fifo_file, tmp_path):
+                with pytest.raises(ValueError):
+                    await client.send_document("12345", bad_local)
 
-        # 上传 500 错误必须彻底脱敏 bot_token；代理账密报错也必须彻底脱敏
-        mock.fail_send_document_500 = True
-        with pytest.raises(TelegramAPIError) as exc_up:
-            client.send_document("12345", doc_path)
-        assert secret_token not in str(exc_up.value)
-        mock.fail_send_document_500 = False
+            # 上传 500 错误必须彻底脱敏 bot_token
+            mock.fail_send_document_500 = True
+            with pytest.raises(TelegramAPIError) as exc_up:
+                await client.send_document("12345", doc_path)
+            assert secret_token not in str(exc_up.value)
+            mock.fail_send_document_500 = False
 
-        proxy_client = TelegramClient(
+            with pytest.raises(ValueError, match="file_id"):
+                await client.get_file("   ")
+            assert TELEGRAM_MAX_PHOTO_BYTES == 10 * 1024 * 1024
+
+        # 代理账密（含编码与解码双形态）网络报错全链路脱敏（用 MockTransport 模拟零等待连接故障）
+        # 模拟代理连接失败异常携带原始与编码双形态代理密码
+        def _proxy_fail_handler(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError(
+                f"proxy http://alice:p%40ssSecret99@127.0.0.1:1 failed for {request.url} (p@ssSecret99)"
+            )
+
+        async with TelegramClient(
             secret_token,
             api_base="http://api.telegram.invalid",
             proxy_url="http://alice:p%40ssSecret99@127.0.0.1:1",
             timeout=1.0,
-        )
-        assert "p@ssSecret99" not in proxy_client._redact("boom p@ssSecret99 and p%40ssSecret99")
-        assert "p%40ssSecret99" not in proxy_client._redact("boom p@ssSecret99 and p%40ssSecret99")
-        with pytest.raises(TelegramAPIError) as exc_proxy:
-            proxy_client.download_file("documents/report.txt")
-        assert secret_token not in str(exc_proxy.value)
-        assert "p%40ssSecret99" not in str(exc_proxy.value)
-        assert "p@ssSecret99" not in str(exc_proxy.value)
-        with pytest.raises(TelegramAPIError) as exc_proxy_up:
-            proxy_client.send_document("12345", doc_path)
-        assert secret_token not in str(exc_proxy_up.value)
-        assert "p%40ssSecret99" not in str(exc_proxy_up.value)
-        assert "p@ssSecret99" not in str(exc_proxy_up.value)
-        with pytest.raises(ValueError, match="file_id"):
-            client.get_file("   ")
-        assert TELEGRAM_MAX_PHOTO_BYTES == 10 * 1024 * 1024
+            transport=httpx.MockTransport(_proxy_fail_handler),
+        ) as proxy_client:
+            assert "p@ssSecret99" not in proxy_client._redact("boom p@ssSecret99 and p%40ssSecret99")
+            assert "p%40ssSecret99" not in proxy_client._redact("boom p@ssSecret99 and p%40ssSecret99")
+            with pytest.raises(TelegramAPIError) as exc_proxy:
+                await proxy_client.download_file("documents/report.txt")
+            assert secret_token not in str(exc_proxy.value)
+            assert "p%40ssSecret99" not in str(exc_proxy.value)
+            assert "p@ssSecret99" not in str(exc_proxy.value)
+            with pytest.raises(TelegramAPIError) as exc_proxy_up:
+                await proxy_client.send_document("12345", doc_path)
+            assert secret_token not in str(exc_proxy_up.value)
+            assert "p%40ssSecret99" not in str(exc_proxy_up.value)
+            assert "p@ssSecret99" not in str(exc_proxy_up.value)
     finally:
-        mock.close()
+        decoy_server.close()
+        await decoy_server.wait_closed()
+        await mock.aclose()
 
 
-# 测试 TelegramBotRunner 入站文档/无说明图片落盘、超限前置拦截、下载异常不崩溃及 send_file 出站回传与图片降级
-def test_telegram_bot_inbound_attachments_and_outbound_send_file_loop(tmp_path: Path) -> None:
-    secret_token = "112233:SECRET-BOT-KEY-ABCDEFGH"
-    mock = _MockTelegramMediaServer(secret_token)
+# 测试事件驱动 TelegramChannel 入站文档/无说明图片落盘、超限前置拦截、下载异常容错及 send_file 出站回传与 400 降级
+async def test_telegram_channel_inbound_attachments_and_outbound_send_file_loop(tmp_path: Path) -> None:
+    secret_token = "112233:AA-SECRET-BOT-KEY-ABCDEFGH"
+    mock = _AsyncMockTelegramMediaServer(secret_token)
+    await mock.start()
     data_root = tmp_path / "data"
     ws = data_root / "workspace"
     ws.mkdir(parents=True)
@@ -394,7 +494,7 @@ def test_telegram_bot_inbound_attachments_and_outbound_send_file_loop(tmp_path: 
     }
     mock.file_bytes_by_path["photos/big.jpg"] = _JPEG_BYTES
 
-    llm = _ScriptedAttachmentLLM(
+    llm = _ScriptedAsyncAttachmentLLM(
         [
             # 第 1 轮：接收带说明文档后，调用 send_file 回传 summary.txt 与 plot.png
             [
@@ -443,11 +543,11 @@ def test_telegram_bot_inbound_attachments_and_outbound_send_file_loop(tmp_path: 
                 ),
                 ("准备发送图表。", []),
             ],
-            # 第 4 轮：前置超限拒绝与下载报错后，后续普通文本消息仍能正常对话（轮询线程不崩）
+            # 第 4 轮：前置超限拒绝与下载报错后，后续普通文本消息仍能正常对话
             [("服务依然健康运行。", [])],
         ]
     )
-    app = AssistantApp(
+    app = await AssistantApp.create(
         data_root=data_root,
         config_path=REPO_ROOT / "config" / "tools.json",
         project_root=REPO_ROOT,
@@ -455,12 +555,27 @@ def test_telegram_bot_inbound_attachments_and_outbound_send_file_loop(tmp_path: 
         auto_consolidate=False,
         auto_compact=False,
     )
-    client = TelegramClient(secret_token, api_base=mock.base_url, timeout=5.0)
-    cfg = TelegramBotConfig(bot_token=secret_token, allowed_chat_id="4242", api_base=mock.base_url)
-    runner = TelegramBotRunner(app=app, client=client, config=cfg)
+    cfg = TelegramStoredConfig(
+        bot_token=secret_token,
+        allowed_chat_id="4242",
+        api_base=mock.base_url,
+        poll_timeout=0,
+    )
+    channel = TelegramChannel(
+        app=app,
+        config=cfg,
+        retry_base_seconds=0.05,
+        retry_max_seconds=0.1,
+        log_stream=io.StringIO(),
+    )
+    runtime = AssistantRuntime(app, start_scheduler=False, start_watchman=False)
+    runtime.register_channel(channel)
 
     try:
-        # 解析器检查：选择最大尺寸 photo 并支持无说明
+        await runtime.start()
+        assert await channel.wait_until_ready(timeout=2.0) is True
+
+        # 解析器检查：按像素面积优先选择最大尺寸 photo 并支持无说明纯附件
         parsed_photo = parse_telegram_incoming_message(
             {
                 "photo": [
@@ -474,8 +589,8 @@ def test_telegram_bot_inbound_attachments_and_outbound_send_file_loop(tmp_path: 
         assert len(parsed_photo.attachments) == 1
         assert parsed_photo.attachments[0].file_id == "f-photo-lg"
 
-        # 1) 入站文档 + caption，验证落盘与出站 sendDocument + sendPhoto
-        runner.handle_update(
+        # 1) 入站文档 + caption -> EventBus -> send_file 出站 sendDocument + sendPhoto
+        await channel.handle_update(
             {
                 "update_id": 1,
                 "message": {
@@ -490,7 +605,7 @@ def test_telegram_bot_inbound_attachments_and_outbound_send_file_loop(tmp_path: 
                 },
             }
         )
-        assert _wait_until(lambda: len(mock.sent_documents) == 1 and len(mock.sent_photos) == 1)
+        assert await _wait_until(lambda: len(mock.sent_documents) == 1 and len(mock.sent_photos) == 1)
         assert "请总结这个文件" in llm.seen_user_texts[0]
         assert "data/workspace/uploads/" in llm.seen_user_texts[0]
         assert mock.sent_documents[0]["fields"]["caption"] == "摘要文档"
@@ -500,7 +615,7 @@ def test_telegram_bot_inbound_attachments_and_outbound_send_file_loop(tmp_path: 
 
         # 2) 无说明图片入站 + sendPhoto 报 400 维度错自动降级为 sendDocument
         mock.fail_send_photo_status = 400
-        runner.handle_update(
+        await channel.handle_update(
             {
                 "update_id": 2,
                 "message": {
@@ -512,30 +627,30 @@ def test_telegram_bot_inbound_attachments_and_outbound_send_file_loop(tmp_path: 
                 },
             }
         )
-        assert _wait_until(lambda: len(mock.sent_documents) == 2)
+        assert await _wait_until(lambda: len(mock.sent_documents) == 2)
         assert "data/workspace/uploads/" in llm.seen_user_texts[1]
         assert mock.sent_documents[1]["fields"]["caption"] == "降级图"
         assert mock.sent_documents[1]["files"]["document"]["content"] == _PNG_BYTES
 
-        # 2b) sendPhoto 返回 429 限流时绝不二次上传降级 sendDocument，而是向用户发送脱敏错误提示
+        # 2b) sendPhoto 返回 429 限流时绝不二次上传降级 sendDocument，仅向用户发送脱敏错误提示
         mock.fail_send_photo_status = 429
         msg_count_before = len(mock.sent_messages)
-        runner.handle_update(
+        await channel.handle_update(
             {
                 "update_id": 20,
                 "message": {"chat": {"id": 4242}, "text": "发图表"},
             }
         )
-        assert _wait_until(lambda: len(mock.sent_messages) >= msg_count_before + 2)
+        assert await _wait_until(lambda: len(mock.sent_messages) >= msg_count_before + 2)
         assert len(mock.sent_documents) == 2
         assert "发送文件 plot.png 失败" in str(mock.sent_messages[-1]["text"])
         assert secret_token not in str(mock.sent_messages[-1]["text"])
         mock.fail_send_photo_status = None
 
-        # 3) 超大入站文档在调用 getFile/download 前即被拒绝（不消耗带宽/内存）
+        # 3) 超大入站文档在调用 getFile/download 前即被拒绝（零带宽消耗）
         gf_before, dl_before = mock.get_file_calls, mock.download_calls
         msg_count_before = len(mock.sent_messages)
-        runner.handle_update(
+        await channel.handle_update(
             {
                 "update_id": 3,
                 "message": {
@@ -548,7 +663,7 @@ def test_telegram_bot_inbound_attachments_and_outbound_send_file_loop(tmp_path: 
                 },
             }
         )
-        assert _wait_until(lambda: len(mock.sent_messages) > msg_count_before)
+        assert await _wait_until(lambda: len(mock.sent_messages) > msg_count_before)
         assert mock.get_file_calls == gf_before
         assert mock.download_calls == dl_before
         assert "上限" in str(mock.sent_messages[-1]["text"])
@@ -556,7 +671,7 @@ def test_telegram_bot_inbound_attachments_and_outbound_send_file_loop(tmp_path: 
         # 4) 下载 500 故障：向用户发送脱敏报错，绝不泄漏 bot_token 且不崩溃
         mock.fail_download_500 = True
         msg_count_before = len(mock.sent_messages)
-        runner.handle_update(
+        await channel.handle_update(
             {
                 "update_id": 4,
                 "message": {
@@ -569,22 +684,21 @@ def test_telegram_bot_inbound_attachments_and_outbound_send_file_loop(tmp_path: 
                 },
             }
         )
-        assert _wait_until(lambda: len(mock.sent_messages) > msg_count_before)
+        assert await _wait_until(lambda: len(mock.sent_messages) > msg_count_before)
         err_reply = str(mock.sent_messages[-1]["text"])
         assert "接收附件失败" in err_reply and secret_token not in err_reply
         mock.fail_download_500 = False
 
         # 5) 故障之后普通消息依然能正常回复
         msg_count_before = len(mock.sent_messages)
-        runner.handle_update(
+        await channel.handle_update(
             {
                 "update_id": 5,
                 "message": {"chat": {"id": 4242}, "text": "还在吗？"},
             }
         )
-        assert _wait_until(lambda: len(mock.sent_messages) > msg_count_before)
+        assert await _wait_until(lambda: len(mock.sent_messages) > msg_count_before)
         assert "健康运行" in str(mock.sent_messages[-1]["text"])
     finally:
-        runner.stop()
-        app.close()
-        mock.close()
+        await runtime.aclose()
+        await mock.aclose()
