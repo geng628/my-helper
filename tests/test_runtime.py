@@ -978,3 +978,266 @@ async def test_runtime_config_reload_signals_rollback_and_lifo_teardown(
     finally:
         unsub()
         await runtime.aclose()
+
+
+# 7) 回归测试（Must-Fix #1）：aclose() 必须严格 LIFO 先停值班/调度再停通道，且停机后直调 dispatch_inbound 故障关闭
+async def test_runtime_aclose_lifo_stops_proactive_loops_before_channels_and_rejects_inbound(
+    tmp_path: Path,
+) -> None:
+    clock = {"now": datetime(2026, 12, 7, 10, 0, tzinfo=SHANGHAI_TZ)}
+    app = await AssistantApp.create(
+        data_root=tmp_path / "data",
+        auto_consolidate=False,
+        auto_compact=False,
+        today_fn=lambda: clock["now"].date(),
+    )
+    app._scheduler_now = lambda: clock["now"]
+
+    runtime = AssistantRuntime(
+        app,
+        scheduler_interval=0.01,
+        watch_interval=0.05,
+        watch_policy=WatchmanPolicy(max_wakes_per_day=5, daily_review_time=""),
+        start_scheduler=True,
+        start_watchman=True,
+    )
+
+    deliver_after_stop = [0]
+    loops_inactive_before_channel_stop = [False]
+
+    # 模拟异步关闭耗时通道：在 stop() 期间验证主动循环均已完全退出，并拦截停机后误投递
+    class _SlowStoppingChannel(_MockFeishuChannel):
+        # 初始化停机标记
+        def __init__(self) -> None:
+            super().__init__(allowed_chat_id="feishu:1001")
+            self.stopped = False
+
+        # 若在通道已进入停机态后仍收到投递则计数并抛错
+        async def deliver(self, event: OutboundMessage) -> None:
+            if self.stopped:
+                deliver_after_stop[0] += 1
+                raise RuntimeError("deliver called on stopped channel")
+            await super().deliver(event)
+
+        # 模拟异步传输层清理让出事件循环，检验停通道前主动循环是否已彻底退出
+        async def stop(self) -> None:
+            self.stopped = True
+            loops_inactive_before_channel_stop[0] = (
+                not runtime.scheduler_service.is_running
+                and (runtime.watchman_service is None or not runtime.watchman_service.is_running)
+            )
+            await asyncio.sleep(0.08)
+            await super().stop()
+
+    slow_ch = _SlowStoppingChannel()
+    runtime.register_channel(slow_ch)
+    try:
+        await runtime.start()
+        job = app.schedule_store.add_job(
+            chat_id="feishu:1001",
+            kind="notify",
+            schedule_type="once",
+            spec="2026-12-07 10:05",
+            payload="停机竞态定时提醒",
+            now=clock["now"],
+        )
+        # 在调用 aclose() 瞬间推进时钟令任务到期，验证不会在 slow_ch.stop() 期间被调度误投递
+        clock["now"] = datetime(2026, 12, 7, 10, 6, tzinfo=SHANGHAI_TZ)
+        await runtime.aclose(timeout=2.0, close_app=False)
+
+        assert loops_inactive_before_channel_stop[0] is True
+        assert deliver_after_stop[0] == 0
+        assert app.schedule_store.get_job(job.job_id).last_error == ""
+
+        # 即使 bus 尚未关闭（close_app=False），直调 dispatch_inbound 也必须因 _closed 被 Pipe B 故障关闭拦截
+        with pytest.raises(GuardDeniedError):
+            await runtime.dispatch_inbound(
+                InboundMessage(
+                    chat_id="feishu:1001",
+                    channel_id="feishu",
+                    text="停机后延迟到达消息",
+                )
+            )
+    finally:
+        await runtime.aclose(close_app=True)
+        await app.aclose()
+
+
+# 8) 回归测试（Must-Fix #2）：值班唤醒中途通道就绪态翻转绝不改道侵入忙碌兄弟会话，亦不造成物理投递与 SQLite 投影裂脑
+async def test_runtime_watchman_mid_turn_readiness_flip_zero_split_brain_and_zero_busy_intrusion(
+    tmp_path: Path,
+) -> None:
+    clock = {"now": datetime(2026, 12, 7, 11, 0, tzinfo=SHANGHAI_TZ)}
+    local_entered = asyncio.Event()
+    release_local = asyncio.Event()
+
+    local_ch = _MockLocalChannel()
+    feishu_ch = _MockFeishuChannel(allowed_chat_id="feishu:42")
+
+    # 协调前台忙会话与值班半途就绪态翻转的异步假模型
+    class _SplitBrainProbeLLM:
+        last_usage: TokenUsage | None = None
+
+        # 初始化事件 ID、翻转回调与调用阶段
+        def __init__(self) -> None:
+            self.event_id = ""
+            self.push_text = "紧急警报XYZ"
+            self.on_before_push: object = None
+            self.watch_bg_steps = 0
+
+        # 区分前台会话、只读值班评判与带 push_message 的后台唤醒回合
+        async def stream(
+            self,
+            context: Context,
+            options: StreamOptions | None = None,
+        ) -> AsyncIterator[AssistantMessageEvent]:
+            if options is not None and options.session_id == "local:main":
+                local_entered.set()
+                await release_local.wait()
+                yield TextDelta(content_index=0, text="前台完成")
+                yield StreamDone(
+                    reason="stop",
+                    message=AssistantMessage.from_text("前台完成", stop_reason="stop"),
+                )
+                return
+            if not context.tools:
+                decision = json.dumps(
+                    {"decisions": [{"id": self.event_id, "action": "wake", "reason": "高危告警"}]},
+                    ensure_ascii=False,
+                )
+                yield StreamDone(
+                    reason="stop",
+                    message=AssistantMessage.from_text(decision, stop_reason="stop"),
+                )
+                return
+            self.watch_bg_steps += 1
+            if self.watch_bg_steps % 2 == 1:
+                if callable(self.on_before_push):
+                    self.on_before_push()
+                tc = ToolCall(
+                    id=f"call_push_{self.watch_bg_steps}",
+                    name="push_message",
+                    arguments=json.dumps({"text": self.push_text}, ensure_ascii=False),
+                )
+                yield ToolCallEnd(content_index=0, tool_call=tc)
+                yield StreamDone(
+                    reason="toolUse",
+                    message=AssistantMessage(blocks=(tc,), stop_reason="toolUse"),
+                )
+                return
+            yield StreamDone(
+                reason="stop",
+                message=AssistantMessage.from_text("后台回合收尾。", stop_reason="stop"),
+            )
+
+        # 兼容 complete 接口
+        async def complete(
+            self,
+            context: Context,
+            options: StreamOptions | None = None,
+        ) -> AssistantMessage:
+            del context, options
+            return AssistantMessage.from_text("ok", stop_reason="stop")
+
+        # 兼容异步资源释放契约
+        async def aclose(self) -> None:
+            return None
+
+    probe_llm = _SplitBrainProbeLLM()
+    app = await AssistantApp.create(
+        data_root=tmp_path / "data",
+        llm=probe_llm,
+        watch_llm=probe_llm,
+        auto_consolidate=False,
+        auto_compact=False,
+        today_fn=lambda: clock["now"].date(),
+    )
+    runtime = AssistantRuntime(
+        app,
+        scheduler_interval=60.0,
+        watch_interval=0.0,
+        watch_policy=WatchmanPolicy(max_wakes_per_day=5, daily_review_time=""),
+        start_scheduler=False,
+        start_watchman=False,
+    )
+    runtime.register_channel(local_ch)
+    runtime.register_channel(feishu_ch)
+
+    try:
+        async with runtime:
+            # 场景 A：feishu:42 就绪空闲、local:main 前台忙碌；值班中途 feishu 离线 -> 必须拒绝改道，零跨会话投递、零 SQLite 投影
+            fg_fut = await runtime.dispatch_inbound(
+                InboundMessage(
+                    chat_id="local:main",
+                    channel_id="local",
+                    text="前台忙任务",
+                    correlation_id="corr-fg-busy",
+                )
+            )
+            await asyncio.wait_for(local_entered.wait(), timeout=2.0)
+
+            ev1 = app.watch_store.emit_many(
+                [
+                    WatchEventDraft(
+                        source="probe:alert",
+                        key="flip-down-1",
+                        title="线上错误率飙升",
+                        text="5xx spike",
+                    )
+                ],
+                now=clock["now"],
+            )[0]
+            probe_llm.event_id = ev1.id
+            probe_llm.push_text = "紧急警报XYZ"
+            probe_llm.on_before_push = lambda: setattr(feishu_ch, "ready", False)
+
+            out_flip_down = await runtime.watchman_engine.tick(now=clock["now"])
+            assert out_flip_down.pushed == 0
+
+            release_local.set()
+            await asyncio.wait_for(fg_fut, timeout=2.0)
+            await asyncio.wait_for(local_ch.delivered_event.wait(), timeout=2.0)
+
+            assert feishu_ch.delivered == []
+            assert [m.text for m in local_ch.delivered] == ["前台完成"]
+            local_proactive = [
+                m["content"] for m in await app.state.active_messages("local:main") if m["source"] == "proactive"
+            ]
+            feishu_proactive = [
+                m["content"] for m in await app.state.active_messages("feishu:42") if m["source"] == "proactive"
+            ]
+            assert local_proactive == []
+            assert feishu_proactive == []
+
+            # 场景 B（反向翻转）：起始 feishu 离线 -> 钉定 local:main -> 中途 feishu 上线 -> 投递仍直达 local:main（并镜像 feishu）且投影落 local:main，零裂脑
+            local_ch.delivered.clear()
+            feishu_ch.delivered.clear()
+            ev2 = app.watch_store.emit_many(
+                [
+                    WatchEventDraft(
+                        source="probe:alert",
+                        key="flip-up-2",
+                        title="磁盘水位提醒",
+                        text="disk 90%",
+                    )
+                ],
+                now=clock["now"],
+            )[0]
+            probe_llm.event_id = ev2.id
+            probe_llm.push_text = "反向翻转告警ABC"
+            probe_llm.on_before_push = lambda: setattr(feishu_ch, "ready", True)
+
+            out_flip_up = await runtime.watchman_engine.tick(now=clock["now"])
+            assert out_flip_up.pushed == 1
+            assert [m.text for m in local_ch.delivered] == ["反向翻转告警ABC"]
+            assert [m.text for m in feishu_ch.delivered] == ["反向翻转告警ABC"]
+            local_proactive_b = [
+                m["content"] for m in await app.state.active_messages("local:main") if m["source"] == "proactive"
+            ]
+            feishu_proactive_b = [
+                m["content"] for m in await app.state.active_messages("feishu:42") if m["source"] == "proactive"
+            ]
+            assert local_proactive_b == ["反向翻转告警ABC"]
+            assert feishu_proactive_b == []
+    finally:
+        release_local.set()
