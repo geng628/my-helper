@@ -1339,3 +1339,270 @@ async def test_whole_car_scenario6_runtime_plugin_mock_feishu_zero_core_edits(
                 await sse_task
         await runtime.aclose(timeout=5.0)
         await mock_llm.aclose()
+
+
+# 回归验真（Seam #5 防饿死）：镜像通道长卡 starting 宽限到期自动唤醒、转 disabled 立刻唤醒、get_me 未预期异常落 error 零未取异常
+async def test_startup_grace_expiry_disable_wakeup_and_get_me_unexpected_error_never_starve_web_scheduler(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from typing import Any
+
+    from personal_assistant.assistant.app import AssistantApp
+    from personal_assistant.assistant.channels import ChannelAdapter
+    from personal_assistant.assistant.events import ChannelStatusChanged
+
+    # 本地网页桩通道（开启镜像，用于精确验证调度器投递与降级落待看）
+    class _StubWebChannel:
+        channel_id: str = "web"
+        chat_prefixes: tuple[str, ...] = ("web",)
+        opaque_chat_prefix: str = ""
+        mirrors_proactive_to_peers: bool = True
+        receives_proactive_mirror: bool = False
+
+        # 初始化投递记录列表与能力声明
+        def __init__(self) -> None:
+            self.delivered: list[OutboundMessage] = []
+            self.capabilities = ChannelCapabilities(
+                chat_prefixes=self.chat_prefixes,
+                mirrors_proactive_to_peers=True,
+                receives_proactive_mirror=False,
+                default_chat_id="web",
+            )
+
+        # 仅接管本地 web 会话
+        def owns(self, chat_id: str) -> bool:
+            return chat_id == "web"
+
+        # 恒为就绪态
+        def is_ready(self) -> bool:
+            return True
+
+        # 空启动
+        async def start(self, bus: EventBus, registry: ChannelRegistry) -> None:
+            del bus, registry
+
+        # 空停止
+        async def stop(self) -> None:
+            return None
+
+        # 记录送达的主动消息
+        async def deliver(self, event: OutboundMessage) -> None:
+            self.delivered.append(event)
+
+        # 返回运行中快照
+        def status_snapshot(self) -> Mapping[str, object]:
+            return {"channel": self.channel_id, "state": "running"}
+
+    # 可控状态镜像桩通道（模拟挂死在 starting 或热切至 disabled）
+    class _StuckMirrorChannel:
+        channel_id: str = "mirror-peer"
+        chat_prefixes: tuple[str, ...] = ("mirror:",)
+        opaque_chat_prefix: str = "mirror:"
+        mirrors_proactive_to_peers: bool = False
+        receives_proactive_mirror: bool = True
+
+        # 以指定初始状态构造镜像桩通道
+        def __init__(self, initial_state: str = "starting") -> None:
+            self.state = initial_state
+            self._bus: EventBus | None = None
+            self.capabilities = ChannelCapabilities(
+                chat_prefixes=self.chat_prefixes,
+                mirrors_proactive_to_peers=False,
+                receives_proactive_mirror=True,
+                default_chat_id=None,
+            )
+
+        # 仅接管 mirror: 前缀会话
+        def owns(self, chat_id: str) -> bool:
+            return chat_id.startswith("mirror:")
+
+        # 仅在 running 态声明就绪
+        def is_ready(self) -> bool:
+            return self.state == "running"
+
+        # 启动时广播初始状态事件
+        async def start(self, bus: EventBus, registry: ChannelRegistry) -> None:
+            del registry
+            self._bus = bus
+            await bus.publish(ChannelStatusChanged(channel_id=self.channel_id, state=self.state))
+
+        # 空停止
+        async def stop(self) -> None:
+            return None
+
+        # 非就绪态抛出异常以验证 watch/inbox.md 兜底
+        async def deliver(self, event: OutboundMessage) -> None:
+            del event
+            raise RuntimeError("peer unavailable")
+
+        # 返回当前模拟状态快照
+        def status_snapshot(self) -> Mapping[str, object]:
+            return {"channel": self.channel_id, "state": self.state}
+
+        # 切换状态并向总线发布 ChannelStatusChanged
+        async def set_state(self, new_state: str) -> None:
+            self.state = new_state
+            assert self._bus is not None
+            await self._bus.publish(ChannelStatusChanged(channel_id=self.channel_id, state=new_state))
+
+    fixed_now = datetime(2026, 12, 7, 17, 0, tzinfo=SHANGHAI_TZ)
+    before_due = datetime(2026, 12, 7, 16, 58, tzinfo=SHANGHAI_TZ)
+    clock = [before_due]
+    _patch_clock(monkeypatch, clock)
+
+    # PROBE 1A-1：镜像通道长卡 starting 时，宽限窗口到期必须自动唤醒调度器，绝不饿死 Web 定时提醒
+    data1 = tmp_path / "case1a_grace"
+    app1 = await AssistantApp.create(data_root=data1, auto_consolidate=False, auto_compact=False)
+    web1 = _StubWebChannel()
+    peer1 = _StuckMirrorChannel(initial_state="starting")
+    runtime1 = AssistantRuntime(
+        app1,
+        scheduler_interval=30.0,
+        watch_interval=0.0,
+        start_scheduler=True,
+        start_watchman=False,
+        startup_defer_grace_seconds=0.12,
+    )
+    try:
+        assert isinstance(web1, ChannelAdapter) and isinstance(peer1, ChannelAdapter)
+        runtime1.register_channel(web1)
+        runtime1.register_channel(peer1)
+        clock[0] = before_due
+        app1.schedule_store.add_job(
+            chat_id="web",
+            kind="notify",
+            schedule_type="once",
+            spec="2026-12-07 16:59",
+            payload="宽限到期必须送达的提醒",
+        )
+        clock[0] = fixed_now
+        # 宽限期内首个检查应短暂让位
+        assert runtime1._is_scheduler_chat_busy("web") is True
+        await runtime1.start()
+        # 无需手动 wake，也不必等待 30s 轮询间隔：宽限到期定时器自动唤醒并送达 Web 且兜底落 inbox.md
+        assert await _wait_until(
+            lambda: any("宽限到期必须送达的提醒" in m.text for m in web1.delivered),
+            timeout=2.0,
+        ), f"宽限到期后 Web 提醒仍被饿死：{web1.delivered}"
+        assert "宽限到期必须送达的提醒" in app1.watch_store.inbox_file.read_text(encoding="utf-8")
+        # 宽限已过后续仍卡 starting 的通道绝不再阻塞新提醒
+        assert runtime1._is_scheduler_chat_busy("web") is False
+    finally:
+        await runtime1.aclose(timeout=5.0)
+
+    # PROBE 1A-2：starting -> disabled 状态切换必须立刻唤醒调度器，不等宽限或轮询周期
+    data2 = tmp_path / "case1a_disable"
+    app2 = await AssistantApp.create(data_root=data2, auto_consolidate=False, auto_compact=False)
+    web2 = _StubWebChannel()
+    peer2 = _StuckMirrorChannel(initial_state="starting")
+    runtime2 = AssistantRuntime(
+        app2,
+        scheduler_interval=30.0,
+        watch_interval=0.0,
+        start_scheduler=True,
+        start_watchman=False,
+        startup_defer_grace_seconds=5.0,
+    )
+    runtime2.register_channel(web2)
+    runtime2.register_channel(peer2)
+    try:
+        clock[0] = before_due
+        app2.schedule_store.add_job(
+            chat_id="web",
+            kind="notify",
+            schedule_type="once",
+            spec="2026-12-07 16:59",
+            payload="停用镜像立刻唤醒提醒",
+        )
+        clock[0] = fixed_now
+        await runtime2.start()
+        await asyncio.sleep(0.05)
+        assert web2.delivered == []
+        await peer2.set_state("disabled")
+        assert await _wait_until(
+            lambda: any("停用镜像立刻唤醒提醒" in m.text for m in web2.delivered),
+            timeout=1.5,
+        ), f"通道切至 disabled 后未立刻唤醒调度器：{web2.delivered}"
+    finally:
+        await runtime2.aclose(timeout=5.0)
+
+    # PROBE 1B：TelegramChannel get_me() 抛出非 TelegramAPIError 未预期异常时，脱敏落 error 态、零未取任务异常且立即唤醒 Web 调度
+    secret_token = "999888777:AAUnexpErrSecretTokenXYZ"
+
+    # 抛出含令牌 RuntimeError 的模拟 Telegram 客户端
+    class _BoomGetMeClient:
+        # 模拟 get_me 抛出未预期 RuntimeError（内含敏感令牌检验脱敏）
+        async def get_me(self) -> dict[str, object]:
+            raise RuntimeError(f"boom client failure token={secret_token}")
+
+        # 幂等关闭空实现
+        async def aclose(self) -> None:
+            return None
+
+    # 构造返回故障客户端的工厂函数
+    def _boom_factory(*_args: object) -> Any:
+        return _BoomGetMeClient()
+
+    data3 = tmp_path / "case1b_boom"
+    app3 = await AssistantApp.create(data_root=data3, auto_consolidate=False, auto_compact=False)
+    web3 = _StubWebChannel()
+    tg_cfg = TelegramStoredConfig(
+        bot_token=secret_token,
+        allowed_chat_id="5501",
+        api_base="http://127.0.0.1:1",
+        enabled=True,
+    )
+    tg_channel = TelegramChannel(
+        app=app3,
+        config=tg_cfg,
+        config_path=data3 / "config" / "telegram.json",
+        client_factory=_boom_factory,
+    )
+    runtime3 = AssistantRuntime(
+        app3,
+        scheduler_interval=30.0,
+        watch_interval=0.0,
+        start_scheduler=True,
+        start_watchman=False,
+        startup_defer_grace_seconds=5.0,
+    )
+    runtime3.register_channel(web3)
+    runtime3.register_channel(tg_channel)
+
+    loop = asyncio.get_running_loop()
+    loop_exceptions: list[dict[str, object]] = []
+    prev_handler = loop.get_exception_handler()
+
+    # 捕获任何 Task exception was never retrieved 未处理事件循环异常
+    def _capture_loop_exc(_loop: asyncio.AbstractEventLoop, context: dict[str, object]) -> None:
+        loop_exceptions.append(context)
+
+    loop.set_exception_handler(_capture_loop_exc)
+    try:
+        clock[0] = before_due
+        app3.schedule_store.add_job(
+            chat_id="web",
+            kind="notify",
+            schedule_type="once",
+            spec="2026-12-07 16:59",
+            payload="未预期异常后仍须送达提醒",
+        )
+        clock[0] = fixed_now
+        await runtime3.start()
+        assert await _wait_until(
+            lambda: tg_channel.status_snapshot().get("state") == "error",
+            timeout=2.0,
+        ), f"Telegram 通道未脱离 starting 态：{tg_channel.status_snapshot()}"
+        snap = tg_channel.status_snapshot()
+        assert secret_token not in str(snap.get("last_error", ""))
+        assert "RuntimeError" in str(snap.get("last_error", ""))
+        assert await _wait_until(
+            lambda: any("未预期异常后仍须送达提醒" in m.text for m in web3.delivered),
+            timeout=2.0,
+        ), f"get_me 崩溃后 Web 提醒被饿死：{web3.delivered}"
+        await asyncio.sleep(0.05)
+        assert loop_exceptions == [], f"检测到未处理的事件循环任务异常：{loop_exceptions}"
+    finally:
+        loop.set_exception_handler(prev_handler)
+        await runtime3.aclose(timeout=5.0)
