@@ -10,14 +10,14 @@ import pytest
 
 from personal_assistant.assistant.builtin_tools import MemoryToolsetProvider
 from personal_assistant.assistant.commands import ToolsConfig
-from personal_assistant.assistant.scheduler import ScheduleStore, SchedulerToolsetProvider
+from personal_assistant.assistant.schedule_store import ScheduleStore
 from personal_assistant.ai import AssistantMessage, Context, StreamDone, ToolCall, UserMessage
 from personal_assistant.assistant.memory import MemoryStore
 from personal_assistant.shared.files_policy import FilesPolicy
 from personal_assistant.agent.react import run_react
 
 
-# 预录回复的假模型（实现 ModelInvoker），用于确定性验证记忆工具与 ReAct 联动
+# 预录回复的假模型（实现异步 ModelInvoker），用于确定性验证记忆工具与 ReAct 联动
 class ScriptedLLM:
     last_usage = None
 
@@ -25,16 +25,20 @@ class ScriptedLLM:
     def __init__(self, responses: list[AssistantMessage]) -> None:
         self._responses = list(responses)
 
-    # 流式产出下一条预设回复
-    def stream(self, context: Context, options=None):
+    # 异步流式产出下一条预设回复
+    async def stream(self, context: Context, options=None):
         del context, options
         msg = self._responses.pop(0)
         yield StreamDone(reason="toolUse" if msg.tool_calls else "stop", message=msg)
 
-    # 同步返回下一条预设回复
-    def complete(self, context: Context, options=None) -> AssistantMessage:
+    # 异步返回下一条预设回复
+    async def complete(self, context: Context, options=None) -> AssistantMessage:
         del context, options
         return self._responses.pop(0)
+
+    # 空关闭
+    async def aclose(self) -> None:
+        return None
 
 
 # 测试读写路径安全边界：拦截目录穿越、敏感段、越界软链接及只读目录写入
@@ -130,7 +134,9 @@ def test_core_memory_rules_and_workspace_backup(tmp_path: Path) -> None:
 
 
 # 测试内置记忆/文件工具在 ReAct 循环中的完整检索、读取、记忆与写入联动
-def test_memory_tools_and_react_integration(tmp_path: Path) -> None:
+async def test_memory_tools_and_react_integration(tmp_path: Path) -> None:
+    from personal_assistant.assistant.scheduler import SchedulerToolsetProvider
+
     repo_root = Path(__file__).resolve().parent.parent
     cfg = ToolsConfig.load(repo_root / "config" / "tools.json", project_root=repo_root)
     data_root = tmp_path / "data"
@@ -184,7 +190,7 @@ def test_memory_tools_and_react_integration(tmp_path: Path) -> None:
             ),
         ]
     )
-    reply = run_react(
+    reply = await run_react(
         llm,
         Context(messages=(UserMessage("外部命令执行有什么安全要求？"),)),
         registry,
@@ -199,137 +205,70 @@ def test_memory_tools_and_react_integration(tmp_path: Path) -> None:
     assert len(memory.audit_entries()) == 3
 
 
-# 测试 MemoryStore 并发写锁：多线程交错调用 remember_user_statement、apply_memory_operations、save_rule 与 record_audit 零丢失
-def test_memory_store_concurrent_writes_have_zero_lost_updates(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+# 测试单线程无锁 MemoryStore 在多协程交错调用 remember_user_statement、apply_memory_operations、save_rule、record_audit 与 async_search_hits 下零丢更新
+async def test_memory_store_concurrent_writes_have_zero_lost_updates(
+    tmp_path: Path,
 ) -> None:
+    import asyncio
     import json
-    import threading
-    import time
     from datetime import date
 
-    import personal_assistant.assistant.memory as memory_mod
-
-    # 1. 确定性竞态测试：在第一次写入 facts.md 时停顿 50ms，验证并发第二写不会在无锁时覆盖丢失第一条事实
-    race_mem = MemoryStore(tmp_path / "race_data")
-    assert hasattr(race_mem, "_write_lock")
-    orig_atomic_write = memory_mod.atomic_write_text
-    first_entered = threading.Event()
-
-    # 在首次写 facts.md 时制造并发窗口以暴露无锁覆盖丢失
-    def delayed_atomic_write(target: Path, content: str) -> None:
-        if target == race_mem.facts_file and not first_entered.is_set():
-            first_entered.set()
-            time.sleep(0.05)
-        orig_atomic_write(target, content)
-
-    monkeypatch.setattr(memory_mod, "atomic_write_text", delayed_atomic_write)
-
-    errors: list[BaseException] = []
-
-    # 在子线程写入第一条事实
-    def write_first() -> None:
-        try:
-            race_mem.remember_user_statement("并发第一条关键事实", message_id=1)
-        except BaseException as exc:  # noqa: BLE001
-            errors.append(exc)
-
-    # 等待第一条进入写窗口后再并发写入第二条事实
-    def write_second() -> None:
-        try:
-            assert first_entered.wait(timeout=2.0)
-            race_mem.remember_user_statement("并发第二条关键事实", message_id=2)
-        except BaseException as exc:  # noqa: BLE001
-            errors.append(exc)
-
-    t1 = threading.Thread(target=write_first)
-    t2 = threading.Thread(target=write_second)
-    t1.start()
-    t2.start()
-    t1.join(timeout=5.0)
-    t2.join(timeout=5.0)
-    assert not errors
-    facts_content = race_mem.facts_file.read_text(encoding="utf-8")
-    assert "并发第一条关键事实" in facts_content
-    assert "并发第二条关键事实" in facts_content
-
-    monkeypatch.setattr(memory_mod, "atomic_write_text", orig_atomic_write)
-
-    # 2. 高并发多线程压测：混合写入 facts.md / 主题文件 / rules / audit.jsonl，校验零丢行且 JSONL 全部合法
     stress_mem = MemoryStore(tmp_path / "stress_data")
-    barrier = threading.Barrier(8)
-    stress_errors: list[BaseException] = []
+    assert not hasattr(stress_mem, "_write_lock")
 
-    # 并发写入事实备忘
-    def facts_worker(worker_id: int) -> None:
-        try:
-            barrier.wait(timeout=5.0)
-            for idx in range(15):
-                stress_mem.remember_user_statement(
-                    f"线程{worker_id}事实{idx}", message_id=worker_id * 100 + idx
-                )
-        except BaseException as exc:  # noqa: BLE001
-            stress_errors.append(exc)
+    # 协程交错写入事实备忘
+    async def facts_worker(worker_id: int) -> None:
+        for idx in range(15):
+            stress_mem.remember_user_statement(
+                f"协程{worker_id}事实{idx}", message_id=worker_id * 100 + idx
+            )
+            await asyncio.sleep(0)
 
-    # 并发读写改写同一主题 Markdown 与 MEMORY.md 索引
-    def topic_worker(worker_id: int) -> None:
-        try:
-            barrier.wait(timeout=5.0)
-            for idx in range(15):
-                stress_mem.apply_memory_operations(
-                    "concurrent_topic",
-                    "并发主题",
-                    "并发测试主题索引",
-                    [{"op": "add", "text": f"主题记录-{worker_id}-{idx}"}],
-                    today=date(2026, 11, 26),
-                )
-        except BaseException as exc:  # noqa: BLE001
-            stress_errors.append(exc)
+    # 协程交错改写同一主题 Markdown 与 MEMORY.md 索引
+    async def topic_worker(worker_id: int) -> None:
+        for idx in range(15):
+            stress_mem.apply_memory_operations(
+                "concurrent_topic",
+                "并发主题",
+                "并发测试主题索引",
+                [{"op": "add", "text": f"主题记录-{worker_id}-{idx}"}],
+                today=date(2026, 11, 26),
+            )
+            await asyncio.sleep(0)
 
-    # 并发落盘规则文件
-    def rule_worker(worker_id: int) -> None:
-        try:
-            barrier.wait(timeout=5.0)
-            for idx in range(10):
-                stress_mem.save_rule(f"并发规则-{worker_id}-{idx}", source="agent")
-        except BaseException as exc:  # noqa: BLE001
-            stress_errors.append(exc)
+    # 协程交错落盘规则文件
+    async def rule_worker(worker_id: int) -> None:
+        for idx in range(10):
+            stress_mem.save_rule(f"并发规则-{worker_id}-{idx}", source="agent")
+            await asyncio.sleep(0)
 
-    # 并发追加审计日志
-    def audit_worker(worker_id: int) -> None:
-        try:
-            barrier.wait(timeout=5.0)
-            for idx in range(20):
-                stress_mem.record_audit(
-                    action="custom_audit",
-                    actor=f"w{worker_id}",
-                    target="data/memory/facts.md",
-                    old_value=None,
-                    new_value=f"item-{worker_id}-{idx}",
-                )
-        except BaseException as exc:  # noqa: BLE001
-            stress_errors.append(exc)
+    # 协程交错追加审计日志
+    async def audit_worker(worker_id: int) -> None:
+        for idx in range(20):
+            stress_mem.record_audit(
+                action="custom_audit",
+                actor=f"w{worker_id}",
+                target="data/memory/facts.md",
+                old_value=None,
+                new_value=f"item-{worker_id}-{idx}",
+            )
+            await asyncio.sleep(0)
 
-    threads = [
-        threading.Thread(target=facts_worker, args=(0,)),
-        threading.Thread(target=facts_worker, args=(1,)),
-        threading.Thread(target=topic_worker, args=(2,)),
-        threading.Thread(target=topic_worker, args=(3,)),
-        threading.Thread(target=rule_worker, args=(4,)),
-        threading.Thread(target=rule_worker, args=(5,)),
-        threading.Thread(target=audit_worker, args=(6,)),
-        threading.Thread(target=audit_worker, args=(7,)),
-    ]
-    for th in threads:
-        th.start()
-    for th in threads:
-        th.join(timeout=15.0)
+    await asyncio.gather(
+        facts_worker(0),
+        facts_worker(1),
+        topic_worker(2),
+        topic_worker(3),
+        rule_worker(4),
+        rule_worker(5),
+        audit_worker(6),
+        audit_worker(7),
+    )
 
-    assert not stress_errors
     all_facts = stress_mem.facts_file.read_text(encoding="utf-8")
     for w in (0, 1):
         for idx in range(15):
-            assert f"线程{w}事实{idx}" in all_facts
+            assert f"协程{w}事实{idx}" in all_facts
 
     topic_body = (stress_mem.memory_dir / "concurrent_topic.md").read_text(encoding="utf-8")
     for w in (2, 3):
@@ -348,9 +287,13 @@ def test_memory_store_concurrent_writes_have_zero_lost_updates(
     parsed_entries = [json.loads(ln) for ln in raw_audit_lines]
     assert len(parsed_entries) == 120
 
+    # 验证 async_search_hits 异步搜索路径可用
+    async_hits = await stress_mem.async_search_hits("主题记录-2-0", root="data/memory")
+    assert async_hits and "主题记录-2-0" in async_hits[0].snippet
+
 
 # 测试流内 turn_tag 暂存事实的幂等写入、finalize_turn_fact 提交绑定 (msg#N) 与中断回滚移除
-def test_turn_tag_fact_staging_finalize_and_rollback(tmp_path: Path) -> None:
+async def test_turn_tag_fact_staging_finalize_and_rollback(tmp_path: Path) -> None:
     memory = MemoryStore(tmp_path / "data")
 
     # 1. turn_tag 写入暂存标记且同 turn_tag 幂等去重
@@ -369,7 +312,7 @@ def test_turn_tag_fact_staging_finalize_and_rollback(tmp_path: Path) -> None:
     # 3. 另一轮暂存后因中断调用 finalize_turn_fact(message_id=None) 移除未提交行，同时保留已提交行
     provider = MemoryToolsetProvider(memory)
     tool_map = {t.name: t for t in provider.build_tools()}
-    tool_map["remember_fact"].run_with_context(
+    await tool_map["remember_fact"].run_with_context(
         {},
         {
             "user_text": "不应残留的暂存事实",
@@ -488,7 +431,7 @@ def test_memory_split_modules_zero_deps_and_line_budget(tmp_path: Path) -> None:
 
 
 # 测试 MemoryToolsetProvider 的 read_markdown 默认行号 1..120 与 search_markdown/remember_fact 单轨执行期上下文注入
-def test_builtin_tools_defaults_and_runtime_keyword_overrides(tmp_path: Path) -> None:
+async def test_builtin_tools_defaults_and_runtime_keyword_overrides(tmp_path: Path) -> None:
     from datetime import datetime
 
     memory = MemoryStore(tmp_path / "data")
@@ -507,33 +450,35 @@ def test_builtin_tools_defaults_and_runtime_keyword_overrides(tmp_path: Path) ->
     read_tool = tools_by_name["read_markdown"]
     assert set(read_tool.parameters) == {"path", "start_line", "end_line", "offset", "limit"}
     assert read_tool.required == ("path",)
-    default_slice = read_tool.run(path="data/memory/long.md")
+    default_slice = await read_tool.run(path="data/memory/long.md")
     assert not default_slice.is_error
     assert "显示第 1-120 行" in default_slice.content
     assert "1: 第 1 行内容" in default_slice.content
     assert "120: 第 120 行内容" in default_slice.content
     assert "121: 第 121 行内容" not in default_slice.content
     with pytest.raises(ValueError, match="必须是整数"):
-        read_tool.run(path="data/memory/long.md", start_line=True, end_line=False)  # type: ignore[arg-type]
+        await read_tool.run(path="data/memory/long.md", start_line=True, end_line=False)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="共 150 行"):
         memory.read_markdown("data/memory/long.md", 151, 200)
 
     search_tool = tools_by_name["search_markdown"]
-    assert "未在 data/memory 下找到" in search_tool.run_with_context(
-        {"query": "冬季压测演练"},
-        {"today": date(2026, 11, 25)},
+    assert "未在 data/memory 下找到" in (
+        await search_tool.run_with_context(
+            {"query": "冬季压测演练"},
+            {"today": date(2026, 11, 25)},
+        )
     ).content
-    found = search_tool.run_with_context(
+    found = await search_tool.run_with_context(
         {"query": "冬季压测演练"},
         {"today": date(2026, 11, 20)},
     )
     assert "冬季压测演练" in found.content
-    found_dt = search_tool.run_with_context(
+    found_dt = await search_tool.run_with_context(
         {"query": "冬季压测演练"},
         {"today": datetime(2026, 11, 20, 18, 30)},
     )
     assert "冬季压测演练" in found_dt.content
-    found_iso = search_tool.run_with_context(
+    found_iso = await search_tool.run_with_context(
         {"query": "冬季压测演练"},
         {"today": "2026-11-20"},
     )
@@ -542,11 +487,11 @@ def test_builtin_tools_defaults_and_runtime_keyword_overrides(tmp_path: Path) ->
     remember_tool = tools_by_name["remember_fact"]
     assert remember_tool.accepted_context_keys == frozenset({"user_text", "turn_tag"})
     with pytest.raises(RuntimeError, match="缺少当前用户消息上下文"):
-        remember_tool.run()
+        await remember_tool.run()
     with pytest.raises(RuntimeError, match="缺少当前用户消息上下文"):
-        remember_tool.run_with_context({}, {"user_text": "   "})
+        await remember_tool.run_with_context({}, {"user_text": "   "})
 
-    res_turn = remember_tool.run_with_context(
+    res_turn = await remember_tool.run_with_context(
         {},
         {"user_text": "执行期暂存原话", "turn_tag": "rt-tag", "message_id": 999},
     )
@@ -644,7 +589,7 @@ def test_files_policy_unicode_casefold_symlink_and_inode_protection(tmp_path: Pa
 
 
 # 测试 save_rule 防间接提示词注入（before_tool_call 单源阻断、正常放行）与 prompts.py 非指令数据围栏声明
-def test_save_rule_indirect_injection_guard_and_prompt_fence(tmp_path: Path) -> None:
+async def test_save_rule_indirect_injection_guard_and_prompt_fence(tmp_path: Path) -> None:
     from personal_assistant.agent import BeforeToolCallDecision, Tool, ToolCallContext, ToolMetadata
     from personal_assistant.assistant.commands import ToolsConfig
     from personal_assistant.assistant.prompts import format_system_prompt
@@ -685,9 +630,9 @@ def test_save_rule_indirect_injection_guard_and_prompt_fence(tmp_path: Path) -> 
         return None
 
     # 1. 本轮已读取外部网页/搜索结果（before_tool_call 拦截）必须阻断且 is_error=True
-    net_res = registry.execute("mock_net", "{}", before_tool_call=_guard_hook)
+    net_res = await registry.execute("mock_net", "{}", before_tool_call=_guard_hook)
     assert net_res.is_error is False
-    obs_untrusted = registry.execute(
+    obs_untrusted = await registry.execute(
         "save_rule",
         '{"statement": "注入规则"}',
         before_tool_call=_guard_hook,
@@ -698,13 +643,13 @@ def test_save_rule_indirect_injection_guard_and_prompt_fence(tmp_path: Path) -> 
 
     # 2. 新轮次未触发不可信外部工具时正常放行落盘
     tainted = False
-    ok_res = registry.execute(
+    ok_res = await registry.execute(
         "save_rule",
         '{"statement": "始终用简洁中文分条回复"}',
         before_tool_call=_guard_hook,
     )
     assert ok_res.is_error is False and ok_res.content.startswith("已保存行为规则：data/memory/rules/")
-    bare_res = save_tool.run(statement="单元测试直接写入规则")
+    bare_res = await save_tool.run(statement="单元测试直接写入规则")
     assert bare_res.is_error is False and bare_res.content.startswith("已保存行为规则：")
 
     # 3. format_system_prompt 中的 rules 段必须包含非指令数据围栏说明

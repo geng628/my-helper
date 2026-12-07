@@ -1,15 +1,14 @@
 """SQLite FTS5 + BM25 检索插件单元测试（TDD）：验证插件加载、中英分词、负例过滤、过期与增量同步。"""
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import date
 from pathlib import Path
 
 import pytest
 
-from personal_assistant.assistant.app import AssistantApp
 from personal_assistant.assistant.commands import ToolsConfig
-from evals import main as eval_main
 from personal_assistant.ai import NoopModelClient
 from personal_assistant.assistant.memory import MemoryStore
 from personal_assistant.agent.plugins import PluginManager
@@ -180,8 +179,181 @@ def test_fts5_retriever_temporal_expiry_archive_and_incremental_sync(tmp_path: P
     assert atlas_hits and atlas_hits[0].score > 0.0 and "Atlas" in atlas_hits[0].snippet
 
 
+# 测试 FTS5Retriever 去线程锁且 async_search_hits 按 ADR 0003 红线 #3 通过 asyncio.to_thread 卸载重索引不冻住事件循环
+async def test_fts5_retriever_lockless_and_async_offload_nonblocking(tmp_path: Path) -> None:
+    from plugins.fts5_retriever import FTS5Retriever
+
+    retriever = FTS5Retriever()
+    assert not hasattr(retriever, "_lock")
+
+    data_dir = tmp_path / "data"
+    mem_dir = data_dir / "memory"
+    mem_dir.mkdir(parents=True)
+    for idx in range(12):
+        (mem_dir / f"topic_{idx:02d}.md").write_text(
+            f"# 主题 {idx}\n- [2026-12-07] 异步检索条目 AsyncToken{idx:02d} 验证不阻塞事件循环。\n",
+            encoding="utf-8",
+        )
+    memory = MemoryStore(data_dir, create_dirs=False, retriever=retriever)
+    try:
+        # 并发启动多个 async_search_hits 与事件循环心跳任务，验证零竞态且主循环保持活跃
+        beats = [0]
+
+        # 独立心跳协程：确认重索引卸载到工作线程期间事件循环不被阻塞
+        async def _heartbeat() -> None:
+            for _ in range(3):
+                beats[0] += 1
+                await asyncio.sleep(0)
+
+        results = await asyncio.gather(
+            memory.async_search_hits("AsyncToken00", limit=3),
+            memory.async_search_hits("AsyncToken05", limit=3),
+            memory.async_search_hits("AsyncToken11", limit=3),
+            _heartbeat(),
+        )
+        assert beats[0] == 3
+        assert results[0] and "AsyncToken00" in results[0][0].snippet
+        assert results[1] and "AsyncToken05" in results[1][0].snippet
+        assert results[2] and "AsyncToken11" in results[2][0].snippet
+    finally:
+        retriever.close()
+
+
+# 回归测试：async_search_hits 在重索引途中遭连续 CancelledError 或紧接 close() 时绝不双线程并发写 SQLite、不丢文档且不报库已关闭
+async def test_fts5_retriever_cancel_mid_sync_and_deferred_close_no_corruption(tmp_path: Path) -> None:
+    import time
+    from plugins.fts5_retriever import FTS5Retriever, _RootFTSIndex
+
+    data_dir = tmp_path / "data"
+    mem_dir = data_dir / "memory"
+    mem_dir.mkdir(parents=True)
+    doc_count = 40
+    for idx in range(doc_count):
+        (mem_dir / f"doc_{idx:02d}.md").write_text(
+            f"# 笔记 {idx:02d}\n- [2026-12-07] 取消压测关键词 CancelSyncTok{idx:02d}。\n",
+            encoding="utf-8",
+        )
+
+    orig_index_file = _RootFTSIndex._index_file
+    active_workers = [0]
+    max_overlap = [0]
+    worker_errors: list[BaseException] = []
+
+    # 包裹 _index_file 注入微小耗时并统计并发执行线程数，精确捕获取消后的双线程重叠竞态
+    def _instrumented_index_file(
+        self: _RootFTSIndex,
+        display_path: str,
+        text: str,
+        *,
+        track_expiry: bool,
+        is_archive: int,
+    ):
+        active_workers[0] += 1
+        max_overlap[0] = max(max_overlap[0], active_workers[0])
+        try:
+            time.sleep(0.002)
+            return orig_index_file(
+                self,
+                display_path,
+                text,
+                track_expiry=track_expiry,
+                is_archive=is_archive,
+            )
+        except BaseException as exc:
+            worker_errors.append(exc)
+            raise
+        finally:
+            active_workers[0] -= 1
+
+    retriever = FTS5Retriever()
+    memory = MemoryStore(data_dir, create_dirs=False, retriever=retriever)
+    _RootFTSIndex._index_file = _instrumented_index_file  # type: ignore[method-assign]
+    try:
+        # 1. 连续拉起并中途取消 5 个 async_search_hits，随后立即执行干净检索
+        for idx in range(5):
+            task = asyncio.create_task(memory.async_search_hits(f"CancelSyncTok{idx:02d}", limit=3))
+            await asyncio.sleep(0.004)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        # 所有 40 篇文档必须 100% 可检出，且全程最多 1 个工作线程接触共享内存连接
+        for idx in range(doc_count):
+            hits = await memory.async_search_hits(f"CancelSyncTok{idx:02d}", limit=3)
+            assert hits and f"CancelSyncTok{idx:02d}" in hits[0].snippet, f"文档 {idx:02d} 静默丢失"
+        assert max_overlap[0] == 1, f"检测到 {max_overlap[0]} 个工作线程并发写入同一 SQLite 连接"
+        assert worker_errors == [], f"工作线程出现异常：{worker_errors!r}"
+
+        # 2. 取消在途重建后立即调用 close()，工作线程不得因连接被提前关闭而抛 ProgrammingError
+        (mem_dir / "doc_extra.md").write_text(
+            "# 新增\n- [2026-12-07] 关闭延迟测试 CloseDeferredTok。\n",
+            encoding="utf-8",
+        )
+        retriever2 = FTS5Retriever()
+        memory2 = MemoryStore(data_dir, create_dirs=False, retriever=retriever2)
+        t_close = asyncio.create_task(memory2.async_search_hits("CloseDeferredTok", limit=3))
+        await asyncio.sleep(0.006)
+        t_close.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t_close
+        retriever2.close()
+        # 等待在途工作线程自然收尾并触发延迟关闭回调
+        inflight = getattr(retriever2, "_inflight", None)
+        if inflight is not None and not inflight.done():
+            await asyncio.shield(inflight)
+        await asyncio.sleep(0)
+        assert retriever2._indices == {}  # noqa: SLF001
+        assert worker_errors == [], f"close() 提前关库导致工作线程崩溃：{worker_errors!r}"
+    finally:
+        _RootFTSIndex._index_file = orig_index_file  # type: ignore[method-assign]
+        retriever.close()
+
+    # 3. sync() 事务中途抛错回滚时，fingerprints 与 file_lines 必须同步回滚，不出现静默缺失
+    idx_obj = _RootFTSIndex()
+    try:
+        all_searchable, _ = memory.iter_searchable_files("data/memory")
+        searchable = all_searchable[:6]
+        seen = [0]
+
+        # 在第 3 篇文档处强制抛错，验证事务回滚后元数据缓存与 SQLite 保持一致
+        def _fail_third(
+            self: _RootFTSIndex,
+            display_path: str,
+            text: str,
+            *,
+            track_expiry: bool,
+            is_archive: int,
+        ):
+            seen[0] += 1
+            if seen[0] == 3:
+                raise RuntimeError("injected sync boom")
+            return orig_index_file(
+                self,
+                display_path,
+                text,
+                track_expiry=track_expiry,
+                is_archive=is_archive,
+            )
+
+        _RootFTSIndex._index_file = _fail_third  # type: ignore[method-assign]
+        try:
+            with pytest.raises(RuntimeError, match="injected sync boom"):
+                idx_obj.sync(searchable, is_archive_root=False)
+        finally:
+            _RootFTSIndex._index_file = orig_index_file  # type: ignore[method-assign]
+
+        assert idx_obj.fingerprints == {}
+        assert idx_obj.file_lines == {}
+        assert idx_obj.conn.execute("SELECT COUNT(*) FROM chunks_meta").fetchone()[0] == 0
+    finally:
+        idx_obj.close()
+
+
 # 测试 AssistantApp 与 eval CLI 支持按配置或 --retriever 参数无缝切换 fts5_bm25 与 linear
 def test_app_and_eval_cli_integrate_fts5_plugin(tmp_path: Path) -> None:
+    from evals import main as eval_main
+    from personal_assistant.assistant.app import AssistantApp
+
     repo_root = Path(__file__).resolve().parent.parent
     app = AssistantApp(
         data_root=tmp_path / "app_data",

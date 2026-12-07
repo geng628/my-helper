@@ -13,18 +13,6 @@ from pathlib import Path
 
 import pytest
 
-from personal_assistant.agent.tools import ToolRegistry
-from personal_assistant.ai import (
-    AbortController,
-    AssistantMessage,
-    AssistantMessageEvent,
-    Context,
-    StreamDone,
-    StreamOptions,
-    TextDelta,
-    ToolCall,
-)
-from personal_assistant.assistant.app import AssistantApp
 from personal_assistant.assistant.attachments import (
     MAX_ATTACHMENT_BYTES,
     MAX_OUTBOUND_FILES_PER_TURN,
@@ -42,11 +30,6 @@ from personal_assistant.assistant.attachments import (
     save_uploaded_bytes,
     save_uploaded_stream,
 )
-from personal_assistant.assistant.background_turn import BLOCKED_BACKGROUND_TOOLS
-from personal_assistant.assistant.builtin_tools import MemoryToolsetProvider
-from personal_assistant.assistant.commands import ToolsConfig
-from personal_assistant.assistant.memory import MemoryStore
-from personal_assistant.shared.primitives import REPO_ROOT
 
 _PNG_SAMPLE = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRfake-png-bytes"
 _JPEG_SAMPLE = b"\xff\xd8\xff\xe0\x00\x10JFIFfake-jpeg-bytes"
@@ -278,8 +261,24 @@ def test_resolve_workspace_outbound_file_security_boundaries(tmp_path: Path) -> 
         resolve_workspace_outbound_file(ws, "big.bin", max_bytes=16, data_root=data_root)
 
 
+# 测试单线程无锁 OutboundFileCollector 的上限校验、顺序快照与零线程锁属性
+def test_outbound_file_collector_lockless_limits_and_snapshot() -> None:
+    collector = OutboundFileCollector(max_files=2)
+    assert not hasattr(collector, "_lock")
+    f1 = OutboundFile("a.txt", "a.txt", "file", "text/plain", 5, "first")
+    f2 = OutboundFile("b.png", "b.png", "image", "image/png", 10, "second")
+    f3 = OutboundFile("c.txt", "c.txt", "file", "text/plain", 3, "third")
+    assert collector.add(f1) == 1
+    assert collector.add(f2) == 2
+    with pytest.raises(ValueError, match="上限"):
+        collector.add(f3)
+    assert collector.snapshot() == (f1, f2)
+
+
 # 测试 FilesPolicy 允许助手读取 data/workspace/uploads/ 中的上传文本，同时保持 config/state 隔离
 def test_memory_store_can_read_uploaded_text_in_workspace_uploads(tmp_path: Path) -> None:
+    from personal_assistant.assistant.memory import MemoryStore
+
     data_root = tmp_path / "data"
     mem = MemoryStore(data_root)
     meta = save_uploaded_bytes(
@@ -315,10 +314,18 @@ class _BarrierSendFileLLM:
     # 首步同步进入 send_file 工具调用，第二步输出纯文本结束回合
     def stream(
         self,
-        context: Context,
-        options: StreamOptions | None = None,
-    ) -> Iterator[AssistantMessageEvent]:
-        sid = options.session_id if options is not None and options.session_id else "default"
+        context: object,
+        options: object = None,
+    ) -> Iterator[object]:
+        from personal_assistant.ai import (
+            AssistantMessage,
+            StreamDone,
+            TextDelta,
+            ToolCall,
+        )
+
+        del context
+        sid = getattr(options, "session_id", None) or "default"
         with self._lock:
             step = self._step_by_session.get(sid, 0)
             self._step_by_session[sid] = step + 1
@@ -341,6 +348,14 @@ class _BarrierSendFileLLM:
 
 # 测试 send_file 工具配置启用、独立无采集器容错、单轮上限、并发回合严格隔离与取消不泄漏
 def test_send_file_tool_isolation_limits_and_standalone_fallback(tmp_path: Path) -> None:
+    from personal_assistant.agent.tools import ToolRegistry
+    from personal_assistant.assistant.app import AssistantApp
+    from personal_assistant.assistant.background_turn import BLOCKED_BACKGROUND_TOOLS
+    from personal_assistant.assistant.builtin_tools import MemoryToolsetProvider
+    from personal_assistant.assistant.commands import ToolsConfig
+    from personal_assistant.assistant.memory import MemoryStore
+    from personal_assistant.shared.primitives import REPO_ROOT
+
     cfg = ToolsConfig.load(REPO_ROOT / "config" / "tools.json", project_root=REPO_ROOT)
     assert "send_file" in cfg.enabled_tools
     assert "send_file" in BLOCKED_BACKGROUND_TOOLS

@@ -8,7 +8,6 @@ import os
 import re
 import stat
 import tempfile
-import threading
 import unicodedata
 import uuid
 from collections.abc import Collection, Sequence
@@ -108,26 +107,23 @@ class OutboundFile:
         }
 
 
-# 单回合作用域的线程安全出站文件收集器（每轮独立实例化，严防并发会话串文件）
+# 单回合作用域的出站文件收集器（单线程事件循环无锁运行，每轮独立实例化防跨会话串文件）
 class OutboundFileCollector:
-    # 初始化单轮出站文件上限与互斥锁
+    # 初始化单轮出站文件上限与收集列表
     def __init__(self, *, max_files: int = MAX_OUTBOUND_FILES_PER_TURN) -> None:
         self._max_files = require_positive_int(max_files, "max_files")
-        self._lock = threading.Lock()
         self._items: list[OutboundFile] = []
 
     # 将已校验的出站文件加入当前回合队列，超出每轮上限时抛出 ValueError
     def add(self, item: OutboundFile) -> int:
-        with self._lock:
-            if len(self._items) >= self._max_files:
-                raise ValueError(f"单轮最多回传 {self._max_files} 个文件，已达上限。")
-            self._items.append(item)
-            return len(self._items)
+        if len(self._items) >= self._max_files:
+            raise ValueError(f"单轮最多回传 {self._max_files} 个文件，已达上限。")
+        self._items.append(item)
+        return len(self._items)
 
     # 返回当前回合已入队出站文件的不可变元组快照
     def snapshot(self) -> tuple[OutboundFile, ...]:
-        with self._lock:
-            return tuple(self._items)
+        return tuple(self._items)
 
 
 # 严格净化上传或下载文件名：剥离目录与控制字符、消除引号/特殊符号与连续点，保留安全 Unicode 词干并回退 file.bin
