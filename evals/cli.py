@@ -10,13 +10,23 @@ from pathlib import Path
 
 from personal_assistant.ai import ModelInvoker, from_env
 from personal_assistant.assistant.commands import ToolsConfig
-from personal_assistant.shared.primitives import load_dotenv
+from personal_assistant.shared.primitives import REPO_ROOT, load_dotenv
 from personal_assistant.assistant.memory import MemoryStore
 from evals.agent_eval import evaluate_agent
 from evals.common import load_cases, resolve_eval_paths, safe_write_report
 from evals.memory_eval import evaluate_memory, load_scenarios
 from evals.public_benchmarks import prepare_public_datasets
 from evals.search_eval import evaluate_search
+from evals.system_bench import (
+    DEFAULT_BENCH_CONCURRENCIES,
+    DEFAULT_BENCH_QUERIES,
+    DEFAULT_BENCH_SCALES,
+    DEFAULT_CANCEL_RUNS,
+    DEFAULT_FORMATTER_ITERATIONS,
+    DEFAULT_KV_TURNS,
+    DEFAULT_SUBPROCESS_CANCEL_RUNS,
+    run_system_benchmark,
+)
 
 
 # 按可选 category 与 max_cases 对案例/场景列表做筛选与截断
@@ -67,13 +77,52 @@ def _build_eval_llm(
     return from_env(env)
 
 
+# 解析逗号分隔的正整数列表参数（用于 --bench-scales 与 --bench-concurrencies）
+def _parse_positive_int_list(raw: str, flag_name: str) -> tuple[int, ...]:
+    parts = [item.strip() for item in str(raw or "").split(",") if item.strip()]
+    if not parts:
+        raise ValueError(f"{flag_name} 不能为空，请提供逗号分隔的正整数列表。")
+    values: list[int] = []
+    for part in parts:
+        try:
+            val = int(part)
+        except ValueError as exc:
+            raise ValueError(f"{flag_name} 包含非法整数：{part!r}") from exc
+        if val < 1:
+            raise ValueError(f"{flag_name} 的每一项必须 >= 1，实际收到：{val}")
+        values.append(val)
+    return tuple(values)
+
+
+# 解析可选 LoCoMo Search 数据集路径：显式传参严格校验双路径存在，缺省时若默认路径存在则自动纳入
+def _resolve_bench_locomo_paths(
+    raw_data: str | None,
+    raw_cases: str | None,
+) -> tuple[Path | None, Path | None]:
+    if bool(raw_data) != bool(raw_cases):
+        raise ValueError("使用 LoCoMo 基准时必须同时指定 --locomo-data 与 --locomo-cases。")
+    if raw_data and raw_cases:
+        data_p = Path(raw_data).resolve()
+        cases_p = Path(raw_cases).resolve()
+        if not data_p.is_dir():
+            raise ValueError(f"--locomo-data 目录不存在：{data_p}")
+        if not cases_p.is_file():
+            raise ValueError(f"--locomo-cases 文件不存在：{cases_p}")
+        return data_p, cases_p
+    default_data = REPO_ROOT / "evals" / "public" / "locomo_search_data"
+    default_cases = REPO_ROOT / "evals" / "public" / "locomo_search_cases.jsonl"
+    if default_data.is_dir() and default_cases.is_file():
+        return default_data, default_cases
+    return None, None
+
+
 # 解析命令行参数、执行对应模式评测或公开数据集下载，输出汇总并按需保存 JSON 报告
 def main(argv: list[str] | None = None) -> int:
     load_dotenv()
     parser = argparse.ArgumentParser(
-        description="My Helper 评测运行器（search 离线检索 / agent 单轮 / memory 多轮记忆 / download 下载公开基准）"
+        description="My Helper 评测运行器（search 离线检索 / agent 单轮 / memory 多轮记忆 / download 下载公开基准 / bench 系统量化基准）"
     )
-    parser.add_argument("--mode", choices=["search", "agent", "memory", "download"], default="search")
+    parser.add_argument("--mode", choices=["search", "agent", "memory", "download", "bench"], default="search")
     parser.add_argument("--data-dir", default="evals/sample_data", help="评测数据目录（含 memory/、workspace/）")
     parser.add_argument(
         "--cases",
@@ -101,8 +150,64 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--locomo-memory-limit", type=int, default=25, help="LoCoMo 多轮记忆抽样题数（0 表示全量）")
     parser.add_argument("--locomo-max-sessions", type=int, default=0, help="LoCoMo 每段对话最多保留的会话数（0 表示保留完整全部会话）")
     parser.add_argument("--locomo-max-convs", type=int, default=0, help="LoCoMo 多轮记忆最多导出的对话段数（0 表示全部对话）")
-    parser.add_argument("--seed", type=int, default=42, help="download 模式分层抽样随机种子")
+    parser.add_argument("--seed", type=int, default=42, help="download/bench 模式随机种子")
     parser.add_argument("--force", action="store_true", help="download 模式强制重新下载原始 JSON")
+    # 以下参数专用于 --mode bench 系统量化基准评测
+    parser.add_argument(
+        "--bench-scales",
+        default=",".join(str(x) for x in DEFAULT_BENCH_SCALES),
+        help="bench 模式检索扩展性语料篇数列表（逗号分隔，默认 100,500,2000,5000）",
+    )
+    parser.add_argument(
+        "--bench-concurrencies",
+        default=",".join(str(x) for x in DEFAULT_BENCH_CONCURRENCIES),
+        help="bench 模式多会话并发数阶梯列表（逗号分隔，默认 1,10,32）",
+    )
+    parser.add_argument(
+        "--bench-queries",
+        type=int,
+        default=DEFAULT_BENCH_QUERIES,
+        help="bench 模式每个语料规模执行的查询次数（默认 50）",
+    )
+    parser.add_argument(
+        "--cancel-runs",
+        type=int,
+        default=DEFAULT_CANCEL_RUNS,
+        help="bench 模式流式对话取消延迟采样轮数（默认 20）",
+    )
+    parser.add_argument(
+        "--subprocess-cancel-runs",
+        type=int,
+        default=DEFAULT_SUBPROCESS_CANCEL_RUNS,
+        help="bench 模式沙箱进程组取消采样轮数（默认 10）",
+    )
+    parser.add_argument(
+        "--formatter-iters",
+        type=int,
+        default=DEFAULT_FORMATTER_ITERATIONS,
+        help="bench 模式 Telegram HTML 排版微基准迭代次数（默认 500）",
+    )
+    parser.add_argument(
+        "--live-kv-ablation",
+        action="store_true",
+        help="bench 模式启用真实模型 KV Cache 前缀冻结消融实验（按 --model 或 .env 加载模型）",
+    )
+    parser.add_argument(
+        "--kv-turns",
+        type=int,
+        default=DEFAULT_KV_TURNS,
+        help="bench 模式 KV Cache 消融每组对话轮数（默认 8）",
+    )
+    parser.add_argument(
+        "--locomo-data",
+        default=None,
+        help="bench 模式可选 LoCoMo Search 语料目录（缺省若 evals/public/locomo_search_data 存在则自动纳入）",
+    )
+    parser.add_argument(
+        "--locomo-cases",
+        default=None,
+        help="bench 模式可选 LoCoMo Search 案例 JSONL（缺省若 evals/public/locomo_search_cases.jsonl 存在则自动纳入）",
+    )
     args = parser.parse_args(argv)
     if args.workers < 1:
         raise ValueError("--workers 必须 >= 1。")
@@ -130,8 +235,37 @@ def main(argv: list[str] | None = None) -> int:
     cfg_path = Path(args.config) if args.config else None
 
     loaded_cfg: ToolsConfig | None = None
+    kv_llm_to_close: ModelInvoker | None = None
     try:
-        if args.mode == "search":
+        if args.mode == "bench":
+            bench_scales = _parse_positive_int_list(args.bench_scales, "--bench-scales")
+            bench_concurrencies = _parse_positive_int_list(args.bench_concurrencies, "--bench-concurrencies")
+            locomo_data, locomo_cases = _resolve_bench_locomo_paths(args.locomo_data, args.locomo_cases)
+            tools_cfg_path, loaded_cfg = _load_tools_config(cfg_path)
+            kv_llm: ModelInvoker | None = None
+            if args.live_kv_ablation:
+                kv_llm = _build_eval_llm(loaded_cfg, tools_cfg_path, args.model)
+                kv_llm_to_close = kv_llm
+            report = run_system_benchmark(
+                scales=bench_scales,
+                queries=args.bench_queries,
+                limit=args.limit,
+                seed=args.seed,
+                sample_data_dir=data_dir,
+                sample_cases_path=cases_path,
+                locomo_data_dir=locomo_data,
+                locomo_cases_path=locomo_cases,
+                concurrencies=bench_concurrencies,
+                cancel_runs=args.cancel_runs,
+                subprocess_cancel_runs=args.subprocess_cancel_runs,
+                formatter_iterations=args.formatter_iters,
+                kv_llm=kv_llm,
+                kv_turns=args.kv_turns,
+                kv_live=bool(args.live_kv_ablation),
+                config_path=cfg_path,
+                tools_config=loaded_cfg,
+            )
+        elif args.mode == "search":
             cases = _filter_items(load_cases(cases_path), category=args.category, max_cases=args.max_cases)
             retriever = None
             if args.retriever != "linear":
@@ -202,6 +336,8 @@ def main(argv: list[str] | None = None) -> int:
                 on_setup_done=_report_setup_done,
             )
     finally:
+        if kv_llm_to_close is not None:
+            asyncio.run(kv_llm_to_close.aclose())
         if loaded_cfg is not None:
             asyncio.run(loaded_cfg.plugin_manager.terminate_all())
 
@@ -216,6 +352,12 @@ def main(argv: list[str] | None = None) -> int:
         for item in report["failures"]:
             cat = f"[{item['category']}] " if item.get("category") else ""
             print(f"  - {cat}{item['id']}: {item['reason']}")
+    if args.mode == "bench" and report["failures"]:
+        print(
+            f"FAIL: bench 模式发现 {len(report['failures'])} 项工程不变量校验失败。",
+            file=sys.stderr,
+        )
+        return 1
     if args.fail_under is not None and args.mode in {"search", "memory"}:
         summary_obj = report.get("summary")
         pass_rate = summary_obj.get("pass_rate") if isinstance(summary_obj, dict) else None
