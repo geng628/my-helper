@@ -21,8 +21,8 @@ from personal_assistant.shared.primitives import atomic_write_text, now_shanghai
 from personal_assistant.shared.files_policy import FilesPolicy, is_sensitive_segment
 from personal_assistant.assistant.linear_search import extract_linear_terms, score_markdown_file
 from personal_assistant.assistant.memory_lifecycle import (
-    apply_topic_operations, archive_expired_topics, prune_raw_facts_for_batch,
-    read_topic_snapshots as _read_topic_snapshots,
+    apply_topic_operations, archive_expired_topics, delete_rule_file, extract_rule_statement,
+    prune_raw_facts_for_batch, read_topic_snapshots as _read_topic_snapshots, save_rule_file,
 )
 
 MAX_SEARCH_FILE_BYTES = 1024 * 1024
@@ -191,14 +191,7 @@ class MemoryStore:
     # 从单篇规则 Markdown 文件中提取 Statement 或首行标题
     @staticmethod
     def _rule_statement(rule: Path) -> str:
-        lines = rule.read_text(encoding="utf-8").splitlines()
-        for line in lines:
-            if line.startswith("- Statement:"):
-                return line.removeprefix("- Statement:").strip()
-        for line in lines:
-            if line.strip():
-                return line.strip().lstrip("# ").removeprefix("Rule:").strip() or "（无标题）"
-        return "（空规则文件）"
+        return extract_rule_statement(rule)
 
     # 读取全部活跃主题记忆文件快照（排除 MEMORY.md 与 archive/），供沉淀器读旧改旧消冲突
     def read_topic_snapshots(self, max_total_chars: int = 6000) -> str:
@@ -548,23 +541,16 @@ class MemoryStore:
             write_fn=atomic_write_text, audit_fn=self.record_audit,
         )
 
-    # 将一条行为规则保存为 data/memory/rules/ 下独立可读的 Markdown 文件
-    def save_rule(self, statement: str, source: str = "agent") -> Path:
-        clean = " ".join(statement.split())
-        if not clean:
-            raise ValueError("规则内容不能为空。")
-        self.rules_dir.mkdir(parents=True, exist_ok=True)
-        timestamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
-        slug = re.sub(r"[^\w]+", "-", clean).strip("-").lower() or "rule"
-        path = self.rules_dir / f"{timestamp}-{slug[:40]}.md"
-        counter = 2
-        while path.exists():
-            path = self.rules_dir / f"{timestamp}-{slug[:36]}-{counter}.md"
-            counter += 1
-        body = f"# Rule: {clean}\n\n- Statement: {clean}\n- Source: {source}\n- Created: {datetime.now(UTC).isoformat()}\n"
-        atomic_write_text(path, body)
-        self.record_audit(action="save_rule", actor=source, target=f"data/memory/rules/{path.name}", old_value=None, new_value=clean)
-        return path
+    # 将一条行为规则保存为 data/memory/rules/ 下独立可读的 Markdown 文件（可选传入 replace_file 原子替换已有旧规则）
+    def save_rule(self, statement: str, source: str = "agent", *, replace_file: str | None = None) -> Path:
+        return save_rule_file(
+            self.rules_dir, statement, source=source, replace_file=replace_file,
+            write_fn=atomic_write_text, audit_fn=self.record_audit,
+        )
+
+    # 按文件名安全删除 data/memory/rules/ 下的单条已有行为规则并写入审计日志
+    def delete_rule(self, rule_file: str, source: str = "agent") -> Path:
+        return delete_rule_file(self.rules_dir, rule_file, source=source, audit_fn=self.record_audit)
 
     # 向 data/memory/audit.jsonl 追加一条写入或记忆变更审计日志
     def record_audit(
