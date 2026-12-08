@@ -37,7 +37,6 @@ services:
       MY_HELPER_CONFIG: /app/config
       MY_HELPER_USER_CONFIG: /app/data/config
       MY_HELPER_PUBLIC_PORT: "${MY_HELPER_PORT:-8765}"
-      MY_HELPER_SANDBOX_SHELL: "1"
       HOME: /tmp
       PYTHONDONTWRITEBYTECODE: "1"
       PYTHONUNBUFFERED: "1"

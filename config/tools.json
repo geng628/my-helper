@@ -40,8 +40,6 @@
     "max_results": 5
   },
   "shell": {
-    "cwd": ".",
-    "timeout": 10,
     "max_output_bytes": 8192
   },
   "files": {

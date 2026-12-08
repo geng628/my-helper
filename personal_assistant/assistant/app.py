@@ -108,7 +108,6 @@ from personal_assistant.assistant.watch_store import WatchStore, WatchStoreError
 from personal_assistant.shared.files_policy import FilesPolicy
 from personal_assistant.shared.primitives import (
     SHANGHAI_TZ,
-    is_sandbox_shell_enabled,
     normalize_unfollowed_path,
     now_shanghai,
     reject_symlink,
@@ -1829,11 +1828,9 @@ class AssistantApp:
             f"【事实备忘 (facts.md，按需检索不注入 Prompt)】\n{facts}"
         )
 
-    # 返回当前 Shell 执行模式（docker-sandbox 或 host-readonly，单源复用 shared.primitives）
+    # 返回当前 Shell 执行模式（单轨固定为 docker-sandbox 容器内核沙箱完整 bash 模式）
     def execution_mode(self) -> str:
-        raw_shell = self.tools_config.raw_config.get("shell")
-        shell_cfg = raw_shell if isinstance(raw_shell, Mapping) else None
-        return "docker-sandbox" if is_sandbox_shell_enabled(shell_cfg) else "host-readonly"
+        return "docker-sandbox"
 
     # 拼装低频静态运行身份文本（仅含激活模型、执行模式与工作区路径，热聊期随系统提示词冻结守护 KV Cache）
     def runtime_identity(self) -> str:
@@ -1848,12 +1845,7 @@ class AssistantApp:
             )
         else:
             model_line = type(unwrap_invoker(active_llm)).__name__
-        mode = self.execution_mode()
-        mode_desc = (
-            "docker-sandbox（容器内核沙箱，支持完整 bash/管道/后台任务）"
-            if mode == "docker-sandbox"
-            else "host-readonly（宿主机只读命令白名单）"
-        )
+        mode_desc = "docker-sandbox（容器内核沙箱，支持完整 bash/管道/后台任务）"
         return (
             f"- 激活模型：{model_line}\n"
             f"- 执行模式：{mode_desc}\n"
