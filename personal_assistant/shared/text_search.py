@@ -30,7 +30,7 @@ EN_STOPWORDS = frozenset(
     }
 )
 
-# 常见英文不规则动词词形还原映射，提升英文多会话问答召回
+# 常见英文不规则动词与名词复数词形还原映射，提升英文多会话与技术笔记召回
 EN_IRREGULAR_LEMMAS: dict[str, str] = {
     "went": "go",
     "gone": "go",
@@ -66,11 +66,86 @@ EN_IRREGULAR_LEMMAS: dict[str, str] = {
     "heard": "hear",
     "held": "hold",
     "read": "read",
+    "taught": "teach",
+    "caught": "catch",
+    "brought": "bring",
+    "thought": "think",
+    "fought": "fight",
+    "sought": "seek",
+    "began": "begin",
+    "begun": "begin",
+    "drank": "drink",
+    "drunk": "drink",
+    "sang": "sing",
+    "sung": "sing",
+    "swam": "swim",
+    "swum": "swim",
+    "flew": "fly",
+    "flown": "fly",
+    "grew": "grow",
+    "grown": "grow",
+    "knew": "know",
+    "known": "know",
+    "drew": "draw",
+    "drawn": "draw",
+    "threw": "throw",
+    "thrown": "throw",
+    "wore": "wear",
+    "worn": "wear",
+    "broke": "break",
+    "broken": "break",
+    "stole": "steal",
+    "stolen": "steal",
+    "fell": "fall",
+    "fallen": "fall",
+    "forgot": "forget",
+    "forgotten": "forget",
+    "got": "get",
+    "gotten": "get",
+    "sat": "sit",
+    "stood": "stand",
+    "understood": "understand",
+    "paid": "pay",
+    "said": "say",
+    "sold": "sell",
+    "slept": "sleep",
+    "lost": "lose",
+    "came": "come",
+    "became": "become",
+    "rode": "ride",
+    "ridden": "ride",
+    "hid": "hide",
+    "hidden": "hide",
+    "rose": "rise",
+    "risen": "rise",
+    "shook": "shake",
+    "shaken": "shake",
+    "woke": "wake",
+    "woken": "wake",
+    "froze": "freeze",
+    "frozen": "freeze",
+    "hung": "hang",
+    "dug": "dig",
+    "stuck": "stick",
+    "struck": "strike",
+    "fed": "feed",
+    "led": "lead",
+    "dealt": "deal",
+    "meant": "mean",
+    "lent": "lend",
+    "bent": "bend",
+    "shot": "shoot",
     "children": "child",
     "people": "person",
     "women": "woman",
     "men": "man",
+    "feet": "foot",
+    "teeth": "tooth",
+    "mice": "mouse",
+    "geese": "goose",
 }
+
+_EN_VOWELS = frozenset("aeiou")
 
 # 中文疑问词/连接虚词切分正则（用于查询侧去噪与双侧轻度虚词切分）
 _CJK_QUERY_NOISE_RE = re.compile(
@@ -81,30 +156,103 @@ _CJK_QUERY_NOISE_RE = re.compile(
 _CJK_DOC_PARTICLE_RE = re.compile(r"[的了吗呢啊吧]")
 
 
-# 对单个英文词执行轻量词干与不规则动词归一化（零依赖，保护 macos 等非复数词尾）
+# 判断英文词指定下标字符是否为辅音（y 位于词首或元音后按辅音处理，遵循 Porter 音节判定）
+def _is_en_consonant(word: str, index: int) -> bool:
+    ch = word[index]
+    if ch in _EN_VOWELS:
+        return False
+    if ch == "y":
+        return index == 0 or not _is_en_consonant(word, index - 1)
+    return True
+
+
+# 计算英文词干的 Porter 音节度量 m（VC 切换次数），用于区分短 CVCe 词与多音节哑音 e 词
+def _en_stem_measure(stem: str) -> int:
+    measure = 0
+    in_vowel = False
+    for idx in range(len(stem)):
+        if _is_en_consonant(stem, idx):
+            if in_vowel:
+                measure += 1
+                in_vowel = False
+        else:
+            in_vowel = True
+    return measure
+
+
+# 判断英文词干是否包含至少一个元音（防止 string/spring 等无元音前缀被误切 -ing/-ed）
+def _has_en_vowel(stem: str) -> bool:
+    return any(not _is_en_consonant(stem, idx) for idx in range(len(stem)))
+
+
+# 判断英文词干是否以短 CVC 音节收尾（排除末尾 w/x/y），用于还原 hope/note/live 等词尾哑音 e
+def _ends_en_cvc(stem: str) -> bool:
+    length = len(stem)
+    if length < 3:
+        return False
+    return (
+        _is_en_consonant(stem, length - 1)
+        and not _is_en_consonant(stem, length - 2)
+        and _is_en_consonant(stem, length - 3)
+        and stem[-1] not in {"w", "x", "y"}
+    )
+
+
+# 剥离 -ed/-ing 后按 Porter Step 1b 规则还原双辅音与短 CVC 哑音 e（防止 hoped/hopped、noted/not、used/us 撞词）
+def _restore_en_inflected_stem(stem: str) -> str:
+    if len(stem) >= 3 and stem[-1] == stem[-2] and stem[-1] not in {"s", "l", "z"}:
+        return stem[:-1]
+    if stem.endswith(("at", "bl", "iz")) or (_en_stem_measure(stem) == 1 and _ends_en_cvc(stem)) or stem == "us":
+        return stem + "e"
+    return stem
+
+
+# 对单个英文词执行零依赖轻量词干与词形归一化（保护 <=3 字母缩写及 macos/nodejs 等专有词尾，统一哑音 e 与规则后缀）
 def _normalize_en_word(word: str) -> str:
     if word in EN_IRREGULAR_LEMMAS:
-        return EN_IRREGULAR_LEMMAS[word]
-    if len(word) <= 3 or word.isdigit():
-        return word
-    if word.endswith("ies") and len(word) >= 5:
-        return word[:-3] + "y"
-    if word.endswith("ied") and len(word) >= 5:
-        return word[:-3] + "y"
-    if word.endswith("ing") and len(word) >= 6:
-        stem = word[:-3]
-        if len(stem) >= 3 and stem[-1] == stem[-2] and stem[-1] not in {"s", "l", "z"}:
-            stem = stem[:-1]
-        return stem
-    if word.endswith("ed") and len(word) >= 5:
-        stem = word[:-2]
-        if len(stem) >= 3 and stem[-1] == stem[-2] and stem[-1] not in {"s", "l", "z"}:
-            stem = stem[:-1]
-        return stem
-    if word.endswith(("ches", "shes", "xes", "zes", "sses")) and len(word) >= 6:
-        return word[:-2]
-    if word.endswith("s") and not word.endswith(("ss", "us", "is", "os", "as", "js", "ts", "rs")):
-        return word[:-1]
+        word = EN_IRREGULAR_LEMMAS[word]
+    else:
+        # 长度 <=3 的词天然保护 js/ts/rs/go 等短标识与缩写，纯数字直接透传
+        if len(word) <= 3 or word.isdigit():
+            return word
+        # 1. 复数与第三人称单数（不再误豁免 4+ 字母 -ts/-rs 常规复数如 projects/users，仍保护 macos/nodejs/redis 等）
+        if word.endswith("ies") and len(word) >= 5:
+            word = word[:-3] + "y"
+        elif word.endswith(("ches", "shes", "xes", "zes", "sses")) and len(word) >= 6:
+            word = word[:-2]
+        elif word.endswith("s") and not word.endswith(("ss", "us", "is", "os", "as", "js")):
+            word = word[:-1]
+
+        # 2. 规则过去式与现在分词（校验词干含元音并保护 speed/need/proceed 等 -eed 原形词不落入 -ed 分支）
+        if word.endswith("ied") and len(word) >= 5:
+            word = word[:-3] + "y"
+        elif word.endswith("eed"):
+            if word in {"agreed", "freed"} or (len(word) >= 6 and word.endswith(("teed", "reed"))):
+                word = word[:-1]
+        elif word.endswith("ing") and len(word) >= 5:
+            stem = word[:-3]
+            if _has_en_vowel(stem):
+                word = _restore_en_inflected_stem(stem)
+        elif word.endswith("ed") and len(word) >= 4:
+            stem = word[:-2]
+            if _has_en_vowel(stem):
+                word = _restore_en_inflected_stem(stem)
+
+        # 3. 通用拉丁派生后缀归一化（如 organization/organize、creation/create、adoption/adopt、injury/injure）
+        if word.endswith("ization") and len(word) >= 10:
+            word = word[:-5]
+        elif word.endswith("ation") and len(word) >= 8 and word not in {"station", "ration"}:
+            word = word[:-3]
+        elif word.endswith(("ction", "ption")) and len(word) >= 7:
+            word = word[:-3]
+        elif word.endswith(("ury", "iry")) and len(word) >= 6:
+            word = word[:-1]
+
+    # 4. 统一裁剪多音节与非 CVC 词尾哑音 e（Porter Step 5a）：使 practice/practiced、create/created、choose/choosing 归同词干
+    if len(word) >= 4 and word.endswith("e") and not word.endswith(("ee", "ye", "oe", "ie")):
+        stem = word[:-1]
+        if _en_stem_measure(stem) > 1 or (_en_stem_measure(stem) == 1 and not _ends_en_cvc(stem)):
+            word = stem
     return word
 
 

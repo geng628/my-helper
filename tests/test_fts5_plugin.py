@@ -344,9 +344,320 @@ async def test_fts5_retriever_cancel_mid_sync_and_deferred_close_no_corruption(t
 
         assert idx_obj.fingerprints == {}
         assert idx_obj.file_lines == {}
+        assert idx_obj.doc_entries == {}
+        assert idx_obj.term_to_perm_docs == {}
+        assert idx_obj.term_to_timed_docs == {}
         assert idx_obj.conn.execute("SELECT COUNT(*) FROM chunks_meta").fetchone()[0] == 0
     finally:
         idx_obj.close()
+
+
+# 测试文档级+行级两层融合：实体/时间/主题分布在文档不同行时应稳压仅单行高分撞词的干扰文档
+def test_fts5_hierarchical_doc_line_fusion_ranks_cross_line_above_single_line_decoy(tmp_path: Path) -> None:
+    from plugins.fts5_retriever import FTS5Retriever
+
+    data_dir = tmp_path / "data"
+    mem_dir = data_dir / "memory"
+    mem_dir.mkdir(parents=True)
+
+    # 正主文档（中性文件名与标题）：实体/年份与主题分散在相隔 10 行的不同正文行
+    padding = "\n".join(f"- 常规例会记录第 {i} 项：核对日常监控指标与告警阈值。" for i in range(1, 11))
+    (mem_dir / "alpha_record.md").write_text(
+        "# 年度项目纪要\n"
+        "- [2026-08] Mercury 核心团队启动年度稳定性治理项目。\n"
+        f"{padding}\n"
+        "- 最终结论：落地异地双活主备切换方案应对突发流量。\n",
+        encoding="utf-8",
+    )
+    # 干扰文档：标题与正文同句重叠命中“双活主备”（单行局部强度高于正主任意单行），但整篇缺 Mercury 与 2026
+    (mem_dir / "beta_manual.md").write_text(
+        "# 双活主备运维手册\n"
+        "- 异地双活主备切换方案是高可用演练的常见备选架构。\n"
+        "- 日常巡检需检查磁盘水位与备份任务。\n",
+        encoding="utf-8",
+    )
+    # 填充背景文档使总块数 >= 10，走完整 BM25 门控与 IDF 路径
+    for idx in range(5):
+        (mem_dir / f"filler_{idx}.md").write_text(
+            f"# 背景文档 {idx}\n"
+            f"- 常规记录 {idx}：检查数据库连接池与日志轮转。\n"
+            f"- 常规记录 {idx} 补充：同步依赖版本与静态检查。\n",
+            encoding="utf-8",
+        )
+
+    retriever = FTS5Retriever()
+    memory = MemoryStore(data_dir, create_dirs=False, retriever=retriever)
+    try:
+        hits = memory.search_hits("Mercury 2026 双活主备", limit=5, today=date(2026, 11, 20))
+        assert hits
+        assert hits[0].path == "data/memory/alpha_record.md"
+        # 单文件内合并两个非相邻互补窗口，同时包含实体/年份与主题结论
+        assert "Mercury" in hits[0].snippet
+        assert "双活主备" in hits[0].snippet
+        assert "\n  ...\n" in hits[0].snippet
+    finally:
+        retriever.close()
+
+
+# 测试过期行绝对禁止参与文档级加分、绝不让全过期文档借标题复活、且绝不泄露进合并后的多窗口摘要
+def test_fts5_expired_lines_never_boost_doc_score_or_leak_into_merged_snippet(tmp_path: Path) -> None:
+    from plugins.fts5_retriever import FTS5Retriever
+
+    data_dir = tmp_path / "data"
+    mem_dir = data_dir / "memory"
+    mem_dir.mkdir(parents=True)
+
+    # 1. 含已过期行的混合文档：实体 Orion 永久存在，但主题 quantumrouter 与机密词位于已过期行
+    (mem_dir / "mixed_timeline.md").write_text(
+        "# 团队记录\n"
+        "- [2026-10-01] Orion 网关首批灰度指标已归档。\n"
+        "- [2026-10-02] 普通上下文说明行一。\n"
+        "- [2026-10-03] 过期机密条目 SECRET_LEAK_GUARD quantumrouter (until: 2026-10-15)\n"
+        "- [2026-10-04] 普通上下文说明行二。\n"
+        "- [2026-10-05] Orion 网关二期压测报告已完成。\n"
+        "- [2026-10-06] 常规收尾备忘。\n",
+        encoding="utf-8",
+    )
+    # 2. 对照文档（不含过期行，永久有效词频略高于 mixed_timeline）：若过期行泄露进文档级加分则会被反超
+    (mem_dir / "peer_active_only.md").write_text(
+        "# 团队记录\n"
+        "- [2026-10-01] Orion 网关首批灰度指标已归档。\n"
+        "- [2026-10-02] Orion 网关常规巡检状态正常。\n"
+        "- [2026-10-05] Orion 网关二期压测报告已完成。\n"
+        "- [2026-10-06] 常规收尾备忘。\n",
+        encoding="utf-8",
+    )
+    # 3. 干净有效文档：永久行同时覆盖实体 Orion 与主题 quantumrouter
+    (mem_dir / "clean_active.md").write_text(
+        "# 架构方案\n"
+        "- [2026-11-01] Orion 核心链路正式启用 quantumrouter 动态路由。\n",
+        encoding="utf-8",
+    )
+    # 4. 全过期文档：标题含关键词，但唯一正文行已过期，过期后绝不可借标题或文档级索引复活
+    (mem_dir / "all_expired_only.md").write_text(
+        "# 星舰发射演练计划\n"
+        "- [2026-10-01] 星舰发射演练计划现场彩排 (until: 2026-10-15)\n",
+        encoding="utf-8",
+    )
+    # 5. 跨行限时文档：有效期内可跨行融合，过期后对应限时词立即从文档级与行级退出
+    (mem_dir / "timed_crossline.md").write_text(
+        "# Cobalt 迁移备忘\n"
+        "- [2026-11-01] Cobalt 集群准备跨机房迁移。\n"
+        "- [2026-11-02] 填充行 A。\n"
+        "- [2026-11-03] 填充行 B。\n"
+        "- [2026-11-04] 填充行 C。\n"
+        "- [2026-11-05] 填充行 D。\n"
+        "- [2026-11-06] 临时切换端口 7443 仅用于演练 (until: 2026-11-25)\n",
+        encoding="utf-8",
+    )
+
+    retriever = FTS5Retriever()
+    memory = MemoryStore(data_dir, create_dirs=False, retriever=retriever)
+    try:
+        ref_day = date(2026, 11, 20)
+        # (a) 已过期词单独搜索必须 0 命中
+        assert memory.search_hits("SECRET_LEAK_GUARD", limit=5, today=ref_day) == []
+
+        # (b) 混合文档里的已过期词 quantumrouter 绝不得参与文档级加分：
+        #     clean_active 首位，且有效词频更高的 peer_active_only 必须严格高于 mixed_timeline
+        hits_q = memory.search_hits("Orion quantumrouter", limit=5, today=ref_day)
+        assert hits_q and hits_q[0].path == "data/memory/clean_active.md"
+        score_by_path = {h.path: h.score for h in hits_q}
+        assert "data/memory/peer_active_only.md" in score_by_path
+        assert "data/memory/mixed_timeline.md" in score_by_path
+        assert score_by_path["data/memory/peer_active_only.md"] > score_by_path["data/memory/mixed_timeline.md"]
+        assert all("SECRET_LEAK_GUARD" not in h.snippet for h in hits_q)
+
+        # (c) 命中 mixed_timeline.md 两侧有效行并合并窗口时，夹在中间的已过期行绝不能泄露进 snippet
+        hits_orion = memory.search_hits("Orion 网关灰度压测", limit=5, today=ref_day)
+        mixed_hits = [h for h in hits_orion if h.path == "data/memory/mixed_timeline.md"]
+        assert len(mixed_hits) == 1
+        assert "首批灰度" in mixed_hits[0].snippet
+        assert "二期压测" in mixed_hits[0].snippet
+        assert "SECRET_LEAK_GUARD" not in mixed_hits[0].snippet
+        assert "quantumrouter" not in mixed_hits[0].snippet
+
+        # (d) 全过期文档：截止当日可命中，次日必须完全消失（标题不得让其复活）
+        assert memory.search_hits("星舰发射演练计划", limit=5, today=date(2026, 10, 15))
+        assert memory.search_hits("星舰发射演练计划", limit=5, today=date(2026, 10, 16)) == []
+
+        # (e) 跨行限时文档：有效期内跨行融合命中，过期后 7443 立刻失效且绝不泄露
+        active_timed = memory.search_hits("Cobalt 7443", limit=5, today=date(2026, 11, 20))
+        assert active_timed and active_timed[0].path == "data/memory/timed_crossline.md"
+        assert "7443" in active_timed[0].snippet
+        assert memory.search_hits("7443", limit=5, today=date(2026, 11, 26)) == []
+        expired_timed = memory.search_hits("Cobalt 7443", limit=5, today=date(2026, 11, 26))
+        assert all("7443" not in h.snippet for h in expired_timed)
+    finally:
+        retriever.close()
+
+
+# 测试单文件严格仅占 1 个 Top-K 槽位，以及单文件内多高分窗口的互补选取、重叠区间合并与省略号分隔
+def test_fts5_single_slot_per_file_and_merged_multi_snippet_windows(tmp_path: Path) -> None:
+    from plugins.fts5_retriever import FTS5Config, FTS5Retriever
+
+    data_dir = tmp_path / "data"
+    mem_dir = data_dir / "memory"
+    mem_dir.mkdir(parents=True)
+
+    # 长文档：第 3 行命中首段关键句，中间隔 15 行无关日志，第 20 行命中第二段互补关键句
+    filler = "\n".join(f"- 过程日志第 {i} 行：记录常规心跳状态。" for i in range(1, 16))
+    (mem_dir / "long_doc.md").write_text(
+        "# 架构演进笔记\n"
+        "- 背景说明。\n"
+        "- 第一阶段：Apollo 调度器引入增量快照机制。\n"
+        "- 补充说明一。\n"
+        f"{filler}\n"
+        "- 第二阶段：Apollo 最终切换至零停机蓝绿发布。\n"
+        "- 收尾记录。\n",
+        encoding="utf-8",
+    )
+    # 紧邻重叠窗口测试文档：第 3 行与第 6 行窗口 [1..5] 和 [4..8] 重叠，合并后应无缝连续无 ...
+    (mem_dir / "adjacent_doc.md").write_text(
+        "# 重叠窗口验证\n"
+        "- 序言行。\n"
+        "- Helios 模块启用压缩索引。\n"
+        "- 中间过渡行一。\n"
+        "- 中间过渡行二。\n"
+        "- Helios 模块补充限流保护。\n"
+        "- 结尾行。\n",
+        encoding="utf-8",
+    )
+    # 另两篇同主题文档：验证 long_doc 绝不重复占坑挤出 Top-3
+    (mem_dir / "peer_a.md").write_text(
+        "# 协同文档 A\n"
+        "- Apollo 调度器在灰度环境完成增量快照验证。\n",
+        encoding="utf-8",
+    )
+    (mem_dir / "peer_b.md").write_text(
+        "# 协同文档 B\n"
+        "- Apollo 蓝绿发布脚本已归档至运维仓库。\n",
+        encoding="utf-8",
+    )
+
+    retriever_2 = FTS5Retriever(FTS5Config(max_hits_per_file=2))
+    retriever_1 = FTS5Retriever(FTS5Config(max_hits_per_file=1))
+    mem_2 = MemoryStore(data_dir, create_dirs=False, retriever=retriever_2)
+    mem_1 = MemoryStore(data_dir, create_dirs=False, retriever=retriever_1)
+    try:
+        # 1. limit=3 时三篇相关文档各占 1 槽，绝不出现同文件重复占坑
+        hits = mem_2.search_hits("Apollo 增量快照 蓝绿发布", limit=3, today=date(2026, 11, 20))
+        paths = [h.path for h in hits]
+        assert len(paths) == 3
+        assert len(set(paths)) == 3
+        assert set(paths) == {
+            "data/memory/long_doc.md",
+            "data/memory/peer_a.md",
+            "data/memory/peer_b.md",
+        }
+
+        # 2. long_doc 单条结果合并两个非相邻高分窗口并以 "  ..." 分隔
+        long_hit = next(h for h in hits if h.path == "data/memory/long_doc.md")
+        assert "增量快照" in long_hit.snippet
+        assert "蓝绿发布" in long_hit.snippet
+        assert "\n  ...\n" in long_hit.snippet
+
+        # 3. max_hits_per_file=1 时仅输出单个主窗口，不含省略号分隔符
+        hits_single_win = mem_1.search_hits("Apollo 增量快照 蓝绿发布", limit=3, today=date(2026, 11, 20))
+        long_single = next(h for h in hits_single_win if h.path == "data/memory/long_doc.md")
+        assert "\n  ...\n" not in long_single.snippet
+
+        # 4. 重叠窗口合并后应为单一连续区间，无省略号且行号严格递增不重复
+        adj_hits = mem_2.search_hits("Helios 压缩索引 限流保护", limit=3, today=date(2026, 11, 20))
+        assert adj_hits and adj_hits[0].path == "data/memory/adjacent_doc.md"
+        assert "压缩索引" in adj_hits[0].snippet
+        assert "限流保护" in adj_hits[0].snippet
+        assert "\n  ...\n" not in adj_hits[0].snippet
+        line_nums = [int(line.strip().split(":", 1)[0]) for line in adj_hits[0].snippet.splitlines()]
+        assert line_nums == sorted(set(line_nums))
+    finally:
+        retriever_2.close()
+        retriever_1.close()
+
+
+# 测试通用英语词干归一化一致性、技术标识符/短词保护与跨行负例零误召回
+def test_english_stemming_consistency_identifier_protection_and_zero_false_positives(tmp_path: Path) -> None:
+    from personal_assistant.shared.text_search import tokenize_text
+    from plugins.fts5_retriever import FTS5Retriever
+
+    # 1. 同族词形归一化一致（哑音 e、-ed/-ing、-ts/-rs 复数、常见派生与不规则动词）
+    equivalent_groups = [
+        ("practice", "practices", "practiced", "practicing"),
+        ("create", "creates", "created", "creating"),
+        ("configure", "configures", "configured", "configuring"),
+        ("cache", "caches", "cached", "caching"),
+        ("merge", "merges", "merged", "merging"),
+        ("live", "lives", "lived", "living"),
+        ("move", "moves", "moved", "moving"),
+        ("use", "uses", "used", "using"),
+        ("make", "makes", "made", "making"),
+        ("write", "writes", "wrote", "written", "writing"),
+        ("choose", "chooses", "chose", "chosen", "choosing"),
+        ("leave", "leaves", "left", "leaving"),
+        ("injure", "injured", "injuring", "injury", "injuries"),
+        ("expire", "expired", "expiring", "expiry"),
+        ("adopt", "adopted", "adopting", "adoption"),
+        ("organize", "organized", "organizing", "organization"),
+        ("project", "projects"),
+        ("user", "users"),
+        ("server", "servers"),
+        ("agree", "agreed"),
+        ("teach", "taught"),
+        ("grow", "grew", "grown"),
+        ("break", "broke", "broken"),
+    ]
+    for group in equivalent_groups:
+        stems = [tokenize_text(word, for_query=True) for word in group]
+        assert all(len(s) == 1 for s in stems), f"词形组 {group} 分词长度异常：{stems}"
+        assert len({s[0] for s in stems}) == 1, f"词形组 {group} 未归一化到同一词干：{stems}"
+
+    # 2. 保护代码标识符、短扩展名、-eed 原形词与易碰撞短词，绝不把 note/theme 误裁为停用词
+    for protected in ("macos", "js", "ts", "rs", "nodejs", "redis", "atlas", "status", "string", "spring", "speed", "need", "feed", "seed", "proceed"):
+        assert tokenize_text(protected, for_query=False) == [protected]
+    assert tokenize_text("note noted noting", for_query=True) == ["note", "note", "note"]
+    assert tokenize_text("theme themes", for_query=True) == ["theme", "theme"]
+    assert tokenize_text("hope hoped", for_query=True) != tokenize_text("hop hopped", for_query=True)
+    assert tokenize_text("care cared", for_query=True) != tokenize_text("car cars", for_query=True)
+    assert tokenize_text("plan planned", for_query=True) != tokenize_text("plane planes", for_query=True)
+
+    # 3. 端到端检索验证词形匹配召回 + 跨行高相似负例零误召回 + 删除文件后倒排干净移除
+    data_dir = tmp_path / "data"
+    mem_dir = data_dir / "memory"
+    mem_dir.mkdir(parents=True)
+    morph_doc = mem_dir / "journal.md"
+    morph_doc.write_text(
+        "# Weekly Engineering Journal\n"
+        "- Yesterday users practiced incident drills after servers were configured.\n"
+        "- One runner injured an ankle while creating new trail maps.\n"
+        "- Atlas gateway listens on port 9092 with SQLite WAL mode.\n",
+        encoding="utf-8",
+    )
+    for idx in range(5):
+        (mem_dir / f"bg_{idx}.md").write_text(
+            f"# Background {idx}\n"
+            f"- Routine check {idx}: verify backup snapshots and disk quota.\n"
+            f"- Routine note {idx}: keep logs clean and readable.\n",
+            encoding="utf-8",
+        )
+
+    retriever = FTS5Retriever()
+    memory = MemoryStore(data_dir, create_dirs=False, retriever=retriever)
+    try:
+        h1 = memory.search_hits("user practice server configure", limit=3)
+        assert h1 and h1[0].path == "data/memory/journal.md"
+        h2 = memory.search_hits("ankle injury create trail", limit=3)
+        assert h2 and h2[0].path == "data/memory/journal.md"
+
+        # 跨行负例：仅 1 个常见词 Atlas 命中，其余全 OOV 词，必须 0 误召回
+        assert memory.search_hits("Atlas Redis sentinel quorum password failover", limit=5) == []
+        # 纯 OOV 负例必须 0 误召回
+        assert memory.search_hits("quantum superconducting cryogenic qubit calibration", limit=5) == []
+
+        # 删除文件后增量同步应彻底清理文档级倒排表，避免幽灵召回
+        morph_doc.unlink()
+        assert memory.search_hits("ankle injury create trail", limit=3) == []
+    finally:
+        retriever.close()
 
 
 # 测试 AssistantApp 与 eval CLI 支持按配置或 --retriever 参数无缝切换 fts5_bm25 与 linear
