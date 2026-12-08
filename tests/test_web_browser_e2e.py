@@ -310,6 +310,7 @@ async def _launch_headless_chrome(
         "--no-first-run",
         "--no-default-browser-check",
         "--disable-gpu",
+        "--disable-dev-shm-usage",
         "--no-sandbox",
         "--disable-extensions",
         "--disable-background-networking",
@@ -327,10 +328,13 @@ async def _launch_headless_chrome(
     try:
         assert proc.stderr is not None
         browser_ws_url = ""
-        deadline = time.monotonic() + 10.0
+        deadline = time.monotonic() + 25.0
         while time.monotonic() < deadline:
             remaining = max(0.05, deadline - time.monotonic())
-            raw_line = await asyncio.wait_for(proc.stderr.readline(), timeout=remaining)
+            try:
+                raw_line = await asyncio.wait_for(proc.stderr.readline(), timeout=remaining)
+            except TimeoutError:
+                break
             if not raw_line:
                 break
             line = raw_line.decode("utf-8", errors="replace").strip()
