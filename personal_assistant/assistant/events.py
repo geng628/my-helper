@@ -168,6 +168,7 @@ __all__ = [
     "TurnStarted",
     "WatchAction",
     "WatchSignal",
+    "mask_opaque_chat_id",
     "sanitize_event_for_broadcast",
 ]
 
@@ -245,10 +246,11 @@ def _build_opaque_prefix_re(prefixes: tuple[str, ...]) -> re.Pattern[str] | None
     return re.compile(r"(?<![A-Za-z0-9])(" + joined + r""")[^\s"'`,;)\]}<>]+""")
 
 
-# 将不透明外部会话标识脱敏为保留前缀的占位串，彻底隐去真实用户或群聊编号
-def _mask_opaque_chat_id(chat_id: str, prefixes: tuple[str, ...]) -> str:
-    for prefix in prefixes:
-        if prefix and chat_id.startswith(prefix):
+# 将不透明外部会话标识脱敏为保留前缀的占位串，彻底隐去真实用户或群聊编号（最长前缀优先）
+def mask_opaque_chat_id(chat_id: str, prefixes: Iterable[str] = ()) -> str:
+    ordered = sorted({str(p) for p in prefixes if p}, key=len, reverse=True)
+    for prefix in ordered:
+        if chat_id.startswith(prefix):
             return f"{prefix}***"
     if ":" in chat_id:
         head, _ = chat_id.split(":", 1)
@@ -632,11 +634,11 @@ def sanitize_event_for_broadcast(
         if not text:
             return text
         if _should_scrub_chat_id(text, prefixes, is_opaque_chat_id):
-            return _mask_opaque_chat_id(text, prefixes)
+            return mask_opaque_chat_id(text, prefixes)
         scrubbed = prefix_re.sub(r"\1***", text) if prefix_re is not None else text
         if is_opaque_chat_id is not None:
             scrubbed = _TOKEN_SCAN_RE.sub(
-                lambda m: _mask_opaque_chat_id(m.group(0), prefixes)
+                lambda m: mask_opaque_chat_id(m.group(0), prefixes)
                 if is_opaque_chat_id(m.group(0))
                 else m.group(0),
                 scrubbed,
@@ -667,7 +669,7 @@ def sanitize_event_for_broadcast(
                     safe_key = _sanitize_str(raw_key)
                     if _is_chat_id_key(raw_key) and isinstance(raw_v, str):
                         if _should_scrub_chat_id(raw_v, prefixes, is_opaque_chat_id):
-                            out[safe_key] = _mask_opaque_chat_id(raw_v, prefixes)
+                            out[safe_key] = mask_opaque_chat_id(raw_v, prefixes)
                         else:
                             out[safe_key] = _sanitize_str(raw_v)
                         continue
@@ -677,7 +679,7 @@ def sanitize_event_for_broadcast(
                             if isinstance(item, str) and _should_scrub_chat_id(
                                 item, prefixes, is_opaque_chat_id
                             ):
-                                scrubbed_ids.append(_mask_opaque_chat_id(item, prefixes))
+                                scrubbed_ids.append(mask_opaque_chat_id(item, prefixes))
                             else:
                                 scrubbed_ids.append(_sanitize_node(item, ancestors))
                         out[safe_key] = scrubbed_ids
