@@ -476,3 +476,96 @@ async def test_internal_turn_cancelled_error_keeps_consumer_alive_and_runs_queue
         await asyncio.wait_for(fb, timeout=1.0)
     assert mb.is_busy() is False
     await mb.aclose()
+
+
+# 验证 SessionMailbox / SessionMailboxManager.abort_and_wait：空闲快返、流中取消、shielded 边界等待、中止通知回收与选择性取消
+async def test_session_mailbox_abort_and_wait_midstream_shielded_and_notify_drain() -> None:
+    bus = EventBus()
+    turn_errors: list[TurnError] = []
+
+    # 收集总线收到的 TurnError，验证 abort_and_wait 返回前已完成中止通知广播
+    async def _on_err(ev: BaseEvent) -> None:
+        if isinstance(ev, TurnError):
+            await asyncio.sleep(0.01)
+            turn_errors.append(ev)
+
+    bus.subscribe(TurnError, _on_err)
+
+    active_started = asyncio.Event()
+    shield_entered = asyncio.Event()
+    release_shield = asyncio.Event()
+    completed: list[str] = []
+
+    # 模拟普通流中阻塞、shielded 不可打断收尾及常规回合三类执行体
+    async def executor(msg: InboundMessage) -> None:
+        if msg.correlation_id == "stream-block":
+            active_started.set()
+            await asyncio.Future()
+        elif msg.correlation_id == "shielded-turn":
+            shield_entered.set()
+
+            # 不可半途取消的屏蔽落库子任务
+            async def _shielded_commit() -> None:
+                await release_shield.wait()
+                completed.append(msg.correlation_id)
+
+            commit_task = asyncio.create_task(_shielded_commit())
+            while True:
+                try:
+                    await asyncio.shield(commit_task)
+                    return
+                except asyncio.CancelledError:
+                    if commit_task.done():
+                        return
+        else:
+            completed.append(msg.correlation_id)
+
+    mgr = SessionMailboxManager(executor, bus=bus)
+    try:
+        # 1. 不存在/空闲会话立即返回 False
+        assert await mgr.abort_and_wait("nonexistent") is False
+
+        # 2. 流中在途 + 排队消息：abort_and_wait 清空队列、取消在途并等待 mailbox-abort-notify 全部落地
+        f_stream = mgr.dispatch(_msg("s1", "m1", correlation_id="stream-block"))
+        f_q = mgr.dispatch(_msg("s1", "m2", correlation_id="queued-1"))
+        await asyncio.wait_for(active_started.wait(), timeout=1.0)
+        assert await mgr.abort_and_wait("s1", reason="开启新对话", clear_pending=True) is True
+        assert f_stream.done() and f_q.done()
+        assert mgr.is_busy("s1") is False
+        assert {ev.correlation_id for ev in turn_errors} == {"stream-block", "queued-1"}
+
+        # 3. 已进入 shielded commit 阶段 + 排队消息：abort_and_wait 必须等待屏蔽落库完结，同时立即清退排队消息
+        turn_errors.clear()
+        f_shield = mgr.dispatch(_msg("s1", "m3", correlation_id="shielded-turn"))
+        f_q2 = mgr.dispatch(_msg("s1", "m4", correlation_id="queued-2"))
+        await asyncio.wait_for(shield_entered.wait(), timeout=1.0)
+
+        wait_task = asyncio.create_task(
+            mgr.abort_and_wait("s1", reason="开启新对话", clear_pending=True)
+        )
+        await asyncio.sleep(0.02)
+        assert not wait_task.done()
+        with pytest.raises(TurnAbortedError):
+            await asyncio.wait_for(f_q2, timeout=1.0)
+
+        release_shield.set()
+        assert await asyncio.wait_for(wait_task, timeout=1.0) is True
+        await asyncio.wait_for(f_shield, timeout=1.0)
+        assert completed == ["shielded-turn"]
+        assert mgr.is_busy("s1") is False
+
+        # 4. target_correlation_id 不匹配时不误杀且不阻塞；clear_pending=False 时只等当前回合不阻塞后续排队回合
+        active_started.clear()
+        f_a = mgr.dispatch(_msg("s1", "m5", correlation_id="stream-block"))
+        f_b = mgr.dispatch(_msg("s1", "m6", correlation_id="normal-after"))
+        await asyncio.wait_for(active_started.wait(), timeout=1.0)
+        assert await mgr.abort_and_wait("s1", target_correlation_id="other-id", clear_pending=False) is False
+        assert not f_a.done()
+        assert await mgr.abort_and_wait("s1", clear_pending=False) is True
+        with pytest.raises(TurnAbortedError):
+            await asyncio.wait_for(f_a, timeout=1.0)
+        await asyncio.wait_for(f_b, timeout=1.0)
+        assert "normal-after" in completed
+    finally:
+        await mgr.aclose()
+        await bus.aclose()

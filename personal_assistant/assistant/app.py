@@ -1098,8 +1098,13 @@ class AssistantApp:
         if chat_id is not None:
             await self.state.reset_compaction_degraded(chat_id)
 
-    # 开启指定会话的全新空白上下文：先取消在途后台压缩防陈旧摘要倒灌，再原子推进压缩游标并清空摘要，最后刷新系统提示词与观测状态
+    # 开启指定会话的全新空白上下文：先中止并等待在途回合与排队消息退场，再取消在途后台压缩防旧摘要倒灌，接着原子推进压缩游标并清空摘要，最后刷新系统提示词与观测状态
     async def start_new_session(self, chat_id: str) -> int:
+        await self.mailbox_manager.abort_and_wait(
+            chat_id,
+            reason="用户已开启新对话",
+            clear_pending=True,
+        )
         await self.background_compactor.cancel_session(chat_id)
         cleared_until = await self.state.clear_session_context(chat_id)
         await self.reset_session_prompt(chat_id)
