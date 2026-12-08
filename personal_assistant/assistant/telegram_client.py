@@ -24,12 +24,15 @@ from personal_assistant.assistant.channels.telegram_config import (
     _validate_proxy_url,
     redact_telegram_token as _config_redact_telegram_token,
 )
+from personal_assistant.assistant.channels.telegram_format import (
+    TELEGRAM_MAX_MESSAGE_LEN,
+    render_telegram_html_chunks,
+)
 from personal_assistant.shared.primitives import (
     require_non_negative_float,
     require_positive_int,
 )
 
-TELEGRAM_MAX_MESSAGE_LEN = 4096
 TELEGRAM_MAX_CAPTION_LEN = 1024
 TELEGRAM_MAX_PHOTO_BYTES = 10 * 1024 * 1024
 MAX_TELEGRAM_JSON_RESPONSE_BYTES = 16 * 1024 * 1024
@@ -472,21 +475,69 @@ class TelegramClient:
             raise TelegramAPIError("Telegram getUpdates 返回格式异常。", method="getUpdates")
         return [item for item in result if isinstance(item, dict)]
 
-    # 异步发送文本消息，超长内容自动按 <= 4096 字符顺序分段发送，返回已发送消息列表
+    # 异步发送文本消息，支持可选 parse_mode；超长内容自动按 <= 4096 字符顺序分段发送，返回已发送消息列表
     async def send_message(
         self,
         chat_id: str | int,
         text: str,
+        *,
+        parse_mode: str | None = None,
     ) -> list[dict[str, object]]:
         chunks = split_telegram_message(text)
         if not chunks:
             return []
         sent: list[dict[str, object]] = []
+        clean_mode = str(parse_mode).strip() if parse_mode is not None else ""
         for chunk in chunks:
-            res = await self.call(
-                "sendMessage",
-                {"chat_id": str(chat_id), "text": chunk},
-            )
+            payload: dict[str, object] = {"chat_id": str(chat_id), "text": chunk}
+            if clean_mode:
+                payload["parse_mode"] = clean_mode
+            res = await self.call("sendMessage", payload)
+            if isinstance(res, dict):
+                sent.append(res)
+        return sent
+
+    # 异步发送 Markdown 富文本消息：按块安全渲染为 Telegram HTML 分段发送，仅 HTTP 400 时降级纯文本重发
+    async def send_formatted_message(
+        self,
+        chat_id: str | int,
+        text: str,
+        *,
+        footer_html: str = "",
+        footer_plain: str = "",
+    ) -> list[dict[str, object]]:
+        chunks = render_telegram_html_chunks(
+            text,
+            max_len=TELEGRAM_MAX_MESSAGE_LEN,
+            footer_html=footer_html,
+            footer_plain=footer_plain,
+        )
+        if not chunks:
+            return []
+        sent: list[dict[str, object]] = []
+        target_chat = str(chat_id)
+        for html_chunk, plain_chunk in chunks:
+            try:
+                res = await self.call(
+                    "sendMessage",
+                    {
+                        "chat_id": target_chat,
+                        "text": html_chunk,
+                        "parse_mode": "HTML",
+                    },
+                )
+            except TelegramAPIError as exc:
+                if exc.status_code != 400:
+                    raise
+                # 仅 HTTP 400（典型为 Telegram 拒绝 HTML 解析）退回纯文本防吞消息，401/403/429/500 与网络错照常上抛
+                fallback_text = plain_chunk.strip() or html_chunk
+                res = await self.call(
+                    "sendMessage",
+                    {
+                        "chat_id": target_chat,
+                        "text": fallback_text,
+                    },
+                )
             if isinstance(res, dict):
                 sent.append(res)
         return sent

@@ -429,6 +429,7 @@ class OutboundMessage(BaseEvent):
     files: tuple[OutboundFile, ...] = ()
     origin_channel_id: str = ""
     mirror_proactive: bool = False
+    cache: Mapping[str, object] = field(default_factory=_empty_mapping)
 
 
 # 出站/观测事件：单回合结束后的完整脱敏汇总与缓存/遥测元数据
