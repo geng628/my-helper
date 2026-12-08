@@ -957,7 +957,9 @@ def test_cli_main_closes_app_and_handles_repl_error(
 
     closed_cli: list[bool] = []
 
-    # 首次调用抛错、第二次调用正常返回文本的纯异步测试模型
+    flaky_contexts: list[Context] = []
+
+    # 首次调用抛错、后续调用正常返回文本并记录输入 Context 的纯异步测试模型
     class _FlakyCliLLM:
         last_usage = None
 
@@ -965,13 +967,14 @@ def test_cli_main_closes_app_and_handles_repl_error(
         def __init__(self) -> None:
             self.calls = 0
 
-        # 首次模拟网络超时异常，二次流式产出正常回复
+        # 首次模拟网络超时异常，后续流式产出正常回复
         async def stream(
             self,
             context: Context,
             options: StreamOptions | None = None,
         ) -> AsyncIterator[AssistantMessageEvent]:
-            del context, options
+            del options
+            flaky_contexts.append(context)
             self.calls += 1
             if self.calls == 1:
                 raise RuntimeError("network timeout simulated")
@@ -1002,7 +1005,7 @@ def test_cli_main_closes_app_and_handles_repl_error(
         monkeypatch.setattr(app, "aclose", _tracked_aclose)
         return app
 
-    inputs = iter(["/status", "/refresh", "你好", "再来一次", "exit"])
+    inputs = iter(["/status", "/refresh", "你好", "再来一次", "/new", "开启全新话题", "exit"])
     monkeypatch.setattr(cli_mod, "build_app", _fake_build_app)
     monkeypatch.setattr("builtins.input", lambda _prompt="": next(inputs))
     cli_mod.main(["chat"])
@@ -1010,8 +1013,13 @@ def test_cli_main_closes_app_and_handles_repl_error(
     assert closed_cli == [True]
     assert '"status": "ok"' in captured
     assert "已清空当前会话冻结的系统提示词" in captured
+    assert "已开启全新空白对话（历史聊天记录已保留，不会再带入当前上下文）。" in captured
     assert "本轮请求出错：network timeout simulated" in captured
     assert "助手> 恢复正常答复" in captured
+    assert len(flaky_contexts) == 3
+    assert len(flaky_contexts[-1].messages) == 1
+    assert "开启全新话题" in str(getattr(flaky_contexts[-1].messages[0], "content", ""))
+    assert "再来一次" not in str(getattr(flaky_contexts[-1].messages[0], "content", ""))
 
 
 # 验证 CLIChannel 协议归属、主动提醒投递与未授权会话故障关闭拒收、NoopModelClient 提示及停机回收

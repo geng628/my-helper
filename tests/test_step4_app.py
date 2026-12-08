@@ -1318,3 +1318,148 @@ class ProbeLifecyclePlugin(Plugin):
         assert terminated_ids == ["probe_borrowed"]
     finally:
         await app_conc.aclose()
+
+
+# 验证 AssistantApp.start_new_session 与 reset_session_prompt 职责分离、零空 system-reminder、历史检索可用、沉淀游标不变及在途后台压缩取消
+async def test_start_new_session_vs_reset_session_prompt_and_inflight_compaction_cancel(
+    tmp_path: Path,
+) -> None:
+    from personal_assistant.ai import StreamDone, StreamStart, TextDelta, TextEnd, TextStart, UserMessage
+    from personal_assistant.assistant.compactor import CompactionPolicy
+    from personal_assistant.assistant.events import BaseEvent, StateChanged
+    from plugins.tools.history_tools import execute_search_chat_history
+
+    recording_llm = RecordingLLM(
+        [
+            AssistantMessage.from_text("第 1 轮答复", stop_reason="stop"),
+            AssistantMessage.from_text("第 2 轮答复", stop_reason="stop"),
+            AssistantMessage.from_text("刷新后继续答复", stop_reason="stop"),
+            AssistantMessage.from_text("开启新会话后第 1 轮答复", stop_reason="stop"),
+            AssistantMessage.from_text("再开新会话后答复", stop_reason="stop"),
+        ]
+    )
+    comp_started = asyncio.Event()
+    comp_cancelled = asyncio.Event()
+
+    # 阻塞型后台压缩模型：进入流后等待取消，用于验证 start_new_session 能干净取消在途压缩防旧摘要倒灌
+    class _BlockingCompactorLLM:
+        last_usage = None
+
+        # 流式挂起直至收到原生 CancelledError
+        async def stream(self, context: Context, options: object = None):
+            del context, options
+            comp_started.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                comp_cancelled.set()
+                raise
+            yield StreamStart()  # pragma: no cover
+            yield TextStart(content_index=0)  # pragma: no cover
+            yield TextDelta(content_index=0, text='{"session_summary":"不应写入的旧摘要"}')  # pragma: no cover
+            yield TextEnd(content_index=0, text='{"session_summary":"不应写入的旧摘要"}')  # pragma: no cover
+            yield StreamDone(  # pragma: no cover
+                reason="stop",
+                message=AssistantMessage.from_text('{"session_summary":"不应写入的旧摘要"}'),
+            )
+
+        # 兼容异步资源释放协议
+        async def aclose(self) -> None:
+            return None
+
+    app = await AssistantApp.create(
+        data_root=tmp_path / "new_session_data",
+        llm=recording_llm,
+        compactor_llm=_BlockingCompactorLLM(),
+        compaction_policy=CompactionPolicy(
+            max_active_messages=4,
+            max_active_chars=10_000,
+            keep_recent_messages=2,
+            min_batch_messages=2,
+            max_batch_messages=4,
+        ),
+        auto_consolidate=False,
+        auto_compact=False,
+        today_fn=lambda: date(2026, 12, 8),
+    )
+    state_events: list[StateChanged] = []
+
+    # 收集会话状态变更事件，确认 start_new_session 仅发一次 clear_session_context
+    def _on_state(ev: BaseEvent) -> None:
+        if isinstance(ev, StateChanged) and ev.scope == "sessions":
+            state_events.append(ev)
+
+    app.bus.subscribe(StateChanged, _on_state)
+    try:
+        # 1. 空会话开启新会话幂等返回 0
+        assert await app.start_new_session("empty-session") == 0
+
+        # 2. 两轮对话 + 压缩摘要 + 降级标志 + 沉淀游标
+        await app.chat("我最喜欢的项目代号是 Helios42", chat_id="chat-a")
+        await app.chat("帮我记住接口端口 9443", chat_id="chat-a")
+        await app.state.save_compaction("chat-a", "早期前情摘要：项目代号与端口约定。", 2)
+        await app.state.record_compaction_failure("chat-a", retry_budget=1)
+        await app.state.advance_consolidation_cursor("chat-a", 2)
+        app.memory.save_rule("回答先给结论", "每次回答先给结论。")
+
+        # 3. reset_session_prompt（/refresh）必须刷新提示词并清除降级，但保留活跃历史与前情摘要
+        await app.reset_session_prompt("chat-a")
+        assert (await app.state.get_compaction("chat-a"))["degraded"] is False
+        await app.chat("继续确认配置", chat_id="chat-a")
+        ctx_refreshed = recording_llm.requests[-1]
+        refreshed_text = "\n".join(
+            m.content if isinstance(m, UserMessage) else getattr(m, "text", "")
+            for m in ctx_refreshed.messages
+        )
+        assert "回答先给结论" in ctx_refreshed.system_prompt
+        assert "早期前情摘要：项目代号与端口约定。" in refreshed_text
+        assert "9443" in refreshed_text
+        assert "<system-reminder>" in refreshed_text
+
+        # 4. 制造在途后台压缩任务并在其运行期间调用 start_new_session（/new）
+        scheduled = await app.background_compactor.maybe_schedule("chat-a")
+        assert scheduled is True
+        await asyncio.wait_for(comp_started.wait(), timeout=2.0)
+
+        app.memory.save_rule("新会话仅关注当前问题", "新话题不串联旧上下文。")
+        state_events.clear()
+        cleared_until = await app.start_new_session("chat-a")
+        assert cleared_until == 6
+        assert comp_cancelled.is_set() is True
+        assert [ev.detail for ev in state_events] == ["clear_session_context"]
+
+        comp_after_new, active_after_new = await app.state.get_context_snapshot("chat-a")
+        assert comp_after_new["summary"] == ""
+        assert comp_after_new["compacted_until_id"] == 6
+        assert comp_after_new["retry_failures"] == 0
+        assert comp_after_new["degraded"] is False
+        assert active_after_new == []
+
+        # 5. 新会话首轮上下文必须完全空白（仅 1 条当前提问、零旧消息、零摘要、零 <system-reminder>）且已加载最新规则
+        await app.chat("全新问题：帮我解释 Raft 选主", chat_id="chat-a")
+        ctx_blank = recording_llm.requests[-1]
+        assert len(ctx_blank.messages) == 1
+        assert isinstance(ctx_blank.messages[0], UserMessage)
+        assert "全新问题：帮我解释 Raft 选主" in ctx_blank.messages[0].content
+        assert "Helios42" not in ctx_blank.messages[0].content
+        assert "9443" not in ctx_blank.messages[0].content
+        assert "<system-reminder>" not in ctx_blank.messages[0].content
+        assert "新会话仅关注当前问题" in ctx_blank.system_prompt
+
+        # 6. 旧历史完整留在 SQLite 可被 search_chat_history 查到，且沉淀游标原封未动
+        assert await app.state.count_messages("chat-a") == 8
+        assert (await app.state.get_consolidation_cursor("chat-a"))["consolidated_until_id"] == 2
+        uncons_ids = [int(str(m["id"])) for m in await app.state.unconsolidated_messages("chat-a")]
+        assert uncons_ids == [3, 4, 5, 6, 7, 8]
+        search_hit = await execute_search_chat_history(
+            app.state.db_path, "Helios42", chat_id="chat-a"
+        )
+        assert "Helios42" in search_hit
+
+        # 7. 连续两次 start_new_session 幂等
+        assert await app.start_new_session("chat-a") == 8
+        assert await app.start_new_session("chat-a") == 8
+        await app.chat("第三次全新开始", chat_id="chat-a")
+        assert len(recording_llm.requests[-1].messages) == 1
+    finally:
+        await app.aclose()

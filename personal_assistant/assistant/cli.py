@@ -22,12 +22,15 @@ from personal_assistant.assistant.runtime import AssistantRuntime
 from personal_assistant.shared.primitives import REPO_ROOT, load_dotenv
 
 
-# 处理终端本地快捷命令（/status、/memory、/search、/refresh），不消耗模型 Token
+# 处理终端本地快捷命令（/status、/memory、/search、/new、/refresh），不消耗模型 Token
 async def _handle_repl_command(app: AssistantApp, text: str, chat_id: str = "cli") -> str | None:
     if text == "/status":
         return json.dumps(await app.status(), ensure_ascii=False, indent=2)
     if text == "/memory":
         return app.memory_overview()
+    if text == "/new":
+        await app.start_new_session(chat_id)
+        return "已开启全新空白对话（历史聊天记录已保留，不会再带入当前上下文）。"
     if text == "/refresh":
         await app.reset_session_prompt(chat_id)
         return "已清空当前会话冻结的系统提示词，下一轮将重新加载最新规则与 MEMORY.md 索引。"
@@ -66,7 +69,7 @@ async def run_repl(
             runtime.register_channel(channel)
         await runtime.start(install_signals=False)
         tool_names = ", ".join(active_app.tools.names)
-        banner = f"My Helper REPL（可用工具：{tool_names}；命令：/status /memory /search /refresh；exit 退出）"
+        banner = f"My Helper REPL（可用工具：{tool_names}；命令：/status /memory /search /new /refresh；exit 退出）"
         if output_stream is not None:
             print(banner, file=output_stream, flush=True)
         else:

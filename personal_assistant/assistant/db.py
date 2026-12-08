@@ -488,7 +488,7 @@ class StateStore:
         await self._notify_change("sessions", chat_id, "record_compaction_failure")
         return updated
 
-    # 重置指定会话的压缩降级状态与失败计数（仅在行存在时更新）
+    # 重置指定会话的压缩降级状态与失败计数（仅在存在非零失败或降级标志时更新，避免空操作误发变更通知）
     async def reset_compaction_degraded(self, chat_id: str) -> None:
         updated_at = datetime.now(UTC).isoformat()
         changed = False
@@ -497,13 +497,44 @@ class StateStore:
                 """
                 UPDATE session_compactions
                 SET retry_failures = 0, degraded = 0, updated_at = ?
-                WHERE chat_id = ?
+                WHERE chat_id = ? AND (retry_failures != 0 OR degraded != 0)
                 """,
                 (updated_at, chat_id),
             ) as cursor:
                 changed = cursor.rowcount > 0
         if changed:
             await self._notify_change("sessions", chat_id, "reset_compaction_degraded")
+
+    # 原子开启会话空白上下文：单调推进 compacted_until_id 至当前最新消息并清空前情摘要与降级计数，不删原始消息也不触碰沉淀游标
+    async def clear_session_context(self, chat_id: str) -> int:
+        updated_at = datetime.now(UTC).isoformat()
+        async with self._write_transaction():
+            async with self.conn.execute(
+                "SELECT COALESCE(MAX(id), 0) AS max_id FROM messages WHERE chat_id = ?",
+                (chat_id,),
+            ) as cursor:
+                row = await cursor.fetchone()
+            max_id = int(row["max_id"]) if row is not None else 0
+            current = await self._get_compaction_locked(chat_id)
+            target_until = max(max_id, int(str(current["compacted_until_id"])))
+            async with self.conn.execute(
+                """
+                INSERT INTO session_compactions (
+                    chat_id, summary, compacted_until_id, updated_at, retry_failures, degraded
+                )
+                VALUES (?, '', ?, ?, 0, 0)
+                ON CONFLICT(chat_id) DO UPDATE SET
+                    summary = '',
+                    compacted_until_id = excluded.compacted_until_id,
+                    updated_at = excluded.updated_at,
+                    retry_failures = 0,
+                    degraded = 0
+                """,
+                (chat_id, target_until, updated_at),
+            ):
+                pass
+        await self._notify_change("sessions", chat_id, "clear_session_context")
+        return target_until
 
     # 在已持有锁的临界区内读取会话沉淀写路径游标（与压缩游标完全独立）
     async def _get_consolidation_cursor_locked(self, chat_id: str) -> dict[str, object]:
