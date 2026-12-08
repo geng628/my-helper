@@ -38,7 +38,6 @@ jobs:
           (cd "$TMP_STANDALONE" && docker compose -f compose.yaml config > standalone.yaml)
           grep -q 'ghcr.io/geng628/my-helper:latest' "$TMP_STANDALONE/standalone.yaml"
           grep -q 'read_only: true' "$TMP_STANDALONE/standalone.yaml"
-          grep -q 'MY_HELPER_SANDBOX_SHELL' "$TMP_STANDALONE/standalone.yaml"
           if grep -Eq '^[[:space:]]+build:' "$TMP_STANDALONE/standalone.yaml"; then
             echo "Standalone compose.yaml unexpectedly contains build:" >&2
             exit 1
@@ -76,7 +75,6 @@ jobs:
             -e MY_HELPER_DATA=/app/data \
             -e MY_HELPER_CONFIG=/app/config \
             -e MY_HELPER_USER_CONFIG=/app/data/config \
-            -e MY_HELPER_SANDBOX_SHELL=1 \
             -e HOME=/tmp \
             -e PYTHONDONTWRITEBYTECODE=1 \
             -e PYTHONUNBUFFERED=1 \
@@ -254,7 +252,7 @@ jobs:
                   srv.kill()
                   srv.wait(timeout=2.0)
 
-          # 9) 在只读无特权实容器内验真 MY_HELPER_SANDBOX_SHELL=1 完整 Shell、edit_file 与脱敏 get_runtime_status
+          # 9) 在只读无特权实容器内验真单轨沙箱完整 Shell、edit_file 与脱敏 get_runtime_status
           import asyncio
           sys.path.insert(0, "/app")
           from personal_assistant.assistant.app import build_app

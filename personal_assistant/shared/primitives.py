@@ -4,7 +4,6 @@ from __future__ import annotations
 import math
 import os
 import tempfile
-from collections.abc import Mapping
 from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -19,7 +18,6 @@ __all__ = [
     "atomic_write_text",
     "ensure_private_dir",
     "format_date_with_weekday",
-    "is_sandbox_shell_enabled",
     "load_dotenv",
     "normalize_unfollowed_path",
     "now_shanghai",
@@ -120,24 +118,6 @@ def atomic_write_text(target: Path, content: str, *, mode: int | None = None) ->
 # 将日期格式化为带中文星期与时区的统一展示文本（如 2026-11-16（星期一，北京时间））
 def format_date_with_weekday(day: date) -> str:
     return f"{day.isoformat()}（{_CN_WEEKDAYS[day.weekday()]}，北京时间）"
-
-
-# 判断当前是否启用容器沙箱完整 Shell 模式（显式 shell_cfg.sandbox_shell 优先，缺省读 MY_HELPER_SANDBOX_SHELL）
-def is_sandbox_shell_enabled(
-    shell_cfg: Mapping[str, object] | None = None,
-    env: Mapping[str, str] | None = None,
-) -> bool:
-    if isinstance(shell_cfg, Mapping) and "sandbox_shell" in shell_cfg:
-        raw_cfg = shell_cfg["sandbox_shell"]
-        if isinstance(raw_cfg, bool):
-            return raw_cfg
-    source = os.environ if env is None else env
-    return str(source.get("MY_HELPER_SANDBOX_SHELL") or "").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }
 
 
 # 读取本地 .env 文件（默认仓库根目录 .env）并将未设置的 KEY=VALUE 注入当前进程环境变量
