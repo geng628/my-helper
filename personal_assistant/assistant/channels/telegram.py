@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import math
 import re
 import sys
 import uuid
@@ -1244,16 +1245,32 @@ class TelegramChannel:
             )
         )
 
-    # 格式化 /status 命令返回的精简中文状态摘要（与 CacheMonitor.summary 字段名严格对齐）
+    # 格式化有限比率为一位小数百分比（拒绝布尔值、非数值与 NaN/Inf，非法值统一回退 N/A）
+    @staticmethod
+    def _format_rate_pct(rate: object) -> str:
+        if isinstance(rate, (int, float)) and not isinstance(rate, bool):
+            val = float(rate)
+            if math.isfinite(val):
+                return f"{val * 100:.1f}%"
+        return "N/A"
+
+    # 格式化单段持久化用量摘要（轮数、总 Token 与服务端缓存命中率）
+    @staticmethod
+    def _format_usage_brief(summary: object) -> str:
+        if not isinstance(summary, dict):
+            return "0 轮（0 tok，缓存 N/A）"
+        raw_turns = summary.get("turns")
+        turns = raw_turns if isinstance(raw_turns, int) and not isinstance(raw_turns, bool) else 0
+        raw_total = summary.get("total_tokens")
+        total_tok = raw_total if isinstance(raw_total, int) and not isinstance(raw_total, bool) else 0
+        hit_str = TelegramChannel._format_rate_pct(summary.get("cache_hit_rate"))
+        return f"{turns} 轮（{total_tok:,} tok，缓存 {hit_str}）"
+
+    # 格式化 /status 命令返回的精简中文状态摘要（与 CacheMonitor.summary 与持久化 usage 字段严格对齐）
     async def _format_status(self, cfg: TelegramStoredConfig) -> str:
         st = await self.app.status()
         cache = st.get("cache") if isinstance(st.get("cache"), dict) else {}
-        hit_rate = cache.get("server_cache_hit_rate")
-        hit_str = (
-            f"{float(hit_rate) * 100:.1f}%"
-            if (isinstance(hit_rate, (int, float)) and not isinstance(hit_rate, bool))
-            else "N/A"
-        )
+        hit_str = self._format_rate_pct(cache.get("server_cache_hit_rate"))
         chat_jobs = len(self.app.schedule_store.list_jobs(chat_id=cfg.chat_id, active_only=True))
         watch = st.get("watch") if isinstance(st.get("watch"), dict) else {}
         if "error" in watch:
@@ -1266,12 +1283,24 @@ class TelegramChannel:
                 f"值班：未消费事件 {watch.get('unconsumed_events', 0)} 条"
                 f"｜今日唤醒 {watch.get('today_wakes', 0)} 次{rev_suffix}"
             )
+        usage = st.get("usage") if isinstance(st.get("usage"), dict) else {}
+        all_time = usage.get("all_time") if isinstance(usage.get("all_time"), dict) else {}
+        raw_all_turns = all_time.get("turns")
+        all_turns = raw_all_turns if isinstance(raw_all_turns, int) and not isinstance(raw_all_turns, bool) else 0
+        if all_turns > 0:
+            usage_line = (
+                f"持久化用量：今日 {self._format_usage_brief(usage.get('today'))}"
+                f"｜累计 {self._format_usage_brief(all_time)}"
+            )
+        else:
+            usage_line = "持久化用量：暂无记录"
         return (
             f"状态：运行中（会话 {cfg.chat_id}）\n"
             f"模型已配置：{'是' if st.get('llm_configured') else '否'}\n"
             f"消息总数：{st.get('messages', 0)}｜记忆文件数：{st.get('memory_files', 0)}｜生效定时任务：{chat_jobs}\n"
             f"{watch_line}\n"
-            f"服务端 KV 命中率：{hit_str}｜检索引擎：{st.get('retriever', '-')}"
+            f"服务端 KV 命中率：{hit_str}｜检索引擎：{st.get('retriever', '-')}\n"
+            f"{usage_line}"
         )
 
     # 处理 /jobs、/jobs all 与 /jobs cancel <job_id> 命令（严格限定当前授权会话并广播状态失效）

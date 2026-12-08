@@ -4,16 +4,23 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import inspect
+import json
 import math
 import re
 import sqlite3
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
 import aiosqlite
 
 VALID_MESSAGE_SOURCES = frozenset({"chat", "proactive"})
+_TURN_TRACE_COLUMNS = (
+    "message_id, chat_id, created_at, model, "
+    "llm_calls, prompt_tokens, cached_tokens, completion_tokens, "
+    "prefix_reuse_rate, total_ms, ttft_ms, llm_ms, tool_ms, "
+    "tool_calls_count, tool_errors_count, tool_calls_json"
+)
 _DATE_ENVELOPE_PREFIX_RE = re.compile(r"^\[当前日期：[^\]]+\]\s*")
 _ATTACHMENT_FILENAME_RE = re.compile(r"（文件名：([^，）]+)")
 _ATTACHMENT_HEADER = "【用户本轮附带以下工作区文件】"
@@ -109,6 +116,160 @@ def _validate_message_source(source: str) -> str:
     return source
 
 
+# 校验并解析 ISO-8601 时间下界，统一转换为 UTC ISO 文本供 SQLite julianday 跨时区比较
+def _normalize_since_iso(since_iso: str) -> str:
+    clean_since = str(since_iso).strip()
+    try:
+        parsed_since = datetime.fromisoformat(clean_since.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError(f"非法的 ISO 时间戳 since_iso：{since_iso!r}") from exc
+    return (
+        parsed_since.replace(tzinfo=UTC)
+        if parsed_since.tzinfo is None
+        else parsed_since.astimezone(UTC)
+    ).isoformat()
+
+
+# 校验非负整数统计字段（拒绝布尔值、非整数与负数）
+def _require_non_neg_int(value: object, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{field_name} 必须是非负整数，收到：{value!r}")
+    return int(value)
+
+
+# 校验非负有限浮点指标（拒绝布尔值、非有限数与负数，保持 db 模块零内部依赖）
+def _require_non_neg_float(value: object, field_name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{field_name} 必须是非负有限数值，收到：{value!r}")
+    val = float(value)
+    if not math.isfinite(val) or val < 0.0:
+        raise ValueError(f"{field_name} 必须是非负有限数值，收到：{value!r}")
+    return val
+
+
+# 校验可选 [0, 1] 区间比率指标（None 原样返回，拒绝布尔值、非有限数与越界值）
+def _optional_unit_rate(value: object, field_name: str) -> float | None:
+    if value is None:
+        return None
+    val = _require_non_neg_float(value, field_name)
+    if val > 1.0:
+        raise ValueError(f"{field_name} 必须是 [0, 1] 有限数值或 None，收到：{value!r}")
+    return round(val, 4)
+
+
+# 安全计算缓存命中率等比率指标（分母不大于 0 时返回 None）
+def _calc_rate(numerator: int, denominator: int) -> float | None:
+    return round(numerator / denominator, 4) if denominator > 0 else None
+
+
+# 规整并校验待入库的回合轨迹字典，返回可直接写入 SQLite 的标准字段集合
+def _normalize_turn_trace(trace: Mapping[str, object]) -> dict[str, object]:
+    if not isinstance(trace, Mapping):
+        raise ValueError("trace 必须是映射对象。")
+    raw_tools = trace.get("tool_calls", ())
+    if isinstance(raw_tools, (str, bytes)) or not isinstance(raw_tools, Sequence):
+        raise ValueError("tool_calls 必须是字典列表或元组。")
+    steps: list[dict[str, object]] = []
+    for item in raw_tools:
+        if not isinstance(item, Mapping):
+            raise ValueError("tool_calls 中的每项都必须是映射对象。")
+        steps.append(dict(item))
+    model = str(trace.get("model") or "").strip()[:128]
+    llm_calls = _require_non_neg_int(trace.get("llm_calls", 0), "llm_calls")
+    prompt_tokens = _require_non_neg_int(trace.get("prompt_tokens", 0), "prompt_tokens")
+    cached_tokens = _require_non_neg_int(trace.get("cached_tokens", 0), "cached_tokens")
+    completion_tokens = _require_non_neg_int(trace.get("completion_tokens", 0), "completion_tokens")
+    prefix_reuse_rate = _optional_unit_rate(trace.get("prefix_reuse_rate"), "prefix_reuse_rate")
+    total_ms = round(_require_non_neg_float(trace.get("total_ms", 0.0), "total_ms"), 3)
+    raw_ttft = trace.get("ttft_ms")
+    ttft_ms = None if raw_ttft is None else round(_require_non_neg_float(raw_ttft, "ttft_ms"), 3)
+    llm_ms = round(_require_non_neg_float(trace.get("llm_ms", 0.0), "llm_ms"), 3)
+    tool_ms = round(_require_non_neg_float(trace.get("tool_ms", 0.0), "tool_ms"), 3)
+    tool_calls_count = (
+        _require_non_neg_int(trace["tool_calls_count"], "tool_calls_count")
+        if "tool_calls_count" in trace
+        else len(steps)
+    )
+    tool_errors_count = (
+        _require_non_neg_int(trace["tool_errors_count"], "tool_errors_count")
+        if "tool_errors_count" in trace
+        else sum(1 for step in steps if bool(step.get("is_error")))
+    )
+    tool_calls_json = json.dumps(steps, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    return {
+        "model": model,
+        "llm_calls": llm_calls,
+        "prompt_tokens": prompt_tokens,
+        "cached_tokens": cached_tokens,
+        "completion_tokens": completion_tokens,
+        "prefix_reuse_rate": prefix_reuse_rate,
+        "total_ms": total_ms,
+        "ttft_ms": ttft_ms,
+        "llm_ms": llm_ms,
+        "tool_ms": tool_ms,
+        "tool_calls_count": tool_calls_count,
+        "tool_errors_count": tool_errors_count,
+        "tool_calls_json": tool_calls_json,
+    }
+
+
+# 将 turn_traces 表查询行转换为标准只读字典（损坏 JSON fail-open 回退空列表）
+def _row_to_turn_trace(row: sqlite3.Row) -> dict[str, object]:
+    raw_json = str(row["tool_calls_json"] or "[]")
+    try:
+        decoded = json.loads(raw_json)
+    except (ValueError, TypeError):
+        decoded = []
+    tool_calls = (
+        [dict(item) for item in decoded if isinstance(item, Mapping)]
+        if isinstance(decoded, list)
+        else []
+    )
+    prompt_tokens = int(row["prompt_tokens"])
+    cached_tokens = int(row["cached_tokens"])
+    completion_tokens = int(row["completion_tokens"])
+    raw_prefix = row["prefix_reuse_rate"]
+    raw_ttft = row["ttft_ms"]
+    return {
+        "message_id": int(row["message_id"]),
+        "chat_id": str(row["chat_id"]),
+        "created_at": str(row["created_at"]),
+        "model": str(row["model"]),
+        "llm_calls": int(row["llm_calls"]),
+        "prompt_tokens": prompt_tokens,
+        "cached_tokens": cached_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": prompt_tokens + completion_tokens,
+        "cache_hit_rate": _calc_rate(cached_tokens, prompt_tokens),
+        "prefix_reuse_rate": float(raw_prefix) if raw_prefix is not None else None,
+        "total_ms": float(row["total_ms"]),
+        "ttft_ms": float(raw_ttft) if raw_ttft is not None else None,
+        "llm_ms": float(row["llm_ms"]),
+        "tool_ms": float(row["tool_ms"]),
+        "tool_calls_count": int(row["tool_calls_count"]),
+        "tool_errors_count": int(row["tool_errors_count"]),
+        "tool_calls": tool_calls,
+    }
+
+
+# 组装 turn_traces 查询的 WHERE 子句与参数（供聚合与流水查询单源共用）
+def _build_trace_where(
+    *,
+    since_iso: str | None = None,
+    chat_id: str | None = None,
+) -> tuple[str, list[object]]:
+    clauses: list[str] = []
+    params: list[object] = []
+    if chat_id is not None:
+        clauses.append("chat_id = ?")
+        params.append(chat_id)
+    if since_iso is not None:
+        clauses.append("julianday(created_at) >= julianday(?)")
+        params.append(_normalize_since_iso(since_iso))
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    return where_sql, params
+
+
 # 读取 SQLite 表结构列名集合（兼容 Row 与普通元组）
 async def _table_columns(conn: aiosqlite.Connection, table_name: str) -> set[str]:
     async with conn.execute(f"PRAGMA table_info({table_name})") as cursor:
@@ -180,6 +341,33 @@ async def init_schema(conn: aiosqlite.Connection) -> None:
                 updated_at TEXT NOT NULL
             )
             """
+        ):
+            pass
+        async with conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS turn_traces (
+                message_id INTEGER PRIMARY KEY,
+                chat_id TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                model TEXT NOT NULL DEFAULT '',
+                llm_calls INTEGER NOT NULL DEFAULT 0,
+                prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                cached_tokens INTEGER NOT NULL DEFAULT 0,
+                completion_tokens INTEGER NOT NULL DEFAULT 0,
+                prefix_reuse_rate REAL,
+                total_ms REAL NOT NULL DEFAULT 0.0,
+                ttft_ms REAL,
+                llm_ms REAL NOT NULL DEFAULT 0.0,
+                tool_ms REAL NOT NULL DEFAULT 0.0,
+                tool_calls_count INTEGER NOT NULL DEFAULT 0,
+                tool_errors_count INTEGER NOT NULL DEFAULT 0,
+                tool_calls_json TEXT NOT NULL DEFAULT '[]'
+            )
+            """
+        ):
+            pass
+        async with conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_turn_traces_chat_msg ON turn_traces (chat_id, message_id)"
         ):
             pass
         async with conn.execute("COMMIT"):
@@ -371,7 +559,42 @@ class StateStore:
             detail="append_proactive_message",
         )
 
-    # 在同一事务内原子成对写入本轮 user 与 assistant 消息，可选传入本轮逻辑时间戳，返回 (user_msg_id, assistant_msg_id)
+    # 在已持有写事务的临界区内插入单条回合轨迹记录（与 assistant 消息同事务同生共死）
+    async def _insert_turn_trace_locked(
+        self,
+        message_id: int,
+        chat_id: str,
+        created_at: str,
+        trace: Mapping[str, object],
+    ) -> None:
+        norm = _normalize_turn_trace(trace)
+        async with self.conn.execute(
+            f"""
+            INSERT INTO turn_traces ({_TURN_TRACE_COLUMNS})
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                int(message_id),
+                chat_id,
+                created_at,
+                norm["model"],
+                norm["llm_calls"],
+                norm["prompt_tokens"],
+                norm["cached_tokens"],
+                norm["completion_tokens"],
+                norm["prefix_reuse_rate"],
+                norm["total_ms"],
+                norm["ttft_ms"],
+                norm["llm_ms"],
+                norm["tool_ms"],
+                norm["tool_calls_count"],
+                norm["tool_errors_count"],
+                norm["tool_calls_json"],
+            ),
+        ):
+            pass
+
+    # 在同一事务内原子成对写入本轮 user 与 assistant 消息及可选回合轨迹，返回 (user_msg_id, assistant_msg_id)
     async def append_turn(
         self,
         chat_id: str,
@@ -379,6 +602,7 @@ class StateStore:
         assistant_content: str,
         *,
         created_at: str | None = None,
+        trace: Mapping[str, object] | None = None,
     ) -> tuple[int, int]:
         stamp = created_at or datetime.now(UTC).isoformat()
         async with self._write_transaction():
@@ -386,6 +610,8 @@ class StateStore:
             assistant_id = await self._insert_message_locked(
                 chat_id, "assistant", assistant_content, stamp
             )
+            if trace is not None:
+                await self._insert_turn_trace_locked(assistant_id, chat_id, stamp, trace)
         await self._notify_change("messages", chat_id, "append_turn")
         return user_id, assistant_id
 
@@ -659,18 +885,8 @@ class StateStore:
             clauses.append("m.chat_id = ?")
             params.append(chat_id)
         if since_iso is not None:
-            clean_since = str(since_iso).strip()
-            try:
-                parsed_since = datetime.fromisoformat(clean_since.replace("Z", "+00:00"))
-            except ValueError as exc:
-                raise ValueError(f"非法的 ISO 时间戳 since_iso：{since_iso!r}") from exc
-            since_utc = (
-                parsed_since.replace(tzinfo=UTC)
-                if parsed_since.tzinfo is None
-                else parsed_since.astimezone(UTC)
-            ).isoformat()
             clauses.append("julianday(m.created_at) >= julianday(?)")
-            params.append(since_utc)
+            params.append(_normalize_since_iso(since_iso))
         params.append(int(limit))
         where_sql = " AND ".join(clauses)
         async with self._tx_lock:
@@ -888,3 +1104,153 @@ class StateStore:
                 ) as cursor:
                     row = await cursor.fetchone()
         return int(row["total"]) if row is not None else 0
+
+    # 按 assistant 消息编号批量查询持久化回合轨迹（自动去重并按 500 键分片防 SQLite 参数上限）
+    async def get_turn_traces(self, message_ids: Sequence[int]) -> dict[int, dict[str, object]]:
+        unique_ids = sorted(
+            {
+                int(mid)
+                for mid in message_ids
+                if not isinstance(mid, bool) and isinstance(mid, int) and mid > 0
+            }
+        )
+        if not unique_ids:
+            return {}
+        result: dict[int, dict[str, object]] = {}
+        async with self._tx_lock:
+            self._ensure_open_locked()
+            for offset in range(0, len(unique_ids), 500):
+                batch = unique_ids[offset : offset + 500]
+                placeholders = ",".join("?" for _ in batch)
+                async with self.conn.execute(
+                    f"""
+                    SELECT {_TURN_TRACE_COLUMNS}
+                    FROM turn_traces
+                    WHERE message_id IN ({placeholders})
+                    """,
+                    batch,
+                ) as cursor:
+                    rows = await cursor.fetchall()
+                for row in rows:
+                    item = _row_to_turn_trace(row)
+                    result[int(str(item["message_id"]))] = item
+        return result
+
+    # 汇总持久化回合用量、缓存命中率、平均耗时与按模型分组明细（支持时间下界与会话过滤）
+    async def usage_summary(
+        self,
+        *,
+        since_iso: str | None = None,
+        chat_id: str | None = None,
+    ) -> dict[str, object]:
+        where_sql, params = _build_trace_where(since_iso=since_iso, chat_id=chat_id)
+        async with self._tx_lock:
+            self._ensure_open_locked()
+            async with self.conn.execute(
+                f"""
+                SELECT
+                    model,
+                    COUNT(*) AS turns,
+                    COALESCE(SUM(llm_calls), 0) AS llm_calls,
+                    COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                    COALESCE(SUM(cached_tokens), 0) AS cached_tokens,
+                    COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
+                    COALESCE(SUM(tool_calls_count), 0) AS tool_calls,
+                    COALESCE(SUM(tool_errors_count), 0) AS tool_errors,
+                    COALESCE(SUM(total_ms), 0.0) AS sum_total_ms,
+                    COALESCE(SUM(ttft_ms), 0.0) AS sum_ttft_ms,
+                    COUNT(ttft_ms) AS ttft_count
+                FROM turn_traces
+                {where_sql}
+                GROUP BY model
+                ORDER BY (COALESCE(SUM(prompt_tokens), 0) + COALESCE(SUM(completion_tokens), 0)) DESC,
+                         COUNT(*) DESC,
+                         model ASC
+                """,
+                params,
+            ) as cursor:
+                model_rows = await cursor.fetchall()
+        turns = 0
+        llm_calls = 0
+        prompt_tokens = 0
+        cached_tokens = 0
+        completion_tokens = 0
+        tool_calls = 0
+        tool_errors = 0
+        sum_total_ms = 0.0
+        sum_ttft_ms = 0.0
+        ttft_count = 0
+        by_model: list[dict[str, object]] = []
+        for row in model_rows:
+            m_turns = int(row["turns"])
+            m_llm = int(row["llm_calls"])
+            m_prompt = int(row["prompt_tokens"])
+            m_cached = int(row["cached_tokens"])
+            m_comp = int(row["completion_tokens"])
+            m_tools = int(row["tool_calls"])
+            m_errs = int(row["tool_errors"])
+            turns += m_turns
+            llm_calls += m_llm
+            prompt_tokens += m_prompt
+            cached_tokens += m_cached
+            completion_tokens += m_comp
+            tool_calls += m_tools
+            tool_errors += m_errs
+            sum_total_ms += float(row["sum_total_ms"])
+            sum_ttft_ms += float(row["sum_ttft_ms"])
+            ttft_count += int(row["ttft_count"])
+            by_model.append(
+                {
+                    "model": str(row["model"]),
+                    "turns": m_turns,
+                    "llm_calls": m_llm,
+                    "prompt_tokens": m_prompt,
+                    "cached_tokens": m_cached,
+                    "completion_tokens": m_comp,
+                    "total_tokens": m_prompt + m_comp,
+                    "cache_hit_rate": _calc_rate(m_cached, m_prompt),
+                    "tool_calls": m_tools,
+                    "tool_errors": m_errs,
+                }
+            )
+        return {
+            "turns": turns,
+            "llm_calls": llm_calls,
+            "prompt_tokens": prompt_tokens,
+            "cached_tokens": cached_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens,
+            "cache_hit_rate": _calc_rate(cached_tokens, prompt_tokens),
+            "tool_calls": tool_calls,
+            "tool_errors": tool_errors,
+            "avg_total_ms": round(sum_total_ms / turns, 3) if turns > 0 else None,
+            "avg_ttft_ms": round(sum_ttft_ms / ttft_count, 3) if ttft_count > 0 else None,
+            "by_model": by_model,
+        }
+
+    # 按最新消息编号倒序返回近期持久化回合轨迹流水（支持时间下界与会话过滤）
+    async def recent_turn_traces(
+        self,
+        *,
+        limit: int = 30,
+        since_iso: str | None = None,
+        chat_id: str | None = None,
+    ) -> list[dict[str, object]]:
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+            return []
+        where_sql, params = _build_trace_where(since_iso=since_iso, chat_id=chat_id)
+        params.append(limit)
+        async with self._tx_lock:
+            self._ensure_open_locked()
+            async with self.conn.execute(
+                f"""
+                SELECT {_TURN_TRACE_COLUMNS}
+                FROM turn_traces
+                {where_sql}
+                ORDER BY message_id DESC
+                LIMIT ?
+                """,
+                params,
+            ) as cursor:
+                rows = await cursor.fetchall()
+        return [_row_to_turn_trace(row) for row in rows]
