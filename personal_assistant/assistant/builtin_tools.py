@@ -166,13 +166,30 @@ class MemoryToolsetProvider(ToolsetProvider):
             target = ctx.memory.remember_user_statement(user_text, turn_tag=turn_tag)
             return f"已记录用户原话到 {target}"
 
-        # 适配 save_rule 工具：将用户要求遵守的行为规则落盘到 data/memory/rules/（防污染由 before_tool_call 统一拦截）
+        # 适配 save_rule 工具：新增、替换或删除 data/memory/rules/ 中的用户偏好与人设规则（防污染由 before_tool_call 统一拦截）
         def save_rule(
-            statement: str,
+            statement: str = "",
+            replace_file: str = "",
             *,
             ctx: ToolExtensionContext,
-        ) -> str:
-            path = ctx.memory.save_rule(statement, source="agent")
+        ) -> str | ToolExecutionResult:
+            clean_stmt = " ".join(str(statement or "").split())
+            clean_replace = str(replace_file or "").strip()
+            try:
+                if not clean_stmt:
+                    if not clean_replace:
+                        raise ValueError("规则内容不能为空（如需删除已有规则，请填写 replace_file）。")
+                    deleted = ctx.memory.delete_rule(clean_replace, source="agent")
+                    return f"已删除行为规则：data/memory/rules/{deleted.name}"
+                path = ctx.memory.save_rule(
+                    clean_stmt,
+                    source="agent",
+                    replace_file=clean_replace or None,
+                )
+            except ValueError as error:
+                return ToolExecutionResult(content=f"错误：{error}", is_error=True)
+            if clean_replace:
+                return f"已更新行为规则：data/memory/rules/{path.name}"
             return f"已保存行为规则：data/memory/rules/{path.name}"
 
         # 适配 get_runtime_status 工具：只读返回脱敏运行时状态快照 JSON（兼容同步/异步快照提供方，绝不泄漏任何密钥或令牌）
@@ -324,11 +341,19 @@ class MemoryToolsetProvider(ToolsetProvider):
             ToolDefinition(
                 name="save_rule",
                 label="保存规则",
-                description="将用户要求遵守的行为规则保存到 data/memory/rules/。",
-                parameters={"statement": "规则内容"},
+                description=(
+                    "新增、替换或删除 data/memory/rules/ 中的用户称呼/人设/沟通偏好规则。"
+                    "修改已有规则时同时传 statement 与 replace_file；删除已有规则时留空 statement 并传 replace_file。"
+                ),
+                parameters={
+                    "statement": "规则内容；删除已有规则时传空字符串并配合 replace_file",
+                    "replace_file": "可选：要替换或删除的旧规则路径或文件名（见系统提示中的 data/memory/rules/*.md）",
+                },
                 execute=save_rule,
+                required=(),
                 risk="write",
                 parallel=False,
+                allow_empty_params=frozenset({"statement", "replace_file"}),
             ),
             ToolDefinition(
                 name="get_runtime_status",

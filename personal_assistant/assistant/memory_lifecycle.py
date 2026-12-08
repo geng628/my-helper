@@ -4,10 +4,10 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from datetime import date
+from datetime import UTC, date, datetime
 from pathlib import Path
 
-from personal_assistant.shared.primitives import parse_iso_date, today_shanghai
+from personal_assistant.shared.primitives import parse_iso_date, reject_symlink, today_shanghai
 from personal_assistant.shared.text_search import tokenize_text
 
 UNTIL_PATTERN = re.compile(r"\(until:\s*(\d{4}-\d{2}-\d{2})\)")
@@ -630,3 +630,115 @@ def prune_raw_facts_for_batch(
         new_value=None,
     )
     return len(removed)
+
+
+# 从单篇规则 Markdown 文件中提取 Statement 或首行标题
+def extract_rule_statement(rule: Path) -> str:
+    lines = rule.read_text(encoding="utf-8").splitlines()
+    for line in lines:
+        if line.startswith("- Statement:"):
+            return line.removeprefix("- Statement:").strip()
+    for line in lines:
+        if line.strip():
+            return line.strip().lstrip("# ").removeprefix("Rule:").strip() or "（无标题）"
+    return "（空规则文件）"
+
+
+# 安全解析 data/memory/rules/ 下的已有规则文件（严拒路径穿越、子目录、软链接与非 .md 文件）
+def resolve_existing_rule(rules_dir: Path, rule_file: str) -> Path:
+    raw = str(rule_file or "").strip()
+    if not raw or "\x00" in raw or "\\" in raw:
+        raise ValueError("旧规则文件名无效。")
+    if raw.startswith("data/memory/rules/"):
+        rel = raw[len("data/memory/rules/") :]
+    elif raw.startswith("rules/"):
+        rel = raw[len("rules/") :]
+    else:
+        rel = raw
+    if not rel or "/" in rel or rel in {".", ".."} or ".." in rel or not rel.endswith(".md"):
+        raise ValueError(f"旧规则文件名必须在 data/memory/rules/*.md 内：{rule_file!r}")
+    if rules_dir.parent.exists():
+        reject_symlink(rules_dir.parent, "记忆目录")
+    if rules_dir.exists():
+        reject_symlink(rules_dir, "规则目录")
+    candidate = rules_dir / rel
+    if candidate.is_symlink():
+        raise ValueError(f"禁止操作软链接规则文件：{rel}")
+    if not candidate.is_file():
+        raise ValueError(f"未找到指定的旧规则文件：data/memory/rules/{rel}")
+    if candidate.resolve(strict=False).parent != rules_dir.resolve(strict=False):
+        raise ValueError(f"规则路径越界：{rule_file!r}")
+    return candidate
+
+
+# 将一条行为规则保存为 data/memory/rules/ 下独立 Markdown 文件（可选按 replace_file 原子替换已有旧规则）
+def save_rule_file(
+    rules_dir: Path,
+    statement: str,
+    *,
+    source: str = "agent",
+    replace_file: str | None = None,
+    write_fn: Callable[[Path, str], None],
+    audit_fn: Callable[..., object],
+) -> Path:
+    clean = " ".join(statement.split())
+    if not clean:
+        raise ValueError("规则内容不能为空。")
+    old_path: Path | None = None
+    old_statement: str | None = None
+    if replace_file is not None and str(replace_file).strip():
+        old_path = resolve_existing_rule(rules_dir, replace_file)
+        old_statement = extract_rule_statement(old_path)
+    if rules_dir.parent.exists():
+        reject_symlink(rules_dir.parent, "记忆目录")
+    rules_dir.mkdir(parents=True, exist_ok=True)
+    reject_symlink(rules_dir, "规则目录")
+    timestamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+    slug = re.sub(r"[^\w]+", "-", clean).strip("-").lower() or "rule"
+    path = rules_dir / f"{timestamp}-{slug[:40]}.md"
+    counter = 2
+    while path.exists():
+        path = rules_dir / f"{timestamp}-{slug[:36]}-{counter}.md"
+        counter += 1
+    body = f"# Rule: {clean}\n\n- Statement: {clean}\n- Source: {source}\n- Created: {datetime.now(UTC).isoformat()}\n"
+    write_fn(path, body)
+    if old_path is not None:
+        if old_path != path:
+            old_path.unlink(missing_ok=True)
+        audit_fn(
+            action="replace_rule",
+            actor=source,
+            target=f"data/memory/rules/{path.name}",
+            old_value=f"{old_path.name}: {old_statement}",
+            new_value=clean,
+        )
+    else:
+        audit_fn(
+            action="save_rule",
+            actor=source,
+            target=f"data/memory/rules/{path.name}",
+            old_value=None,
+            new_value=clean,
+        )
+    return path
+
+
+# 按文件名安全删除 data/memory/rules/ 下的单条已有行为规则并写入审计日志
+def delete_rule_file(
+    rules_dir: Path,
+    rule_file: str,
+    *,
+    source: str = "agent",
+    audit_fn: Callable[..., object],
+) -> Path:
+    target = resolve_existing_rule(rules_dir, rule_file)
+    old_statement = extract_rule_statement(target)
+    target.unlink()
+    audit_fn(
+        action="delete_rule",
+        actor=source,
+        target=f"data/memory/rules/{target.name}",
+        old_value=old_statement,
+        new_value=None,
+    )
+    return target
