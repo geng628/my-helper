@@ -26,7 +26,7 @@
 #### 第 2 步：一键启动并获取 10 分钟一次性登录链接
 
 ```bash
-# 拉取预构建镜像并后台启动（命名卷自动对齐权限，仅监听本机 127.0.0.1:8765，默认开启沙箱完整 Shell 模式）
+# 拉取预构建镜像并后台启动（命名卷自动对齐权限，仅监听本机 127.0.0.1:8765，内置单轨沙箱完整 Shell）
 docker compose up -d
 
 # 生成 10 分钟一次性登录链接（用后即失效，可加 --ticket-ttl <秒> 自定义有效期）
@@ -80,7 +80,7 @@ uv run python -m personal_assistant setup && uv run python -m personal_assistant
 - **开箱即用的工具、附件收发、定时调度与学习插件**
   内置 **9 个文件/记忆/自省/发送工具**（`list_files`、`search_markdown`、`read_markdown`（支持 `offset`/`limit` 流式读取 `>64KB` 大文件并输出 `N→` 行号）、`write_file`、`edit_file`（工作区精确局部编辑与 `replace_all`）、`send_file`（将工作区普通文件按回合安全回传给 Telegram/网页端用户）、`remember_fact`、`save_rule`、`get_runtime_status`（只读脱敏运行态自省））、**3 个持久化定时工具**（`schedule_job`、`list_jobs`、`cancel_job`，支持 `once`/`daily`/`weekly`/`interval` 与 `notify`/`run`）及 **10 个插件工具**（时间、计算示例、跨会话历史检索、命令行与沙箱后台任务 `run_command`/`read_task_output`/`stop_task`、联网搜索与抓取、间隔复习卡片 `save_study_card`/`list_due_reviews`）；默认按 [config/tools.json](config/tools.json) 白名单启用 21 个工具与 2 个只读快捷命令（`cmd_git_status`、`cmd_disk_usage`）。
 - **默认开启的纵深安全护栏与只读 Docker 沙箱**
-  应用层写文件与精确编辑严格限定在 `data/workspace/` 且改前自动备份；宿主机默认处于 `host-readonly` 只读命令白名单模式，容器内默认通过 `MY_HELPER_SANDBOX_SHELL=1` 启用完整 `bash`/管道/后台任务统一执行协议（自动剥离敏感环境变量、按 POSIX 进程组清理父子孙进程并在后台任务结束时支持 Telegram 主动推送完成简报）；联网工具直连公网 IP 防 SSRF 并在同轮联网后锁死全局规则写入、密钥 `0600` 落盘于 `data/config/` 并受 `.gitignore`/`.dockerignore` 与沙箱屏蔽；网页端支持 10 分钟（可经 `--ticket-ttl` 自定义）一次性 `#t=` 登录票据（磁盘仅存 SHA-256、首次兑换原子销毁防重放）与 `HttpOnly; SameSite=Lax` Cookie 会话；部署层通过 [.github/workflows/docker-publish.yml](.github/workflows/docker-publish.yml) 自动发布 `linux/amd64` + `linux/arm64` 双架构 GHCR 预构建镜像（`ghcr.io/geng628/my-helper:latest`，内置 `git` 与 `curl`），提供零克隆单文件 [compose.yaml](compose.yaml)（配合本地源码叠加配置 [compose.dev.yaml](compose.dev.yaml) 与 [Dockerfile](Dockerfile)）落实只读内核硬隔离（非 root、`read_only: true`、`cap_drop: [ALL]`、`no-new-privileges`、`noexec /tmp`、默认命名卷 `data:/app/data`、镜像内置只读 `/app/config`、仅映射 `127.0.0.1:${MY_HELPER_PORT:-8765}:8765`）。
+  应用层写文件与精确编辑严格限定在 `data/workspace/` 且改前自动备份；Shell 工具单轨运行完整 `bash`/管道/后台任务统一执行协议（自动剥离敏感环境变量与含 `@` 代理、按 POSIX 进程组清理父子孙进程、无人值守后台回合硬封锁 Shell、并在后台任务结束时支持 Telegram/Web 主动推送完成简报，详见 [ADR 0004](docs/decisions/0004-single-mode-sandbox-shell.md)）；联网工具直连公网 IP 防 SSRF 并在同轮联网后锁死全局规则写入、密钥 `0600` 落盘于 `data/config/` 并受 `.gitignore`/`.dockerignore` 与沙箱屏蔽；网页端支持 10 分钟（可经 `--ticket-ttl` 自定义）一次性 `#t=` 登录票据（磁盘仅存 SHA-256、首次兑换原子销毁防重放）与 `HttpOnly; SameSite=Lax` Cookie 会话；部署层通过 [.github/workflows/docker-publish.yml](.github/workflows/docker-publish.yml) 自动发布 `linux/amd64` + `linux/arm64` 双架构 GHCR 预构建镜像（`ghcr.io/geng628/my-helper:latest`，内置 `git` 与 `curl`），提供零克隆单文件 [compose.yaml](compose.yaml)（配合本地源码叠加配置 [compose.dev.yaml](compose.dev.yaml) 与 [Dockerfile](Dockerfile)）落实只读内核硬隔离（非 root、`read_only: true`、`cap_drop: [ALL]`、`no-new-privileges`、`noexec /tmp`、默认命名卷 `data:/app/data`、镜像内置只读 `/app/config`、仅映射 `127.0.0.1:${MY_HELPER_PORT:-8765}:8765`）。
 - **本地 CLI、原生网页控制台与轻量 Telegram 双向守护（支持文件/图片收发闭环与实时事件推送）**
   `CLIChannel`、`WebChannel`（Starlette + 裸 Uvicorn）与 `TelegramChannel`（纯异步 `httpx`）运行在同一单线程 `asyncio` 事件循环的 `AssistantRuntime` / `EventBus` / `ChannelRegistry` 微内核上；网页端为 100% 离线零外部 CDN 单文件原生 HTML/CSS/JS（[scripts/web_ui.html](scripts/web_ui.html)），采用三栏纸面书房与可拖拽右侧分栏工作台设计：内置 6 套纸感/墨纸色系（`paper`/`ochre`/`moss` 各含亮暗两套，默认跟随系统深浅色并持久化）与衬线/无衬线阅读字体切换、左侧可折叠会话边栏（基于受鉴权只读 `GET /api/sessions` 按注册表不透明前缀动态过滤外部通道并按日期分组，支持 `Cmd/Ctrl+Shift+O` 开新对话）、中栏无框书页式阅读流（支持长命令实时 `ToolUpdate` 滚动输出、手动上滚不劫持视口、代码块与回复一键复制、安静可折叠思考与工具轨迹、文件/图片上传与 `send_file` 安全下载卡片，强制 `Content-Disposition: attachment` + `nosniff` + CSP 隔离防存储型 XSS）、右侧可拖拽调宽分栏工作台（经 `GET /api/events` 实时 SSE 免刷新同步提醒/待看/后台任务 Toast 与任务错误详情，支持编辑 `WATCH.md`、管理定时提醒、查阅长期记忆与刷新索引），以及独立设置浮窗（`#t=` 自动登录与首启零配置引导、API Key 防误填校验与非侵入「测试连通」、Telegram 官方 `getUpdates` 一键「自动获取 Chat ID」/ 连通测试与热启停）；统一入口（[scripts/web_chat.py](scripts/web_chat.py) `--require-auth --enable-proactive`）与独立 Telegram 守护脚本（[scripts/telegram_bot.py](scripts/telegram_bot.py)）均支持长轮询、瞬态故障指数退避自愈、文档与图片（含无说明消息）接收落盘及 `send_file` 自动经 `sendPhoto`/`sendDocument` 回传、纯异步定时调度服务（`SchedulerService`）与值班巡检服务（`WatchmanService`），提供 `/jobs`、`/inbox`、`/watches`、`/log [YYYY-MM-DD]`、`/status`、`/model`、`/memory`、`/stop` 命令，推荐通过 [compose.yaml](compose.yaml) 只读 Docker 容器或 Linux `systemd`（模板见 [deploy/my-helper-telegram.service](deploy/my-helper-telegram.service)，需开启 `loginctl enable-linger`）常驻运行。
 
@@ -137,7 +137,7 @@ uv run python -m evals --mode memory --model deepseek --workers 3 --output /tmp/
 
 ## 测试基线与评测结果
 
-- **当前质量基线**：确定性单测 **`492 passed`**（含 6 场全链路整车黑盒联合测试、真实无头 Chrome/Chromium 浏览器 CDP E2E、离线新手用户旅程与 Node 前端纯函数/XSS 校验），语句覆盖率 **`>= 91%`**（CI 门禁 `>= 90%`），离线检索 `fts5_bm25` 回归 **`38/40 (95.0%)`**，统一由 [scripts/check.py](scripts/check.py) 与 GitHub Actions Linux CI（受 `main` 分支保护 `verify` + `docker-sandbox` 强制门禁）同步守卫 13 项门禁：单测、覆盖率、离线检索、5 树 AST 中文注释、4 树零 `# type: ignore`、TOML/JSON/YAML/CI `bash -n`/Compose、ADR 0003 依赖白名单、隐私/怪字符、测试棘轮、Markdown 0 断链、文档体积上限与只读 Docker 沙箱实容器验真。
+- **当前质量基线**：确定性单测 **`480 passed`**（含 6 场全链路整车黑盒联合测试、真实无头 Chrome/Chromium 浏览器 CDP E2E、离线新手用户旅程与 Node 前端纯函数/XSS 校验），语句覆盖率 **`>= 91%`**（CI 门禁 `>= 90%`），离线检索 `fts5_bm25` 回归 **`38/40 (95.0%)`**，统一由 [scripts/check.py](scripts/check.py) 与 GitHub Actions Linux CI（受 `main` 分支保护 `verify` + `docker-sandbox` 强制门禁）同步守卫 13 项门禁：单测、覆盖率、离线检索、5 树 AST 中文注释、4 树零 `# type: ignore`、TOML/JSON/YAML/CI `bash -n`/Compose、ADR 0003 依赖白名单、隐私/怪字符、测试棘轮、Markdown 0 断链、文档体积上限与只读 Docker 沙箱实容器验真。
 - **评测方法与局限说明**（当前基线见 [docs/dev-log.md](docs/dev-log.md)，历史逐轮明细见 [docs/archive/dev-log-history.md](docs/archive/dev-log-history.md)）：
   1. [evals/sample_cases.jsonl](evals/sample_cases.jsonl)（40 题）与 [evals/memory_scenarios.jsonl](evals/memory_scenarios.jsonl)（16 场景）为**仓库内开发回归集**，外部泛化请重点参考公开集。
   2. `LongMemEval_oracle` 为仅含证据会话的官方 Oracle 子集分层抽样（`70/500`，每类 10 题），衡量多轮提炼、更新与时序问答准确率，**非全库噪声检索召回率**。
@@ -172,7 +172,7 @@ my_helper_v2/
 ├── tests/                     # 确定性单测、离线端到端用户旅程、宿主隔离、跨协议契约、模糊/差分与架构守卫
 ├── docs/
 │   ├── non-goals.md           # 产品定位与“明确不做”清单（防止演进失控膨胀）
-│   ├── decisions/             # 轻量架构决策记录（ADR 0001–0003：Docker 沙箱、附件自省、单线程全异步事件驱动）
+│   ├── decisions/             # 轻量架构决策记录（ADR 0001–0004：Docker 沙箱、附件自省、单线程全异步、单轨沙箱 Shell）
 │   ├── architecture.md        # 精简架构总览（<= 12 KB：三层依赖图、核心数据流、安全不变量与 Why 指针）
 │   ├── archive/               # 历史归档（dev-log 详录与早期设计稿 mvp-design-v1.md）
 │   └── dev-log.md             # 原地覆盖当前状态卡（<= 6 KB：基线、指标、近期里程碑与下一步）
@@ -187,7 +187,7 @@ my_helper_v2/
 | 文档 | 内容说明 |
 | --- | --- |
 | [docs/non-goals.md](docs/non-goals.md) | 产品定位与“明确不做（Non-Goals）”清单，守住精简依赖边界、单人自托管与极简单层内核 |
-| [docs/decisions/](docs/decisions/README.md) | 轻量架构决策目录（ADR）：Docker 只读沙箱完整 Shell、通道附件收发闭环与单线程全异步事件驱动架构 |
+| [docs/decisions/](docs/decisions/README.md) | 轻量架构决策目录（ADR）：单轨沙箱完整 Shell、通道附件收发闭环与单线程全异步事件驱动架构 |
 | [docs/architecture.md](docs/architecture.md) | 精简架构总览（`<= 12 KB`）：共享底座与三层漏斗依赖图、五大插件插槽、KV Cache/读写解耦与纵深安全不变量 |
 | [docs/dev-log.md](docs/dev-log.md) | 原地覆盖更新的当前状态卡（`<= 6 KB`：主干基线、最新验证与评测指标、近期里程碑与下一步） |
 | [docs/archive/dev-log-history.md](docs/archive/dev-log-history.md) | 历史全量演进归档（截至 `#157` 的架构快照、排坑档案与评测总账；早期初稿归档见 [mvp-design-v1.md](docs/archive/mvp-design-v1.md)） |

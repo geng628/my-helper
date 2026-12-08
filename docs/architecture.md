@@ -94,8 +94,8 @@ flowchart TD
 
 ## 四、纵深安全不变量（Why 指针）
 
-1. **文件系统与凭据隔离**：`shared/files_policy.py` 以 `NFKC + casefold + 零宽剥离` 阻断 APFS 大小写折叠绕过，并以 `(st_dev, st_ino)` 递归封堵指向 `data/config`/`data/state`/凭据文件的软硬链接（统一覆盖文件工具、列举、检索与 Shell）；`write_root` 严格限定 `data/workspace/` 且覆盖自动备份；用户密钥以 `0700/0600` 存于 `data/config/`，与只读 `/app/config` 解耦。
-2. **双模 Shell 与内核级只读 Docker 沙箱**：宿主机默认 `host-readonly` 只读白名单 + 进程组回收；容器内以 Linux 只读根文件系统、`cap_drop: [ALL]`、`no-new-privileges`、`noexec /tmp`、非 root 与单文件零克隆 [compose.yaml](../compose.yaml) 构筑第二道防线，启用 `MY_HELPER_SANDBOX_SHELL=1` 完整沙箱 Shell 与 `edit_file`（详见 [ADR 0001](decisions/0001-docker-sandbox-full-shell.md)）。
+1. **文件系统与凭据隔离**：`shared/files_policy.py` 以 `NFKC + casefold + 零宽剥离` 阻断 APFS 大小写折叠绕过，并以 `(st_dev, st_ino)` 递归封堵指向 `data/config`/`data/state`/凭据文件的软硬链接（统一覆盖文件工具、列举、检索与附件）；`write_root` 严格限定 `data/workspace/` 且覆盖自动备份；用户密钥以 `0700/0600` 存于 `data/config/`，与只读 `/app/config` 解耦。
+2. **单轨沙箱 Shell 与内核级只读 Docker 隔离**：淘汰脆弱的用户态命令白名单，全环境单轨运行纯异步 `SandboxProcessManager`（凭据/含 `@` 代理剥离、独立 POSIX 进程组整组回收、TOAST 卸载与后台无人值守硬封锁）；生产部署以单文件零克隆 [compose.yaml](../compose.yaml) 落实只读根文件系统、`cap_drop: [ALL]`、`no-new-privileges`、`noexec /tmp` 与非 root 硬隔离（详见 [ADR 0004](decisions/0004-single-mode-sandbox-shell.md)）。
 3. **直连防 SSRF 与防间接提示词注入**：联网与 RSS 采集统一经 `shared/net_http.py`（`AsyncSafeHttpClient` + `PinnedSSRFBackend`）做单次公网 IP 校验（拦截私网/隧道/IDNA 句号与非规范 IPv4）并直连已校验 IP（保留逻辑 Host/SNI、禁用跨源连接复用与环境代理）；同轮一旦调用任意网络工具，执行期门禁钩子立即 fail-closed 锁死 `save_rule`，防止网页内容持久化篡改全局规则。
 4. **Web 鉴权、附件闭环与脱敏自省**：一次性 `#t=` 票据仅落盘 SHA-256 哈希并原子兑换 `HttpOnly; SameSite=Lax` Cookie，全路由强校验 `Host`/`Origin`/`Sec-Fetch-Site` 与 CSP/`attachment`/`nosniff`；附件收发闭环与只读脱敏 `get_runtime_status` 决策见 [ADR 0002](decisions/0002-channel-attachments-and-runtime-introspection.md)。
 

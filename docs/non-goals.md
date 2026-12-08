@@ -16,7 +16,7 @@ My Helper v2 是一个**单人自托管、轻量精简**的 Python 3.12+ 本地�
 | **内置插件市场、远程热拉代码或 LLM 自改源码** | 严禁运行期动态下载未审代码或允许 LLM 写入 `personal_assistant/` 与 `plugins/`，防止提示词注入升级为供应链/自我污染失控；扩展必须经代码评审显式合入。 |
 | **前端构建链与外部 CDN 依赖** | 网页端坚持零构建、零外部 CDN 的单文件原生 HTML/CSS/JS，不引入 React/Vite/Tailwind 构建体系，降低审计、离线运行与 XSS 暴露面。 |
 | **全通道 IM 大一统网关与托管云同步** | 仅维护本机 CLI、离线 Web 与单人 Telegram 双向守护；数据与 `0600` 密钥始终留在本地 `data/` 或 Docker 命名卷，跨机备份由用户自行用文件同步或加密备份解决。 |
-| **宿主机默认开放任意 Shell 命令** | 宿主机永远默认 `host-readonly` 只读白名单；需要完整 `bash`/管道/后台任务时，统一使用只读内核 Docker 沙箱（见 [ADR 0001](decisions/0001-docker-sandbox-full-shell.md)）。 |
+| **在应用层维护命令白名单替代内核沙箱** | 淘汰脆弱的 `host-readonly` 参数白名单，统一单轨完整沙箱 Shell 并由只读内核 Docker 容器承担真实隔离（见 [ADR 0004](decisions/0004-single-mode-sandbox-shell.md)）。 |
 
 ## 需求准入自检
 
