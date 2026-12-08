@@ -614,50 +614,58 @@ async def test_parsers_and_security_boundaries_fuzz(tmp_path: Path) -> None:
             continue
         assert isinstance(compiled, dict)
 
-    # 4f) shell_tools.execute_safe_command：对抗载荷拦截 + 300 条随机命令不崩溃
+    # 4f) shell_tools 沙箱参数校验、环境变量脱敏与异常边界模糊测试（150 轮随机输入绝不崩溃）
     proj_dir = tmp_path / "proj"
     proj_dir.mkdir()
-    (proj_dir / "note.txt").write_text("hello\n", encoding="utf-8")
-    (proj_dir / ".env").write_text("SECRET=123\n", encoding="utf-8")
-    outside = tmp_path / "outside.txt"
-    outside.write_text("OUTSIDE\n", encoding="utf-8")
-    (proj_dir / "escape_link").symlink_to(outside)
+    secret_suffixes = ("API_KEY", "API_KEYS", "TOKEN", "TOKENS", "SECRET", "SECRETS", "PASSWORD", "CREDENTIALS", "AUTH")
+    for idx in range(60):
+        pfx = rng.choice(["", "APP_", "MY_", "DEEPSEEK_", "CUSTOM_"])
+        key = f"{pfx}{rng.choice(secret_suffixes)}"
+        proxy_key = rng.choice(["PROXY", "HTTPS_PROXY", "ALL_PROXY", "CUSTOM_PROXY"])
+        raw_env = {
+            key: f"secret-val-{idx}",
+            proxy_key: f"http://u:pass{idx}@127.0.0.1:7890",
+            "TELEGRAM_PROXY": "http://127.0.0.1:7890",
+            "SAFE_ITEM": f"ok-{idx}",
+        }
+        cleaned = shell_tools._build_sandbox_env(raw_env)
+        assert key not in cleaned
+        assert proxy_key not in cleaned
+        assert "TELEGRAM_PROXY" not in cleaned
+        assert cleaned["SAFE_ITEM"] == f"ok-{idx}"
 
-    full_policy = shell_tools.ShellPolicy(project_root=proj_dir, cwd=proj_dir, timeout=1.0)
-    adversarial_cmds = [
-        "rm -rf /",
-        "ls ../.env",
-        "cat .env",
-        "cat escape_link",
-        "find . -- -exec id ;",
-        "find -L .",
-        "git branch -D main",
-        "git log -p",
-        "git show HEAD:.env",
-        "grep -f .env note.txt",
-        "rg --hidden SECRET .",
-        "/bin/ls",
-        "ls; id",
-        "ls | cat",
-        "echo $(id)",
-        "pytest ../outside.txt",
-    ]
-    for bad_cmd in adversarial_cmds:
-        out = await shell_tools.execute_safe_command(bad_cmd, full_policy)
-        assert out.is_error is True, f"危险命令未被拦截：{bad_cmd!r} -> {out.content!r}"
+    fuzz_mgr = shell_tools.SandboxProcessManager(max_executions=2)
+    try:
+        bad_payloads = [
+            ("", None, None, None, "false"),
+            ("   ", None, None, None, "false"),
+            ("echo a\x00b", None, None, None, "false"),
+            ("pwd", "/nonexistent_fuzz_dir_xyz", None, None, "false"),
+            ("pwd", None, "-5", None, "false"),
+            ("pwd", None, "nan", None, "false"),
+            ("pwd", None, "inf", None, "false"),
+            ("pwd", None, None, "-1", "false"),
+            ("pwd", None, None, None, "maybe"),
+        ]
+        for cmd_val, cwd_val, to_val, ym_val, bg_val in bad_payloads:
+            res = await shell_tools.run_command(
+                cmd_val,
+                cwd=cwd_val,
+                timeout=to_val,
+                yield_time_ms=ym_val,
+                run_in_background=bg_val,
+                project_root=proj_dir,
+                sandbox_manager=fuzz_mgr,
+            )
+            assert res.is_error is True and isinstance(res.content, str)
 
-    fuzz_policy = shell_tools.ShellPolicy(
-        project_root=proj_dir,
-        cwd=proj_dir,
-        allowed_executables=tuple(x for x in shell_tools.DEFAULT_ALLOWED_EXECUTABLES if x != "pytest"),
-        timeout=1.0,
-    )
-    cmd_parts = ["ls", "find", "grep", "rg", "git", "cat", "pwd", "badbin", "-la", "--", ";", "|", "$(id)", "note.txt", ".env", "'q", '"u', "\x00", "\n", " "]
-    for _ in range(300):
-        cmd_str = " ".join(rng.choice(cmd_parts) for _ in range(rng.randint(0, 6)))
-        res = await shell_tools.execute_safe_command(cmd_str, fuzz_policy)
-        assert isinstance(res.is_error, bool)
-        assert isinstance(res.content, str)
+        fuzz_ids: list[str | int] = [0, -1, True, False, "", "abc", "1.5", 999999]
+        for bad_id in fuzz_ids:
+            r_out = await shell_tools.read_task_output(bad_id, sandbox_manager=fuzz_mgr)
+            r_stop = await shell_tools.stop_task(bad_id, sandbox_manager=fuzz_mgr)
+            assert r_out.is_error is True and r_stop.is_error is True
+    finally:
+        await fuzz_mgr.aclose()
 
     # 4g) TurnContextProjector：随机工具/助手链绝不放大总字符数且保持消息数量与类型不变
     for _ in range(80):

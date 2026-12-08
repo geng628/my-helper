@@ -242,8 +242,13 @@ async def test_assistant_app_custom_data_root_binds_toast_offload_without_env_va
         project_root=REPO_ROOT,
     )
     try:
+        import json
+
         reg = app.tools
-        res = await reg.execute("run_command", '{"command": "cat personal_assistant/assistant/memory.py"}')
+        res = await reg.execute(
+            "run_command",
+            json.dumps({"command": "cat personal_assistant/assistant/memory.py", "cwd": str(REPO_ROOT)}),
+        )
         assert res.is_error is False
         obs = res.content
         match = re.search(r"(data/workspace/tool_outputs/[A-Za-z0-9_.-]+\.txt)", obs)

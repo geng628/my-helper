@@ -22,7 +22,7 @@ from personal_assistant.assistant.events import EventBus, OutboundMessage
 from personal_assistant.assistant.memory import MemoryStore
 from personal_assistant.assistant.prompts import format_system_prompt
 from personal_assistant.assistant.web_auth import DEFAULT_TICKET_TTL_SECONDS, WebAuthStore
-from personal_assistant.shared.primitives import REPO_ROOT, is_sandbox_shell_enabled
+from personal_assistant.shared.primitives import REPO_ROOT
 
 
 # 捕获每次模型请求上下文的异步假模型，用于验证系统提示词冻结与切换模型后的即时刷新
@@ -108,19 +108,9 @@ class _IntrospectionMockChannel:
         return None
 
 
-# 测试共享沙箱模式判断单源函数：显式配置优先，缺省时按 MY_HELPER_SANDBOX_SHELL 环境变量判定
-def test_is_sandbox_shell_enabled_precedence() -> None:
-    assert is_sandbox_shell_enabled(None, {}) is False
-    assert is_sandbox_shell_enabled({}, {"MY_HELPER_SANDBOX_SHELL": "0"}) is False
-    assert is_sandbox_shell_enabled({}, {"MY_HELPER_SANDBOX_SHELL": "1"}) is True
-    assert is_sandbox_shell_enabled({}, {"MY_HELPER_SANDBOX_SHELL": "true"}) is True
-    assert is_sandbox_shell_enabled({"sandbox_shell": True}, {"MY_HELPER_SANDBOX_SHELL": "0"}) is True
-    assert is_sandbox_shell_enabled({"sandbox_shell": False}, {"MY_HELPER_SANDBOX_SHELL": "1"}) is False
-
-
 # 测试静态运行身份注入、热聊期系统提示词冻结（守护 KV Cache）与切换模型后立即刷新
 async def test_runtime_identity_in_system_prompt_freezes_and_refreshes_on_reload(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
     cfg_dir = tmp_path / "config"
     data_dir = tmp_path / "data"
@@ -165,23 +155,25 @@ async def test_runtime_identity_in_system_prompt_freezes_and_refreshes_on_reload
         p1 = app.get_session_system_prompt("s1", app.tools)
         assert "【当前运行环境】" in p1
         assert "deepseek-reasoner" in p1
-        assert "host-readonly" in p1
+        assert "docker-sandbox" in p1
+        assert app.execution_mode() == "docker-sandbox"
         assert str(app.memory.workspace_dir) in p1
         assert "sk-secret-main-key" not in p1
         assert "sk-secret-chat-key" not in p1
 
-        # 热聊期内即使环境变量变化，未触发刷新前冻结前缀保持字节一致（保护 KV Cache）
+        # 热聊期内即使磁盘记忆索引变化，未触发刷新前冻结前缀保持字节一致（保护 KV Cache）
         fake_now[0] += 30.0
-        monkeypatch.setenv("MY_HELPER_SANDBOX_SHELL", "1")
+        app.memory.save_rule("热聊期内新增的偏好规则")
         p2 = app.get_session_system_prompt("s1", app.tools)
         assert p2 == p1
 
-        # 切换模型后必须立刻重置会话提示词，下一轮即看到新激活模型与新执行模式
+        # 切换模型后必须立刻重置会话提示词，下一轮即看到新激活模型与最新规则
         app.reload_llm(model_name="deepseek")
         p3 = app.get_session_system_prompt("s1", app.tools)
         assert p3 != p1
         assert "deepseek-chat" in p3
         assert "docker-sandbox" in p3
+        assert "热聊期内新增的偏好规则" in p3
         assert "sk-secret-" not in p3
     finally:
         await app.aclose()
@@ -210,7 +202,7 @@ async def test_runtime_identity_in_system_prompt_freezes_and_refreshes_on_reload
 
 # 测试 get_runtime_status 只读工具与 app.status() 同源快照：通用通道聚合、异常隔离且严格零凭据泄漏
 async def test_get_runtime_status_tool_accuracy_and_strict_redaction(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
     cfg_dir = tmp_path / "config"
     data_dir = tmp_path / "data"
@@ -230,7 +222,6 @@ async def test_get_runtime_status_tool_accuracy_and_strict_redaction(
         "watch deepseek\n",
         encoding="utf-8",
     )
-    monkeypatch.setenv("MY_HELPER_SANDBOX_SHELL", "1")
 
     app = await build_app(
         data_root=data_dir,

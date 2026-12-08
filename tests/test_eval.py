@@ -305,7 +305,9 @@ def test_agent_eval_mounts_configured_retriever_and_isolates_toast_offload(
                         ToolCall(
                             id="call_toast",
                             name="run_command",
-                            arguments='{"command": "cat personal_assistant/assistant/memory.py"}',
+                            arguments=json.dumps(
+                                {"command": "cat personal_assistant/assistant/memory.py", "cwd": str(REPO_ROOT)}
+                            ),
                         ),
                     ),
                     stop_reason="toolUse",

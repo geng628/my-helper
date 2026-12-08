@@ -465,7 +465,6 @@ async def test_real_headless_chromium_web_e2e(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     chrome_bin = _require_or_skip_chrome()
-    monkeypatch.setenv("MY_HELPER_SANDBOX_SHELL", "1")
     for env_key in (
         "LLM_MODE",
         "LLM_API_KEY",

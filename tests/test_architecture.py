@@ -864,17 +864,12 @@ print(json.dumps({
     assert out["evals_leaked"] == []
 
 
-# 方法 8：config/tools.json 单源默认不变式守卫——禁止重复硬编码白名单并验证 Policy 完整继承单源默认值
+# 方法 8：config/tools.json 单源默认不变式守卫——禁止重复硬编码白名单与废弃双模字段并验证 FilesPolicy 继承单源默认值
 def test_tools_json_single_source_policy_defaults() -> None:
     from personal_assistant.shared.files_policy import (
         DEFAULT_REJECT_PATHS,
         DEFAULT_REJECT_SEGMENTS,
         FilesPolicy,
-    )
-    from plugins.tools.shell_tools import (
-        DEFAULT_ALLOWED_EXECUTABLES,
-        DEFAULT_GIT_SUBCOMMANDS,
-        ShellPolicy,
     )
 
     raw = json.loads((REPO_ROOT / "config" / "tools.json").read_text(encoding="utf-8"))
@@ -883,22 +878,25 @@ def test_tools_json_single_source_policy_defaults() -> None:
     assert isinstance(shell_cfg, dict)
     assert isinstance(files_cfg, dict)
 
-    for forbidden_shell_key in ("allowed_executables", "allowed_git_subcommands", "reject_segments"):
+    for forbidden_shell_key in (
+        "allowed_executables",
+        "allowed_git_subcommands",
+        "reject_segments",
+        "sandbox_shell",
+        "cwd",
+        "timeout",
+    ):
         assert forbidden_shell_key not in shell_cfg, (
-            f"config/tools.json 的 shell 段不应重复硬编码默认字段：{forbidden_shell_key}"
+            f"config/tools.json 的 shell 段不应包含已淘汰或重复字段：{forbidden_shell_key}"
         )
+    assert isinstance(shell_cfg.get("max_output_bytes"), int) and shell_cfg["max_output_bytes"] > 0
     assert "reject_segments" not in files_cfg, (
         "config/tools.json 的 files 段不应重复硬编码默认字段：reject_segments"
     )
 
-    shell_policy = ShellPolicy.from_dict(shell_cfg, project_root=REPO_ROOT)
     files_policy = FilesPolicy.from_dict(files_cfg, project_root=REPO_ROOT)
 
-    assert shell_policy.allowed_executables == DEFAULT_ALLOWED_EXECUTABLES
-    assert shell_policy.allowed_git_subcommands == DEFAULT_GIT_SUBCOMMANDS
-    assert shell_policy.reject_segments == DEFAULT_REJECT_SEGMENTS
     assert files_policy.reject_segments == DEFAULT_REJECT_SEGMENTS
-    assert shell_policy.reject_paths == DEFAULT_REJECT_PATHS
     assert files_policy.reject_paths == DEFAULT_REJECT_PATHS
 
     required_sensitive = {
@@ -911,6 +909,5 @@ def test_tools_json_single_source_policy_defaults() -> None:
         "web_tickets.json",
     }
     assert required_sensitive <= set(DEFAULT_REJECT_SEGMENTS)
-    assert required_sensitive <= set(shell_policy.reject_segments)
     assert required_sensitive <= set(files_policy.reject_segments)
     assert ("data", "config") in DEFAULT_REJECT_PATHS

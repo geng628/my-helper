@@ -319,7 +319,7 @@ async def test_vertical_pipeline_unifies_all_errors_into_tool_result_without_cra
 
 # 验证真实结构化 is_error 彻底淘汰 startswith("错误：") 启发式误判，并覆盖插件/命令结构化 details
 async def test_structured_is_error_eliminates_prefix_heuristic_and_sets_plugin_details(tmp_path: Path) -> None:
-    from plugins.tools.shell_tools import ShellPolicy, execute_safe_command
+    from plugins.tools.shell_tools import SandboxProcessManager, run_command
     from plugins.tools.web_tools import WebPolicy, execute_fetch_webpage, execute_web_search
 
     data_root = tmp_path / "data"
@@ -352,20 +352,26 @@ async def test_structured_is_error_eliminates_prefix_heuristic_and_sets_plugin_d
     tool_msg = next(m for m in llm.contexts[1].messages if isinstance(m, ToolResultMessage))
     assert tool_msg.is_error is False
 
-    # run_command：白名单拒绝与非零退出码均显式 is_error=True 且附带结构化 details
-    policy = ShellPolicy(project_root=tmp_path, cwd=tmp_path)
-    denied = await execute_safe_command("rm -rf /", policy)
-    assert denied.is_error is True and denied.details == {"command": "rm -rf /"}
+    # run_command：非法输入与非零退出码均显式 is_error=True 且附带结构化 details
+    mgr = SandboxProcessManager(max_executions=4)
+    try:
+        bad_cmd = await run_command("   ", project_root=tmp_path, sandbox_manager=mgr)
+        assert bad_cmd.is_error is True
 
-    nonzero = await execute_safe_command("ls __definitely_missing_file__", policy)
-    assert nonzero.is_error is True
-    assert isinstance(nonzero.details, Mapping)
-    assert nonzero.details["command"] == "ls __definitely_missing_file__"
-    assert isinstance(nonzero.details["returncode"], int) and nonzero.details["returncode"] != 0
+        nonzero = await run_command("ls __definitely_missing_file__", project_root=tmp_path, sandbox_manager=mgr)
+        assert nonzero.is_error is True
+        assert isinstance(nonzero.details, Mapping)
+        assert nonzero.details["mode"] == "docker-sandbox"
+        assert isinstance(nonzero.details["exit_code"], int) and nonzero.details["exit_code"] != 0
 
-    ok_cmd = await execute_safe_command("pwd", policy)
-    assert ok_cmd.is_error is False
-    assert ok_cmd.details == {"returncode": 0, "command": "pwd"}
+        ok_cmd = await run_command("pwd", project_root=tmp_path, sandbox_manager=mgr)
+        assert ok_cmd.is_error is False
+        assert isinstance(ok_cmd.details, Mapping)
+        assert ok_cmd.details["mode"] == "docker-sandbox"
+        assert ok_cmd.details["status"] == "completed"
+        assert ok_cmd.details["exit_code"] == 0
+    finally:
+        await mgr.aclose()
 
     # web_search：空词 / HTTP 异常标 is_error=True，成功附带 provider/count details
     web_policy = WebPolicy()
@@ -629,9 +635,12 @@ async def test_layer3_wiring_network_taint_cli_catalog_and_prompt_snippets(tmp_p
     step_frames = [f for f in frames if f["type"] == "tool_step"]
     assert len(step_frames) == 3
     assert step_frames[0]["tool"] == "run_command"
-    assert step_frames[0]["label"] == "执行受控命令"
+    assert step_frames[0]["label"] == "执行沙箱命令"
     assert step_frames[0]["is_error"] is False
-    assert step_frames[0]["details"] == {"returncode": 0, "command": "pwd"}
+    assert isinstance(step_frames[0]["details"], Mapping)
+    assert step_frames[0]["details"]["mode"] == "docker-sandbox"
+    assert step_frames[0]["details"]["status"] == "completed"
+    assert step_frames[0]["details"]["exit_code"] == 0
     assert step_frames[1]["tool"] == "fetch_webpage"
     assert step_frames[1]["label"] == "抓取网页"
     assert step_frames[1]["is_error"] is True
