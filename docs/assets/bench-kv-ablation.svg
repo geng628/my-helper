@@ -1,0 +1,95 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 442" width="960" height="442" role="img" aria-label="DeepSeek KV Cache 前缀冻结消融实验结果">
+  <defs>
+    <linearGradient id="kvArea" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0d9488" stop-opacity="0.20"/>
+      <stop offset="100%" stop-color="#0d9488" stop-opacity="0.01"/>
+    </linearGradient>
+  </defs>
+  <rect x="1" y="1" width="958" height="440" rx="14" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5"/>
+  <text x="28" y="38" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="18" font-weight="700" fill="#0f172a">实模 KV Cache 前缀冻结消融实验（DeepSeek deepseek-chat · 8 轮受控对话）</text>
+  <text x="28" y="60" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#64748b">Commit ca7fbd1 · 保留 23 个生产工具与 ~2.6 KB 初始记忆（首轮 4,895 tok）· 保守先跑实验组（T1 冷启）· tool_calls = 0</text>
+  <line x1="28" y1="74" x2="932" y2="74" stroke="#f1f5f9" stroke-width="1.5"/>
+  <line x1="54" y1="100" x2="80" y2="100" stroke="#0d9488" stroke-width="3.2" stroke-linecap="round"/>
+  <circle cx="67" cy="100" r="3.8" fill="#0d9488"/>
+  <text x="88" y="104" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#0f172a">冻结前缀（热轮均 96.2% · 0 断档）</text>
+  <line x1="322" y1="100" x2="348" y2="100" stroke="#e11d48" stroke-width="2.5" stroke-dasharray="6 4"/>
+  <circle cx="335" cy="100" r="3.5" fill="#e11d48"/>
+  <text x="356" y="104" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#475569">未冻结对照（均 20.2% · 7/7 断档）</text>
+  <line x1="74" y1="364.0" x2="548" y2="364.0" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="64" y="368.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" fill="#64748b">0%</text>
+  <line x1="74" y1="306.0" x2="548" y2="306.0" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="4 4"/>
+  <text x="64" y="310.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" fill="#64748b">25%</text>
+  <line x1="74" y1="248.0" x2="548" y2="248.0" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="4 4"/>
+  <text x="64" y="252.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" fill="#64748b">50%</text>
+  <line x1="74" y1="190.0" x2="548" y2="190.0" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="4 4"/>
+  <text x="64" y="194.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" fill="#64748b">75%</text>
+  <line x1="74" y1="132.0" x2="548" y2="132.0" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="4 4"/>
+  <text x="64" y="136.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" fill="#64748b">100%</text>
+  <text x="74.0" y="386.0" text-anchor="middle" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#475569">T1 (冷启)</text>
+  <text x="141.7" y="386.0" text-anchor="middle" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#475569">T2</text>
+  <text x="209.4" y="386.0" text-anchor="middle" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#475569">T3</text>
+  <text x="277.1" y="386.0" text-anchor="middle" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#475569">T4</text>
+  <text x="344.9" y="386.0" text-anchor="middle" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#475569">T5</text>
+  <text x="412.6" y="386.0" text-anchor="middle" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#475569">T6</text>
+  <text x="480.3" y="386.0" text-anchor="middle" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#475569">T7</text>
+  <text x="548.0" y="386.0" text-anchor="middle" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#475569">T8</text>
+  <text x="311.0" y="408.0" text-anchor="middle" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#64748b">对话轮次（每轮结束后程序侧写入 1 条新事实）</text>
+  <polygon points="74.0,364.0 74.0,364.0 141.7,141.0 209.4,138.3 277.1,139.0 344.9,141.5 412.6,137.3 480.3,139.4 548.0,147.5 548.0,364.0" fill="url(#kvArea)"/>
+  <polyline points="74.0,358.0 141.7,312.0 209.4,309.5 277.1,312.3 344.9,309.9 412.6,312.7 480.3,315.7 548.0,313.9" fill="none" stroke="#e11d48" stroke-width="2.5" stroke-dasharray="6 4"/>
+  <polyline points="74.0,364.0 141.7,141.0 209.4,138.3 277.1,139.0 344.9,141.5 412.6,137.3 480.3,139.4 548.0,147.5" fill="none" stroke="#0d9488" stroke-width="3.2" stroke-linejoin="round"/>
+  <circle cx="74.0" cy="364.0" r="4.8" fill="#0d9488" stroke="#ffffff" stroke-width="2"/>
+  <circle cx="141.7" cy="141.0" r="4.8" fill="#0d9488" stroke="#ffffff" stroke-width="2"/>
+  <text x="141.7" y="129.0" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#0f766e">96.1%</text>
+  <circle cx="209.4" cy="138.3" r="4.8" fill="#0d9488" stroke="#ffffff" stroke-width="2"/>
+  <text x="209.4" y="126.3" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#0f766e">97.3%</text>
+  <circle cx="277.1" cy="139.0" r="4.8" fill="#0d9488" stroke="#ffffff" stroke-width="2"/>
+  <circle cx="344.9" cy="141.5" r="4.8" fill="#0d9488" stroke="#ffffff" stroke-width="2"/>
+  <circle cx="412.6" cy="137.3" r="4.8" fill="#0d9488" stroke="#ffffff" stroke-width="2"/>
+  <text x="412.6" y="125.3" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#0f766e">97.7%</text>
+  <circle cx="480.3" cy="139.4" r="4.8" fill="#0d9488" stroke="#ffffff" stroke-width="2"/>
+  <circle cx="548.0" cy="147.5" r="4.8" fill="#0d9488" stroke="#ffffff" stroke-width="2"/>
+  <text x="548.0" y="167.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#0f766e">93.3%</text>
+  <circle cx="74.0" cy="358.0" r="4" fill="#e11d48" stroke="#ffffff" stroke-width="1.8"/>
+  <circle cx="141.7" cy="312.0" r="4" fill="#e11d48" stroke="#ffffff" stroke-width="1.8"/>
+  <circle cx="209.4" cy="309.5" r="4" fill="#e11d48" stroke="#ffffff" stroke-width="1.8"/>
+  <text x="209.4" y="298.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#be123c">23.5%</text>
+  <circle cx="277.1" cy="312.3" r="4" fill="#e11d48" stroke="#ffffff" stroke-width="1.8"/>
+  <circle cx="344.9" cy="309.9" r="4" fill="#e11d48" stroke="#ffffff" stroke-width="1.8"/>
+  <circle cx="412.6" cy="312.7" r="4" fill="#e11d48" stroke="#ffffff" stroke-width="1.8"/>
+  <circle cx="480.3" cy="315.7" r="4" fill="#e11d48" stroke="#ffffff" stroke-width="1.8"/>
+  <circle cx="548.0" cy="313.9" r="4" fill="#e11d48" stroke="#ffffff" stroke-width="1.8"/>
+  <text x="548.0" y="302.9" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#be123c">21.6%</text>
+  <rect x="206" y="212" width="268" height="48" rx="8" fill="#f0fdfa" stroke="#99f6e4" stroke-width="1"/>
+  <text x="340" y="232" text-anchor="middle" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" font-weight="700" fill="#0f766e">热轮命中率净提升 +74.0 pp</text>
+  <text x="340" y="250" text-anchor="middle" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#115e59">8 轮整体：20.2% → 86.5%（0 次断档）</text>
+  <rect x="604" y="94" width="328" height="106" rx="10" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1.2"/>
+  <text x="620" y="118" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" font-weight="700" fill="#0f172a">未命中输入 Token（全额计费）</text>
+  <rect x="848" y="101" width="70" height="22" rx="11" fill="#dcfce7"/>
+  <text x="883" y="116" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" fill="#15803d">-82.8%</text>
+  <text x="620" y="142" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#475569">未冻结对照</text>
+  <text x="916" y="142" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" fill="#475569">37,951 tok</text>
+  <rect x="620" y="148" width="296" height="10" rx="5" fill="#e2e8f0"/>
+  <rect x="620" y="148" width="296" height="10" rx="5" fill="#e11d48"/>
+  <text x="620" y="178" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#0f172a">冻结前缀（现方案）</text>
+  <text x="916" y="178" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" fill="#0f766e">6,535 tok</text>
+  <rect x="620" y="184" width="296" height="10" rx="5" fill="#e2e8f0"/>
+  <rect x="620" y="184" width="51" height="10" rx="5" fill="#0d9488"/>
+  <rect x="604" y="212" width="328" height="106" rx="10" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1.2"/>
+  <text x="620" y="236" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" font-weight="700" fill="#0f172a">估算输入费用（缓存按 0.1×）</text>
+  <rect x="848" y="219" width="70" height="22" rx="11" fill="#dcfce7"/>
+  <text x="883" y="234" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" fill="#15803d">-72.5%</text>
+  <text x="620" y="260" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#475569">未冻结对照</text>
+  <text x="916" y="260" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" fill="#475569">38,911 单位</text>
+  <rect x="620" y="266" width="296" height="10" rx="5" fill="#e2e8f0"/>
+  <rect x="620" y="266" width="296" height="10" rx="5" fill="#e11d48"/>
+  <text x="620" y="296" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#0f172a">冻结前缀（现方案）</text>
+  <text x="916" y="296" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" fill="#0f766e">10,708 单位</text>
+  <rect x="620" y="302" width="296" height="10" rx="5" fill="#e2e8f0"/>
+  <rect x="620" y="302" width="81" height="10" rx="5" fill="#0d9488"/>
+  <rect x="604" y="330" width="328" height="86" rx="10" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1.2"/>
+  <text x="620" y="355" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" font-weight="700" fill="#0f172a">平均首字延迟（TTFT）</text>
+  <rect x="798" y="338" width="120" height="22" rx="11" fill="#dcfce7"/>
+  <text x="858" y="353" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#15803d">-108ms (-15%)</text>
+  <text x="620" y="386" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="16" font-weight="700" fill="#0f172a">718.7 ms  →  610.6 ms</text>
+  <text x="620" y="405" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#64748b">实测公网响应，未冻结对照因每轮重算后缀更慢</text>
+</svg>
