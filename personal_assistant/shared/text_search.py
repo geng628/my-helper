@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Mapping
+from functools import lru_cache
 
 _ASCII_WORD_RE = re.compile(r"[a-z0-9]+")
 _SYMBOL_TERM_RE = re.compile(r"(?<![a-z0-9])[a-z][a-z0-9]*(?:\+{2}|#)(?![a-z0-9])")
@@ -65,7 +66,6 @@ EN_IRREGULAR_LEMMAS: dict[str, str] = {
     "felt": "feel",
     "heard": "hear",
     "held": "hold",
-    "read": "read",
     "taught": "teach",
     "caught": "catch",
     "brought": "bring",
@@ -102,7 +102,6 @@ EN_IRREGULAR_LEMMAS: dict[str, str] = {
     "forgotten": "forget",
     "got": "get",
     "gotten": "get",
-    "sat": "sit",
     "stood": "stand",
     "understood": "understand",
     "paid": "pay",
@@ -129,7 +128,6 @@ EN_IRREGULAR_LEMMAS: dict[str, str] = {
     "stuck": "stick",
     "struck": "strike",
     "fed": "feed",
-    "led": "lead",
     "dealt": "deal",
     "meant": "mean",
     "lent": "lend",
@@ -146,6 +144,8 @@ EN_IRREGULAR_LEMMAS: dict[str, str] = {
 }
 
 _EN_VOWELS = frozenset("aeiou")
+# 高频技术原形词保护（防止 embed 被误切 -ed 成 emb 与 embedded 失配，防止 https 混淆为 http）
+_EN_NON_INFLECTED_WORDS = frozenset({"embed", "https"})
 
 # 中文疑问词/连接虚词切分正则（用于查询侧去噪与双侧轻度虚词切分）
 _CJK_QUERY_NOISE_RE = re.compile(
@@ -198,17 +198,25 @@ def _ends_en_cvc(stem: str) -> bool:
     )
 
 
-# 剥离 -ed/-ing 后按 Porter Step 1b 规则还原双辅音与短 CVC 哑音 e（防止 hoped/hopped、noted/not、used/us 撞词）
+# 剥离 -ed/-ing 后按 Porter Step 1b 规则还原双辅音与短 CVC 哑音 e（要求词干 >=4 且末位为辅音，保护 see/add/err/agree/free）
 def _restore_en_inflected_stem(stem: str) -> str:
-    if len(stem) >= 3 and stem[-1] == stem[-2] and stem[-1] not in {"s", "l", "z"}:
+    if (
+        len(stem) >= 4
+        and _is_en_consonant(stem, len(stem) - 1)
+        and stem[-1] == stem[-2]
+        and stem[-1] not in {"s", "l", "z"}
+    ):
         return stem[:-1]
     if stem.endswith(("at", "bl", "iz")) or (_en_stem_measure(stem) == 1 and _ends_en_cvc(stem)) or stem == "us":
         return stem + "e"
     return stem
 
 
-# 对单个英文词执行零依赖轻量词干与词形归一化（保护 <=3 字母缩写及 macos/nodejs 等专有词尾，统一哑音 e 与规则后缀）
+# 对单个英文词执行零依赖轻量词干与词形归一化（LRU 缓存加速冷建索引，保护短缩写与技术词尾，统一哑音 e 与屈折变化）
+@lru_cache(maxsize=8192)
 def _normalize_en_word(word: str) -> str:
+    if word in _EN_NON_INFLECTED_WORDS:
+        return word
     if word in EN_IRREGULAR_LEMMAS:
         word = EN_IRREGULAR_LEMMAS[word]
     else:
@@ -238,17 +246,7 @@ def _normalize_en_word(word: str) -> str:
             if _has_en_vowel(stem):
                 word = _restore_en_inflected_stem(stem)
 
-        # 3. 通用拉丁派生后缀归一化（如 organization/organize、creation/create、adoption/adopt、injury/injure）
-        if word.endswith("ization") and len(word) >= 10:
-            word = word[:-5]
-        elif word.endswith("ation") and len(word) >= 8 and word not in {"station", "ration"}:
-            word = word[:-3]
-        elif word.endswith(("ction", "ption")) and len(word) >= 7:
-            word = word[:-3]
-        elif word.endswith(("ury", "iry")) and len(word) >= 6:
-            word = word[:-1]
-
-    # 4. 统一裁剪多音节与非 CVC 词尾哑音 e（Porter Step 5a）：使 practice/practiced、create/created、choose/choosing 归同词干
+    # 3. 统一裁剪多音节与非 CVC 词尾哑音 e（Porter Step 5a）：使 practice/practiced、create/created、choose/choosing 归同词干
     if len(word) >= 4 and word.endswith("e") and not word.endswith(("ee", "ye", "oe", "ie")):
         stem = word[:-1]
         if _en_stem_measure(stem) > 1 or (_en_stem_measure(stem) == 1 and not _ends_en_cvc(stem)):
