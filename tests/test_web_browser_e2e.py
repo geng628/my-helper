@@ -15,7 +15,7 @@ import socket
 import struct
 import sys
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlparse
@@ -29,8 +29,14 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 from personal_assistant.assistant.app import build_app
+from personal_assistant.assistant.channels import ChannelCapabilities, ChannelRegistry
 from personal_assistant.assistant.channels.web import WebChannel, _EmbeddedUvicornServer
-from personal_assistant.assistant.events import BackgroundTaskCompleted
+from personal_assistant.assistant.events import (
+    BackgroundTaskCompleted,
+    ChannelState,
+    EventBus,
+    OutboundMessage,
+)
 from personal_assistant.assistant.runtime import AssistantRuntime
 from personal_assistant.assistant.web_auth import WebAuthStore
 from personal_assistant.shared.primitives import REPO_ROOT, SHANGHAI_TZ
@@ -835,6 +841,545 @@ async def test_real_headless_chromium_web_e2e(
             await runtime.aclose(timeout=5.0)
 
     # 验证 Chrome 进程已彻底退出，零僵尸进程残留
+    assert chrome_pid is not None
+    deadline = time.monotonic() + 3.0
+    alive = True
+    while time.monotonic() < deadline:
+        try:
+            os.kill(chrome_pid, 0)
+        except (ProcessLookupError, PermissionError):
+            alive = False
+            break
+        await asyncio.sleep(0.05)
+    assert not alive, f"无头 Chrome 进程 PID={chrome_pid} 泄漏存活"
+
+
+# 浏览器 E2E 专用轻量外部不透明通道桩（验证前端用量面板零硬编码遮蔽与隐私隔离）
+class _E2EOpaqueChannel:
+    mirrors_proactive_to_peers: bool = False
+    receives_proactive_mirror: bool = False
+
+    # 初始化外部通道标识、前缀元组与授权会话
+    def __init__(self, *, channel_id: str, prefix: str, allowed_chat_id: str) -> None:
+        self.channel_id = channel_id
+        self.chat_prefixes = (prefix,)
+        self._allowed = allowed_chat_id
+        self.capabilities = ChannelCapabilities(
+            chat_prefixes=self.chat_prefixes,
+            mirrors_proactive_to_peers=False,
+            receives_proactive_mirror=False,
+            default_chat_id=allowed_chat_id,
+        )
+        self._state: ChannelState = "stopped"
+
+    # 仅归属授权外部会话
+    def owns(self, chat_id: str) -> bool:
+        return chat_id == self._allowed
+
+    # 返回通道就绪状态
+    def is_ready(self) -> bool:
+        return self._state == "running"
+
+    # 返回通道状态快照
+    def status_snapshot(self) -> Mapping[str, object]:
+        return {"state": self._state}
+
+    # 启动外部通道桩
+    async def start(self, bus: EventBus, registry: ChannelRegistry) -> None:
+        del bus, registry
+        self._state = "running"
+
+    # 空出站投递钩子
+    async def deliver(self, event: OutboundMessage) -> None:
+        del event
+
+    # 停止外部通道桩
+    async def stop(self) -> None:
+        self._state = "stopped"
+
+
+# 构造携带 prompt_tokens_details.cached_tokens 的 OpenAI SSE 文本回复帧
+def _sse_text_with_cache(
+    text: str,
+    *,
+    prompt_tokens: int = 1200,
+    cached_tokens: int = 960,
+    completion_tokens: int = 60,
+) -> bytes:
+    frames = [
+        {"choices": [{"index": 0, "delta": {"role": "assistant", "content": text}, "finish_reason": None}]},
+        {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+        {
+            "choices": [],
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "prompt_tokens_details": {"cached_tokens": cached_tokens},
+            },
+        },
+    ]
+    return ("".join(f"data: {json.dumps(f, ensure_ascii=False)}\n\n" for f in frames) + "data: [DONE]\n\n").encode(
+        "utf-8"
+    )
+
+
+# 真实无头 Chromium 端到端验证：刷新页面与切会话保留历史工具卡片/缓存耗时行 + 右侧「用量与轨迹」Tab（KPI/模型表/隐私脱敏/窗口切换/SSE 自动静默刷新/0 XSS/0 报错）
+async def test_real_headless_chromium_history_trace_replay_and_usage_workbench(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    chrome_bin = _require_or_skip_chrome()
+    for env_key in (
+        "LLM_MODE",
+        "LLM_API_KEY",
+        "TELEGRAM_BOT_TOKEN",
+        "TELEGRAM_ALLOWED_CHAT_ID",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ):
+        monkeypatch.delenv(env_key, raising=False)
+
+    fixed_now = datetime(2026, 12, 8, 15, 0, tzinfo=SHANGHAI_TZ)
+    monkeypatch.setattr("personal_assistant.assistant.app.now_shanghai", lambda: fixed_now)
+
+    api_key = "sk-usage-e2e-secret"
+
+    # 回环 OpenAI SSE 服务：收到“执行工具并落盘”时先调 run_command，再吐出带服务端缓存命中的答复
+    async def _mock_openai_completions(request: Request) -> Response:
+        if request.headers.get("authorization", "") != f"Bearer {api_key}":
+            return JSONResponse({"error": {"message": "Unauthorized"}}, status_code=401)
+        body = json.loads((await request.body()).decode("utf-8") or "{}")
+        msgs = body.get("messages") or []
+        last_user_idx = max(i for i, m in enumerate(msgs) if m.get("role") == "user")
+        last_user = str(msgs[last_user_idx].get("content") or "")
+        turn_tools = [m for m in msgs[last_user_idx + 1 :] if m.get("role") == "tool"]
+
+        if "执行工具并落盘" in last_user:
+            if not turn_tools:
+                cmd = f"{shlex.quote(sys.executable)} -c {shlex.quote('print(\"trace_replay_stdout_ok\")')}"
+                return Response(
+                    content=_sse_tool_call("call_replay_1", "run_command", {"command": cmd}),
+                    media_type="text/event-stream",
+                )
+            return Response(
+                content=_sse_text_with_cache(
+                    "沙箱命令已执行完成，轨迹已持久化。",
+                    prompt_tokens=1200,
+                    cached_tokens=960,
+                    completion_tokens=60,
+                ),
+                media_type="text/event-stream",
+            )
+        return Response(content=_sse_text_with_cache("收到。"), media_type="text/event-stream")
+
+    openai_asgi = Starlette(routes=[Route("/v1/chat/completions", _mock_openai_completions, methods=["POST"])])
+
+    chrome_pid: int | None = None
+    async with _run_loopback_asgi(openai_asgi, name="usage-openai") as openai_origin:
+        data_root = tmp_path / "data"
+        user_cfg_dir = data_root / "config"
+        user_cfg_dir.mkdir(parents=True, exist_ok=True)
+        (user_cfg_dir / "models.dsl").write_text(
+            f'model browser_llm {{\n'
+            f'  api       openai-completions\n'
+            f'  base_url  "{openai_origin}/v1"\n'
+            f'  model     "browser-e2e-model"\n'
+            f'  api_key   "{api_key}"\n'
+            f'}}\n'
+            f'default browser_llm\n',
+            encoding="utf-8",
+        )
+
+        app = await build_app(
+            data_root=data_root,
+            config_root=REPO_ROOT / "config",
+            user_config_dir=user_cfg_dir,
+            project_root=REPO_ROOT,
+            auto_consolidate=False,
+            auto_compact=False,
+        )
+        auth_store = WebAuthStore(app.data_root)
+        runtime = AssistantRuntime(app, start_scheduler=False, start_watchman=False)
+        web = WebChannel(runtime, host="127.0.0.1", port=0, auth_store=auth_store)
+        runtime.register_channel(web)
+        runtime.register_channel(
+            _E2EOpaqueChannel(channel_id="telegram", prefix="telegram:", allowed_chat_id="telegram:55667788")
+        )
+        runtime.register_channel(
+            _E2EOpaqueChannel(channel_id="feishu", prefix="feishu:", allowed_chat_id="feishu:202699")
+        )
+
+        # 预置跨时间窗历史消息与外部会话轨迹（含旧无轨迹消息、多模型与 XSS 探针载荷）
+        await app.state.append_turn(
+            "web",
+            "旧无轨迹问题",
+            "旧无轨迹回复",
+            created_at="2026-11-18T08:00:00+08:00",
+        )
+        await app.state.append_turn(
+            "web",
+            "三天前查笔记",
+            "三天前笔记已整理。",
+            created_at="2026-12-05T10:00:00+08:00",
+            trace={
+                "model": "deepseek-reasoner",
+                "llm_calls": 1,
+                "prompt_tokens": 1000,
+                "cached_tokens": 700,
+                "completion_tokens": 120,
+                "prefix_reuse_rate": 0.88,
+                "total_ms": 420.0,
+                "ttft_ms": 60.0,
+                "llm_ms": 380.0,
+                "tool_ms": 30.0,
+                "tool_calls_count": 1,
+                "tool_errors_count": 0,
+                "tool_calls": [
+                    {
+                        "tool": "read_file",
+                        "label": "读学习笔记",
+                        "call_id": "c_hist_3d",
+                        "arguments": '{"path":"study.md"}',
+                        "observation": "学习进度 80%",
+                        "duration_ms": 30.0,
+                        "is_error": False,
+                    }
+                ],
+            },
+        )
+        await app.state.append_turn(
+            "web-notes",
+            "另一个会话的问题",
+            "另一个会话的回复。",
+            created_at="2026-11-18T09:00:00+08:00",
+            trace={
+                "model": "gpt-4o-mini",
+                "llm_calls": 1,
+                "prompt_tokens": 400,
+                "cached_tokens": 200,
+                "completion_tokens": 80,
+                "total_ms": 190.0,
+                "ttft_ms": 25.0,
+                "llm_ms": 170.0,
+                "tool_ms": 15.0,
+                "tool_calls_count": 1,
+                "tool_errors_count": 0,
+                "tool_calls": [
+                    {
+                        "tool": "search_memory",
+                        "label": "检索历史记忆",
+                        "call_id": "c_other_sess",
+                        "arguments": '{"query":"review"}',
+                        "observation": "命中复习卡片",
+                        "duration_ms": 15.0,
+                        "is_error": False,
+                    }
+                ],
+            },
+        )
+        await app.state.append_turn(
+            "telegram:55667788",
+            "Telegram 私聊",
+            "Telegram 回复",
+            created_at="2026-12-05T11:30:00+08:00",
+            trace={
+                "model": "deepseek-chat",
+                "llm_calls": 1,
+                "prompt_tokens": 600,
+                "cached_tokens": 300,
+                "completion_tokens": 90,
+                "total_ms": 310.0,
+                "ttft_ms": 45.0,
+                "llm_ms": 250.0,
+                "tool_ms": 50.0,
+                "tool_calls_count": 1,
+                "tool_errors_count": 1,
+                "tool_calls": [
+                    {
+                        "tool": "run_command",
+                        "label": "TG_SECRET_LABEL_999",
+                        "call_id": "tg_c1",
+                        "arguments": '{"cmd":"TG_SECRET_CANARY_999"}',
+                        "observation": "TG_SECRET_OBS_999",
+                        "duration_ms": 50.0,
+                        "is_error": True,
+                    }
+                ],
+            },
+        )
+        await app.state.append_turn(
+            "feishu:202699",
+            "飞书私聊",
+            "飞书回复",
+            created_at="2026-12-08T12:00:00+08:00",
+            trace={
+                "model": "deepseek-chat",
+                "llm_calls": 1,
+                "prompt_tokens": 500,
+                "cached_tokens": 250,
+                "completion_tokens": 50,
+                "total_ms": 200.0,
+                "ttft_ms": 30.0,
+                "llm_ms": 180.0,
+                "tool_ms": 10.0,
+                "tool_calls_count": 1,
+                "tool_errors_count": 0,
+                "tool_calls": [
+                    {
+                        "tool": '<img src=x onerror="window.__usage_xss=1">',
+                        "label": "FEISHU_SECRET_LABEL_888",
+                        "call_id": "fs_c1",
+                        "arguments": '{"path":"FEISHU_SECRET_CANARY_888"}',
+                        "observation": "FEISHU_SECRET_OBS_888",
+                        "duration_ms": 10.0,
+                        "is_error": False,
+                    }
+                ],
+            },
+        )
+
+        try:
+            await runtime.start()
+            login_url = auth_store.build_login_url(web.base_url)
+
+            async with _launch_headless_chrome(chrome_bin, tmp_path / "chrome-usage-profile") as (cdp, proc):
+                chrome_pid = proc.pid
+                await cdp.send("Page.navigate", {"url": login_url})
+                await cdp.wait_for_js(
+                    "Boolean(document.getElementById('loginOverlay') && "
+                    "!document.getElementById('loginOverlay').classList.contains('open') && "
+                    "typeof liveEventsHasConnectedOnce !== 'undefined' && liveEventsHasConnectedOnce === true)",
+                    timeout=10.0,
+                    desc="登录并连上 /api/events",
+                )
+
+                # 1) 发一轮触发真实工具的对话，等回复结束落盘
+                await cdp.eval_js(
+                    "(() => {"
+                    "  const el = document.getElementById('input');"
+                    "  el.value = '请执行工具并落盘测试';"
+                    "  el.dispatchEvent(new Event('input', {bubbles: true}));"
+                    "  document.getElementById('btnSend').click();"
+                    "  return true;"
+                    "})()",
+                    await_promise=False,
+                )
+                await cdp.wait_for_js(
+                    "(() => {"
+                    "  const stopBtn = document.getElementById('btnStop');"
+                    "  const chat = document.getElementById('chat');"
+                    "  return stopBtn && stopBtn.classList.contains('hidden') && "
+                    "    chat && chat.textContent.includes('轨迹已持久化');"
+                    "})()",
+                    timeout=12.0,
+                    desc="真实工具回合执行完成",
+                )
+
+                # 2) 整页刷新 -> 验证历史助手消息仍完整恢复可折叠工具卡片与缓存/耗时/模型 meta 行
+                await cdp.send("Page.reload", {"ignoreCache": True})
+                await cdp.wait_for_js(
+                    "(() => {"
+                    "  const chat = document.getElementById('chat');"
+                    "  return chat && chat.textContent.includes('轨迹已持久化') && "
+                    "    chat.querySelectorAll('details.tools').length >= 2;"
+                    "})()",
+                    timeout=10.0,
+                    desc="刷新页面后恢复历史工具卡片",
+                )
+                replay_state = await cdp.eval_js(
+                    "(() => {"
+                    "  const msgs = Array.from(document.querySelectorAll('#chat .msg.assistant'));"
+                    "  const toolDetails = Array.from(document.querySelectorAll('#chat details.tools'));"
+                    "  const submetas = Array.from(document.querySelectorAll('#chat .submeta')).map(e => e.textContent || '');"
+                    "  const legacyMsg = msgs.find(m => (m.textContent || '').includes('旧无轨迹回复'));"
+                    "  const latestTool = toolDetails[toolDetails.length - 1];"
+                    "  const wasCollapsed = latestTool ? !latestTool.open : false;"
+                    "  if (latestTool) latestTool.open = true;"
+                    "  return {"
+                    "    toolCount: toolDetails.length,"
+                    "    wasCollapsed,"
+                    "    latestToolText: latestTool ? (latestTool.textContent || '') : '',"
+                    "    submetas,"
+                    "    legacyHasTool: Boolean(legacyMsg && legacyMsg.querySelector('details.tools')),"
+                    "  };"
+                    "})()",
+                    await_promise=False,
+                )
+                assert isinstance(replay_state, dict)
+                assert replay_state["toolCount"] == 2
+                assert replay_state["wasCollapsed"] is True
+                assert "run_command" in str(replay_state["latestToolText"])
+                assert "trace_replay_stdout_ok" in str(replay_state["latestToolText"])
+                assert replay_state["legacyHasTool"] is False
+                joined_meta = " | ".join(str(x) for x in replay_state["submetas"])
+                assert "服务端缓存" in joined_meta
+                assert "总计" in joined_meta
+                assert "browser-e2e-model" in joined_meta
+                assert "deepseek-reasoner" in joined_meta
+
+                # 切换到另一会话 web-notes 再切回 web，验证跨会话切换同样保留轨迹卡片
+                await cdp.eval_js(
+                    "(() => {"
+                    "  const btn = document.querySelector('#sessionList .session-row[data-chat-id=\"web-notes\"]');"
+                    "  if (btn) btn.click();"
+                    "  return Boolean(btn);"
+                    "})()",
+                    await_promise=False,
+                )
+                other_sess_ok = await cdp.wait_for_js(
+                    "(() => {"
+                    "  const chat = document.getElementById('chat');"
+                    "  const tool = chat && chat.querySelector('details.tools');"
+                    "  const meta = chat && chat.querySelector('.submeta');"
+                    "  return tool && meta && (tool.textContent || '').includes('search_memory') && (meta.textContent || '').includes('gpt-4o-mini');"
+                    "})()",
+                    timeout=8.0,
+                    desc="切换会话后恢复另一会话工具卡片与模型标签",
+                )
+                assert other_sess_ok is True
+
+                await cdp.eval_js(
+                    "document.querySelector('#sessionList .session-row[data-chat-id=\"web\"]').click(); true;",
+                    await_promise=False,
+                )
+                await cdp.wait_for_js(
+                    "document.getElementById('chat').textContent.includes('轨迹已持久化')",
+                    timeout=8.0,
+                    desc="切回默认会话",
+                )
+
+                # 3) 打开右侧工作台第 3 个 Tab「用量与轨迹」，验证 KPI、按模型表、近期轨迹、外部脱敏与 XSS 防护
+                await cdp.eval_js(
+                    "(() => {"
+                    "  document.getElementById('btnWorkbenchWatch').click();"
+                    "  const tab = document.querySelector('[data-wb-tab=\"usage\"]');"
+                    "  if (tab) tab.click();"
+                    "  return Boolean(tab);"
+                    "})()",
+                    await_promise=False,
+                )
+                await cdp.wait_for_js(
+                    "(() => {"
+                    "  const pane = document.getElementById('wb-usage');"
+                    "  const kpi = document.getElementById('wbUsageKpis');"
+                    "  const recent = document.getElementById('wbUsageRecent');"
+                    "  return pane && !pane.classList.contains('hidden') && "
+                    "    kpi && kpi.children.length >= 4 && "
+                    "    recent && recent.querySelectorAll('.usage-row').length === 5;"
+                    "})()",
+                    timeout=8.0,
+                    desc="用量与轨迹面板加载全部 5 轮数据",
+                )
+
+                # 展开面板里所有工具折叠，强测外部敏感词零泄漏与 0 XSS
+                usage_check = await cdp.eval_js(
+                    "(() => {"
+                    "  const pane = document.getElementById('wb-usage');"
+                    "  for (const d of pane.querySelectorAll('details')) d.open = true;"
+                    "  const turnsVal = document.querySelector('#wbUsageKpis [data-kpi=\"turns\"]');"
+                    "  const modelRows = Array.from(document.querySelectorAll('#wbUsageModels tbody tr')).map(r => r.textContent || '');"
+                    "  const fullText = document.body.innerText || '';"
+                    "  const paneHtml = pane.innerHTML || '';"
+                    "  return {"
+                    "    turns: turnsVal ? turnsVal.textContent.trim() : '',"
+                    "    kpiText: document.getElementById('wbUsageKpis').textContent || '',"
+                    "    modelCount: modelRows.length,"
+                    "    modelsJoined: modelRows.join(' | '),"
+                    "    recentText: document.getElementById('wbUsageRecent').textContent || '',"
+                    "    fullText,"
+                    "    paneHtml,"
+                    "    xssFired: typeof window.__usage_xss !== 'undefined',"
+                    "    injectedOnerror: pane.querySelectorAll('[onerror]').length,"
+                    "  };"
+                    "})()",
+                    await_promise=False,
+                )
+                assert isinstance(usage_check, dict)
+                assert usage_check["turns"] == "5"
+                assert "缓存命中" in str(usage_check["kpiText"])
+                assert "TTFT" in str(usage_check["kpiText"])
+                assert "报错" in str(usage_check["kpiText"])
+                assert usage_check["modelCount"] == 4
+                for model_name in ("browser-e2e-model", "deepseek-chat", "deepseek-reasoner", "gpt-4o-mini"):
+                    assert model_name in str(usage_check["modelsJoined"])
+                recent_text = str(usage_check["recentText"])
+                assert "telegram:***" in recent_text
+                assert "feishu:***" in recent_text
+                assert "外部会话参数已脱敏" in recent_text
+                assert usage_check["xssFired"] is False
+                assert usage_check["injectedOnerror"] == 0
+                for leaked in (
+                    "55667788",
+                    "202699",
+                    "TG_SECRET_CANARY_999",
+                    "TG_SECRET_OBS_999",
+                    "TG_SECRET_LABEL_999",
+                    "FEISHU_SECRET_CANARY_888",
+                    "FEISHU_SECRET_OBS_888",
+                    "FEISHU_SECRET_LABEL_888",
+                ):
+                    assert leaked not in str(usage_check["fullText"]), f"页面文本泄漏外部敏感信息：{leaked}"
+                    assert leaked not in str(usage_check["paneHtml"]), f"面板 HTML 泄漏外部敏感信息：{leaked}"
+
+                # 4) 验证时间范围切换：今日 (days=1 -> 2 轮) -> 近 7 天 (days=7 -> 4 轮) -> 全部 (days=0 -> 5 轮)
+                await cdp.eval_js("document.querySelector('[data-usage-days=\"1\"]').click(); true;", await_promise=False)
+                await cdp.wait_for_js(
+                    "(document.querySelector('#wbUsageKpis [data-kpi=\"turns\"]') || {}).textContent === '2' && "
+                    "document.querySelectorAll('#wbUsageRecent .usage-row').length === 2",
+                    timeout=6.0,
+                    desc="切换今日 (days=1) 显示 2 轮",
+                )
+                await cdp.eval_js("document.querySelector('[data-usage-days=\"7\"]').click(); true;", await_promise=False)
+                await cdp.wait_for_js(
+                    "(document.querySelector('#wbUsageKpis [data-kpi=\"turns\"]') || {}).textContent === '4' && "
+                    "document.querySelectorAll('#wbUsageRecent .usage-row').length === 4",
+                    timeout=6.0,
+                    desc="切换近 7 天 (days=7) 显示 4 轮",
+                )
+                await cdp.eval_js("document.querySelector('[data-usage-days=\"0\"]').click(); true;", await_promise=False)
+                await cdp.wait_for_js(
+                    "(document.querySelector('#wbUsageKpis [data-kpi=\"turns\"]') || {}).textContent === '5' && "
+                    "document.querySelectorAll('#wbUsageRecent .usage-row').length === 5",
+                    timeout=6.0,
+                    desc="切回全部 (days=0) 显示 5 轮",
+                )
+
+                # 5) 验证 SSE chat_updated 静默自动刷新激活中的用量面板（无需手动点击刷新）
+                await app.state.append_turn(
+                    "web",
+                    "静默刷新测试",
+                    "静默刷新完成。",
+                    created_at="2026-12-08T15:05:00+08:00",
+                    trace={
+                        "model": "browser-e2e-model",
+                        "llm_calls": 1,
+                        "prompt_tokens": 300,
+                        "cached_tokens": 240,
+                        "completion_tokens": 30,
+                        "total_ms": 110.0,
+                        "ttft_ms": 20.0,
+                        "llm_ms": 110.0,
+                        "tool_ms": 0.0,
+                        "tool_calls": [],
+                    },
+                )
+                await cdp.wait_for_js(
+                    "(document.querySelector('#wbUsageKpis [data-kpi=\"turns\"]') || {}).textContent === '6' && "
+                    "document.querySelectorAll('#wbUsageRecent .usage-row').length === 6",
+                    timeout=8.0,
+                    desc="SSE chat_updated 静默自动刷新用量面板至 6 轮",
+                )
+
+                # 6) 零页面未捕获异常、零 console.error
+                assert cdp.runtime_exceptions == [], f"浏览器出现未捕获异常：{cdp.runtime_exceptions}"
+                assert cdp.console_errors == [], f"浏览器出现 console.error：{cdp.console_errors}"
+        finally:
+            await runtime.aclose(timeout=5.0)
+
     assert chrome_pid is not None
     deadline = time.monotonic() + 3.0
     alive = True

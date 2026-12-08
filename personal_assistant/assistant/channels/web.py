@@ -5,6 +5,7 @@ import asyncio
 import contextlib
 import ipaddress
 import json
+import math
 import os
 import re
 import socket
@@ -72,6 +73,7 @@ from personal_assistant.assistant.events import (
     TurnAbortRequested,
     TurnError,
     TurnFinished,
+    mask_opaque_chat_id,
 )
 from personal_assistant.assistant.mailbox import (
     MailboxClosedError,
@@ -103,6 +105,8 @@ _DOWNLOAD_CHUNK_BYTES = 64 * 1024
 _UPLOAD_SPOOL_MAX_BYTES = 2 * 1024 * 1024
 _MAX_TG_PROBE_JSON_BYTES = 16 * 1024 * 1024
 _MAX_TG_PROBE_ERR_BYTES = 64 * 1024
+_MAX_USAGE_DAYS = 36500
+_MAX_USAGE_LIMIT = 100
 _ACTIVE_WEB_MIME_TYPES = frozenset(
     {"text/html", "application/xhtml+xml", "image/svg+xml", "text/xml", "application/xml"}
 )
@@ -1651,6 +1655,7 @@ class WebChannel:
             Route("/api/models/test", self._handle_models_test, methods=["POST"]),
             Route("/api/sessions", self._handle_sessions, methods=["GET"]),
             Route("/api/history", self._handle_history, methods=["GET"]),
+            Route("/api/usage", self._handle_usage, methods=["GET"]),
             Route("/api/events", self._handle_events, methods=["GET"]),
             Route("/api/chat", self._handle_chat, methods=["POST"]),
             Route("/api/chat/stream", self._handle_chat_stream, methods=["POST"]),
@@ -1842,18 +1847,127 @@ class WebChannel:
         )
         return self._json_response(200, {"sessions": sessions})
 
-    # 返回指定本地网页会话的上下文摘要与历史消息（拦截非本通道归属会话）
+    # 返回指定本地网页会话的上下文摘要、历史消息及单次批量关联的持久化回合轨迹（拦截非本通道归属会话）
     async def _handle_history(self, request: Request) -> Response:
         chat_id = (request.query_params.get("chat_id") or "web").strip() or "web"
         if not self.owns(chat_id):
             return self._json_response(403, {"error": f"拒绝访问非本地网页会话：{chat_id!r}"})
         compaction, msgs = await self._app.state.get_context_snapshot(chat_id, limit=40)
+        assistant_ids = [
+            mid
+            for msg in msgs
+            if msg.get("role") == "assistant"
+            and isinstance((mid := msg.get("id")), int)
+            and not isinstance(mid, bool)
+        ]
+        traces = await self._app.state.get_turn_traces(assistant_ids) if assistant_ids else {}
+        if traces:
+            enriched: list[dict[str, object]] = []
+            for msg in msgs:
+                item = dict(msg)
+                mid = item.get("id")
+                if (
+                    item.get("role") == "assistant"
+                    and isinstance(mid, int)
+                    and not isinstance(mid, bool)
+                    and mid in traces
+                    and traces[mid].get("chat_id") == chat_id
+                ):
+                    item["trace"] = traces[mid]
+                enriched.append(item)
+            msgs = enriched
         return self._json_response(
             200,
             {
                 "chat_id": chat_id,
                 "summary": compaction.get("summary") or "",
                 "messages": msgs,
+            },
+        )
+
+    # 按会话归属与不透明通道前缀净化单条持久化轨迹：本地保留脱敏工具步，外部擦除 chat_id 并仅留工具元数据白名单
+    def _sanitize_usage_trace(
+        self,
+        trace: Mapping[str, object],
+        *,
+        opaque_prefixes: tuple[str, ...],
+    ) -> dict[str, object]:
+        item = dict(trace)
+        raw_chat_id = str(item.get("chat_id") or "")
+        raw_tools = item.get("tool_calls")
+        steps = raw_tools if isinstance(raw_tools, list) else []
+        is_local = self.owns(raw_chat_id) and not any(
+            prefix and raw_chat_id.startswith(prefix) for prefix in opaque_prefixes
+        )
+        if is_local:
+            item["channel_scope"] = "local"
+            item["tool_calls"] = [dict(step) for step in steps if isinstance(step, Mapping)]
+            return item
+
+        redactor = self._runtime.bus.redactor.redact_text
+        item["chat_id"] = mask_opaque_chat_id(raw_chat_id, opaque_prefixes)
+        item["channel_scope"] = "external"
+        safe_steps: list[dict[str, object]] = []
+        for step in steps:
+            if not isinstance(step, Mapping):
+                continue
+            raw_dur = step.get("duration_ms")
+            dur: float | None = None
+            if isinstance(raw_dur, (int, float)) and not isinstance(raw_dur, bool):
+                dur_val = float(raw_dur)
+                if math.isfinite(dur_val) and dur_val >= 0.0:
+                    dur = dur_val
+            safe_steps.append(
+                {
+                    "tool": redactor(str(step.get("tool") or "")),
+                    "duration_ms": dur,
+                    "is_error": bool(step.get("is_error")),
+                }
+            )
+        item["tool_calls"] = safe_steps
+        return item
+
+    # GET /api/usage：返回指定时间窗口内的持久化用量汇总、按模型分组与经隐私闸门净化后的近期回合轨迹
+    async def _handle_usage(self, request: Request) -> Response:
+        raw_days = (request.query_params.get("days") or "").strip()
+        if not raw_days:
+            days = 0
+        else:
+            try:
+                days = int(raw_days)
+            except ValueError:
+                return self._json_response(400, {"error": "days 必须是非负整数。"})
+            if days < 0:
+                return self._json_response(400, {"error": "days 必须是非负整数。"})
+
+        raw_limit = (request.query_params.get("limit") or "").strip()
+        if not raw_limit:
+            limit = 30
+        else:
+            try:
+                limit = int(raw_limit)
+            except ValueError:
+                return self._json_response(400, {"error": "limit 必须是正整数。"})
+            if limit <= 0:
+                return self._json_response(400, {"error": "limit 必须是正整数。"})
+        limit = min(limit, _MAX_USAGE_LIMIT)
+
+        # 超大 days 经上界夹紧后再交由 usage_since_iso 计算起始时间，规避公元 0001 年跨 UTC 溢出
+        effective_days = min(days, _MAX_USAGE_DAYS)
+        since_iso = self._app.usage_since_iso(effective_days) if effective_days > 0 else None
+        summary = await self._app.state.usage_summary(since_iso=since_iso)
+        recent_raw = await self._app.state.recent_turn_traces(limit=limit, since_iso=since_iso)
+        opaque_prefixes = self._runtime.channels.opaque_chat_prefixes()
+        recent = [
+            self._sanitize_usage_trace(item, opaque_prefixes=opaque_prefixes)
+            for item in recent_raw
+        ]
+        return self._json_response(
+            200,
+            {
+                "days": effective_days,
+                "summary": summary,
+                "recent": recent,
             },
         )
 

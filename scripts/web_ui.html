@@ -727,7 +727,9 @@
       color: var(--ak-ink-2);
     }
     .tool-item.pending { color: var(--ak-warn); }
+    .tool-item.err { border-left-color: var(--ak-err); }
     .tool-name { color: var(--ak-primary); font-weight: 600; }
+    .tool-item.err .tool-name { color: var(--ak-err); }
     .tool-live-out {
       margin: 6px 0 2px;
       padding: 6px 8px;
@@ -908,7 +910,16 @@
       color: var(--ak-ink-muted);
       display: flex;
       flex-wrap: wrap;
+      align-items: center;
       gap: 8px;
+    }
+    .meta-model-tag {
+      padding: 0 6px;
+      border-radius: 999px;
+      background: var(--ak-sheet);
+      color: var(--ak-ink-2);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
     }
     .badge-mem { color: var(--ak-ok); }
     .aborted-note {
@@ -1079,12 +1090,15 @@
     .wb-tabs {
       display: flex;
       align-items: center;
-      gap: 4px;
+      gap: 3px;
+      min-width: 0;
+      overflow-x: auto;
     }
     .wb-tab-btn {
-      padding: 5px 10px;
+      padding: 5px 8px;
       border-radius: 8px;
-      font-size: 12.5px;
+      font-size: 12px;
+      white-space: nowrap;
       color: var(--ak-ink-muted);
       border: 1px solid transparent;
       transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
@@ -1251,6 +1265,236 @@
       color: var(--ak-ink-2);
       line-height: 1.62;
       font-size: 12px;
+    }
+
+    /* 右栏工作台 3：用量与轨迹（克制纸面账本） */
+    .usage-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .usage-range-seg {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+      padding: 2px;
+      border-radius: 9px;
+      background: var(--ak-sheet);
+      border: 1px solid var(--ak-rule);
+    }
+    .usage-range-btn {
+      padding: 3px 9px;
+      border-radius: 7px;
+      font-size: 11.5px;
+      color: var(--ak-ink-2);
+      white-space: nowrap;
+      transition: background-color 0.14s ease, color 0.14s ease;
+    }
+    .usage-range-btn:hover { color: var(--ak-ink); }
+    .usage-range-btn.active {
+      background: var(--ak-editing);
+      color: var(--ak-ink);
+      font-weight: 500;
+    }
+    .usage-kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px;
+    }
+    .usage-kpi-card {
+      padding: 9px 10px;
+      border-radius: 11px;
+      background: var(--ak-editing);
+      border: 1px solid var(--ak-rule);
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      min-width: 0;
+    }
+    .usage-kpi-label {
+      font-size: 11px;
+      color: var(--ak-ink-muted);
+    }
+    .usage-kpi-val {
+      font-size: 16.5px;
+      font-weight: 600;
+      color: var(--ak-ink);
+      font-variant-numeric: tabular-nums;
+      line-height: 1.25;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .usage-kpi-sub {
+      font-size: 11px;
+      color: var(--ak-ink-2);
+      font-variant-numeric: tabular-nums;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .usage-kpi-sub.ok { color: var(--ak-ok); }
+    .usage-kpi-sub.err { color: var(--ak-err); }
+    .usage-table-card {
+      border-radius: 11px;
+      background: var(--ak-editing);
+      border: 1px solid var(--ak-rule);
+      overflow-x: auto;
+    }
+    .usage-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 11.5px;
+      font-variant-numeric: tabular-nums;
+    }
+    .usage-table th,
+    .usage-table td {
+      padding: 6px 8px;
+      border-bottom: 1px solid var(--ak-rule);
+      text-align: right;
+      white-space: nowrap;
+      color: var(--ak-ink);
+    }
+    .usage-table th {
+      font-weight: 500;
+      color: var(--ak-ink-muted);
+      background: var(--ak-sheet);
+    }
+    .usage-table th:first-child,
+    .usage-table td:first-child {
+      text-align: left;
+      max-width: 132px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .usage-table td:first-child {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+    }
+    .usage-table tbody tr:last-child td { border-bottom: none; }
+    .usage-feed {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .usage-row {
+      padding: 9px 10px;
+      border-radius: 11px;
+      background: var(--ak-editing);
+      border: 1px solid var(--ak-rule);
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .usage-row-head {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+      font-size: 11.5px;
+    }
+    .usage-row-time {
+      color: var(--ak-ink-muted);
+      font-size: 11px;
+      font-variant-numeric: tabular-nums;
+    }
+    .usage-badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: var(--ak-sheet);
+      color: var(--ak-ink-2);
+      font-size: 11px;
+      max-width: 148px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .usage-badge.model {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+    .usage-badge.external {
+      background: var(--ak-warn-soft);
+      color: var(--ak-warn);
+    }
+    .usage-row-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      font-size: 11.5px;
+      color: var(--ak-ink-2);
+      font-variant-numeric: tabular-nums;
+    }
+    .usage-err-text { color: var(--ak-err); font-weight: 500; }
+    .usage-ext-note {
+      font-size: 11px;
+      color: var(--ak-warn);
+      background: var(--ak-warn-soft);
+      border-radius: 6px;
+      padding: 2px 7px;
+      align-self: flex-start;
+    }
+    .usage-tools {
+      font-size: 11.5px;
+      color: var(--ak-ink-muted);
+    }
+    .usage-tools summary {
+      cursor: pointer;
+      user-select: none;
+      color: var(--ak-primary);
+      font-size: 11.5px;
+      padding: 2px 0;
+    }
+    .usage-tools-list {
+      margin-top: 6px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .usage-tool-step {
+      padding: 6px 8px;
+      border-radius: 8px;
+      background: var(--ak-canvas);
+      border: 1px solid var(--ak-rule);
+      border-left: 2px solid var(--ak-primary);
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      font-size: 11px;
+    }
+    .usage-tool-step.err { border-left-color: var(--ak-err); }
+    .usage-tool-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+    .usage-tool-name {
+      font-weight: 600;
+      color: var(--ak-primary);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .usage-tool-step.err .usage-tool-name { color: var(--ak-err); }
+    .usage-tool-dur {
+      color: var(--ak-ink-muted);
+      font-variant-numeric: tabular-nums;
+      flex-shrink: 0;
+    }
+    .usage-tool-pre {
+      margin: 0;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 10.5px;
+      line-height: 1.45;
+      color: var(--ak-ink-2);
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 96px;
+      overflow-y: auto;
     }
 
     /* ============ 主题与阅读字体弹出菜单 ============ */
@@ -1618,6 +1862,10 @@
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
             <span class="hide-sm">记忆</span>
           </button>
+          <button id="btnWorkbenchUsage" type="button" data-wb="usage" class="ak-icon-btn text-btn" title="展开/收起右侧用量与轨迹">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M4 19h16"/><rect x="6" y="11" width="3" height="8" rx="1"/><rect x="11" y="6" width="3" height="13" rx="1"/><rect x="16" y="9" width="3" height="10" rx="1"/></svg>
+            <span class="hide-sm">用量</span>
+          </button>
         </div>
       </header>
 
@@ -1673,6 +1921,7 @@
         <div class="wb-tabs">
           <button type="button" data-wb-tab="watch" class="wb-tab-btn active">值班与提醒</button>
           <button type="button" data-wb-tab="memory" class="wb-tab-btn">长期记忆</button>
+          <button type="button" data-wb-tab="usage" class="wb-tab-btn">用量与轨迹</button>
         </div>
         <button id="btnCloseWorkbench" type="button" class="ak-icon-btn" title="收起右侧工作台" aria-label="收起右侧工作台">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
@@ -1733,6 +1982,34 @@
           <summary class="wb-sec-title" style="cursor:pointer;">运行态与工具诊断</summary>
           <pre id="memoryRuntimeBox" class="mono-box" style="margin-top:8px;"></pre>
         </details>
+      </div>
+
+      <!-- 工作台 3：用量与轨迹 -->
+      <div id="wb-usage" class="wb-pane hidden">
+        <div class="usage-toolbar">
+          <div class="usage-range-seg" role="tablist" aria-label="用量统计时间范围">
+            <button type="button" data-usage-days="1" class="usage-range-btn">今日</button>
+            <button type="button" data-usage-days="7" class="usage-range-btn">近 7 天</button>
+            <button type="button" data-usage-days="0" class="usage-range-btn active">全部</button>
+          </div>
+          <button id="btnReloadUsage" type="button" class="wb-link-btn">刷新</button>
+        </div>
+        <div id="wbUsageMsg" class="setup-msg hidden" style="min-height:0;"></div>
+        <div id="wbUsageKpis" class="usage-kpi-grid"></div>
+
+        <div class="wb-section">
+          <div class="wb-sec-head">
+            <span class="wb-sec-title">按模型分布</span>
+          </div>
+          <div id="wbUsageModels"></div>
+        </div>
+
+        <div class="wb-section">
+          <div class="wb-sec-head">
+            <span id="wbUsageRecentHeading" class="wb-sec-title">近期回合轨迹</span>
+          </div>
+          <div id="wbUsageRecent" class="usage-feed"></div>
+        </div>
       </div>
     </aside>
 
@@ -2312,6 +2589,78 @@
       return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
     }
 
+    function formatCompactTokens(count) {
+      if (typeof count !== "number" || !Number.isFinite(count) || count <= 0) return "0";
+      if (count < 1000) return String(Math.round(count));
+      if (count < 1000000) return `${(count / 1000).toFixed(1)}k`;
+      return `${(count / 1000000).toFixed(2)}M`;
+    }
+
+    function formatPercent(rate) {
+      if (typeof rate !== "number" || !Number.isFinite(rate)) return "N/A";
+      return `${(rate * 100).toFixed(1)}%`;
+    }
+
+    function formatTraceTime(isoStr) {
+      const raw = String(isoStr || "").trim();
+      if (!raw) return "—";
+      const ts = Date.parse(raw);
+      if (Number.isFinite(ts)) {
+        const dt = new Date(ts);
+        const p2 = (n) => String(n).padStart(2, "0");
+        return `${p2(dt.getMonth() + 1)}-${p2(dt.getDate())} ${p2(dt.getHours())}:${p2(dt.getMinutes())}`;
+      }
+      return raw.slice(5, 16).replace("T", " ") || "—";
+    }
+
+    function normalizeWorkbenchTab(rawTab) {
+      if (rawTab === "memory" || rawTab === "usage") return rawTab;
+      return "watch";
+    }
+
+    function normalizeUsageDays(rawDays) {
+      const n = Number(rawDays);
+      return (n === 1 || n === 7 || n === 0) ? n : 0;
+    }
+
+    function traceToMessageExtra(trace) {
+      if (!trace || typeof trace !== "object") return {};
+      const extra = {};
+      if (Array.isArray(trace.tool_calls) && trace.tool_calls.length > 0) {
+        extra.toolCalls = trace.tool_calls;
+      }
+      if (typeof trace.tool_calls_count === "number" && trace.tool_calls_count > 0) {
+        extra.toolCallsCount = trace.tool_calls_count;
+      }
+      if (typeof trace.model === "string" && trace.model.trim()) {
+        extra.model = trace.model.trim();
+      }
+      if (typeof trace.llm_calls === "number" && trace.llm_calls > 0) {
+        extra.cache = {
+          llm_calls: trace.llm_calls,
+          prompt_tokens: Number(trace.prompt_tokens || 0),
+          cached_tokens: Number(trace.cached_tokens || 0),
+          completion_tokens: Number(trace.completion_tokens || 0),
+          server_cache_hit_rate: trace.cache_hit_rate != null ? trace.cache_hit_rate : null,
+          mean_prefix_reuse_rate: trace.prefix_reuse_rate != null ? trace.prefix_reuse_rate : null,
+        };
+      }
+      if (typeof trace.total_ms === "number" && Number.isFinite(trace.total_ms)) {
+        extra.telemetry = {
+          telemetry: {
+            last_turn: {
+              total_ms: trace.total_ms,
+              ttft_ms: typeof trace.ttft_ms === "number" && Number.isFinite(trace.ttft_ms) ? trace.ttft_ms : null,
+              llm_ms: typeof trace.llm_ms === "number" && Number.isFinite(trace.llm_ms) ? trace.llm_ms : null,
+              tool_ms: typeof trace.tool_ms === "number" && Number.isFinite(trace.tool_ms) ? trace.tool_ms : null,
+              tool_calls: Number(trace.tool_calls_count || (Array.isArray(trace.tool_calls) ? trace.tool_calls.length : 0)),
+            },
+          },
+        };
+      }
+      return extra;
+    }
+
     const MAX_TOOL_LIVE_CHARS = 4000;
     const AUTO_SCROLL_THRESHOLD_PX = 80;
     let chatAutoScrollPinned = true;
@@ -2615,7 +2964,7 @@
       }
     }
 
-    function appendReplyActionsRow(wrap) {
+    function appendReplyActionsRow(wrap, explicitModel = "") {
       if (wrap.querySelector && wrap.querySelector(".msg-footer")) return null;
       const footer = document.createElement("div");
       footer.className = "msg-footer";
@@ -2629,11 +2978,12 @@
       copyBtn.textContent = "复制全文";
       actions.appendChild(copyBtn);
 
-      if (typeof currentModelLabel === "string" && currentModelLabel) {
+      const modelText = String(explicitModel || (typeof currentModelLabel === "string" ? currentModelLabel : "")).trim();
+      if (modelText) {
         const sep = document.createElement("span");
         sep.textContent = "·";
         const modelSpan = document.createElement("span");
-        modelSpan.textContent = currentModelLabel;
+        modelSpan.textContent = modelText;
         actions.appendChild(sep);
         actions.appendChild(modelSpan);
       }
@@ -2643,21 +2993,23 @@
       return footer;
     }
 
-    function renderMetaRow(wrap, cache, consolidationScheduled, compactionScheduled, telemetry) {
+    function renderMetaRow(wrap, cache, consolidationScheduled, compactionScheduled, telemetry, model = "") {
       const items = [];
+      const cleanModel = String(model || "").trim();
+      if (cleanModel) items.push({ text: cleanModel, cls: "meta-model-tag" });
       const perfText = formatTelemetryLine(telemetry);
-      if (perfText) items.push({ text: perfText, mem: false });
+      if (perfText) items.push({ text: perfText, cls: "" });
       const cacheText = formatCacheLine(cache);
-      if (cacheText) items.push({ text: cacheText, mem: false });
-      if (consolidationScheduled) items.push({ text: "后台沉淀长期记忆中", mem: true });
-      if (compactionScheduled) items.push({ text: "后台压缩摘要中", mem: true });
+      if (cacheText) items.push({ text: cacheText, cls: "" });
+      if (consolidationScheduled) items.push({ text: "后台沉淀长期记忆中", cls: "badge-mem" });
+      if (compactionScheduled) items.push({ text: "后台压缩摘要中", cls: "badge-mem" });
       if (items.length === 0) return;
 
       const sub = document.createElement("div");
       sub.className = "submeta";
       for (const item of items) {
         const span = document.createElement("span");
-        if (item.mem) span.className = "badge-mem";
+        if (item.cls) span.className = item.cls;
         span.textContent = item.text;
         sub.appendChild(span);
       }
@@ -2804,7 +3156,7 @@
       if (isNew) {
         item = document.createElement("div");
       }
-      item.className = "tool-item";
+      item.className = step && step.is_error ? "tool-item err" : "tool-item";
       state.count += 1;
       state.summary.textContent = `🔧 工具调用轨迹（${state.count} 步）`;
       const obs = String(step.observation || "");
@@ -2862,7 +3214,14 @@
           renderOutboundFiles(ctx.wrap, ev.files);
         }
         appendReplyActionsRow(ctx.wrap);
-        renderMetaRow(ctx.wrap, ev.cache, ev.consolidation_scheduled, ev.compaction_scheduled, ev.telemetry);
+        renderMetaRow(
+          ctx.wrap,
+          ev.cache,
+          ev.consolidation_scheduled,
+          ev.compaction_scheduled,
+          ev.telemetry,
+          typeof currentModelLabel === "string" ? currentModelLabel : ""
+        );
         scrollChatToBottomIfPinned();
       } else if (ev.type === "aborted") {
         collapseThinking(ctx.thinkingState);
@@ -2935,6 +3294,9 @@
         for (const step of extra.toolCalls) {
           appendToolStep(wrap, bubble, state, step, { openOnCreate: false });
         }
+        if (typeof extra.toolCallsCount === "number" && extra.toolCallsCount > extra.toolCalls.length && state.summary) {
+          state.summary.textContent = `🔧 工具调用轨迹（共 ${extra.toolCallsCount} 步，已展示前 ${extra.toolCalls.length} 步）`;
+        }
       }
 
       if (extra.files && extra.files.length > 0) {
@@ -2942,10 +3304,10 @@
       }
 
       if (role === "assistant" && !extra.streaming && !extra.error) {
-        appendReplyActionsRow(wrap);
+        appendReplyActionsRow(wrap, extra.model || "");
       }
 
-      renderMetaRow(wrap, extra.cache, extra.consolidationScheduled, extra.compactionScheduled, extra.telemetry);
+      renderMetaRow(wrap, extra.cache, extra.consolidationScheduled, extra.compactionScheduled, extra.telemetry, extra.model || "");
 
       chatEl.appendChild(wrap);
       scrollChatToBottomIfPinned({ force: Boolean(extra.forceScroll) });
@@ -3069,6 +3431,8 @@
     let wbOpen = false;
     let wbActiveTab = "watch";
     let wbWidth = 340;
+    let usageRangeDays = 0;
+    let usageRequestSeq = 0;
 
     function applyTheme(themeId, { persist = true } = {}) {
       const safe = VALID_THEMES.includes(themeId) ? themeId : "paper-light";
@@ -3108,6 +3472,7 @@
     }
 
     function renderWorkbenchState({ loadData = false } = {}) {
+      wbActiveTab = normalizeWorkbenchTab(wbActiveTab);
       workbenchEl.style.width = `${wbWidth}px`;
       workbenchEl.classList.toggle("hidden", !wbOpen);
       wbSplitterEl.classList.toggle("hidden", !wbOpen || window.innerWidth < 1024);
@@ -3117,12 +3482,17 @@
       for (const tab of document.querySelectorAll("[data-wb-tab]")) {
         tab.classList.toggle("active", tab.getAttribute("data-wb-tab") === wbActiveTab);
       }
-      document.getElementById("wb-watch").classList.toggle("hidden", wbActiveTab !== "watch");
-      document.getElementById("wb-memory").classList.toggle("hidden", wbActiveTab !== "memory");
+      const watchPane = document.getElementById("wb-watch");
+      const memPane = document.getElementById("wb-memory");
+      const usagePane = document.getElementById("wb-usage");
+      if (watchPane) watchPane.classList.toggle("hidden", wbActiveTab !== "watch");
+      if (memPane) memPane.classList.toggle("hidden", wbActiveTab !== "memory");
+      if (usagePane) usagePane.classList.toggle("hidden", wbActiveTab !== "usage");
       syncMaskVisibility();
       if (wbOpen && loadData) {
         if (wbActiveTab === "watch") loadWorkbenchWatch();
-        else loadWorkbenchMemory();
+        else if (wbActiveTab === "memory") loadWorkbenchMemory();
+        else loadWorkbenchUsage();
       }
     }
 
@@ -3263,7 +3633,9 @@
           appendMessage("assistant", `【前情摘要】\n${data.summary}`);
         }
         for (const msg of data.messages || []) {
-          appendMessage(msg.role === "user" ? "user" : "assistant", msg.content);
+          const role = msg.role === "user" ? "user" : "assistant";
+          const extra = role === "assistant" && msg.trace ? traceToMessageExtra(msg.trace) : {};
+          appendMessage(role, msg.content, extra);
         }
         if (preserveScroll && !wasPinned) {
           chatEl.scrollTop = Math.min(prevScrollTop, Math.max(0, chatEl.scrollHeight - chatEl.clientHeight));
@@ -3400,7 +3772,8 @@
       }
       if (wbOpen) {
         if (wbActiveTab === "watch") loadWorkbenchWatch();
-        else loadWorkbenchMemory();
+        else if (wbActiveTab === "memory") loadWorkbenchMemory();
+        else if (wbActiveTab === "usage") loadWorkbenchUsage({ quiet: true });
       }
     }
 
@@ -3423,6 +3796,9 @@
       ) {
         scheduleDebouncedTask("sessions", () => refreshSessions());
         scheduleDebouncedTask("status", () => refreshStatus());
+        if (wbOpen && wbActiveTab === "usage") {
+          scheduleDebouncedTask("usage", () => loadWorkbenchUsage({ quiet: true }));
+        }
         const targetsActiveChat = !evChatId || evChatId === chatId;
         if (targetsActiveChat && !busy) {
           scheduleDebouncedTask("history", () => {
@@ -3480,6 +3856,9 @@
         showLiveToast("后台任务已完成", formatBackgroundTaskToastDetail(payload));
         scheduleDebouncedTask("status", () => refreshStatus());
         scheduleDebouncedTask("sessions", () => refreshSessions());
+        if (wbOpen && wbActiveTab === "usage") {
+          scheduleDebouncedTask("usage", () => loadWorkbenchUsage({ quiet: true }));
+        }
         const targetsActiveChat = !evChatId || evChatId === chatId;
         if (targetsActiveChat && !busy) {
           scheduleDebouncedTask("history", () => {
@@ -3688,8 +4067,10 @@
     async function bootstrapApp() {
       desktopLeftCollapsed = safeLocalGet("my_helper_left_collapsed") === "1";
       wbOpen = window.innerWidth >= 1024 && safeLocalGet("my_helper_wb_open") === "1";
-      wbActiveTab = safeLocalGet("my_helper_wb_tab") === "memory" ? "memory" : "watch";
+      wbActiveTab = normalizeWorkbenchTab(safeLocalGet("my_helper_wb_tab"));
       wbWidth = clampWorkbenchWidth(safeLocalGet("my_helper_wb_width"));
+      usageRangeDays = normalizeUsageDays(safeLocalGet("my_helper_usage_days"));
+      syncUsageRangeButtons();
 
       const prefersDark = Boolean(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
       applyTheme(resolveInitialTheme(safeLocalGet("my_helper_theme"), prefersDark), { persist: false });
@@ -3942,7 +4323,8 @@
           refreshSessions();
           if (wbOpen) {
             if (wbActiveTab === "watch") loadWorkbenchWatch();
-            else loadWorkbenchMemory();
+            else if (wbActiveTab === "memory") loadWorkbenchMemory();
+            else if (wbActiveTab === "usage") loadWorkbenchUsage({ quiet: true });
           }
         }
       }
@@ -4162,6 +4544,371 @@
         errDiv.className = "setup-msg err";
         errDiv.textContent = `读取长期记忆失败：${err}`;
         cardsEl.appendChild(errDiv);
+      }
+    }
+
+    /* ============ 右侧工作台：用量与轨迹（全 DOM API 零 innerHTML） ============ */
+    function syncUsageRangeButtons() {
+      for (const btn of document.querySelectorAll("[data-usage-days]")) {
+        const d = normalizeUsageDays(btn.getAttribute("data-usage-days"));
+        const active = d === usageRangeDays;
+        btn.classList.toggle("active", active);
+        btn.setAttribute("aria-selected", active ? "true" : "false");
+      }
+    }
+
+    function renderUsageKpis(container, summary) {
+      if (!container) return;
+      container.textContent = "";
+      const s = summary && typeof summary === "object" ? summary : {};
+      const turns = Number(s.turns || 0);
+      const llmCalls = Number(s.llm_calls || 0);
+      const totalTokens = Number(s.total_tokens || 0);
+      const promptTokens = Number(s.prompt_tokens || 0);
+      const cachedTokens = Number(s.cached_tokens || 0);
+      const completionTokens = Number(s.completion_tokens || 0);
+      const hitRate = typeof s.cache_hit_rate === "number" && Number.isFinite(s.cache_hit_rate) ? s.cache_hit_rate : null;
+      const avgTotal = typeof s.avg_total_ms === "number" && Number.isFinite(s.avg_total_ms) ? formatMs(s.avg_total_ms) : "—";
+      const avgTtft = typeof s.avg_ttft_ms === "number" && Number.isFinite(s.avg_ttft_ms) ? formatMs(s.avg_ttft_ms) : "—";
+      const toolCalls = Number(s.tool_calls || 0);
+      const toolErrors = Number(s.tool_errors || 0);
+
+      const cards = [
+        {
+          kpi: "turns",
+          label: "轮次",
+          val: String(turns),
+          sub: `模型调用 ${llmCalls} 次`,
+          subCls: "",
+          title: `共 ${turns} 轮，${llmCalls} 次模型调用`,
+        },
+        {
+          kpi: "tokens",
+          label: "总 Token",
+          val: formatCompactTokens(totalTokens),
+          sub: `缓存命中 ${formatPercent(hitRate)}`,
+          subCls: hitRate !== null && hitRate >= 0.5 ? "ok" : "",
+          title: `输入 ${promptTokens}（缓存 ${cachedTokens}）+ 输出 ${completionTokens} = ${totalTokens}`,
+        },
+        {
+          kpi: "latency",
+          label: "平均耗时",
+          val: avgTotal,
+          sub: `首字 TTFT ${avgTtft}`,
+          subCls: "",
+          title: `平均单轮耗时 ${avgTotal}，平均首字延迟 ${avgTtft}`,
+        },
+        {
+          kpi: "tools",
+          label: "工具调用",
+          val: String(toolCalls),
+          sub: `报错 ${toolErrors} 次`,
+          subCls: toolErrors > 0 ? "err" : (toolCalls > 0 ? "ok" : ""),
+          title: `共调用工具 ${toolCalls} 次，失败 ${toolErrors} 次`,
+        },
+      ];
+
+      for (const spec of cards) {
+        const card = document.createElement("div");
+        card.className = "usage-kpi-card";
+        card.title = spec.title;
+
+        const lbl = document.createElement("div");
+        lbl.className = "usage-kpi-label";
+        lbl.textContent = spec.label;
+
+        const val = document.createElement("div");
+        val.className = "usage-kpi-val";
+        val.setAttribute("data-kpi", spec.kpi);
+        val.textContent = spec.val;
+
+        const sub = document.createElement("div");
+        sub.className = `usage-kpi-sub${spec.subCls ? ` ${spec.subCls}` : ""}`;
+        sub.textContent = spec.sub;
+
+        card.appendChild(lbl);
+        card.appendChild(val);
+        card.appendChild(sub);
+        container.appendChild(card);
+      }
+    }
+
+    function renderUsageModels(container, byModel) {
+      if (!container) return;
+      container.textContent = "";
+      const rows = Array.isArray(byModel) ? byModel : [];
+      if (rows.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "setup-hint";
+        empty.textContent = "当前时间窗口内暂无模型用量记录。";
+        container.appendChild(empty);
+        return;
+      }
+
+      const wrap = document.createElement("div");
+      wrap.className = "usage-table-card";
+      const table = document.createElement("table");
+      table.className = "usage-table";
+
+      const thead = document.createElement("thead");
+      const headTr = document.createElement("tr");
+      for (const col of ["模型", "轮次", "Token", "命中率"]) {
+        const th = document.createElement("th");
+        th.textContent = col;
+        headTr.appendChild(th);
+      }
+      thead.appendChild(headTr);
+      table.appendChild(thead);
+
+      const tbody = document.createElement("tbody");
+      for (const m of rows) {
+        const tr = document.createElement("tr");
+        const modelName = String(m.model || "未命名");
+        const totalTok = Number(m.total_tokens || 0);
+        const promptTok = Number(m.prompt_tokens || 0);
+        const cachedTok = Number(m.cached_tokens || 0);
+        const compTok = Number(m.completion_tokens || 0);
+        const tools = Number(m.tool_calls || 0);
+        const errs = Number(m.tool_errors || 0);
+        tr.title = `${modelName} · 输入 ${promptTok}（缓存 ${cachedTok}）+ 输出 ${compTok} · 工具 ${tools}（报错 ${errs}）`;
+
+        const tdModel = document.createElement("td");
+        tdModel.textContent = modelName;
+        tdModel.title = modelName;
+
+        const tdTurns = document.createElement("td");
+        tdTurns.textContent = String(Number(m.turns || 0));
+
+        const tdTok = document.createElement("td");
+        tdTok.textContent = formatCompactTokens(totalTok);
+
+        const tdHit = document.createElement("td");
+        tdHit.textContent = formatPercent(m.cache_hit_rate);
+
+        tr.appendChild(tdModel);
+        tr.appendChild(tdTurns);
+        tr.appendChild(tdTok);
+        tr.appendChild(tdHit);
+        tbody.appendChild(tr);
+      }
+      table.appendChild(tbody);
+      wrap.appendChild(table);
+      container.appendChild(wrap);
+    }
+
+    function renderUsageRecent(container, headingEl, recent, openTraceIds = new Set()) {
+      if (!container) return;
+      const items = Array.isArray(recent) ? recent : [];
+      if (headingEl) {
+        headingEl.textContent = items.length > 0 ? `近期回合轨迹（${items.length}）` : "近期回合轨迹";
+      }
+      container.textContent = "";
+      if (items.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "setup-hint";
+        empty.textContent = "暂无回合轨迹。发送一条消息后这里会记录耗时、缓存与工具步骤。";
+        container.appendChild(empty);
+        return;
+      }
+
+      for (const item of items) {
+        const isExternal = item.channel_scope === "external";
+        const toolErrs = Number(item.tool_errors_count || 0);
+        const toolCount = Number(item.tool_calls_count || 0);
+        const traceId = String(item.message_id ?? "");
+
+        const row = document.createElement("div");
+        row.className = "usage-row";
+
+        const head = document.createElement("div");
+        head.className = "usage-row-head";
+
+        const dot = document.createElement("span");
+        dot.className = `status-dot ${toolErrs > 0 ? "err" : "ok"}`;
+        dot.title = toolErrs > 0 ? `含 ${toolErrs} 次工具报错` : "回合正常";
+        head.appendChild(dot);
+
+        const timeEl = document.createElement("span");
+        timeEl.className = "usage-row-time";
+        timeEl.textContent = formatTraceTime(item.created_at);
+        head.appendChild(timeEl);
+
+        if (item.model) {
+          const modelBadge = document.createElement("span");
+          modelBadge.className = "usage-badge model";
+          modelBadge.textContent = String(item.model);
+          modelBadge.title = String(item.model);
+          head.appendChild(modelBadge);
+        }
+
+        const sessBadge = document.createElement("span");
+        sessBadge.className = `usage-badge${isExternal ? " external" : ""}`;
+        const rawCid = String(item.chat_id || "");
+        sessBadge.textContent = isExternal ? rawCid : (rawCid === "web" ? "默认会话" : rawCid);
+        sessBadge.title = isExternal ? "外部通道会话（已脱敏）" : `本地会话：${rawCid}`;
+        head.appendChild(sessBadge);
+
+        row.appendChild(head);
+
+        const meta = document.createElement("div");
+        meta.className = "usage-row-meta";
+
+        const tokSpan = document.createElement("span");
+        tokSpan.textContent = `${formatCompactTokens(Number(item.total_tokens || 0))} tok · 命中 ${formatPercent(item.cache_hit_rate)}`;
+        meta.appendChild(tokSpan);
+
+        const latParts = [];
+        if (typeof item.total_ms === "number" && Number.isFinite(item.total_ms)) {
+          latParts.push(formatMs(item.total_ms));
+        }
+        if (typeof item.ttft_ms === "number" && Number.isFinite(item.ttft_ms)) {
+          latParts.push(`TTFT ${formatMs(item.ttft_ms)}`);
+        }
+        if (latParts.length > 0) {
+          const latSpan = document.createElement("span");
+          latSpan.textContent = latParts.join(" / ");
+          meta.appendChild(latSpan);
+        }
+
+        if (toolCount > 0) {
+          const toolSpan = document.createElement("span");
+          toolSpan.textContent = `${toolCount} 工具`;
+          meta.appendChild(toolSpan);
+          if (toolErrs > 0) {
+            const errSpan = document.createElement("span");
+            errSpan.className = "usage-err-text";
+            errSpan.textContent = `${toolErrs} 报错`;
+            meta.appendChild(errSpan);
+          }
+        }
+        row.appendChild(meta);
+
+        if (isExternal) {
+          const extNote = document.createElement("div");
+          extNote.className = "usage-ext-note";
+          extNote.textContent = "外部会话参数已脱敏";
+          row.appendChild(extNote);
+        }
+
+        const steps = Array.isArray(item.tool_calls) ? item.tool_calls : [];
+        if (steps.length > 0 || toolCount > 0) {
+          const details = document.createElement("details");
+          details.className = "usage-tools";
+          if (traceId) details.setAttribute("data-trace-id", traceId);
+          if (traceId && openTraceIds.has(traceId)) details.open = true;
+
+          const summary = document.createElement("summary");
+          const stepNum = toolCount || steps.length;
+          summary.textContent = `展开工具步骤（${stepNum} 步${toolErrs > 0 ? `，${toolErrs} 报错` : ""}）`;
+          details.appendChild(summary);
+
+          const list = document.createElement("div");
+          list.className = "usage-tools-list";
+
+          for (const st of steps) {
+            const stepBox = document.createElement("div");
+            stepBox.className = `usage-tool-step${st.is_error ? " err" : ""}`;
+
+            const stHead = document.createElement("div");
+            stHead.className = "usage-tool-head";
+
+            const stName = document.createElement("span");
+            stName.className = "usage-tool-name";
+            const labelPart = !isExternal && st.label ? ` · ${String(st.label)}` : "";
+            stName.textContent = `${String(st.tool || "tool")}${labelPart}`;
+            stHead.appendChild(stName);
+
+            const stDur = document.createElement("span");
+            stDur.className = "usage-tool-dur";
+            const durText = typeof st.duration_ms === "number" && Number.isFinite(st.duration_ms)
+              ? formatMs(st.duration_ms)
+              : "—";
+            stDur.textContent = `${durText}${st.is_error ? " · 报错" : ""}`;
+            stHead.appendChild(stDur);
+
+            stepBox.appendChild(stHead);
+
+            if (!isExternal) {
+              const argsStr = String(st.arguments || "").trim();
+              if (argsStr) {
+                const argPre = document.createElement("pre");
+                argPre.className = "usage-tool-pre";
+                argPre.textContent = `参数: ${argsStr}`;
+                stepBox.appendChild(argPre);
+              }
+              const obsStr = String(st.observation || "").trim();
+              if (obsStr) {
+                const obsPre = document.createElement("pre");
+                obsPre.className = "usage-tool-pre";
+                const clipped = obsStr.length > 260 ? `${obsStr.slice(0, 260)}…` : obsStr;
+                obsPre.textContent = `结果: ${clipped}`;
+                stepBox.appendChild(obsPre);
+              }
+            }
+            list.appendChild(stepBox);
+          }
+
+          if (toolCount > steps.length) {
+            const truncNote = document.createElement("div");
+            truncNote.className = "setup-hint";
+            truncNote.textContent = `共 ${toolCount} 步，已持久化展示前 ${steps.length} 步。`;
+            list.appendChild(truncNote);
+          }
+
+          details.appendChild(list);
+          row.appendChild(details);
+        }
+
+        container.appendChild(row);
+      }
+    }
+
+    async function loadWorkbenchUsage({ quiet = false } = {}) {
+      const msgEl = document.getElementById("wbUsageMsg");
+      const kpisEl = document.getElementById("wbUsageKpis");
+      const modelsEl = document.getElementById("wbUsageModels");
+      const recentEl = document.getElementById("wbUsageRecent");
+      const recentHeadingEl = document.getElementById("wbUsageRecentHeading");
+      syncUsageRangeButtons();
+
+      const reqSeq = ++usageRequestSeq;
+      const openTraceIds = new Set();
+      if (recentEl && recentEl.querySelectorAll) {
+        for (const d of recentEl.querySelectorAll("details[open][data-trace-id]")) {
+          const tid = d.getAttribute("data-trace-id");
+          if (tid) openTraceIds.add(tid);
+        }
+      }
+
+      if (!quiet && msgEl) {
+        msgEl.className = "setup-msg";
+        msgEl.textContent = "正在读取用量与回合轨迹…";
+      }
+
+      try {
+        const res = await auth_fetch(`/api/usage?days=${encodeURIComponent(String(usageRangeDays))}&limit=30`);
+        const data = await res.json().catch(() => ({}));
+        if (reqSeq !== usageRequestSeq) return;
+        if (!res.ok) {
+          if (msgEl) {
+            msgEl.className = "setup-msg err";
+            msgEl.textContent = data.error || `读取用量失败（HTTP ${res.status}）`;
+          }
+          return;
+        }
+        if (msgEl) {
+          msgEl.className = "setup-msg hidden";
+          msgEl.textContent = "";
+        }
+        renderUsageKpis(kpisEl, data.summary);
+        renderUsageModels(modelsEl, data.summary && data.summary.by_model);
+        renderUsageRecent(recentEl, recentHeadingEl, data.recent, openTraceIds);
+      } catch (err) {
+        if (reqSeq !== usageRequestSeq) return;
+        if (msgEl) {
+          msgEl.className = "setup-msg err";
+          msgEl.textContent = `读取用量与轨迹失败：${err}`;
+        }
       }
     }
 
@@ -4751,7 +5498,7 @@
 
     for (const btn of document.querySelectorAll("[data-wb]")) {
       btn.addEventListener("click", () => {
-        const targetTab = btn.getAttribute("data-wb") === "memory" ? "memory" : "watch";
+        const targetTab = normalizeWorkbenchTab(btn.getAttribute("data-wb"));
         if (wbOpen && wbActiveTab === targetTab) {
           wbOpen = false;
         } else {
@@ -4771,10 +5518,21 @@
     }
     for (const tab of document.querySelectorAll("[data-wb-tab]")) {
       tab.addEventListener("click", () => {
-        wbActiveTab = tab.getAttribute("data-wb-tab") === "memory" ? "memory" : "watch";
+        wbActiveTab = normalizeWorkbenchTab(tab.getAttribute("data-wb-tab"));
         safeLocalSet("my_helper_wb_tab", wbActiveTab);
         renderWorkbenchState({ loadData: true });
       });
+    }
+    for (const rangeBtn of document.querySelectorAll("[data-usage-days]")) {
+      rangeBtn.addEventListener("click", () => {
+        usageRangeDays = normalizeUsageDays(rangeBtn.getAttribute("data-usage-days"));
+        safeLocalSet("my_helper_usage_days", String(usageRangeDays));
+        loadWorkbenchUsage();
+      });
+    }
+    const reloadUsageBtn = document.getElementById("btnReloadUsage");
+    if (reloadUsageBtn) {
+      reloadUsageBtn.addEventListener("click", () => loadWorkbenchUsage());
     }
     document.getElementById("btnCloseWorkbench").addEventListener("click", () => {
       wbOpen = false;
