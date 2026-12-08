@@ -1692,3 +1692,200 @@ async def test_telegram_slash_new_vs_refresh_context_isolation(tmp_path: Path) -
             await runtime.aclose()
     finally:
         await mock.aclose()
+
+
+# 并发回归（Must-Fix #1 & #2）：Telegram 在途回合+排队消息及在途附件下载期间发送 /new，零旧回复/旧消息/附件泄漏进新空白会话
+async def test_telegram_slash_new_aborts_inflight_turn_queue_and_attachment_download(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from personal_assistant.ai import UserMessage
+
+    secret_token = "999222:AA-INFLIGHT-NEW-RACE-TEST"
+    mock = _AsyncMockTelegramServer(secret_token)
+    await mock.start()
+    try:
+        cfg = TelegramStoredConfig(
+            bot_token=secret_token,
+            allowed_chat_id="777",
+            api_base=mock.base_url,
+            poll_timeout=0,
+        )
+        turn2_entered = asyncio.Event()
+        turn2_cancelled = asyncio.Event()
+        contexts_seen: list[Context] = []
+
+        # 第 2 次调用阻塞等待原生取消，其余轮次按脚本返回回复并记录 Context
+        class _GatedSecondTurnLLM:
+            last_usage = None
+
+            # 初始化调用计数与回复脚本
+            def __init__(self) -> None:
+                self.calls = 0
+                self._replies = [
+                    "旧回合 1 回复",
+                    "不应发出的慢回合 2 回复",
+                    "新空白会话首轮回复",
+                ]
+
+            # 流式输出，第 2 次调用挂起等待 /new 发起的取消信号
+            async def stream(
+                self,
+                context: Context,
+                options: StreamOptions | None = None,
+            ) -> AsyncIterator[AssistantMessageEvent]:
+                del options
+                contexts_seen.append(context)
+                self.calls += 1
+                if self.calls == 2:
+                    turn2_entered.set()
+                    try:
+                        await asyncio.Future()
+                    except asyncio.CancelledError:
+                        turn2_cancelled.set()
+                        raise
+                text = self._replies[0] if self.calls == 1 else self._replies[2]
+                msg = AssistantMessage.from_text(text, stop_reason="stop")
+                yield StreamStart()
+                yield TextStart(content_index=0)
+                yield TextDelta(content_index=0, text=text)
+                yield TextEnd(content_index=0, text=text)
+                yield StreamDone(reason="stop", message=msg)
+
+            # 兼容异步资源释放协议
+            async def aclose(self) -> None:
+                return None
+
+        llm = _GatedSecondTurnLLM()
+        app = await AssistantApp.create(
+            data_root=tmp_path / "data",
+            project_root=Path(__file__).resolve().parent.parent,
+            llm=llm,
+            auto_consolidate=False,
+            auto_compact=False,
+            today_fn=lambda: date(2026, 12, 8),
+        )
+        channel = TelegramChannel(
+            app=app,
+            config=cfg,
+            offset_path=tmp_path / "data" / "state" / "telegram_offset.json",
+            retry_base_seconds=0.05,
+            retry_max_seconds=0.1,
+            log_stream=io.StringIO(),
+        )
+        runtime = AssistantRuntime(app, start_scheduler=False, start_watchman=False)
+        runtime.register_channel(channel)
+        try:
+            await runtime.start()
+            assert await channel.wait_until_ready(timeout=2.0) is True
+
+            # 1) 先建立旧历史 Turn 1
+            mock.updates.append(
+                {"update_id": 1, "message": {"chat": {"id": 777}, "text": "OldCatgirlPersona 历史对话"}}
+            )
+            assert await _wait_until(
+                lambda: any(str(m["text"]) == "旧回合 1 回复" for m in mock.sent_messages)
+            )
+            assert await app.state.count_messages(cfg.chat_id) == 2
+
+            # 2) 发送慢消息 Turn 2 与紧随排队消息 Turn 3，在 Turn 2 阻塞于模型流期间发送 /new
+            mock.updates.extend(
+                [
+                    {"update_id": 2, "message": {"chat": {"id": 777}, "text": "慢回合2 OldSlowMsg"}},
+                    {"update_id": 3, "message": {"chat": {"id": 777}, "text": "排队回合3 OldQueuedMsg"}},
+                ]
+            )
+            await asyncio.wait_for(turn2_entered.wait(), timeout=2.0)
+
+            before_new = len(mock.sent_messages)
+            mock.updates.append({"update_id": 4, "message": {"chat": {"id": 777}, "text": "/new"}})
+            assert await _wait_until(
+                lambda: any(
+                    "已开启全新空白对话" in str(m["text"]) for m in mock.sent_messages[before_new:]
+                )
+            )
+            assert turn2_cancelled.is_set() is True
+            # /new 确认必须是最新一条发出的消息，旧慢回合与排队消息均不得在 /new 后回推或落库
+            assert str(mock.sent_messages[-1]["text"]) == (
+                "已开启全新空白对话（历史聊天记录已保留，不会再带入当前上下文）。"
+            )
+            assert not any("不应发出的慢回合 2 回复" in str(m["text"]) for m in mock.sent_messages)
+            assert llm.calls == 2
+            assert await app.state.count_messages(cfg.chat_id) == 2
+            comp_after_turn_new, active_after_turn_new = await app.state.get_context_snapshot(cfg.chat_id)
+            assert comp_after_turn_new["summary"] == ""
+            assert comp_after_turn_new["compacted_until_id"] == 2
+            assert active_after_turn_new == []
+
+            # 3) 新会话首问必须完全空白（仅 1 条当前用户消息，0 旧消息/旧回复/摘要）
+            mock.updates.append(
+                {"update_id": 5, "message": {"chat": {"id": 777}, "text": "全新空白首问 FreshTopic"}}
+            )
+            assert await _wait_until(
+                lambda: any(str(m["text"]) == "新空白会话首轮回复" for m in mock.sent_messages)
+            )
+            ctx_fresh = contexts_seen[-1]
+            assert len(ctx_fresh.messages) == 1
+            assert isinstance(ctx_fresh.messages[0], UserMessage)
+            assert "FreshTopic" in ctx_fresh.messages[0].content
+            assert "OldCatgirlPersona" not in ctx_fresh.messages[0].content
+            assert "OldSlowMsg" not in ctx_fresh.messages[0].content
+            assert "OldQueuedMsg" not in ctx_fresh.messages[0].content
+            assert "<system-reminder>" not in ctx_fresh.messages[0].content
+
+            # 4) 在途附件下载（_inbound_tasks）期间发送 /new：必须取消并等待下载退场，零入站派发、零模型调用
+            dl_entered = asyncio.Event()
+            dl_cancelled = asyncio.Event()
+
+            # 模拟挂起的入站附件下载协程，验证 /new 能取消并等待其彻底退出
+            async def _hanging_download(_attachments: object) -> list[object]:
+                dl_entered.set()
+                try:
+                    await asyncio.Future()
+                except asyncio.CancelledError:
+                    dl_cancelled.set()
+                    raise
+                return []  # pragma: no cover
+
+            with monkeypatch.context() as mp:
+                mp.setattr(channel, "_download_inbound_attachments", _hanging_download)
+                calls_before_dl = llm.calls
+                msgs_before_dl = await app.state.count_messages(cfg.chat_id)
+                mock.updates.append(
+                    {
+                        "update_id": 6,
+                        "message": {
+                            "chat": {"id": 777},
+                            "caption": "在途附件旧说明",
+                            "document": {
+                                "file_id": "doc-hang-1",
+                                "file_name": "notes.txt",
+                                "mime_type": "text/plain",
+                                "file_size": 32,
+                            },
+                        },
+                    }
+                )
+                await asyncio.wait_for(dl_entered.wait(), timeout=2.0)
+
+                before_new_dl = len(mock.sent_messages)
+                mock.updates.append({"update_id": 7, "message": {"chat": {"id": 777}, "text": "/new"}})
+                assert await _wait_until(
+                    lambda: any(
+                        "已开启全新空白对话" in str(m["text"])
+                        for m in mock.sent_messages[before_new_dl:]
+                    )
+                )
+                assert dl_cancelled.is_set() is True
+                assert len(channel._inbound_tasks) == 0
+                assert str(mock.sent_messages[-1]["text"]) == (
+                    "已开启全新空白对话（历史聊天记录已保留，不会再带入当前上下文）。"
+                )
+                await asyncio.sleep(0.05)
+                assert llm.calls == calls_before_dl
+                assert await app.state.count_messages(cfg.chat_id) == msgs_before_dl
+                assert await app.state.active_messages(cfg.chat_id) == []
+        finally:
+            await runtime.aclose()
+    finally:
+        await mock.aclose()

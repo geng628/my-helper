@@ -1370,6 +1370,15 @@ class TelegramChannel:
             await self._bus.publish(StateChanged(scope="models", detail=arg))
         return f"已热切换当前模型为：{arg}"
 
+    # 取消全部在途附件下载任务并等待其彻底退场，防止陈旧附件在 /new 之后继续向总线派发入站消息
+    async def _cancel_and_wait_inbound_tasks(self) -> int:
+        tasks = [t for t in list(self._inbound_tasks) if not t.done()]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        return len(tasks)
+
     # 分发单条已授权用户的斜杠命令（/stop 经 EventBus 发布 TurnAbortRequested 绝不绕过总线）
     async def _handle_slash_command(self, cfg: TelegramStoredConfig, text: str) -> str:
         parts = text.strip().split(maxsplit=1)
@@ -1406,6 +1415,7 @@ class TelegramChannel:
         if cmd_raw == "/memory":
             return self.app.memory_overview()
         if cmd_raw == "/new":
+            await self._cancel_and_wait_inbound_tasks()
             await self.app.start_new_session(cfg.chat_id)
             return "已开启全新空白对话（历史聊天记录已保留，不会再带入当前上下文）。"
         if cmd_raw == "/refresh":

@@ -228,6 +228,40 @@ class SessionMailbox:
                 cancelled_active = True
         return cancelled_active or drained > 0
 
+    # 中止当前在途回合（默认清空排队消息）并在有界超时内等待目标在途回合彻底退场（含 shielded commit 边界）
+    async def abort_and_wait(
+        self,
+        *,
+        reason: str = "用户已取消当前请求",
+        clear_pending: bool = True,
+        target_correlation_id: str = "",
+        timeout: float = DEFAULT_CLOSE_TIMEOUT_SECONDS,
+    ) -> bool:
+        wait_timeout = require_non_negative_float(timeout, "timeout")
+        aborted = self.abort(
+            reason=reason,
+            clear_pending=clear_pending,
+            target_correlation_id=target_correlation_id,
+        )
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + wait_timeout
+        active_item = self._active_item
+        turn_task = self._active_turn_task
+        if active_item is None or turn_task is None:
+            return aborted
+        if target_correlation_id and active_item.message.correlation_id != target_correlation_id:
+            return aborted
+
+        remaining = max(0.0, deadline - loop.time())
+        wait_targets: set[asyncio.Future[None]] = {turn_task, active_item.future}
+        _, pending = await asyncio.wait(wait_targets, timeout=remaining)
+        if not pending and self._active_item is active_item:
+            await asyncio.sleep(0)
+        if clear_pending and not self._queue.empty():
+            if self._drain_pending(reason, target_correlation_id=target_correlation_id) > 0:
+                aborted = True
+        return aborted
+
     # 发起关闭并取消在途子任务与消费者任务，返回尚需等待退场的任务列表（供单邮箱与管理器共用）
     def _begin_close(self, *, reason: str = "服务正在关闭") -> list[asyncio.Task[None]]:
         self._closing = True
@@ -458,6 +492,37 @@ class SessionMailboxManager:
             clear_pending=clear_pending,
             target_correlation_id=target_correlation_id,
         )
+
+    # 中止指定会话的在途回合（默认清空排队消息）并在有界超时内等待在途回合与中止通知协程全部退场
+    async def abort_and_wait(
+        self,
+        chat_id: str,
+        *,
+        reason: str = "用户已取消当前请求",
+        clear_pending: bool = True,
+        target_correlation_id: str = "",
+        timeout: float = DEFAULT_CLOSE_TIMEOUT_SECONDS,
+    ) -> bool:
+        wait_timeout = require_non_negative_float(timeout, "timeout")
+        mailbox = self._mailboxes.get(chat_id)
+        if mailbox is None:
+            return False
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + wait_timeout
+        aborted = await mailbox.abort_and_wait(
+            reason=reason,
+            clear_pending=clear_pending,
+            target_correlation_id=target_correlation_id,
+            timeout=wait_timeout,
+        )
+        notify_name = f"mailbox-abort-notify:{chat_id}"
+        notify_tasks = [
+            t for t in list(self._draining_tasks) if not t.done() and t.get_name() == notify_name
+        ]
+        if notify_tasks:
+            remaining = max(0.0, deadline - loop.time())
+            await asyncio.wait(notify_tasks, timeout=remaining)
+        return aborted
 
     # 中止全部在管会话的在途回合（默认同步清空排队项），返回实际命中取消的会话数
     def abort_all(

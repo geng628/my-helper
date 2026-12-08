@@ -1463,3 +1463,190 @@ async def test_start_new_session_vs_reset_session_prompt_and_inflight_compaction
         assert len(recording_llm.requests[-1].messages) == 1
     finally:
         await app.aclose()
+
+
+# 验证 start_new_session 在 shielded commit + 排队消息边界零泄漏，以及 /new 后 auto_compact=True 与 auto_consolidate=True 连续多轮闭环
+async def test_start_new_session_shielded_commit_boundary_and_auto_compact_consolidate_lifecycle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from personal_assistant.ai import UserMessage
+    from personal_assistant.assistant.compactor import CompactionPolicy
+    from personal_assistant.assistant.mailbox import TurnAbortedError
+
+    # 1. shielded _commit_and_finalize_turn 边界 + 排队消息：start_new_session 必须等待已入提交临界区的旧回合落库完结后再推游标
+    shield_llm = RecordingLLM(
+        [
+            AssistantMessage.from_text("旧回合 1 答复", stop_reason="stop"),
+            AssistantMessage.from_text("旧慢回合 2 答复", stop_reason="stop"),
+            AssistantMessage.from_text("全新空白首轮答复", stop_reason="stop"),
+        ]
+    )
+    app_shield = await AssistantApp.create(
+        data_root=tmp_path / "shield_new_data",
+        llm=shield_llm,
+        auto_consolidate=False,
+        auto_compact=False,
+        today_fn=lambda: date(2026, 12, 8),
+    )
+    try:
+        await app_shield.chat("旧回合1：OldCatgirlPersona", chat_id="chat-shield")
+        assert await app_shield.state.count_messages("chat-shield") == 2
+
+        commit_entered = asyncio.Event()
+        allow_commit = asyncio.Event()
+        orig_append_turn = app_shield.state.append_turn
+        gated_once = [False]
+
+        # 仅在第二次回合落库时暂停于 shielded commit 内部，构造确定性竞态窗口
+        async def _gated_append_turn(
+            chat_id: str,
+            user_content: str,
+            assistant_content: str,
+            *,
+            created_at: str | None = None,
+        ) -> tuple[int, int]:
+            if not gated_once[0] and chat_id == "chat-shield":
+                gated_once[0] = True
+                commit_entered.set()
+                await allow_commit.wait()
+            return await orig_append_turn(
+                chat_id, user_content, assistant_content, created_at=created_at
+            )
+
+        with monkeypatch.context() as mp:
+            mp.setattr(app_shield.state, "append_turn", _gated_append_turn)
+            t2 = asyncio.create_task(app_shield.chat("旧慢回合2：OldSlowPayload", chat_id="chat-shield"))
+            t3 = asyncio.create_task(app_shield.chat("旧排队回合3：OldQueuedPayload", chat_id="chat-shield"))
+            await asyncio.wait_for(commit_entered.wait(), timeout=2.0)
+
+            new_task = asyncio.create_task(app_shield.start_new_session("chat-shield"))
+            await asyncio.sleep(0.02)
+            # shielded commit 尚未结束时 start_new_session 必须等待，但排队中的 t3 已被立刻取消
+            assert not new_task.done()
+            with pytest.raises(TurnAbortedError):
+                await asyncio.wait_for(t3, timeout=2.0)
+
+            allow_commit.set()
+            r2 = await asyncio.wait_for(t2, timeout=2.0)
+            assert r2["reply"] == "旧慢回合 2 答复"
+            cleared_until = await asyncio.wait_for(new_task, timeout=2.0)
+
+        assert cleared_until == 4
+        assert await app_shield.state.count_messages("chat-shield") == 4
+        comp_snap, active_snap = await app_shield.state.get_context_snapshot("chat-shield")
+        assert comp_snap["summary"] == ""
+        assert comp_snap["compacted_until_id"] == 4
+        assert active_snap == []
+
+        await app_shield.chat("全新空白首问", chat_id="chat-shield")
+        ctx_clean = shield_llm.requests[-1]
+        assert len(ctx_clean.messages) == 1
+        assert isinstance(ctx_clean.messages[0], UserMessage)
+        assert "全新空白首问" in ctx_clean.messages[0].content
+        assert "OldCatgirlPersona" not in ctx_clean.messages[0].content
+        assert "OldSlowPayload" not in ctx_clean.messages[0].content
+        assert "OldQueuedPayload" not in ctx_clean.messages[0].content
+        assert "<system-reminder>" not in ctx_clean.messages[0].content
+    finally:
+        await app_shield.aclose()
+
+    # 2. /new 后开启 auto_compact=True 与 auto_consolidate=True：新会话自动压缩不混入旧内容，且后台沉淀仍消化 /new 前未沉淀消息
+    chat_llm = RecordingLLM(
+        [
+            AssistantMessage.from_text("旧会话答复", stop_reason="stop"),
+            AssistantMessage.from_text("新会话第一轮答复 AlphaReply", stop_reason="stop"),
+            AssistantMessage.from_text("新会话第二轮答复 BetaReply", stop_reason="stop"),
+        ]
+    )
+    compactor_llm = RecordingLLM(
+        [
+            AssistantMessage.from_text(
+                '{"session_summary": "新会话摘要：仅讨论 AlphaTopic。"}',
+                stop_reason="stop",
+            )
+        ]
+    )
+    consolidator_llm = RecordingLLM(
+        [
+            AssistantMessage.from_text(
+                json.dumps(
+                    {
+                        "memories": [
+                            {
+                                "topic": "preferences",
+                                "title": "个人暗号记录",
+                                "index_summary": "记录用户的暗号偏好",
+                                "operations": [
+                                    {
+                                        "op": "add",
+                                        "text": "旧会话暗号 OldSecret77 已沉淀保存。",
+                                    }
+                                ],
+                            }
+                        ]
+                    },
+                    ensure_ascii=False,
+                ),
+                stop_reason="stop",
+            )
+        ]
+    )
+    app_auto = await AssistantApp.create(
+        data_root=tmp_path / "auto_new_data",
+        llm=chat_llm,
+        compactor_llm=compactor_llm,
+        consolidator_llm=consolidator_llm,
+        compaction_policy=CompactionPolicy(
+            max_active_messages=4,
+            max_active_chars=10_000,
+            keep_recent_messages=2,
+            min_batch_messages=2,
+            max_batch_messages=4,
+        ),
+        consolidation_policy=ConsolidationPolicy(
+            max_unconsolidated_messages=4,
+            keep_recent_messages=0,
+            min_batch_messages=2,
+        ),
+        auto_compact=True,
+        auto_consolidate=True,
+        today_fn=lambda: date(2026, 12, 8),
+    )
+    try:
+        # 旧会话 1 轮（2 条消息，低于沉淀阈值 4 尚未沉淀）并写入旧摘要
+        await app_auto.chat("旧会话暗号 OldSecret77", chat_id="chat-auto")
+        await app_auto.state.save_compaction("chat-auto", "旧阶段猫娘摘要", 0)
+        assert (await app_auto.state.get_consolidation_cursor("chat-auto"))["consolidated_until_id"] == 0
+
+        # 执行 /new：推进压缩游标至 2 且清摘要，绝不触碰沉淀游标
+        assert await app_auto.start_new_session("chat-auto") == 2
+        assert (await app_auto.state.get_consolidation_cursor("chat-auto"))["consolidated_until_id"] == 0
+
+        # 新会话连续 2 轮触发自动沉淀（总未沉淀 4->6 条）与自动压缩（活跃 4 条）
+        await app_auto.chat("新话题第一轮：AlphaTopic", chat_id="chat-auto")
+        await app_auto.chat("新话题第二轮：BetaTopic", chat_id="chat-auto")
+        await app_auto.wait_for_compaction(timeout=5.0)
+        await app_auto.wait_for_consolidation(timeout=5.0)
+
+        # 读路径压缩：仅压缩新会话消息，已有摘要为（无），绝不混入 OldSecret77 或旧阶段猫娘摘要
+        assert len(compactor_llm.requests) == 1
+        comp_prompt = str(getattr(compactor_llm.requests[0].messages[0], "content", ""))
+        assert "【已有前情摘要】\n（无）" in comp_prompt
+        assert "AlphaTopic" in comp_prompt
+        assert "OldSecret77" not in comp_prompt
+        assert "旧阶段猫娘摘要" not in comp_prompt
+        comp_state = await app_auto.state.get_compaction("chat-auto")
+        assert comp_state["compacted_until_id"] == 4
+        assert comp_state["summary"] == "新会话摘要：仅讨论 AlphaTopic。"
+
+        # 写路径沉淀：跨 /new 边界仍完整消化旧会话未沉淀的 OldSecret77 并推进沉淀游标
+        assert len(consolidator_llm.requests) >= 1
+        cons_prompt = str(getattr(consolidator_llm.requests[0].messages[0], "content", ""))
+        assert "OldSecret77" in cons_prompt
+        assert (await app_auto.state.get_consolidation_cursor("chat-auto"))["consolidated_until_id"] >= 4
+        pref_file = tmp_path / "auto_new_data" / "memory" / "preferences.md"
+        assert pref_file.is_file()
+        assert "OldSecret77" in pref_file.read_text(encoding="utf-8")
+    finally:
+        await app_auto.aclose()
