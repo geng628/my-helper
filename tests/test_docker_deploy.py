@@ -126,11 +126,11 @@ def test_compose_yaml_enforces_kernel_sandbox_named_volume_and_loopback_port() -
         "MY_HELPER_DATA: /app/data",
         "MY_HELPER_CONFIG: /app/config",
         "MY_HELPER_USER_CONFIG: /app/data/config",
-        'MY_HELPER_SANDBOX_SHELL: "1"',
         "HOME: /tmp",
         "- data:/app/data",
     ):
         assert required in body, f"compose.yaml 缺少安全或入口配置：{required}"
+    assert "MY_HELPER_SANDBOX_SHELL" not in body
 
     # 必须声明顶级命名卷 volumes: data:，且默认不再要求宿主机绑定 ./config 或 ./data
     assert re.search(r"^volumes:\s*\n\s+data:\s*$", body, flags=re.MULTILINE) is not None
@@ -322,8 +322,8 @@ def test_ci_docker_sandbox_workflow_script_ast_and_contracts() -> None:
     ):
         assert required in dedented, f"CI docker-sandbox 脚本缺少关键验证项：{required!r}"
 
-    # CI 必须同时校验独立空目录解析 compose.yaml 与叠加 compose.dev.yaml 解析，并传入 MY_HELPER_SANDBOX_SHELL=1
-    assert "MY_HELPER_SANDBOX_SHELL=1" in wf_text
+    # CI 必须同时校验独立空目录解析 compose.yaml 与叠加 compose.dev.yaml 解析，且零残留旧双模开关
+    assert "MY_HELPER_SANDBOX_SHELL" not in wf_text
     assert "cp compose.yaml" in wf_text
     assert "docker compose -f compose.yaml config" in wf_text
     assert "docker compose -f compose.yaml -f compose.dev.yaml config" in wf_text

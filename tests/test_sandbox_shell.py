@@ -24,7 +24,7 @@ from plugins.tools.shell_tools import (
     _build_sandbox_env,
     _format_sandbox_result,
     _kill_process_group,
-    is_sandbox_shell_enabled,
+    _ThrottledUtf8Emitter,
     read_task_output,
     run_command,
     stop_task,
@@ -63,49 +63,10 @@ def _build_tools_registry(
     return cfg, registry
 
 
-# 测试默认宿主机只读模式（host-readonly）依然严格拦截 python3/bash/rm/管道，且后台任务工具安全拒绝
-async def test_host_readonly_mode_preserves_whitelist_and_blocks_arbitrary_shell(tmp_path: Path) -> None:
-    cfg, registry = _build_tools_registry(tmp_path / "data")
-    try:
-        assert is_sandbox_shell_enabled(cfg.raw_config.get("shell")) is False
-        assert {"run_command", "read_task_output", "stop_task"} <= set(registry.names)
-
-        for blocked in (
-            f"{sys.executable} -c 'print(1)'",
-            "python3 -c 'print(1)'",
-            "bash -c 'echo hi'",
-            "rm -rf /tmp/never",
-            "ls | wc -l",
-            "echo a && echo b",
-        ):
-            res = await registry.execute("run_command", json.dumps({"command": blocked}))
-            assert res.is_error is True and res.content.startswith("错误："), f"宿主机只读模式必须拦截：{blocked!r}"
-
-        # 宿主机只读模式下显式传入 cwd 或 run_in_background 均明确拒绝
-        bg_res = await registry.execute(
-            "run_command", json.dumps({"command": "pwd", "run_in_background": True})
-        )
-        assert bg_res.is_error is True and "只读" in bg_res.content
-
-        cwd_res = await registry.execute(
-            "run_command", json.dumps({"command": "pwd", "cwd": str(tmp_path)})
-        )
-        assert cwd_res.is_error is True and "只读" in cwd_res.content
-
-        # read_task_output 与 stop_task 在只读模式下安全返回提示错误
-        out_res = await registry.execute("read_task_output", json.dumps({"execution_id": 1}))
-        assert out_res.is_error is True and "只读" in out_res.content
-        stop_res = await registry.execute("stop_task", json.dumps({"execution_id": 1}))
-        assert stop_res.is_error is True and "只读" in stop_res.content
-    finally:
-        await cfg.plugin_manager.terminate_all()
-
-
-# 测试沙箱模式执行 python3 脚本、bash 管道、工作区落盘、cwd 覆盖与敏感环境变量脱敏
+# 测试单轨沙箱模式执行 python3 脚本、bash 管道、工作区落盘、cwd 覆盖与敏感环境变量脱敏
 async def test_sandbox_mode_runs_python_pipelines_cwd_and_scrubs_secrets(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("MY_HELPER_SANDBOX_SHELL", "1")
     monkeypatch.setenv("LLM_API_KEY", "sk-never-leak-sandbox-llm")
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "987654321:AAHneverLeakTelegramTokenXYZ")
     monkeypatch.setenv("MY_HELPER_WEB_TOKEN", "web-secret-token-xyz")
@@ -118,7 +79,7 @@ async def test_sandbox_mode_runs_python_pipelines_cwd_and_scrubs_secrets(
 
     cfg, registry = _build_tools_registry(data_root)
     try:
-        assert is_sandbox_shell_enabled(cfg.raw_config.get("shell")) is True
+        assert {"run_command", "read_task_output", "stop_task"} <= set(registry.names)
 
         # 1. 默认 cwd 落在 data/workspace/，执行 python 脚本与 bash 管道并真实创建文件
         py_cmd = (
@@ -171,9 +132,8 @@ async def test_sandbox_mode_runs_python_pipelines_cwd_and_scrubs_secrets(
 
 # 测试长命令超初始等待转 execution_id、增量 read_task_output 零重复分片、前台 ToolUpdate 流与转后台自动解绑
 async def test_sandbox_long_command_incremental_read_task_output_no_duplicates(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
-    monkeypatch.setenv("MY_HELPER_SANDBOX_SHELL", "1")
     cfg, registry = _build_tools_registry(tmp_path / "data")
     try:
         # 分三批吐出唯一标记行，总耗时约 0.5s，超过初始 yield_time_ms=100ms
@@ -236,9 +196,8 @@ async def test_sandbox_long_command_incremental_read_task_output_no_duplicates(
 
 # 测试 stop_task 按 POSIX 进程组彻底回收父进程与孙子进程（含僵尸组长 + 忽略 SIGTERM 孙子进程，零孤儿残留）
 async def test_sandbox_stop_task_kills_entire_process_group_including_grandchildren(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
-    monkeypatch.setenv("MY_HELPER_SANDBOX_SHELL", "1")
     pid_file = tmp_path / "pids.json"
 
     cfg, registry = _build_tools_registry(tmp_path / "data")
@@ -302,7 +261,7 @@ async def test_sandbox_stop_task_kills_entire_process_group_including_grandchild
 
 # 测试 run_in_background=True 完成后触发同步/异步 on_task_complete 回调，以及 terminate_all/aclose 与插件卸载彻底清理
 async def test_sandbox_background_completion_callback_and_manager_shutdown_cleanup(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
     # 1. 后台任务完成触发异步回调，携带 execution_id / exit_code / status / output_tail
     completed_events: list[dict[str, object]] = []
@@ -363,7 +322,6 @@ async def test_sandbox_background_completion_callback_and_manager_shutdown_clean
         await manager.start_command("echo nope", cwd=tmp_path)
 
     # 4. 集成 ToolsPlugin：on_task_complete 收到后台完成通知，plugin_manager.terminate_all() 自动关闭沙箱进程管理器
-    monkeypatch.setenv("MY_HELPER_SANDBOX_SHELL", "1")
     plugin_notified = asyncio.Event()
     plugin_events: list[dict[str, object]] = []
 
@@ -413,7 +371,7 @@ async def test_sandbox_background_completion_callback_and_manager_shutdown_clean
 
 # 测试硬超时强杀、容量淘汰（LRU 杀最旧进程）、原生 asyncio 取消语义与边界参数校验
 async def test_sandbox_hard_timeout_eviction_cancel_and_error_edges(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
     # 1. 硬超时按进程组终止，状态为 timeout
     manager = SandboxProcessManager(max_executions=2)
@@ -499,7 +457,6 @@ async def test_sandbox_hard_timeout_eviction_cancel_and_error_edges(
         await manager.aclose()
 
     # 5. 工具层边界校验：非零退出码、非法 cwd、非法 execution_id、不存在的任务编号
-    monkeypatch.setenv("MY_HELPER_SANDBOX_SHELL", "1")
     cfg, registry = _build_tools_registry(tmp_path / "edge_data")
     try:
         fail_res = await registry.execute(
@@ -657,13 +614,12 @@ async def test_sandbox_concurrency_races_pid_reuse_and_strict_bounds(
 
 # 测试显式缺失 sandbox_manager 报错、复数敏感环境变量与泛化 *_PROXY 脱敏、前台取消无 None 句柄、同步/异步回调抛异常韧性
 async def test_sandbox_explicit_manager_error_env_scrubbing_formatting_and_callback_resilience(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
     # 1. Blocker 4：未注入 sandbox_manager 时沙箱工具显式返回错误（无隐式全局单例兜底）
-    cfg_dict = {"sandbox_shell": True}
-    assert (await run_command("echo hi", shell_config=cfg_dict, sandbox_manager=None)).is_error is True
-    assert (await read_task_output(1, shell_config=cfg_dict, sandbox_manager=None)).is_error is True
-    assert (await stop_task(1, shell_config=cfg_dict, sandbox_manager=None)).is_error is True
+    assert (await run_command("echo hi", sandbox_manager=None)).is_error is True
+    assert (await read_task_output(1, sandbox_manager=None)).is_error is True
+    assert (await stop_task(1, sandbox_manager=None)).is_error is True
 
     # 2. Nit 1：复数形态凭据键与任意含 @ 的 *_PROXY 均被剥离，不含凭据代理与普通变量保留
     scrubbed = _build_sandbox_env(
@@ -733,7 +689,6 @@ async def test_sandbox_explicit_manager_error_env_scrubbing_formatting_and_callb
     finally:
         await mgr.aclose()
 
-    monkeypatch.setenv("MY_HELPER_SANDBOX_SHELL", "1")
     raised_in_plugin = asyncio.Event()
 
     # 模拟抛异常的异步后台完成回调以验证安全分发
@@ -765,53 +720,222 @@ async def test_sandbox_explicit_manager_error_env_scrubbing_formatting_and_callb
         await cfg.plugin_manager.terminate_all()
 
 
-# 回归测试：run_command 工具描述随运行模式动态适配（沙箱模式零“白名单”暗示）、系统提示词与记忆整理器禁止自限固化
-async def test_sandbox_mode_aware_tool_description_and_anti_stale_self_limitation_prompts(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+# 回归测试：单轨沙箱 run_command 静态工具声明零“白名单/双模”暗示、系统提示词与记忆整理器禁止自限固化
+async def test_sandbox_single_mode_tool_description_and_anti_stale_self_limitation_prompts(
+    tmp_path: Path,
 ) -> None:
+    import inspect
+
     from personal_assistant.assistant.consolidator import CONSOLIDATION_SYSTEM_PROMPT
     from personal_assistant.assistant.memory import MemoryStore
     from personal_assistant.assistant.prompts import format_system_prompt
 
-    # 1. 沙箱模式下 run_command 声明不得出现任何“白名单”误导词，且明确声明完整 bash 能力
-    monkeypatch.setenv("MY_HELPER_SANDBOX_SHELL", "1")
+    # 1. 单轨沙箱模式下 run_command 声明不得出现“白名单/host-readonly/MY_HELPER_SANDBOX_SHELL”，且明确声明完整 bash 能力
     sb_cfg, sb_registry = _build_tools_registry(tmp_path / "sb_data")
     try:
         sb_schema = next(s for s in sb_registry.schemas() if s.name == "run_command")
-        assert "白名单" not in sb_schema.description
-        assert "白名单" not in sb_schema.parameters["command"]
+        for forbidden in ("白名单", "host-readonly", "MY_HELPER_SANDBOX_SHELL"):
+            assert forbidden not in sb_schema.description
+            assert all(forbidden not in desc for desc in sb_schema.parameters.values())
         assert "完整 bash" in sb_schema.description
         assert sb_registry.display_label("run_command") == "执行沙箱命令"
+
+        built_tools = sb_cfg.plugin_manager.build_tools()
+        sb_tool = next(t for t in built_tools if t.name == "run_command")
+        assert sb_tool.label == "执行沙箱命令"
+        assert sb_tool.param_enums.get("run_in_background") == ("true", "false")
+        assert sb_tool.prepare_arguments is not None
+        assert "config_path" not in inspect.signature(run_command).parameters
     finally:
         await sb_cfg.plugin_manager.terminate_all()
 
-    # 2. 切回宿主机只读模式后（且无跨实例全局污染），run_command 准确描述只读白名单约束
-    monkeypatch.delenv("MY_HELPER_SANDBOX_SHELL", raising=False)
-    ro_cfg, ro_registry = _build_tools_registry(tmp_path / "ro_data")
-    try:
-        ro_schema = next(s for s in ro_registry.schemas() if s.name == "run_command")
-        assert "只读白名单" in ro_schema.description
-        assert "只读白名单" in ro_schema.parameters["command"]
-        assert ro_registry.display_label("run_command") == "执行受控命令"
-
-        # 验证 build_tools(context=None) 遵循 shell_config 绑定，且传入 shell_config=None 时回退 bound_kwargs 不分裂
-        sb_tools = ro_cfg.plugin_manager.build_tools({"shell_config": {"sandbox_shell": True}})
-        sb_tool = next(t for t in sb_tools if t.name == "run_command")
-        assert "白名单" not in sb_tool.description and sb_tool.label == "执行沙箱命令"
-        assert sb_tool.param_enums.get("run_in_background") == ("true", "false")
-        assert sb_tool.prepare_arguments is not None
-        adapted_none = ro_cfg.plugin_manager.plugins[0].adapt_tool(sb_tool, {"shell_config": None})
-        assert "白名单" not in adapted_none.description and adapted_none.label == "执行沙箱命令"
-    finally:
-        await ro_cfg.plugin_manager.terminate_all()
-
-    # 3. 系统提示词使用【可用工具】而非【可用白名单工具】，并强调当前运行环境优先于旧记忆自限描述
+    # 2. 系统提示词使用【可用工具】而非【可用白名单工具】，并强调当前运行环境优先于旧记忆自限描述
     mem = MemoryStore(tmp_path / "mem_data")
     prompt = format_system_prompt(mem, tool_names=["run_command"], runtime_identity="- 执行模式：docker-sandbox")
     assert "【可用工具】" in prompt
     assert "【可用白名单工具】" not in prompt
     assert "以当前环境为准" in prompt
 
-    # 4. 后台记忆整理提示词明确禁止固化助手自限/命令白名单，并指示 op=remove 清理过时条目
+    # 3. 后台记忆整理提示词明确禁止固化助手自限/命令白名单，并指示 op=remove 清理过时条目
     assert "严禁把助手自身当前的权限限制" in CONSOLIDATION_SYSTEM_PROMPT
     assert "op=remove" in CONSOLIDATION_SYSTEM_PROMPT
+
+
+# 测试从 tools.json 的 enabled_tools 移除 run_command 后，沙箱命令工具立即彻底关闭
+async def test_sandbox_plugin_disabled_when_removed_from_enabled_tools(tmp_path: Path) -> None:
+    cfg_file = tmp_path / "tools.json"
+    cfg_file.write_text(
+        json.dumps(
+            {
+                "enabled_tools": ["get_current_time"],
+                "plugins": ["plugins"],
+                "commands": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg = ToolsConfig.load(cfg_file, project_root=REPO_ROOT)
+    try:
+        registry = cfg.build_registry()
+        assert "run_command" not in registry.names
+        disabled_res = await registry.execute("run_command", '{"command": "pwd"}')
+        assert disabled_res.is_error is True and "不在白名单中" in disabled_res.content
+    finally:
+        await cfg.plugin_manager.terminate_all()
+
+
+# 测试单轨沙箱 run_command 超长输出走 Head+Tail TOAST 卸载：主输出保头尾、中间可按行回读、短输出零落盘
+async def test_sandbox_offloads_long_output_with_head_tail_preview(tmp_path: Path) -> None:
+    import re
+
+    from personal_assistant.assistant.memory import MemoryStore
+
+    data_root = tmp_path / "data"
+    ws_dir = data_root / "workspace"
+    offload_dir = ws_dir / "tool_outputs"
+    ws_dir.mkdir(parents=True)
+
+    log_lines = ["=== test session starts ===", "collecting ... collected 80 items"]
+    log_lines.extend(f"trace detail line {idx:03d}: intermediate assertion context_{idx}" for idx in range(1, 55))
+    log_lines.append("FAILED tests/test_core.py::test_edge_case - AssertionError: mismatch")
+    log_lines.append("=== 1 failed, 79 passed in 1.42s ===")
+    (ws_dir / "pytest_out.txt").write_text("\n".join(log_lines) + "\n", encoding="utf-8")
+    (ws_dir / "tiny.txt").write_text("ok\n", encoding="utf-8")
+
+    manager = SandboxProcessManager(max_executions=4)
+    try:
+        res_out = await run_command(
+            "cat pytest_out.txt",
+            data_root=data_root,
+            offload_dir=offload_dir,
+            shell_config={"max_output_bytes": 520},
+            sandbox_manager=manager,
+        )
+        assert res_out.is_error is False
+        out = res_out.content
+        assert "退出码：0" in out
+        assert "=== test session starts ===" in out
+        assert "FAILED tests/test_core.py::test_edge_case" in out
+        assert "=== 1 failed, 79 passed in 1.42s ===" in out
+        assert "输出已截断" in out
+        assert "trace detail line 025" not in out
+
+        omit_match = re.search(r"中间省略第 (\d+)-(\d+) 行", out)
+        path_match = re.search(r"(data/workspace/tool_outputs/[A-Za-z0-9._-]+\.txt)", out)
+        assert omit_match is not None and path_match is not None
+
+        memory = MemoryStore(data_root)
+        middle = memory.read_markdown(
+            path_match.group(1),
+            start_line=int(omit_match.group(1)),
+            end_line=int(omit_match.group(2)),
+        )
+        assert "trace detail line 025" in middle
+
+        short_dir = tmp_path / "short_out"
+        tiny_out = await run_command(
+            "cat tiny.txt",
+            data_root=data_root,
+            offload_dir=short_dir,
+            shell_config={"max_output_bytes": 4096},
+            sandbox_manager=manager,
+        )
+        assert tiny_out.is_error is False and tiny_out.content == "退出码：0\nok"
+        assert not short_dir.exists()
+    finally:
+        await manager.aclose()
+
+
+# 测试 _ThrottledUtf8Emitter 逐字节中文/emoji 无乱码拼接、解绑防残留、Pipe A fail-open 与前台取消杀父+孙进程组
+async def test_sandbox_utf8_emitter_fail_open_and_fg_cancel_grandchild_killpg(tmp_path: Path) -> None:
+    # 1. 增量 UTF-8 发射器逐字节喂入多字节中文与 emoji，绝不产生 U+FFFD，detach 后零残留回调
+    emitter_chunks: list[tuple[str, str]] = []
+
+    # 收集发射器推送片段
+    def _collect(chunk: str, *, stream: str = "stdout") -> None:
+        emitter_chunks.append((stream, chunk))
+
+    emitter = _ThrottledUtf8Emitter(_collect, stream="stdout", interval_s=0.0)
+    raw_cjk = "中文实时流测试🚀".encode("utf-8")
+    for idx in range(len(raw_cjk)):
+        emitter.feed(raw_cjk[idx : idx + 1])
+    emitter.flush(final=True)
+    joined_cjk = "".join(text for _, text in emitter_chunks)
+    assert joined_cjk == "中文实时流测试🚀"
+    assert "\ufffd" not in joined_cjk
+    emitter.detach()
+    before_detach_len = len(emitter_chunks)
+    emitter.feed("解绑后不可见".encode("utf-8"))
+    emitter.flush(final=True)
+    assert len(emitter_chunks) == before_detach_len
+
+    # 2. 节流窗口延迟冲刷 + 真实子进程多字节中文合并流 + Pipe A fail-open 异常隔离
+    throttled_chunks: list[str] = []
+
+    # 记录节流推送片段
+    def _collect_throttled(chunk: str, *, stream: str = "stdout") -> None:
+        del stream
+        throttled_chunks.append(chunk)
+
+    throttled = _ThrottledUtf8Emitter(_collect_throttled, stream="stdout", interval_s=0.05)
+    throttled.feed(b"first-")
+    throttled.feed(b"second")
+    await asyncio.sleep(0.08)
+    throttled.detach()
+    assert "".join(throttled_chunks) == "first-second"
+
+    manager = SandboxProcessManager(max_executions=4)
+    try:
+        received: list[tuple[str, str]] = []
+
+        # 记录真实沙箱子进程推送的实时块
+        def _on_update(chunk: str, *, stream: str = "stdout") -> None:
+            received.append((stream, chunk))
+
+        res_live = await manager.start_command(
+            'printf "你好世界\\n"; printf "告警流\\n" >&2',
+            cwd=tmp_path,
+            yield_time_ms=5000,
+            hard_timeout_s=5.0,
+            on_update=_on_update,
+        )
+        assert res_live.exit_code == 0
+        live_joined = "".join(text for _, text in received)
+        assert "你好世界" in live_joined and "告警流" in live_joined
+        assert "\ufffd" not in live_joined
+
+        # Pipe A fail-open：on_update 抛异常绝不破坏命令执行与输出采集
+        def _boom_update(_chunk: str, *, stream: str = "stdout") -> None:
+            del stream
+            raise RuntimeError("ui callback boom")
+
+        res_fail_open = await manager.start_command(
+            "echo FAIL_OPEN_OK",
+            cwd=tmp_path,
+            yield_time_ms=5000,
+            hard_timeout_s=5.0,
+            on_update=_boom_update,
+        )
+        assert res_fail_open.exit_code == 0 and "FAIL_OPEN_OK" in res_fail_open.output
+
+        # 3. 前台 start_command 遭遇 CancelledError 立即同步强杀父进程与孙子进程（零孤儿）
+        pid_file = tmp_path / "cancel_pids.txt"
+        spawn_cmd = f'sleep 60 & printf "%s %s\\n" $$ $! > {shlex.quote(str(pid_file))}; wait'
+        task = asyncio.create_task(
+            manager.start_command(spawn_cmd, cwd=tmp_path, yield_time_ms=5000, hard_timeout_s=15.0)
+        )
+        deadline = time.monotonic() + 3.0
+        while (not pid_file.exists() or len(pid_file.read_text(encoding="utf-8").strip().split()) < 2) and time.monotonic() < deadline:
+            await asyncio.sleep(0.03)
+        assert pid_file.is_file()
+        parent_pid, child_pid = (int(x) for x in pid_file.read_text(encoding="utf-8").strip().split())
+
+        t0 = time.monotonic()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert (time.monotonic() - t0) < 1.5
+        assert await _pid_is_dead(parent_pid, timeout=3.0), f"父进程未随 CancelledError 退出：{parent_pid}"
+        assert await _pid_is_dead(child_pid, timeout=3.0), f"孙子进程未随 CancelledError 按进程组退出：{child_pid}"
+    finally:
+        await manager.aclose()

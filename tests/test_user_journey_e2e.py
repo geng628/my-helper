@@ -409,8 +409,7 @@ async def test_complete_new_user_journey_e2e_offline(
     secret_bot_token = "12345678:AAH-e2e-journey-bot-secret-token"
     chat_id = "9001001"
 
-    # 确保沙箱模式开启且不受宿主机 .env 或外部代理环境变量干扰
-    monkeypatch.setenv("MY_HELPER_SANDBOX_SHELL", "1")
+    # 确保不受宿主机 .env 或外部代理环境变量干扰
     for env_key in (
         "LLM_MODE",
         "LLM_API_KEY",

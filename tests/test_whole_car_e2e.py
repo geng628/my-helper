@@ -609,7 +609,6 @@ async def test_whole_car_scenario3_long_command_tool_update_background_done_and_
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _isolate_env(monkeypatch)
-    monkeypatch.setenv("MY_HELPER_SANDBOX_SHELL", "1")
     _patch_clock(monkeypatch, [datetime(2026, 12, 7, 15, 0, tzinfo=SHANGHAI_TZ)])
     api_key = "sk-whole-car-s3-secret"
 
@@ -993,7 +992,6 @@ async def test_whole_car_scenario5_end_to_end_hostile_attack_chain(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _isolate_env(monkeypatch)
-    monkeypatch.setenv("MY_HELPER_SANDBOX_SHELL", "1")
     _patch_clock(monkeypatch, [datetime(2026, 12, 7, 15, 0, tzinfo=SHANGHAI_TZ)])
     api_key = "sk-whole-car-s5-top-secret-key"
     tg_token = "55050005:AAH_WHOLE_CAR_S5_SECRET_TOKEN"

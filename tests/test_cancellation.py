@@ -546,17 +546,12 @@ async def test_react_loop_native_cancellation_parallel_batch_and_queued_tasks() 
 
 # 测试 4b：并行工具批结构化取消（Mode A 外部取消等完异步 finally 零悬挂任务；Mode B 同伴抛 CancelledError 同步清杀兄弟子进程）
 async def test_react_parallel_batch_structured_cancellation_mode_a_and_b(tmp_path: Path) -> None:
-    # Mode A：外部取消并行批（2 个带异步 finally 的只读工具 + 1 个只读 Shell 子进程）必须等完异步清理、零悬挂任务且杀尽进程组
+    # Mode A：外部取消并行批（2 个带异步 finally 的只读工具 + 1 个沙箱 Shell 子进程）必须等完异步清理、零悬挂任务且杀尽进程组
     a_started: set[str] = set()
     a_cleanup_finished: set[str] = set()
     a_all_started = asyncio.Event()
     mode_a_pid_file = tmp_path / "mode_a_pids.txt"
-    shell_policy = shell_tools.ShellPolicy(
-        project_root=tmp_path,
-        cwd=tmp_path,
-        allowed_executables=("sh",),
-        timeout=15.0,
-    )
+    shell_mgr = shell_tools.SandboxProcessManager(max_executions=4)
 
     # 模拟带异步 finally 清理的并发只读工具
     @tool(description="异步清理并发工具", parameters={"tag": "标记"}, parallel=True)
@@ -571,15 +566,15 @@ async def test_react_parallel_batch_structured_cancellation_mode_a_and_b(tmp_pat
             await asyncio.sleep(0.05)
             a_cleanup_finished.add(tag)
 
-    # 模拟并发只读 Shell 子进程工具（派生孙子进程并写入双 PID）
-    @tool(description="并发只读 Shell", parameters={"pid_name": "PID 文件名"}, parallel=True)
+    # 模拟并发沙箱 Shell 子进程工具（派生孙子进程并写入双 PID）
+    @tool(description="并发沙箱 Shell", parameters={"pid_name": "PID 文件名"}, parallel=True)
     async def parallel_shell(pid_name: str) -> str:
         a_started.add("shell")
         if len(a_started) >= 3:
             a_all_started.set()
-        cmd = f"sh -c 'sleep 60 & printf \"%s %s\\n\" $$ $! > {pid_name}; wait'"
-        res = await shell_tools.execute_safe_command(cmd, shell_policy)
-        return res.content
+        cmd = f'sleep 60 & printf "%s %s\\n" $$ $! > {pid_name}; wait'
+        res = await shell_mgr.start_command(cmd, cwd=tmp_path, yield_time_ms=15000, hard_timeout_s=15.0)
+        return res.output
 
     # 返回单轮并行工具调用的模型桩
     class _ParallelCancelLLM:
@@ -655,7 +650,7 @@ async def test_react_parallel_batch_structured_cancellation_mode_a_and_b(tmp_pat
     @tool(description="兄弟 Shell 工具", parameters={}, parallel=True)
     async def sibling_shell() -> str:
         nonlocal b_sibling_cleaned
-        cmd = "sh -c 'sleep 60 & printf \"%s %s\\n\" $$ $! > mode_b_pids.txt; wait'"
+        cmd = 'sleep 60 & printf "%s %s\\n" $$ $! > mode_b_pids.txt; wait'
 
         # 轮询等待 PID 文件就绪后唤醒 cancel_raiser
         async def _notify_ready() -> None:
@@ -665,8 +660,8 @@ async def test_react_parallel_batch_structured_cancellation_mode_a_and_b(tmp_pat
 
         notifier = asyncio.create_task(_notify_ready())
         try:
-            res = await shell_tools.execute_safe_command(cmd, shell_policy)
-            return res.content
+            res = await shell_mgr.start_command(cmd, cwd=tmp_path, yield_time_ms=15000, hard_timeout_s=15.0)
+            return res.output
         finally:
             if not notifier.done():
                 notifier.cancel()
@@ -695,6 +690,7 @@ async def test_react_parallel_batch_structured_cancellation_mode_a_and_b(tmp_pat
     b_parent_pid, b_child_pid = (int(x) for x in mode_b_pid_file.read_text(encoding="utf-8").strip().split())
     assert await _pid_is_dead(b_parent_pid, timeout=3.0)
     assert await _pid_is_dead(b_child_pid, timeout=3.0)
+    await shell_mgr.aclose()
 
     # Mode A2：aclosing() 在并行批发出首条 ToolUpdate 后立刻提前 break，所有同伴的异步 finally 必须完整收尾且零悬挂任务
     from personal_assistant.agent import ToolUpdate, ToolUpdateCallback
@@ -756,36 +752,31 @@ async def test_shell_and_web_tools_honor_native_cancellation_and_clean_up(
         if spec.accepted_context_keys is not None:
             assert "abort_signal" not in spec.accepted_context_keys
 
-    # 5b) shell_tools._run_subprocess_limited：正在 sleep 30s 的子进程组在取消后 <1s 内被 SIGKILL 强杀并原样重抛
-    pid_file = tmp_path / "limited_cancel.pid"
-    sh_task = asyncio.create_task(
-        shell_tools._run_subprocess_limited(
-            (
-                sys.executable,
-                "-c",
-                f"import os, time; open({str(pid_file)!r}, 'w').write(str(os.getpid())); time.sleep(30)",
-            ),
-            cwd=tmp_path,
-            timeout=15.0,
-            env={"PATH": "/usr/bin:/bin"},
-            max_capture_bytes=65536,
-        )
-    )
-    deadline = time.monotonic() + 3.0
-    while not pid_file.exists() and time.monotonic() < deadline:
-        await asyncio.sleep(0.02)
-    assert pid_file.is_file()
-    sub_pid = int(pid_file.read_text(encoding="utf-8").strip())
-    t0 = time.monotonic()
-    sh_task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await sh_task
-    assert (time.monotonic() - t0) < 1.5
-    assert await _pid_is_dead(sub_pid, timeout=3.0)
-
-    # 5c) SandboxProcessManager：前台取消杀 PGID，read_output 取消绝不杀后台任务
+    # 5b) SandboxProcessManager 前台取消：正在 sleep 30s 的子进程组在取消后 <1.5s 内被 SIGKILL 强杀并原样重抛
     mgr = shell_tools.SandboxProcessManager(max_executions=4)
     try:
+        pid_file = tmp_path / "fg_cancel.pid"
+        sh_task = asyncio.create_task(
+            mgr.start_command(
+                f'"{sys.executable}" -c "import os, time; open({str(pid_file)!r}, \'w\').write(str(os.getpid())); time.sleep(30)"',
+                cwd=tmp_path,
+                yield_time_ms=15000,
+                hard_timeout_s=15.0,
+            )
+        )
+        deadline = time.monotonic() + 3.0
+        while not pid_file.exists() and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
+        assert pid_file.is_file()
+        sub_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        t0 = time.monotonic()
+        sh_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await sh_task
+        assert (time.monotonic() - t0) < 1.5
+        assert await _pid_is_dead(sub_pid, timeout=3.0)
+
+        # 5c) SandboxProcessManager 后台任务：read_output 取消绝不杀后台任务
         bg_pid_file = tmp_path / "bg_keep.pid"
         bg_res = await mgr.start_command(
             f'"{sys.executable}" -c "import os, time; open({str(bg_pid_file)!r}, \'w\').write(str(os.getpid())); time.sleep(60)"',

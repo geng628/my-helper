@@ -247,14 +247,16 @@ async def test_system_owned_leak_prevention_gitignore_and_tool_sandboxes(tmp_pat
     with pytest.raises(ValueError, match="禁止访问受保护路径"):
         mem.resolve_path("config/models.json", write=False)
 
-    # Shell 插件必须拒绝 cat config/models.dsl 与 config/models.json
+    # 文件工具注册表必须通过 FilesPolicy 拒绝 read_markdown 访问 config/models.dsl 与 config/models.json
+    from personal_assistant.assistant.builtin_tools import MemoryToolsetProvider
+
     tcfg = ToolsConfig.load(REPO_ROOT / "config" / "tools.json", project_root=REPO_ROOT)
     try:
-        reg = tcfg.build_registry()
-        res_dsl = await reg.execute("run_command", '{"command": "cat config/models.dsl"}')
-        res_json = await reg.execute("run_command", '{"command": "cat config/models.json"}')
-        assert res_dsl.is_error is True and ("敏感" in res_dsl.content or "拒绝" in res_dsl.content or "禁止" in res_dsl.content)
-        assert res_json.is_error is True and ("敏感" in res_json.content or "拒绝" in res_json.content or "禁止" in res_json.content)
+        reg = tcfg.build_registry(providers=[MemoryToolsetProvider(mem)], data_root=data_dir)
+        res_dsl = await reg.execute("read_markdown", '{"path": "config/models.dsl"}')
+        res_json = await reg.execute("read_markdown", '{"path": "config/models.json"}')
+        assert res_dsl.is_error is True and "sk-secret" not in res_dsl.content
+        assert res_json.is_error is True and "sk-secret" not in res_json.content
     finally:
         await tcfg.plugin_manager.terminate_all()
 

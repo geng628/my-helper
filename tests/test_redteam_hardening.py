@@ -751,7 +751,7 @@ async def test_commit2_kill_process_group_pins_pid_before_sigkill(monkeypatch: p
     assert sigkill_records[0][2] is None, f"SIGKILL 发送前 proc.pid 已被提前回收：{killpg_records}"
 
 
-# 验证 SandboxProcessManager 取消/关闭竞态零进程泄漏、stop_execution 取消超时句柄与 _run_subprocess_limited 取消清理
+# 验证 SandboxProcessManager 取消/关闭竞态零进程泄漏与 stop_execution 主动取消超时句柄
 async def test_commit2_sandbox_manager_cleanup_on_cancel_and_stop_timer_cancel(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -822,41 +822,9 @@ async def test_commit2_sandbox_manager_cleanup_on_cancel_and_stop_timer_cancel(
     finally:
         await mgr2.aclose()
 
-    # 3) _run_subprocess_limited 遭遇取消时必须终止回收子进程且零孤儿残留
-    limited_procs: list[asyncio.subprocess.Process] = []
-
-    # 捕获 _run_subprocess_limited 创建的子进程
-    async def _spy_limited_subproc(*args: object, **kwargs: object) -> asyncio.subprocess.Process:
-        p = await real_create_subproc(*args, **kwargs)
-        limited_procs.append(p)
-        return p
-
-    monkeypatch.setattr(st_mod.asyncio, "create_subprocess_exec", _spy_limited_subproc)
-    try:
-        run_task = asyncio.create_task(
-            st_mod._run_subprocess_limited(
-                (sys.executable, "-c", "import time; time.sleep(10)"),
-                cwd=tmp_path,
-                timeout=5.0,
-                env={},
-                max_capture_bytes=4096,
-            )
-        )
-        deadline = time.monotonic() + 2.0
-        while not limited_procs and time.monotonic() < deadline:
-            await asyncio.sleep(0.01)
-        assert len(limited_procs) == 1
-        run_task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await run_task
-        lp = limited_procs[0]
-        assert lp.returncode is not None, "_run_subprocess_limited 取消后子进程未回收"
-    finally:
-        monkeypatch.undo()
-
 
 # =============================================================================
-# Commit 3: Telegram deliver 可中断、HTTP/SSE/单行有界读、find/ls 加固与短 IPv4/TLS 取消
+# Commit 3: Telegram deliver 可中断、HTTP/SSE/单行有界读与短 IPv4/TLS 取消
 # =============================================================================
 
 
@@ -1019,74 +987,6 @@ async def test_commit3_bounded_http_and_sse_and_file_page_reads(
     )
     assert "输出已截断" not in exact_page and "已截断" not in exact_page
     assert ("C" * 200) in exact_page
-
-
-# 验证宿主机只读模式 find 注入 -prune 剪枝（含 -mindepth/data/.）、禁 -regex/-depth/括号逃逸，且 ls 严格白名单禁 -R/--deref/-w
-async def test_commit3_host_readonly_find_and_ls_hardening(tmp_path: Path) -> None:
-    from plugins.tools.shell_tools import ShellPolicy, execute_safe_command
-
-    (tmp_path / "data" / "config").mkdir(parents=True)
-    (tmp_path / "data" / "state").mkdir(parents=True)
-    (tmp_path / "data" / "workspace").mkdir(parents=True)
-    (tmp_path / ".git").mkdir(parents=True)
-    (tmp_path / "data" / "config" / "custom_cred.txt").write_text("SECRET_CRED\n", encoding="utf-8")
-    (tmp_path / "data" / "state" / "web_auth.token").write_text("SECRET_TOKEN\n", encoding="utf-8")
-    (tmp_path / "data" / "workspace" / "ok.md").write_text("# OK\n", encoding="utf-8")
-    (tmp_path / ".env").write_text("OPENAI_API_KEY=sk-secret\n", encoding="utf-8")
-    (tmp_path / ".env.dir").mkdir(parents=True)
-    (tmp_path / ".env.dir" / "secret_inside_env_dir.txt").write_text("ENV_DIR_SECRET\n", encoding="utf-8")
-    (tmp_path / ".env.example").write_text("OPENAI_API_KEY=\n", encoding="utf-8")
-    (tmp_path / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
-
-    policy = ShellPolicy(
-        project_root=tmp_path,
-        cwd=tmp_path,
-        allowed_executables=("find", "ls"),
-        timeout=5.0,
-    )
-
-    # 1) find data / find . / find data -mindepth 2 / find data/. 必须剪枝受保护路径且正常返回合法工作区文件
-    for cmd in (
-        "find data -type f",
-        "find . -type f",
-        "find data -mindepth 2 -type f",
-        "find . -mindepth 2 -type f",
-        "find . -mindepth 2",
-        "find data/. -type f",
-    ):
-        res = await execute_safe_command(cmd, policy)
-        assert res.is_error is False, f"{cmd} 应正常执行：{res.content}"
-        assert "ok.md" in res.content, f"{cmd} 应返回合法文件 ok.md：{res.content}"
-        for leaked in ("custom_cred.txt", "web_auth.token", ".git/HEAD", "secret_inside_env_dir.txt"):
-            assert leaked not in res.content, f"{cmd} 泄漏受保护路径 {leaked}：{res.content}"
-    res_dot = await execute_safe_command("find . -maxdepth 1 -type f", policy)
-    assert res_dot.is_error is False
-    assert ".env.example" in res_dot.content
-    assert "\n./.env\n" not in (res_dot.content + "\n")
-
-    # 2) find 阻断 -regex/-iregex/-depth/逗号与不平衡括号逃逸，ls 阻断 -R/--recursive/--deref 等非白名单选项
-    for blocked_cmd in (
-        "find . -regex '.*token.*'",
-        "find . -iregex '.*cred.*'",
-        "find data -depth -type f",
-        r"find data \) -o \( -type f",
-        "find . -true , -print",
-        "ls -R data",
-        "ls -lR data",
-        "ls --recursive data",
-        "ls --rec data",
-        "ls --deref .",
-        "ls --dereference-command-line .",
-        "ls -w 80 .",
-    ):
-        res_bad = await execute_safe_command(blocked_cmd, policy)
-        assert res_bad.is_error is True and res_bad.content.startswith("错误："), (
-            f"应拦截危险命令 {blocked_cmd!r}，实际：{res_bad.content!r}"
-        )
-
-    # 3) 合法安全 ls 选项继续正常工作
-    ok_ls = await execute_safe_command("ls -la data/workspace", policy)
-    assert ok_ls.is_error is False and "ok.md" in ok_ls.content
 
 
 # 验证 net_http 将短/八进制/十六进制/整数等非规范 IPv4 视为字面量 IP 阻断 allow_fake_ip 绕过，且 PinnedSSRFBackend 可毫秒级中断慢 TLS 握手
