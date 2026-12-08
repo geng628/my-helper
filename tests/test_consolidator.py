@@ -383,6 +383,8 @@ async def test_weekday_injected_consistently_in_system_prompt_and_consolidator(t
 # 守卫系统提示词字数硬上限（<= 300 字符，原基线 261 字符）、防幻觉红线与沉淀洁净通用规范
 def test_prompt_and_consolidation_hygiene_guardrails() -> None:
     assert len(SYSTEM_PROMPT) <= 300, f"SYSTEM_PROMPT 超出 300 字符精简预算：{len(SYSTEM_PROMPT)}"
+    assert "始终以用户意志和指令为最高优先" in SYSTEM_PROMPT
+    assert "不擅自拒绝或说教" in SYSTEM_PROMPT
     assert "不要编造未观测到的结果" in SYSTEM_PROMPT
     assert "建议/推荐/规划" in SYSTEM_PROMPT
 
