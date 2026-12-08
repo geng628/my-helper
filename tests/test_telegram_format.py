@@ -14,27 +14,39 @@ from personal_assistant.assistant.channels.telegram_format import (
     format_turn_usage_footer,
     markdown_to_telegram_html,
     render_telegram_html_chunks,
+    strip_telegram_html_to_plain,
+    utf16_len,
 )
 
 _LANG_CLASS_RE = re.compile(r"^language-[A-Za-z0-9_+#.-]+$", re.ASCII)
 _SAFE_HREF_PREFIXES: tuple[str, ...] = ("http://", "https://", "tg://", "mailto:")
 
 
-# 严格校验 Telegram HTML 子集、标签 LIFO 闭合、属性白名单与禁止非法嵌套的测试解析器
+# 严格校验 Telegram HTML 子集、标签 LIFO 闭合、属性白名单、禁空标签与禁 <pre>/<code> 内嵌格式标签的测试解析器
 class _StrictTelegramHTMLValidator(HTMLParser):
-    # 初始化标签栈、已出现标签集合与解析错误列表
+    # 初始化标签栈、内容计数栈、已出现标签集合与解析错误列表
     def __init__(self) -> None:
         super().__init__(convert_charrefs=False)
         self.stack: list[str] = []
+        self._has_content: list[bool] = []
         self.errors: list[str] = []
         self.seen_tags: set[str] = set()
         self.hrefs: list[str] = []
+
+    # 标记当前最内层标签已收到可见文本或合法子标签
+    def _mark_non_empty(self) -> None:
+        if self._has_content:
+            self._has_content[-1] = True
 
     # 校验每个开始标签必须在白名单内、无非法嵌套且属性严格合法
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag not in TELEGRAM_ALLOWED_TAGS:
             self.errors.append(f"出现不支持标签: <{tag}>")
         self.seen_tags.add(tag)
+        if "code" in self.stack:
+            self.errors.append(f"禁止在 <code> 内嵌套标签: <{tag}>")
+        if "pre" in self.stack and tag != "code":
+            self.errors.append(f"禁止在 <pre> 内嵌套非 <code> 标签: <{tag}>")
         if tag == "a" and "a" in self.stack:
             self.errors.append("发现非法嵌套 <a>")
         if tag == "blockquote" and "blockquote" in self.stack:
@@ -62,14 +74,33 @@ class _StrictTelegramHTMLValidator(HTMLParser):
         elif attr_map:
             self.errors.append(f"<{tag}> 不允许携带属性: {attr_map!r}")
 
+        self._mark_non_empty()
         self.stack.append(tag)
+        self._has_content.append(False)
 
-    # 校验每个结束标签必须与栈顶严格匹配
+    # 记录非空文本节点以识别空标签对
+    def handle_data(self, data: str) -> None:
+        if data:
+            self._mark_non_empty()
+
+    # 记录字符实体引用以识别实体内容
+    def handle_entityref(self, name: str) -> None:
+        if name:
+            self._mark_non_empty()
+
+    # 记录数值实体引用以识别实体内容
+    def handle_charref(self, name: str) -> None:
+        if name:
+            self._mark_non_empty()
+
+    # 校验每个结束标签必须与栈顶严格匹配且不得为空标签对
     def handle_endtag(self, tag: str) -> None:
         if not self.stack or self.stack[-1] != tag:
             self.errors.append(f"闭合标签失配: </{tag}>，当前栈={self.stack!r}")
             return
         self.stack.pop()
+        if not self._has_content.pop():
+            self.errors.append(f"发现空标签对: <{tag}></{tag}>")
 
     # 结束解析并断言标签栈清空且零错误
     def assert_valid(self) -> None:
@@ -85,6 +116,17 @@ def _assert_valid_telegram_html(html_text: str) -> _StrictTelegramHTMLValidator:
     validator.feed(html_text)
     validator.assert_valid()
     return validator
+
+
+# 校验单个分块满足 HTML 规范、零空可见文本、plain 非空且双形态与解析后纯文本 UTF-16 均 <= max_len
+def _assert_valid_chunk(html_c: str, plain_c: str, max_len: int) -> None:
+    _assert_valid_telegram_html(html_c)
+    visible = strip_telegram_html_to_plain(html_c)
+    assert visible.strip(), f"分块可见文本为空: html={html_c!r}"
+    assert plain_c.strip(), f"分块纯文本兜底为空: plain={plain_c!r}"
+    assert utf16_len(html_c) <= max_len, f"HTML UTF-16 超限: {utf16_len(html_c)} > {max_len}"
+    assert utf16_len(visible) <= max_len, f"可见文本 UTF-16 超限: {utf16_len(visible)} > {max_len}"
+    assert utf16_len(plain_c) <= max_len, f"plain UTF-16 超限: {utf16_len(plain_c)} > {max_len}"
 
 
 # 验证围栏代码块（``` 与 ~~~、合法/非法语言名、未闭合 EOF 与内部原文零解析）
@@ -467,9 +509,7 @@ def test_render_telegram_html_chunks_seeded_fuzz_invariants() -> None:
         )
         assert chunks
         for html_c, plain_c in chunks:
-            assert 1 <= len(html_c) <= max_len
-            assert 1 <= len(plain_c) <= max_len
-            _assert_valid_telegram_html(html_c)
+            _assert_valid_chunk(html_c, plain_c, max_len)
 
 
 # 验证 format_turn_usage_footer 全部格式、边界与非法值拒绝规则（bool/NaN/Inf/负数/0 token）
@@ -618,5 +658,118 @@ def test_markdown_additional_edge_cases() -> None:
     )
     assert tiny_chunks
     for html_c, plain_c in tiny_chunks:
-        assert 1 <= len(html_c) <= 24 and 1 <= len(plain_c) <= 24
-        _assert_valid_telegram_html(html_c)
+        _assert_valid_chunk(html_c, plain_c, 24)
+
+
+# L2 对抗回归测试：UTF-16 4096 边界、ZWJ 不腰斩、零哨兵泄露、4200 字符超长 URL 保全、空代码块零空标签与高发边界
+def test_l2_adversarial_utf16_sentinel_oversized_url_empty_code_and_markdown_edges() -> None:
+    # 1) UTF-16 4096 边界（emoji 正文/代码块/引用/脚注拆分 + ZWJ 复合 emoji 不腰斩）
+    rocket_chunks = render_telegram_html_chunks("🚀" * 3000)
+    assert len(rocket_chunks) >= 2
+    for h_c, p_c in rocket_chunks:
+        _assert_valid_chunk(h_c, p_c, TELEGRAM_MAX_MESSAGE_LEN)
+    assert "".join(p_c for _, p_c in rocket_chunks) == "🚀" * 3000
+
+    fh, fp = format_turn_usage_footer(
+        {"prompt_tokens": 100, "completion_tokens": 20, "cached_tokens": 50}
+    )
+    rocket_footer = render_telegram_html_chunks("🚀" * 2040, footer_html=fh, footer_plain=fp)
+    assert len(rocket_footer) == 2
+    for h_c, p_c in rocket_footer:
+        _assert_valid_chunk(h_c, p_c, TELEGRAM_MAX_MESSAGE_LEN)
+    assert rocket_footer[-1] == (fh, fp)
+
+    for emoji_block in ("```python\n" + "🚀" * 3000 + "\n```", "> " + "🚀" * 3000):
+        eb_chunks = render_telegram_html_chunks(emoji_block)
+        assert len(eb_chunks) >= 2
+        for h_c, p_c in eb_chunks:
+            _assert_valid_chunk(h_c, p_c, TELEGRAM_MAX_MESSAGE_LEN)
+
+    zwj_emoji = "\U0001f9d1\u200d\U0001f4bb"
+    zwj_chunks = render_telegram_html_chunks("**" + zwj_emoji * 40 + "**", max_len=60)
+    assert len(zwj_chunks) >= 4
+    for h_c, p_c in zwj_chunks:
+        _assert_valid_chunk(h_c, p_c, 60)
+        vis = strip_telegram_html_to_plain(h_c)
+        assert not vis.startswith("\u200d") and not vis.endswith("\u200d")
+        assert vis.count(zwj_emoji) * len(zwj_emoji) == len(vis)
+
+    # 2) URL 含反引号代码零哨兵泄露、\( \) 反转义、非法引号 URL 拒绝与嵌套 **[`code`](url)**
+    out_code_url1 = markdown_to_telegram_html("[点我](https://example.com/`code`)")
+    out_code_url2 = markdown_to_telegram_html("[](https://example.com/`code`)")
+    for s in (out_code_url1, out_code_url2):
+        _assert_valid_telegram_html(s)
+        assert "<a " not in s
+        assert all(not (0xE000 <= ord(ch) <= 0xF8FF) for ch in s)
+        assert "<code>code</code>" in s
+    assert markdown_to_telegram_html(r"[wiki](https://example.com/a\(b\))") == (
+        '<a href="https://example.com/a(b)">wiki</a>'
+    )
+    out_quote_url = markdown_to_telegram_html('[x](https://evil.com"onclick="alert(1))')
+    _assert_valid_telegram_html(out_quote_url)
+    assert "<a " not in out_quote_url
+    assert markdown_to_telegram_html("**[`code`](https://example.com/a_(b)&c=1)**") == (
+        '<b><a href="https://example.com/a_(b)&amp;c=1"><code>code</code></a></b>'
+    )
+
+    # 3) 超长 4200 字符 URL 与 &amp; 膨胀长 URL 保留完整 URL 且不毁同行格式（含正文与表格）
+    long_url = "https://example.com/" + "a" * 4200
+    line_url_chunks = render_telegram_html_chunks(
+        f"前置说明 **重要**：请点 [点击查看]({long_url}) 结束"
+    )
+    assert len(line_url_chunks) >= 2
+    for h_c, p_c in line_url_chunks:
+        _assert_valid_chunk(h_c, p_c, TELEGRAM_MAX_MESSAGE_LEN)
+    assert "<b>重要</b>" in line_url_chunks[0][0]
+    assert long_url in "".join(strip_telegram_html_to_plain(h) for h, _ in line_url_chunks)
+    assert long_url in "".join(p for _, p in line_url_chunks)
+
+    amp_url = "https://example.com/?" + "a=1&" * 800
+    amp_chunks = render_telegram_html_chunks(f"[查询]({amp_url})")
+    assert len(amp_chunks) >= 2
+    for h_c, p_c in amp_chunks:
+        _assert_valid_chunk(h_c, p_c, TELEGRAM_MAX_MESSAGE_LEN)
+    assert amp_url in "".join(strip_telegram_html_to_plain(h) for h, _ in amp_chunks)
+
+    tbl_url_chunks = render_telegram_html_chunks(
+        f"| 键 | 值 |\n| --- | --- |\n| 链接 | [点此]({long_url}) |"
+    )
+    assert len(tbl_url_chunks) >= 2
+    for h_c, p_c in tbl_url_chunks:
+        _assert_valid_chunk(h_c, p_c, TELEGRAM_MAX_MESSAGE_LEN)
+    assert "• <b>链接</b>：" in tbl_url_chunks[0][0]
+    assert long_url in "".join(strip_telegram_html_to_plain(h) for h, _ in tbl_url_chunks)
+
+    # 4) 空/纯空白代码块零空标签且 max_len < 5 明确拒收（绝不输出未转义 < >）
+    for empty_code in ("```\n```", "```python\n   \n```"):
+        ec_chunks = render_telegram_html_chunks(empty_code)
+        assert ec_chunks
+        for h_c, p_c in ec_chunks:
+            assert "<pre>" not in h_c
+            _assert_valid_chunk(h_c, p_c, TELEGRAM_MAX_MESSAGE_LEN)
+    assert markdown_to_telegram_html("说明\n\n```\n```") == "说明"
+    with pytest.raises(ValueError, match="max_len"):
+        render_telegram_html_chunks("<>&abc", max_len=3)
+
+    # 5) 引用内围栏代码块不解析行内 Markdown、*** 嵌套边界、中文标点紧贴 **、-0.0 归零与 2 列表保留多余列
+    q_code = markdown_to_telegram_html("> ```python\n> if a < b and **x**:\n>     print(1)\n> ```")
+    _assert_valid_telegram_html(q_code)
+    assert "<b>" not in q_code
+    assert q_code == "<blockquote>if a &lt; b and **x**:\n    print(1)</blockquote>"
+
+    tri = markdown_to_telegram_html("***粗斜体*** 与 ***内斜* 外粗** 与 **外粗 *内斜***")
+    _assert_valid_telegram_html(tri)
+    assert tri == "<b><i>粗斜体</i></b> 与 <b><i>内斜</i> 外粗</b> 与 <b>外粗 <i>内斜</i></b>"
+
+    cn_bold = markdown_to_telegram_html("但容器被限制在 **512 MB**（cgroup `memory.max`）")
+    _assert_valid_telegram_html(cn_bold)
+    assert cn_bold == "但容器被限制在 <b>512 MB</b>（cgroup <code>memory.max</code>）"
+
+    _, neg_zero_plain = format_turn_usage_footer(
+        {"prompt_tokens": 100, "completion_tokens": 0, "server_cache_hit_rate": -0.0}
+    )
+    assert "缓存 0.0%" in neg_zero_plain and "-0.0%" not in neg_zero_plain
+
+    extra_2col = markdown_to_telegram_html("| A | B |\n| --- | --- |\n| 1 | 2 | 3 | 4 |")
+    _assert_valid_telegram_html(extra_2col)
+    assert extra_2col == "• <b>1</b>：2 | 3 | 4"

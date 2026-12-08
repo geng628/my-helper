@@ -88,6 +88,10 @@ class _AsyncMockTelegramServer:
         self.get_me_calls = 0
         self.get_updates_calls = 0
         self.fail_next_send_400_html = False
+        self.fail_send_400_on_call: int | None = None
+        self.send_call_count = 0
+        self.enforce_utf16_limit = False
+        self.fail_next_send_status: int | None = None
         self.fail_next_send_429: float | None = None
         self.fail_next_500 = False
         self.fail_next_truncated = False
@@ -127,7 +131,7 @@ class _AsyncMockTelegramServer:
         extra_headers: dict[str, str] | None = None,
     ) -> None:
         encoded = json.dumps(body, ensure_ascii=False).encode("utf-8")
-        reason = {200: "OK", 302: "Found", 400: "Bad Request", 401: "Unauthorized", 404: "Not Found", 429: "Too Many Requests", 500: "Internal Server Error", 503: "Service Unavailable"}.get(status, "Error")
+        reason = {200: "OK", 302: "Found", 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found", 429: "Too Many Requests", 500: "Internal Server Error", 503: "Service Unavailable"}.get(status, "Error")
         lines = [
             f"HTTP/1.1 {status} {reason}",
             "Content-Type: application/json",
@@ -230,12 +234,42 @@ class _AsyncMockTelegramServer:
                 return
 
             if method == "sendMessage":
+                self.send_call_count += 1
                 self.send_message_entered.set()
                 if self.block_send_message_event is not None:
                     try:
                         await asyncio.wait_for(self.block_send_message_event.wait(), timeout=15.0)
                     except TimeoutError:
                         pass
+                if self.fail_next_send_status is not None:
+                    code = self.fail_next_send_status
+                    self.fail_next_send_status = None
+                    await self._write_json(writer, code, {"ok": False, "description": f"HTTP {code} error"})
+                    return
+                if self.enforce_utf16_limit:
+                    raw_txt = str(payload.get("text") or "")
+                    u16 = len(raw_txt.encode("utf-16-le")) // 2
+                    if not raw_txt.strip() or u16 > TELEGRAM_MAX_MESSAGE_LEN:
+                        self.rejected_messages.append(payload)
+                        await self._write_json(
+                            writer,
+                            400,
+                            {"ok": False, "description": f"Bad Request: message invalid utf16={u16}"},
+                        )
+                        return
+                if (
+                    self.fail_send_400_on_call is not None
+                    and self.send_call_count == self.fail_send_400_on_call
+                    and payload.get("parse_mode") == "HTML"
+                ):
+                    self.fail_send_400_on_call = None
+                    self.rejected_messages.append(payload)
+                    await self._write_json(
+                        writer,
+                        400,
+                        {"ok": False, "description": "Bad Request: can't parse entities on chunk"},
+                    )
+                    return
                 if self.fail_next_send_400_html and payload.get("parse_mode") == "HTML":
                     self.fail_next_send_400_html = False
                     self.rejected_messages.append(payload)
@@ -1950,7 +1984,13 @@ async def test_telegram_client_send_formatted_message_400_fallback_and_error_pro
             assert "parse_mode" not in fb_msg
             assert fb_msg["text"] == "请看 **重要说明**\n\n⚡ 120 tok（入 100 / 出 20）· 缓存 50.0%"
 
-            # 4) 429 与 500 绝不走纯文本兜底，照常上抛 TelegramAPIError
+            # 4) 401/403/429/500 与 CancelledError 绝不走纯文本兜底，照常上抛
+            for err_code in (401, 403):
+                mock.fail_next_send_status = err_code
+                with pytest.raises(TelegramAPIError) as exc_auth:
+                    await client.send_formatted_message("42", f"**err {err_code}**")
+                assert exc_auth.value.status_code == err_code
+
             mock.fail_next_send_429 = 2.5
             with pytest.raises(TelegramAPIError) as exc_429:
                 await client.send_formatted_message("42", "**rate limit**")
@@ -1961,6 +2001,56 @@ async def test_telegram_client_send_formatted_message_400_fallback_and_error_pro
             with pytest.raises(TelegramAPIError) as exc_500:
                 await client.send_formatted_message("42", "**server error**")
             assert exc_500.value.status_code == 500
+
+            # 5) 多块发送中仅第 2 块报 400：只兜底第 2 块，绝不重发已成功的第 1 块
+            mock.sent_messages.clear()
+            mock.rejected_messages.clear()
+            mock.send_call_count = 0
+            mock.fail_send_400_on_call = 2
+            two_chunk_md = ("第一块内容\n\n" * 600).strip() + "\n\n**第二块收尾**"
+            sent_multi = await client.send_formatted_message("42", two_chunk_md)
+            assert len(sent_multi) == 2
+            assert len(mock.rejected_messages) == 1
+            assert len(mock.sent_messages) == 2
+            assert mock.sent_messages[0].get("parse_mode") == "HTML"
+            assert "parse_mode" not in mock.sent_messages[1]
+            assert "**第二块收尾**" in str(mock.sent_messages[1]["text"])
+
+            # 6) 严格按 UTF-16 4096 校验发信：3000 枚 emoji 与空代码块均一次合法送达且零裸标签泄露
+            mock.sent_messages.clear()
+            mock.rejected_messages.clear()
+            mock.enforce_utf16_limit = True
+            sent_rockets = await client.send_formatted_message("42", "🚀" * 3000)
+            assert len(sent_rockets) == 2
+            assert mock.rejected_messages == []
+
+            mock.fail_next_send_400_html = True
+            sent_empty_code = await client.send_formatted_message("42", "```\n```")
+            assert len(sent_empty_code) == 1
+            assert "<pre>" not in str(mock.sent_messages[-1]["text"])
+            assert str(mock.sent_messages[-1]["text"]).strip() == "```\n```"
+            mock.enforce_utf16_limit = False
+
+            # 7) send_formatted_message 阻塞发信时超时与 asyncio.CancelledError 均直接上抛绝不兜底吞错
+            block_ev = asyncio.Event()
+            mock.block_send_message_event = block_ev
+            mock.send_message_entered.clear()
+            async with TelegramClient(secret_token, api_base=mock.base_url, timeout=0.05) as short_client:
+                with pytest.raises(TelegramAPIError) as exc_to:
+                    await short_client.send_formatted_message("42", "**timeout me**")
+                assert exc_to.value.status_code is None
+            block_ev.set()
+
+            block_ev2 = asyncio.Event()
+            mock.block_send_message_event = block_ev2
+            mock.send_message_entered.clear()
+            cancel_task = asyncio.create_task(client.send_formatted_message("42", "**cancel me**"))
+            await asyncio.wait_for(mock.send_message_entered.wait(), timeout=2.0)
+            cancel_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await cancel_task
+            block_ev2.set()
+            mock.block_send_message_event = None
     finally:
         await mock.aclose()
 

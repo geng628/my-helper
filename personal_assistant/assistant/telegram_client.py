@@ -27,6 +27,8 @@ from personal_assistant.assistant.channels.telegram_config import (
 from personal_assistant.assistant.channels.telegram_format import (
     TELEGRAM_MAX_MESSAGE_LEN,
     render_telegram_html_chunks,
+    split_plain_utf16,
+    strip_telegram_html_to_plain,
 )
 from personal_assistant.shared.primitives import (
     require_non_negative_float,
@@ -529,15 +531,19 @@ class TelegramClient:
             except TelegramAPIError as exc:
                 if exc.status_code != 400:
                     raise
-                # 仅 HTTP 400（典型为 Telegram 拒绝 HTML 解析）退回纯文本防吞消息，401/403/429/500 与网络错照常上抛
-                fallback_text = plain_chunk.strip() or html_chunk
-                res = await self.call(
-                    "sendMessage",
-                    {
-                        "chat_id": target_chat,
-                        "text": fallback_text,
-                    },
-                )
+                # 仅 HTTP 400（典型为 Telegram 拒绝 HTML 解析）退回 UTF-16 有界纯文本防吞消息，绝不回吐裸 HTML 标签
+                fallback_raw = plain_chunk.strip() or strip_telegram_html_to_plain(html_chunk).strip()
+                for fb_part in split_plain_utf16(fallback_raw, TELEGRAM_MAX_MESSAGE_LEN):
+                    res = await self.call(
+                        "sendMessage",
+                        {
+                            "chat_id": target_chat,
+                            "text": fb_part,
+                        },
+                    )
+                    if isinstance(res, dict):
+                        sent.append(res)
+                continue
             if isinstance(res, dict):
                 sent.append(res)
         return sent
