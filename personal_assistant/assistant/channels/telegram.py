@@ -34,6 +34,7 @@ from personal_assistant.assistant.channels.telegram_config import (
     resolve_telegram_connection_params,
     save_telegram_config,
 )
+from personal_assistant.assistant.channels.telegram_format import format_turn_usage_footer
 from personal_assistant.assistant.events import (
     BaseEvent,
     ChannelState,
@@ -1089,7 +1090,15 @@ class TelegramChannel:
 
         clean_text = event.text.strip()
         if clean_text:
-            await client.send_message(cfg.allowed_chat_id, event.text)
+            footer_html, footer_plain = (
+                format_turn_usage_footer(event.cache) if event.source == "chat" else ("", "")
+            )
+            await client.send_formatted_message(
+                cfg.allowed_chat_id,
+                event.text,
+                footer_html=footer_html,
+                footer_plain=footer_plain,
+            )
         elif event.source == "chat" and not event.files:
             await client.send_message(cfg.allowed_chat_id, "（本轮回复为空）")
 

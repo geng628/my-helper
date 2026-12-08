@@ -401,6 +401,7 @@ class AssistantRuntime:
             files=event.files,
             origin_channel_id=origin_channel,
             mirror_proactive=False,
+            cache=event.cache,
             correlation_id=event.correlation_id,
         )
         if not self.bus.closed:

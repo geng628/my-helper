@@ -82,10 +82,12 @@ class _AsyncMockTelegramServer:
         self.expected_token = expected_token
         self.updates: list[dict[str, object]] = []
         self.sent_messages: list[dict[str, object]] = []
+        self.rejected_messages: list[dict[str, object]] = []
         self.chat_actions: list[dict[str, object]] = []
         self.get_me_sequence: list[tuple[int, dict[str, object]]] = []
         self.get_me_calls = 0
         self.get_updates_calls = 0
+        self.fail_next_send_400_html = False
         self.fail_next_send_429: float | None = None
         self.fail_next_500 = False
         self.fail_next_truncated = False
@@ -125,7 +127,7 @@ class _AsyncMockTelegramServer:
         extra_headers: dict[str, str] | None = None,
     ) -> None:
         encoded = json.dumps(body, ensure_ascii=False).encode("utf-8")
-        reason = {200: "OK", 302: "Found", 401: "Unauthorized", 404: "Not Found", 429: "Too Many Requests", 500: "Internal Server Error", 503: "Service Unavailable"}.get(status, "Error")
+        reason = {200: "OK", 302: "Found", 400: "Bad Request", 401: "Unauthorized", 404: "Not Found", 429: "Too Many Requests", 500: "Internal Server Error", 503: "Service Unavailable"}.get(status, "Error")
         lines = [
             f"HTTP/1.1 {status} {reason}",
             "Content-Type: application/json",
@@ -234,6 +236,15 @@ class _AsyncMockTelegramServer:
                         await asyncio.wait_for(self.block_send_message_event.wait(), timeout=15.0)
                     except TimeoutError:
                         pass
+                if self.fail_next_send_400_html and payload.get("parse_mode") == "HTML":
+                    self.fail_next_send_400_html = False
+                    self.rejected_messages.append(payload)
+                    await self._write_json(
+                        writer,
+                        400,
+                        {"ok": False, "description": "Bad Request: can't parse entities"},
+                    )
+                    return
                 if self.fail_next_send_429 is not None:
                     retry_after = self.fail_next_send_429
                     self.fail_next_send_429 = None
@@ -275,16 +286,20 @@ class _AsyncMockTelegramServer:
 
 # 纯异步脚本化模型：支持常规回复、缓存命中率上报、工具调用及挂起等待原生 CancelledError
 class _FakeAsyncTelegramLLM:
-    # 初始化待回放回复、可选阻塞模式与预设缓存命中 token
+    # 初始化待回放回复、可选阻塞模式与预设 Token/缓存统计
     def __init__(
         self,
         replies: list[tuple[str, list[ToolCall]]] | None = None,
         *,
         block_until_cancelled: bool = False,
+        prompt_tokens: int = 100,
+        completion_tokens: int = 20,
         cached_tokens: int = 50,
     ) -> None:
         self._replies = list(replies or [("收到，这是一条测试回复。", [])])
         self.block_until_cancelled = block_until_cancelled
+        self.prompt_tokens = prompt_tokens
+        self.completion_tokens = completion_tokens
         self.cached_tokens = cached_tokens
         self.started_event = asyncio.Event()
         self.calls: int = 0
@@ -321,8 +336,8 @@ class _FakeAsyncTelegramLLM:
             reason="toolUse" if calls else "stop",
             message=msg,
             usage=TokenUsage(
-                prompt_tokens=100,
-                completion_tokens=20,
+                prompt_tokens=self.prompt_tokens,
+                completion_tokens=self.completion_tokens,
                 cached_tokens=self.cached_tokens,
             ),
         )
@@ -1885,6 +1900,173 @@ async def test_telegram_slash_new_aborts_inflight_turn_queue_and_attachment_down
                 assert llm.calls == calls_before_dl
                 assert await app.state.count_messages(cfg.chat_id) == msgs_before_dl
                 assert await app.state.active_messages(cfg.chat_id) == []
+        finally:
+            await runtime.aclose()
+    finally:
+        await mock.aclose()
+
+
+# 验证 TelegramClient.send_message(parse_mode=...) 与 send_formatted_message 的 HTML 发送、HTTP 400 纯文本兜底与非 400 照常上抛
+async def test_telegram_client_send_formatted_message_400_fallback_and_error_propagation() -> None:
+    secret_token = "444555:AA-FORMAT-FALLBACK-999"
+    mock = _AsyncMockTelegramServer(secret_token)
+    await mock.start()
+    try:
+        async with TelegramClient(secret_token, api_base=mock.base_url, timeout=5.0) as client:
+            # 1) send_message 默认不带 parse_mode，显式传 parse_mode="HTML" 时原样透传
+            await client.send_message("42", "plain default")
+            assert "parse_mode" not in mock.sent_messages[-1]
+            await client.send_message("42", "<b>explicit</b>", parse_mode="HTML")
+            assert mock.sent_messages[-1]["parse_mode"] == "HTML"
+            assert mock.sent_messages[-1]["text"] == "<b>explicit</b>"
+
+            # 2) send_formatted_message 正常带 parse_mode="HTML" 并附带脚注
+            sent_ok = await client.send_formatted_message(
+                "42",
+                "## 标题\n查看 [文档](https://example.com)",
+                footer_html="<i>⚡ 120 tok（入 100 / 出 20）· 缓存 50.0%</i>",
+                footer_plain="⚡ 120 tok（入 100 / 出 20）· 缓存 50.0%",
+            )
+            assert len(sent_ok) == 1
+            msg_ok = mock.sent_messages[-1]
+            assert msg_ok["parse_mode"] == "HTML"
+            assert '<b>标题</b>\n查看 <a href="https://example.com">文档</a>' in str(msg_ok["text"])
+            assert "<i>⚡ 120 tok（入 100 / 出 20）· 缓存 50.0%</i>" in str(msg_ok["text"])
+
+            # 3) HTTP 400 时自动退回不带 parse_mode 的纯文本 plain_chunk（含纯文本脚注）重发，防吞消息
+            mock.fail_next_send_400_html = True
+            before_sent = len(mock.sent_messages)
+            sent_fb = await client.send_formatted_message(
+                "42",
+                "请看 **重要说明**",
+                footer_html="<i>⚡ 120 tok（入 100 / 出 20）· 缓存 50.0%</i>",
+                footer_plain="⚡ 120 tok（入 100 / 出 20）· 缓存 50.0%",
+            )
+            assert len(sent_fb) == 1
+            assert len(mock.rejected_messages) == 1
+            assert mock.rejected_messages[-1]["parse_mode"] == "HTML"
+            assert len(mock.sent_messages) == before_sent + 1
+            fb_msg = mock.sent_messages[-1]
+            assert "parse_mode" not in fb_msg
+            assert fb_msg["text"] == "请看 **重要说明**\n\n⚡ 120 tok（入 100 / 出 20）· 缓存 50.0%"
+
+            # 4) 429 与 500 绝不走纯文本兜底，照常上抛 TelegramAPIError
+            mock.fail_next_send_429 = 2.5
+            with pytest.raises(TelegramAPIError) as exc_429:
+                await client.send_formatted_message("42", "**rate limit**")
+            assert exc_429.value.status_code == 429
+            assert exc_429.value.retry_after == 2.5
+
+            mock.fail_next_500 = True
+            with pytest.raises(TelegramAPIError) as exc_500:
+                await client.send_formatted_message("42", "**server error**")
+            assert exc_500.value.status_code == 500
+    finally:
+        await mock.aclose()
+
+
+# 端到端验证：Telegram 对话出站渲染 HTML + Token/缓存脚注、SQLite 零脚注污染、主动推送无脚注且斜杠命令仍走纯文本
+async def test_telegram_rich_html_usage_footer_proactive_and_sqlite_purity(tmp_path: Path) -> None:
+    secret_token = "333444:AA-RICH-USAGE-E2E-777"
+    mock = _AsyncMockTelegramServer(secret_token)
+    await mock.start()
+    try:
+        cfg = TelegramStoredConfig(
+            bot_token=secret_token,
+            allowed_chat_id="777",
+            api_base=mock.base_url,
+            poll_timeout=0,
+        )
+        rich_reply = (
+            "## 电脑配置与热门项目\n\n"
+            "| 硬件 | 型号 |\n"
+            "| --- | --- |\n"
+            "| **CPU** | `i7_13650HX` |\n\n"
+            "| 排名 | 项目 | 简介 |\n"
+            "| --- | --- | --- |\n"
+            "| 1. | [python/cpython](https://github.com/python/cpython) | 解释器 |\n\n"
+            "保留 `chat_id` 与 __init__。\n"
+            "```python\n"
+            "print(1 < 2)\n"
+            "```"
+        )
+        llm = _FakeAsyncTelegramLLM(
+            [(rich_reply, [])],
+            prompt_tokens=2480,
+            completion_tokens=146,
+            cached_tokens=2113,
+        )
+        app = await AssistantApp.create(
+            data_root=tmp_path / "data",
+            project_root=Path(__file__).resolve().parent.parent,
+            llm=llm,
+            auto_consolidate=False,
+            auto_compact=False,
+            today_fn=lambda: date(2026, 12, 8),
+        )
+        channel = TelegramChannel(
+            app=app,
+            config=cfg,
+            offset_path=tmp_path / "data" / "state" / "telegram_offset.json",
+            retry_base_seconds=0.05,
+            retry_max_seconds=0.1,
+            log_stream=io.StringIO(),
+        )
+        runtime = AssistantRuntime(app, start_scheduler=False, start_watchman=False)
+        runtime.register_channel(channel)
+        try:
+            await runtime.start()
+            assert await channel.wait_until_ready(timeout=2.0) is True
+
+            # 1) 真实入站对话回合：出站带 parse_mode="HTML"、排版 HTML 与单轮 Token/缓存脚注
+            mock.updates.append(
+                {"update_id": 1, "message": {"chat": {"id": 777}, "text": "给我汇总配置和项目"}}
+            )
+            assert await _wait_until(lambda: len(mock.sent_messages) >= 1)
+            chat_msg = mock.sent_messages[-1]
+            assert chat_msg["parse_mode"] == "HTML"
+            sent_html = str(chat_msg["text"])
+            assert "<b>电脑配置与热门项目</b>" in sent_html
+            assert "• <b>CPU</b>：<code>i7_13650HX</code>" in sent_html
+            assert '<b>1. <a href="https://github.com/python/cpython">python/cpython</a></b>' in sent_html
+            assert '<pre><code class="language-python">print(1 &lt; 2)</code></pre>' in sent_html
+            assert "__init__" in sent_html
+            assert "<i>⚡ 2,626 tok（入 2,480 / 出 146）· 缓存 85.2%</i>" in sent_html
+
+            # 2) SQLite 历史仅保存原始回复文本，绝不含 Token 脚注与 HTML 渲染污染
+            db_msgs = await app.state.active_messages(cfg.chat_id)
+            assistant_rows = [m for m in db_msgs if m["role"] == "assistant"]
+            assert len(assistant_rows) == 1
+            stored_reply = str(assistant_rows[0]["content"])
+            assert stored_reply == rich_reply
+            assert "⚡" not in stored_reply
+            assert "缓存 85.2%" not in stored_reply
+
+            # 3) 主动推送（source="proactive"）渲染 HTML 但绝不带 Token 脚注
+            before_proactive = len(mock.sent_messages)
+            await runtime.deliver_proactive(
+                cfg.chat_id,
+                "### 值班提醒\n发现 **重要更新**，详见 [链接](https://example.com/news)",
+                source="proactive",
+                mirror_proactive=False,
+            )
+            assert len(mock.sent_messages) == before_proactive + 1
+            pro_msg = mock.sent_messages[-1]
+            assert pro_msg["parse_mode"] == "HTML"
+            pro_html = str(pro_msg["text"])
+            assert "<b>值班提醒</b>" in pro_html
+            assert '<b>重要更新</b>' in pro_html
+            assert '<a href="https://example.com/news">链接</a>' in pro_html
+            assert "⚡" not in pro_html and "tok" not in pro_html
+
+            # 4) 斜杠命令经 _safe_deliver 保持纯文本，不附带 parse_mode 与脚注
+            before_help = len(mock.sent_messages)
+            mock.updates.append({"update_id": 2, "message": {"chat": {"id": 777}, "text": "/help"}})
+            assert await _wait_until(lambda: len(mock.sent_messages) >= before_help + 1)
+            help_msg = mock.sent_messages[-1]
+            assert "parse_mode" not in help_msg
+            assert str(help_msg["text"]).startswith("可用命令：")
+            assert "⚡" not in str(help_msg["text"])
         finally:
             await runtime.aclose()
     finally:

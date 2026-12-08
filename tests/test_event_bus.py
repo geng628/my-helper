@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+from collections.abc import Mapping
 from dataclasses import FrozenInstanceError, dataclass, field
 from types import SimpleNamespace
 from typing import Any
@@ -698,3 +699,53 @@ async def test_event_bus_mid_publish_unsub_close_and_closed_pipe_b_regression() 
     with pytest.raises(GuardDeniedError) as closed_info:
         await bus2.check_inbound(InboundMessage(chat_id="c1", channel_id="ch1", text="hi"))
     assert closed_info.value.guard_name == "event_bus_closed"
+
+
+# 验证 OutboundMessage.cache 经中心脱敏与广播闸门时保留 token 指标且彻底擦除敏感键、凭据与不透明 chat_id
+def test_outbound_message_cache_redaction_and_broadcast_sanitization() -> None:
+    secret_key = "sk-" + "outbound_cache_secret_999"
+    redactor = SecretRedactor(extra_secrets=(secret_key,))
+    event = OutboundMessage(
+        chat_id="telegram:777888",
+        text=f"私密回复 {secret_key}",
+        source="chat",
+        cache={
+            "llm_calls": 2,
+            "prompt_tokens": 2480,
+            "cached_tokens": 2113,
+            "completion_tokens": 146,
+            "server_cache_hit_rate": 0.852,
+            "api_key": secret_key,
+            "prompt": "raw prompt body",
+            "note": f"from telegram:777888 with {secret_key}",
+        },
+    )
+
+    redacted = redactor.redact_event(event)
+    assert isinstance(redacted.cache, Mapping)
+    assert redacted.cache["llm_calls"] == 2
+    assert redacted.cache["prompt_tokens"] == 2480
+    assert redacted.cache["cached_tokens"] == 2113
+    assert redacted.cache["completion_tokens"] == 146
+    assert redacted.cache["server_cache_hit_rate"] == 0.852
+    assert redacted.cache["api_key"] == "***"
+    assert secret_key not in str(redacted.cache["note"])
+
+    broadcast = sanitize_event_for_broadcast(
+        event,
+        redactor=redactor,
+        opaque_chat_prefixes=("telegram:",),
+    )
+    assert "text" not in broadcast
+    assert broadcast["chat_id"] == "telegram:***"
+    bc_cache = broadcast["cache"]
+    assert isinstance(bc_cache, dict)
+    assert bc_cache["llm_calls"] == 2
+    assert bc_cache["prompt_tokens"] == 2480
+    assert bc_cache["cached_tokens"] == 2113
+    assert bc_cache["completion_tokens"] == 146
+    assert bc_cache["server_cache_hit_rate"] == 0.852
+    assert "api_key" not in bc_cache
+    assert "prompt" not in bc_cache
+    assert "777888" not in json.dumps(broadcast)
+    assert secret_key not in json.dumps(broadcast)
