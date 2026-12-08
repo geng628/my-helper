@@ -13,8 +13,19 @@ from evals.public_benchmarks import (
     write_scenarios_jsonl,
 )
 from evals.search_eval import evaluate_search
+from evals.system_bench import (
+    benchmark_async_kernel,
+    benchmark_kv_prefix_ablation,
+    benchmark_retrieval_scaling,
+    benchmark_telegram_formatter,
+    run_system_benchmark,
+)
 
 __all__ = [
+    "benchmark_async_kernel",
+    "benchmark_kv_prefix_ablation",
+    "benchmark_retrieval_scaling",
+    "benchmark_telegram_formatter",
     "convert_locomo_for_memory",
     "convert_longmemeval_dataset",
     "convert_longmemeval_item",
@@ -28,6 +39,7 @@ __all__ = [
     "load_scenarios",
     "main",
     "prepare_public_datasets",
+    "run_system_benchmark",
     "safe_write_report",
     "validate_public_out_dir",
     "write_scenarios_jsonl",
