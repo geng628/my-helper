@@ -160,6 +160,10 @@ uv run python -m evals --mode memory --model deepseek --workers 3 --output /tmp/
 
 ### 系统工程与消融量化基准（[evals/system_bench.py](evals/system_bench.py)，`ca7fbd1` 实测）
 
+![DeepSeek 实模 KV Cache 前缀冻结消融实验](docs/assets/bench-kv-ablation.svg)
+
+![记忆检索扩展消融与单线程异步微内核工程压测](docs/assets/bench-retrieval-kernel.svg)
+
 | 维度 | 对照 / 负载口径 | 实测结果 | 关键结论与诚实边界 |
 | --- | --- | --- | --- |
 | **KV Cache 前缀冻结消融**（实模 `deepseek-chat`） | 8 轮受控对话、23 生产工具、首轮 `4,895` tok、`tool_calls=0`、保守先跑实验组 | 未冻结对照命中 **`20.2%`**（`7/7` 断档，未命中 `37,951` tok，TTFT `718.7ms`）→ 冻结方案命中 **`86.5%`**（热轮 T2–T8 **`96.2%`**，`0/7` 断档，未命中 `6,535` tok，TTFT `610.6ms`） | 未命中输入 **-82.8%**，按 0.1× 缓存计费估算输入费用 **-72.5%**，均值 TTFT **-108.0ms（-15.0%）**；TTFT 受公网波动影响 |

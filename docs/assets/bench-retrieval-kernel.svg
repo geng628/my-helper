@@ -1,0 +1,131 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 612" width="960" height="612" role="img" aria-label="My Helper v2 检索扩展与单线程异步微内核工程压测">
+  <rect x="1" y="1" width="958" height="610" rx="14" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5"/>
+  <text x="28" y="38" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="18" font-weight="700" fill="#0f172a">记忆检索扩展消融与单线程异步微内核工程压测</text>
+  <text x="28" y="60" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#64748b">Commit ca7fbd1 · 双语高干扰语料（~3.8 KB/篇，avg_df ~19%）+ macOS arm64 回环压测 + Linux x86_64 实机只读 Docker 容器</text>
+  <line x1="28" y1="74" x2="932" y2="74" stroke="#f1f5f9" stroke-width="1.5"/>
+  <rect x="28" y="90" width="442" height="244" rx="10" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1.2"/>
+  <text x="42" y="114" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13.5" font-weight="700" fill="#0f172a">A. 高干扰语料扩容 Top-5 命中率（Linear vs FTS5）</text>
+  <rect x="490" y="90" width="442" height="244" rx="10" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1.2"/>
+  <text x="504" y="114" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13.5" font-weight="700" fill="#0f172a">B. 端到端 P95 查询延迟（ms，越低越好）</text>
+  <rect x="28" y="350" width="442" height="236" rx="10" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1.2"/>
+  <text x="42" y="374" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13.5" font-weight="700" fill="#0f172a">C. 多会话并发吞吐与事件循环抖动（0 新增线程）</text>
+  <rect x="490" y="350" width="442" height="236" rx="10" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1.2"/>
+  <text x="504" y="374" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13.5" font-weight="700" fill="#0f172a">D. 毫秒级确定性取消延迟与实机只读容器水位</text>
+  <rect x="44" y="124" width="11" height="11" rx="2" fill="#0d9488"/>
+  <text x="60" y="134" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="600" fill="#0f172a">FTS5 BM25（全程 100%）</text>
+  <rect x="224" y="124" width="11" height="11" rx="2" fill="#94a3b8"/>
+  <text x="240" y="134" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#475569">Linear 扫描（5k 篇跌至 10%）</text>
+  <line x1="76" y1="284.0" x2="452" y2="284.0" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="68" y="288.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#64748b">0%</text>
+  <line x1="76" y1="225.0" x2="452" y2="225.0" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3 3"/>
+  <text x="68" y="229.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#64748b">50%</text>
+  <line x1="76" y1="166.0" x2="452" y2="166.0" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3 3"/>
+  <text x="68" y="170.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#64748b">100%</text>
+  <rect x="95.0" y="166.0" width="24" height="118.0" rx="3" fill="#94a3b8"/>
+  <text x="107.0" y="160.0" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#475569">100%</text>
+  <rect x="127.0" y="166.0" width="24" height="118.0" rx="3" fill="#0d9488"/>
+  <text x="139.0" y="160.0" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#0f766e">100%</text>
+  <text x="123.0" y="302.0" text-anchor="middle" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#334155">100 篇</text>
+  <rect x="189.0" y="177.8" width="24" height="106.2" rx="3" fill="#94a3b8"/>
+  <text x="201.0" y="171.8" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#475569">90%</text>
+  <rect x="221.0" y="166.0" width="24" height="118.0" rx="3" fill="#0d9488"/>
+  <text x="233.0" y="160.0" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#0f766e">100%</text>
+  <text x="217.0" y="302.0" text-anchor="middle" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#334155">500 篇</text>
+  <rect x="283.0" y="260.4" width="24" height="23.6" rx="3" fill="#94a3b8"/>
+  <text x="295.0" y="254.4" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#475569">20%</text>
+  <rect x="315.0" y="166.0" width="24" height="118.0" rx="3" fill="#0d9488"/>
+  <text x="327.0" y="160.0" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#0f766e">100%</text>
+  <text x="311.0" y="302.0" text-anchor="middle" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#334155">2,000 篇</text>
+  <rect x="377.0" y="272.2" width="24" height="11.8" rx="3" fill="#94a3b8"/>
+  <text x="389.0" y="266.2" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#475569">10%</text>
+  <rect x="409.0" y="166.0" width="24" height="118.0" rx="3" fill="#0d9488"/>
+  <text x="421.0" y="160.0" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#0f766e">100%</text>
+  <text x="405.0" y="302.0" text-anchor="middle" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#334155">5,000 篇</text>
+  <text x="42" y="324" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#475569">LoCoMo Search (200 题)：28.5% → 52.5% (+24pp)｜仓内 40 题：80% → 95%</text>
+  <rect x="506" y="124" width="11" height="11" rx="2" fill="#2563eb"/>
+  <text x="522" y="134" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="600" fill="#0f172a">FTS5 端到端 P95</text>
+  <rect x="646" y="124" width="11" height="11" rx="2" fill="#94a3b8"/>
+  <text x="662" y="134" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#475569">Linear P95（单位：ms）</text>
+  <line x1="544" y1="284.0" x2="914" y2="284.0" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="536" y="288.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#64748b">0</text>
+  <line x1="544" y1="247.9" x2="914" y2="247.9" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3 3"/>
+  <text x="536" y="251.9" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#64748b">300</text>
+  <line x1="544" y1="211.8" x2="914" y2="211.8" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3 3"/>
+  <text x="536" y="215.8" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#64748b">600</text>
+  <line x1="544" y1="175.6" x2="914" y2="175.6" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3 3"/>
+  <text x="536" y="179.6" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#64748b">900</text>
+  <rect x="562.2" y="281.0" width="24" height="3.0" rx="3" fill="#94a3b8"/>
+  <text x="574.2" y="276.0" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#475569">19</text>
+  <rect x="594.2" y="281.0" width="24" height="3.0" rx="3" fill="#2563eb"/>
+  <text x="606.2" y="276.0" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700" fill="#1d4ed8">12</text>
+  <text x="590.2" y="302.0" text-anchor="middle" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#334155">100 篇 (1.52×)</text>
+  <rect x="654.8" y="274.1" width="24" height="9.9" rx="3" fill="#94a3b8"/>
+  <text x="666.8" y="269.1" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#475569">82</text>
+  <rect x="686.8" y="278.2" width="24" height="5.8" rx="3" fill="#2563eb"/>
+  <text x="698.8" y="273.2" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700" fill="#1d4ed8">48</text>
+  <text x="682.8" y="302.0" text-anchor="middle" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#334155">500 篇 (1.72×)</text>
+  <rect x="747.2" y="243.4" width="24" height="40.6" rx="3" fill="#94a3b8"/>
+  <text x="759.2" y="238.4" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#475569">337</text>
+  <rect x="779.2" y="263.2" width="24" height="20.8" rx="3" fill="#2563eb"/>
+  <text x="791.2" y="258.2" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700" fill="#1d4ed8">173</text>
+  <text x="775.2" y="302.0" text-anchor="middle" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#334155">2,000 篇 (1.95×)</text>
+  <rect x="839.8" y="179.9" width="24" height="104.1" rx="3" fill="#94a3b8"/>
+  <text x="851.8" y="174.9" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#475569">864</text>
+  <rect x="871.8" y="202.7" width="24" height="81.3" rx="3" fill="#2563eb"/>
+  <text x="883.8" y="197.7" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700" fill="#1d4ed8">675</text>
+  <text x="867.8" y="302.0" text-anchor="middle" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#334155">5,000 篇 (1.28×)</text>
+  <text x="504" y="324" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#475569">注：FTS5 端到端含实时安全目录 O(N) stat 校验（零脏索引与越权防护）</text>
+  <rect x="44" y="384" width="11" height="11" rx="2" fill="#2563eb"/>
+  <text x="60" y="394" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="600" fill="#0f172a">吞吐 turns/s（8.06×）</text>
+  <line x1="208" y1="390" x2="228" y2="390" stroke="#d97706" stroke-width="2.8"/>
+  <circle cx="218" cy="390" r="3.5" fill="#d97706"/>
+  <text x="234" y="394" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#475569">事件循环 P95 抖动 (ms)</text>
+  <line x1="74" y1="536.0" x2="406" y2="536.0" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="66" y="540.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#64748b">0</text>
+  <line x1="74" y1="483.6" x2="406" y2="483.6" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3 3"/>
+  <text x="66" y="487.6" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#64748b">60</text>
+  <line x1="74" y1="431.1" x2="406" y2="431.1" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3 3"/>
+  <text x="66" y="435.1" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#64748b">120</text>
+  <text x="414" y="540.0" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#b45309">0.0ms</text>
+  <text x="414" y="481.0" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#b45309">2.5ms</text>
+  <text x="414" y="422.0" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#b45309">5.0ms</text>
+  <rect x="107.3" y="523.8" width="44" height="12.2" rx="4" fill="#2563eb" fill-opacity="0.82"/>
+  <text x="129.3" y="506.1" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#1d4ed8">14.0/s</text>
+  <text x="129.3" y="554.0" text-anchor="middle" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#334155">1 并发</text>
+  <rect x="218.0" y="455.3" width="44" height="80.7" rx="4" fill="#2563eb" fill-opacity="0.82"/>
+  <text x="240.0" y="448.3" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#1d4ed8">92.3/s</text>
+  <text x="240.0" y="554.0" text-anchor="middle" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#334155">10 并发</text>
+  <rect x="328.7" y="437.5" width="44" height="98.5" rx="4" fill="#2563eb" fill-opacity="0.82"/>
+  <text x="350.7" y="430.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#1d4ed8">112.7/s</text>
+  <text x="350.7" y="554.0" text-anchor="middle" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#334155">32 并发</text>
+  <polyline points="129.3,518.1 240.0,500.6 350.7,446.3" fill="none" stroke="#d97706" stroke-width="2.8"/>
+  <circle cx="129.3" cy="518.1" r="4.5" fill="#d97706" stroke="#ffffff" stroke-width="1.8"/>
+  <text x="154.3" y="523.1" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#b45309">0.76ms</text>
+  <circle cx="240.0" cy="500.6" r="4.5" fill="#d97706" stroke="#ffffff" stroke-width="1.8"/>
+  <text x="266.0" y="505.6" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#b45309">1.50ms</text>
+  <circle cx="350.7" cy="446.3" r="4.5" fill="#d97706" stroke="#ffffff" stroke-width="1.8"/>
+  <text x="376.7" y="450.3" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#b45309">3.80ms</text>
+  <text x="42" y="576" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#0f766e" font-weight="600">并发新增 OS 线程 0（恒定 2 线程）｜堆峰值 0.31→1.66 MiB｜0 串话</text>
+  <text x="602" y="409" text-anchor="end" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#334155">流式 SSE 中断</text>
+  <rect x="612" y="396" width="212" height="18" rx="4" fill="#e2e8f0"/>
+  <rect x="612" y="396" width="52.3" height="18" rx="4" fill="#99f6e4"/>
+  <rect x="612" y="396" width="41.0" height="18" rx="4" fill="#0d9488"/>
+  <text x="832" y="409" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#0f766e">0.37 ms</text>
+  <text x="602" y="442" text-anchor="end" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#334155">POSIX 进程组</text>
+  <rect x="612" y="429" width="212" height="18" rx="4" fill="#e2e8f0"/>
+  <rect x="612" y="429" width="101.8" height="18" rx="4" fill="#99f6e4"/>
+  <rect x="612" y="429" width="89.0" height="18" rx="4" fill="#0d9488"/>
+  <text x="832" y="442" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#0f766e">0.72 ms</text>
+  <text x="602" y="475" text-anchor="end" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#334155">/new 队列排空</text>
+  <rect x="612" y="462" width="212" height="18" rx="4" fill="#e2e8f0"/>
+  <rect x="612" y="462" width="176.7" height="18" rx="4" fill="#99f6e4"/>
+  <rect x="612" y="462" width="137.1" height="18" rx="4" fill="#0d9488"/>
+  <text x="832" y="475" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#0f766e">1.25 ms</text>
+  <text x="506" y="508" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#64748b">深色 P50 / 浅色 P95（20/10/10 轮取消：0 脏写 · 0 SSE 泄漏 · 0 孤儿）</text>
+  <rect x="504" y="520" width="414" height="54" rx="8" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="516" y="540" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" font-weight="700" fill="#0f172a">实机只读 Docker 容器常驻水位</text>
+  <text x="906" y="540" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" fill="#0f766e">41.0 / 512 MiB (8.0%)</text>
+  <rect x="516" y="550" width="240" height="9" rx="4.5" fill="#e2e8f0"/>
+  <rect x="516" y="550" width="20" height="9" rx="4.5" fill="#0d9488"/>
+  <text x="766" y="559" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#475569">CPU 0.28% · 4 PIDs</text>
+</svg>
