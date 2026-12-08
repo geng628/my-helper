@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 import html
+from html.parser import HTMLParser
 import math
 import re
 import unicodedata
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from personal_assistant.shared.primitives import require_positive_int
@@ -66,8 +67,9 @@ _PYTHON_DUNDER_NAMES: frozenset[str] = frozenset(
 
 __all__ = [
     "MIN_TELEGRAM_CHUNK_LEN", "TELEGRAM_ALLOWED_TAGS", "TELEGRAM_MAX_MESSAGE_LEN",
-    "format_turn_usage_footer", "markdown_to_telegram_html", "render_telegram_html_chunks",
-    "split_plain_utf16", "strip_telegram_html_to_plain", "utf16_len",
+    "TelegramHTMLValidator", "format_turn_usage_footer", "markdown_to_telegram_html",
+    "render_telegram_html_chunks", "split_plain_utf16", "strip_telegram_html_to_plain",
+    "utf16_len", "validate_telegram_chunks",
 ]
 
 
@@ -893,3 +895,107 @@ def format_turn_usage_footer(cache: Mapping[str, object] | None) -> tuple[str, s
     else:
         plain_line = f"⚡ {completion_tokens:,} tok（出 {completion_tokens:,}{calls_part}）"
     return f"<i>{html.escape(plain_line, quote=False)}</i>", plain_line
+
+
+# 严格校验 Telegram HTML 子集、LIFO 标签闭合、属性白名单、禁空标签与禁 <pre>/<code> 非法嵌套的共享解析器
+class TelegramHTMLValidator(HTMLParser):
+    # 初始化标签栈、内容计数栈、错误列表、已见标签集与合法超链接表
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self.stack: list[str] = []
+        self._has_content: list[bool] = []
+        self.errors: list[str] = []
+        self.seen_tags: set[str] = set()
+        self.hrefs: list[str] = []
+
+    # 标记当前最内层标签已包含可见文本、实体或子标签
+    def _mark_non_empty(self) -> None:
+        if self._has_content:
+            self._has_content[-1] = True
+
+    # 校验开始标签的白名单归属、嵌套约束与属性安全性
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag not in TELEGRAM_ALLOWED_TAGS:
+            self.errors.append(f"出现不支持标签: <{tag}>")
+        self.seen_tags.add(tag)
+        if "code" in self.stack:
+            self.errors.append(f"禁止在 <code> 内嵌套标签: <{tag}>")
+        if "pre" in self.stack and tag != "code":
+            self.errors.append(f"禁止在 <pre> 内嵌套非 <code> 标签: <{tag}>")
+        if tag in {"a", "blockquote", "b"} and tag in self.stack:
+            self.errors.append(f"发现非法嵌套 <{tag}>")
+
+        attr_map = dict(attrs)
+        if tag == "a":
+            if set(attr_map.keys()) != {"href"}:
+                self.errors.append(f"<a> 属性集合非法: {attr_map!r}")
+            href = attr_map.get("href") or ""
+            if not href.lower().startswith(_ALLOWED_URL_SCHEMES):
+                self.errors.append(f"<a> href 协议越权: {href!r}")
+            self.hrefs.append(href)
+        elif tag == "code":
+            if attr_map:
+                cls_val = attr_map.get("class") or ""
+                if set(attr_map.keys()) != {"class"} or not cls_val.startswith("language-") or not _CODE_LANG_RE.fullmatch(cls_val[len("language-"):]):
+                    self.errors.append(f"<code> 属性或 language class 非法: {attr_map!r}")
+                if not self.stack or self.stack[-1] != "pre":
+                    self.errors.append("带 language class 的 <code> 必须位于 <pre> 内")
+        elif attr_map:
+            self.errors.append(f"<{tag}> 不允许携带属性: {attr_map!r}")
+
+        self._mark_non_empty()
+        self.stack.append(tag)
+        self._has_content.append(False)
+
+    # 记录非空文本节点以识别空标签对
+    def handle_data(self, data: str) -> None:
+        if data:
+            self._mark_non_empty()
+
+    # 记录命名字符实体以识别非空标签
+    def handle_entityref(self, name: str) -> None:
+        if name:
+            self._mark_non_empty()
+
+    # 记录数值字符实体以识别非空标签
+    def handle_charref(self, name: str) -> None:
+        if name:
+            self._mark_non_empty()
+
+    # 校验结束标签与栈顶严格匹配且不是空标签对
+    def handle_endtag(self, tag: str) -> None:
+        if not self.stack or self.stack[-1] != tag:
+            self.errors.append(f"闭合标签失配: </{tag}>，当前栈={self.stack!r}")
+            return
+        self.stack.pop()
+        if not self._has_content.pop():
+            self.errors.append(f"发现空标签对: <{tag}></{tag}>")
+
+    # 收尾校验未闭合标签并返回错误列表
+    def validate(self, html_text: str) -> list[str]:
+        self.feed(html_text)
+        self.close()
+        if self.stack:
+            self.errors.append(f"存在未闭合标签: {self.stack!r}")
+        return list(self.errors)
+
+
+# 校验一组 (html_chunk, plain_chunk) 分块均满足严格 Telegram HTML 语法、非空可见正文与 UTF-16 长度上限
+def validate_telegram_chunks(
+    chunks: Sequence[tuple[str, str]],
+    *,
+    max_len: int = TELEGRAM_MAX_MESSAGE_LEN,
+) -> list[str]:
+    if not chunks:
+        return ["分块列表为空"]
+    errors: list[str] = []
+    for idx, (html_chunk, plain_chunk) in enumerate(chunks):
+        visible = strip_telegram_html_to_plain(html_chunk)
+        for label, text in (("HTML", html_chunk), ("可见文本", visible), ("plain", plain_chunk)):
+            if not text.strip():
+                errors.append(f"chunk[{idx}] {label} 为空")
+            elif utf16_len(text) > max_len:
+                errors.append(f"chunk[{idx}] {label} UTF-16 超限: {utf16_len(text)} > {max_len}")
+        for err in TelegramHTMLValidator().validate(html_chunk):
+            errors.append(f"chunk[{idx}] {err}")
+    return errors
