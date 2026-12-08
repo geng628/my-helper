@@ -3,8 +3,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import resource
+import subprocess
+import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -16,6 +20,7 @@ from evals import (
     main,
     run_system_benchmark,
 )
+from evals.system_bench import _collect_benchmark_failures, _current_rss_mib
 from personal_assistant.ai import (
     AssistantMessage,
     AssistantMessageEvent,
@@ -159,14 +164,16 @@ def test_benchmark_retrieval_scaling_accuracy_and_corpus_growth(tmp_path: Path) 
     scaling = report["scaling"]
     assert scaling["seed"] == 42
     assert scaling["queries"] == 8
+    assert "iter_searchable_files" in str(scaling["methodology"])
     assert len(scaling["scales"]) == 2
     for expected_docs, row in zip((20, 60), scaling["scales"], strict=True):
         assert row["num_docs"] == expected_docs
-        assert row["avg_doc_bytes"] > 200
+        assert row["avg_doc_bytes"] >= 2500
+        assert 0.05 <= float(row["avg_query_term_df_ratio"]) <= 0.45
         lin = row["linear"]
         fts = row["fts5_bm25"]
-        assert lin["top5_hit_rate"] == 1.0
-        assert fts["top5_hit_rate"] == 1.0
+        assert lin["top5_hit_rate"] >= 0.75
+        assert fts["top5_hit_rate"] >= 0.90
         assert fts["index_build_ms"] > 0.0
         assert fts["incremental_reindex_ms"] >= 0.0
         assert fts["incremental_hit"] is True
@@ -195,6 +202,8 @@ def test_benchmark_async_kernel_and_telegram_formatter() -> None:
     assert stream_c["p95_ms"] >= stream_c["p50_ms"]
     assert stream_c["max_ms"] >= stream_c["p95_ms"]
     assert stream_c["dirty_messages_persisted"] == 0
+    assert stream_c["spurious_deliveries"] == 0
+    assert stream_c["server_active_clients_after_cancel"] == 0
     new_sess = stream_c["start_new_session"]
     assert new_sess["runs"] >= 1
     assert new_sess["dirty_messages_persisted"] == 0
@@ -203,6 +212,7 @@ def test_benchmark_async_kernel_and_telegram_formatter() -> None:
     sub_c = report["subprocess_cancellation"]
     assert sub_c["runs"] == 2
     assert sub_c["stopped_ok_count"] == 2
+    assert sub_c["pre_stop_liveness_verified"] is True
     assert sub_c["orphans_remaining"] == 0
     assert sub_c["p50_ms"] >= 0.0
     assert sub_c["max_ms"] >= sub_c["p95_ms"]
@@ -250,6 +260,10 @@ def test_benchmark_kv_prefix_ablation_frozen_beats_unfrozen() -> None:
     assert report["live"] is False
     assert report["turns"] == 5
     assert report["nonce"] == "bench-unit-42"
+    assert report["tools_count"] >= 10
+    assert report["initial_system_chars"] >= 2000
+    assert report["initial_context_chars"] >= 6000
+    assert report["initial_prompt_tokens"] >= 1500
     assert mock_llm.closed is False
 
     unfrozen = report["unfrozen_prefix"]
@@ -258,11 +272,14 @@ def test_benchmark_kv_prefix_ablation_frozen_beats_unfrozen() -> None:
 
     assert unfrozen["turns"] == 5
     assert frozen["turns"] == 5
+    assert unfrozen["total_tool_calls"] == 0
+    assert frozen["total_tool_calls"] == 0
     assert len(unfrozen["per_turn"]) == 5
     assert len(frozen["per_turn"]) == 5
 
-    # 实验组 frozen_prefix 首轮严格冷启动（0 缓存借用）且全程 0 次前缀断档；对照组每轮写入 MEMORY.md 触发 4 次 system 断档
+    # 双组首轮均严格独立冷启动（0 缓存借用）；frozen_prefix 全程 0 次前缀断档，unfrozen_prefix 触发 4 次 system 断档
     assert frozen["per_turn"][0]["cached_tokens"] == 0
+    assert unfrozen["per_turn"][0]["cached_tokens"] == 0
     assert frozen["prefix_breaks"] == 0
     assert unfrozen["prefix_breaks"] == 4
     assert all(turn["break_section"] == "append" for turn in frozen["per_turn"][1:])
@@ -426,3 +443,78 @@ def test_run_system_benchmark_with_injected_kv_llm() -> None:
     assert report["summary"]["kv_prefix_ablation"]["executed"] is True
     assert report["summary"]["kv_prefix_ablation"]["prefix_breaks_frozen"] == 0
     assert report["summary"]["kv_prefix_ablation"]["uncached_input_tokens_saved_pct"] > 0.0
+
+
+# 测试 _current_rss_mib 在回退 ru_maxrss 时严格区分 macOS(bytes) 与 Linux(KiB)，焊死 1024 倍跨平台回归风险
+def test_current_rss_mib_ru_maxrss_fallback_darwin_vs_linux(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(Path, "is_file", lambda _self: False)
+
+    # 强制 ps 子进程失败以命中 ru_maxrss 回退路径
+    def _fail_ps(*_args: object, **_kwargs: object) -> object:
+        raise OSError("ps unavailable")
+
+    monkeypatch.setattr(subprocess, "run", _fail_ps)
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(resource, "getrusage", lambda _who: SimpleNamespace(ru_maxrss=100 * 1024 * 1024))
+    assert _current_rss_mib() == 100.0
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(resource, "getrusage", lambda _who: SimpleNamespace(ru_maxrss=100 * 1024))
+    assert _current_rss_mib() == 100.0
+
+
+# 测试 _collect_benchmark_failures 与 CLI --mode bench 面对脏消息/孤儿/串话/前缀断档/工具漂移必变红并返回退出码 1
+def test_collect_benchmark_failures_and_cli_nonzero_exit(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    bad_retrieval: dict[str, object] = {
+        "scaling": {"scales": [{"num_docs": 50, "fts5_bm25": {"incremental_hit": False, "top5_hit_rate": 0.5}}]}
+    }
+    bad_async: dict[str, object] = {
+        "stream_cancellation": {
+            "dirty_messages_persisted": 2,
+            "spurious_deliveries": 1,
+            "server_active_clients_after_cancel": 1,
+            "start_new_session": {"drained_pending_verified": False},
+        },
+        "subprocess_cancellation": {"pre_stop_liveness_verified": False, "orphans_remaining": 1},
+        "concurrency_scaling": {"levels": [{"concurrency": 4, "all_replies_complete": False, "crosstalk_count": 2}]},
+        "telegram_formatter": {"all_valid_utf16_chunks": False, "validation_errors": ["unclosed tag"]},
+    }
+    bad_kv: dict[str, object] = {
+        "executed": True,
+        "frozen_prefix": {"prefix_breaks": 3, "total_tool_calls": 1},
+        "unfrozen_prefix": {"prefix_breaks": 3, "total_tool_calls": 2},
+    }
+
+    failures = _collect_benchmark_failures(bad_retrieval, bad_async, bad_kv)
+    ids = {str(item["id"]) for item in failures}
+    assert ids == {
+        "retrieval-inc-50",
+        "retrieval-hit-50",
+        "async-stream-cancel-dirty",
+        "async-stream-cancel-delivery",
+        "async-stream-cancel-leak",
+        "async-new-session-drain",
+        "async-subprocess-precheck",
+        "async-subprocess-orphans",
+        "async-conc-incomplete-4",
+        "async-conc-crosstalk-4",
+        "telegram-formatter-invalid",
+        "kv-frozen-prefix-break",
+        "kv-frozen_prefix-tool-drift",
+        "kv-unfrozen_prefix-tool-drift",
+    }
+
+    fake_report: dict[str, object] = {
+        "mode": "bench",
+        "git_commit": "bad-sha",
+        "timestamp": "2026-11-20T00:00:00+00:00",
+        "environment": {},
+        "summary": {},
+        "failures": failures,
+    }
+    monkeypatch.setattr("evals.cli.run_system_benchmark", lambda **_kwargs: fake_report)
+    out = tmp_path / "failed_bench.json"
+    rc = main(["--mode", "bench", "--output", str(out)])
+    assert rc == 1
+    assert out.is_file()
