@@ -1,21 +1,21 @@
-"""Telegram 富文本排版渲染模块：Markdown -> Telegram HTML、块级安全分块与单轮 Token/缓存脚注格式化。"""
+"""Telegram 富文本排版渲染模块：Markdown -> Telegram HTML、UTF-16 块级安全分块与单轮 Token/缓存脚注格式化。"""
 from __future__ import annotations
 
 import html
 import math
 import re
+import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass
-from html.parser import HTMLParser
 
 from personal_assistant.shared.primitives import require_positive_int
 
 TELEGRAM_MAX_MESSAGE_LEN = 4096
-TELEGRAM_ALLOWED_TAGS: frozenset[str] = frozenset(
-    {"b", "i", "s", "code", "pre", "a", "blockquote"}
-)
+MIN_TELEGRAM_CHUNK_LEN = 5
+TELEGRAM_ALLOWED_TAGS: frozenset[str] = frozenset({"b", "i", "s", "code", "pre", "a", "blockquote"})
 _HR_LINE = "────────"
 _ALLOWED_URL_SCHEMES: tuple[str, ...] = ("http://", "https://", "tg://", "mailto:")
+_FORBIDDEN_URL_CHARS: frozenset[str] = frozenset({'"', "'", "<", ">", "`", "\\"})
 
 _FENCE_OPEN_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})(.*)$")
 _CODE_LANG_RE = re.compile(r"^[A-Za-z0-9_+#.-]+$", re.ASCII)
@@ -30,54 +30,48 @@ _TABLE_SEP_CELL_RE = re.compile(r"^:?-{1,}:?$")
 _RANK_CELL_RE = re.compile(r"^\d+[.)]?$", re.ASCII)
 _RANK_HEADERS: frozenset[str] = frozenset({"#", "no", "no.", "id", "序号", "排名", "rank"})
 
-# 仅剥离内部冗余加粗标签（绝不误伤已转义为 &lt;b&gt; 的文本）
+_INLINE_CODE_PAT = r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)"
+_INLINE_CODE_RE = re.compile(_INLINE_CODE_PAT)
+_TABLE_TOKEN_RE = re.compile(rf"\\\||{_INLINE_CODE_PAT}|\|")
+_LINK_TITLE_CLOSE_RE = re.compile(r"""[ \t]*(?:(?:"(?:\\.|[^"\n])*"|'(?:\\.|[^'\n])*')[ \t]*)?\)""")
+_TAG_STRIP_RE = re.compile(r"</?(?:b|i|s|code|pre|a|blockquote)(?:\s+[^<>]*?)?>")
 _BOLD_TAG_RE = re.compile(r"</?b>")
-
-# 行内样式正则（匹配单行内容，避免跨行失配并配合占位符封印杜绝标签交叉）
-_TRIPLE_STAR_RE = re.compile(r"(?<!\*)\*\*\*(?!\s)(?!\*)(.+?)(?<!\s)\*\*\*(?!\*)")
-_DOUBLE_STAR_RE = re.compile(r"(?<!\*)\*\*(?!\s)(?!\*)(.+?)(?<!\s)\*\*(?!\*)")
-_DOUBLE_UNDER_RE = re.compile(
-    r"(?<![A-Za-z0-9_])__(?!_)(?!\s)(.+?)(?<!\s)__(?![A-Za-z0-9_])"
-)
-_STRIKE_RE = re.compile(r"(?<!~)~~(?!\s)(?!~)(.+?)(?<!\s)~~(?!~)")
-_SINGLE_STAR_RE = re.compile(r"(?<!\*)\*(?!\s)(?!\*)([^*\n]+?)(?<!\s)\*(?!\*)")
-_SINGLE_UNDER_RE = re.compile(
-    r"(?<![A-Za-z0-9_])_(?!_)(?!\s)(.+?)(?<!\s)(?<!_)_(?![A-Za-z0-9_])"
-)
-
-# 保护常见 Python 双下划线魔术名不被 __粗体__ 误吞，同时保留常规 __粗体__/__bold__ 渲染
-_PYTHON_DUNDER_NAMES: frozenset[str] = frozenset(
-    {
-        "abs", "add", "aenter", "aexit", "aiter", "all", "and", "anext", "annotations",
-        "await", "bases", "bool", "bytes", "call", "class", "contains", "del", "delattr",
-        "delitem", "dict", "dir", "doc", "enter", "eq", "exit", "file", "floordiv",
-        "format", "future", "ge", "getattr", "getattribute", "getitem", "gt", "hash",
-        "init", "iter", "le", "len", "lt", "main", "mod", "module", "mro", "mul", "name",
-        "ne", "new", "next", "or", "package", "path", "post_init", "pow", "qualname",
-        "repr", "setattr", "setitem", "slots", "spec", "str", "sub", "subclasses",
-        "truediv", "version", "wrapped", "xor",
-    }
-)
-
-# HTML 安全切分器的原子令牌正则：完整开闭标签、完整实体或单个字符（防止腰斩标签或实体）
+_ANCHOR_RE = re.compile(r'<a href="([^"]*)">(.*?)</a>', re.DOTALL)
+_EMPTY_TAG_PAIR_RE = re.compile(r"<([a-z]+)(?:\s+[^<>]*?)?></\1>")
 _HTML_TOKEN_RE = re.compile(
-    r"</?(?:b|i|s|code|pre|a|blockquote)(?:\s+[^<>]*?)?>|&(?:[A-Za-z]+|#\d+|#x[0-9A-Fa-f]+);|.",
+    r"</?(?:b|i|s|code|pre|a|blockquote)(?:\s+[^<>]*?)?>|&(?:[A-Za-z]+|#\d+|#x[0-9A-Fa-f]+);|[^<&]+|.",
     re.DOTALL,
 )
 _OPEN_TAG_NAME_RE = re.compile(r"^<([a-z]+)(?:\s|>)", re.ASCII)
 _CLOSE_TAG_NAME_RE = re.compile(r"^</([a-z]+)>$", re.ASCII)
-_EMPTY_TAG_PAIR_RE = re.compile(r"<([a-z]+)(?:\s+[^<>]*?)?></\1>")
+
+# 行内样式规则表：*** 禁止跨 * 防吞噬独立样式，** 允许内嵌 *斜体* 且用占位符封印杜绝标签交叉
+_DOUBLE_UNDER_RE = re.compile(r"(?<![A-Za-z0-9_])__(?!_)(?!\s)(.+?)(?<!\s)__(?![A-Za-z0-9_])")
+_EMPHASIS_RULES: tuple[tuple[str, str, re.Pattern[str], str, str, frozenset[str]], ...] = (
+    ("triple", "***", re.compile(r"(?<!\*)\*\*\*(?!\s)([^*\n]+?)(?<!\s)\*\*\*(?!\*)"), "<b><i>", "</i></b>", frozenset({"bold", "italic"})),
+    ("bold", "**", re.compile(r"(?<!\*)\*\*(?!\s)(?!\*\*)(.+?)(?<!\s)\*\*(?!\*)"), "<b>", "</b>", frozenset({"bold"})),
+    ("strike", "~~", re.compile(r"(?<!~)~~(?!\s)(?!~)(.+?)(?<!\s)~~(?!~)"), "<s>", "</s>", frozenset({"strike"})),
+    ("italic", "*", re.compile(r"(?<!\*)\*(?!\s)(?!\*)([^*\n]+?)(?<!\s)\*(?!\*)"), "<i>", "</i>", frozenset({"italic"})),
+    ("italic", "_", re.compile(r"(?<![A-Za-z0-9_])_(?!_)(?!\s)(.+?)(?<!\s)(?<!_)_(?![A-Za-z0-9_])"), "<i>", "</i>", frozenset({"italic"})),
+)
+
+# 保护常见 Python 双下划线魔术名不被 __粗体__ 误吞，同时保留常规 __粗体__/__bold__ 渲染
+_PYTHON_DUNDER_NAMES: frozenset[str] = frozenset(
+    "abs add aenter aexit aiter all and anext annotations await bases bool bytes call class "
+    "contains del delattr delitem dict dir doc enter eq exit file floordiv format future ge "
+    "getattr getattribute getitem gt hash init iter le len lt main mod module mro mul name ne "
+    "new next or package path post_init pow qualname repr setattr setitem slots spec str sub "
+    "subclasses truediv version wrapped xor".split()
+)
 
 __all__ = [
-    "TELEGRAM_ALLOWED_TAGS",
-    "TELEGRAM_MAX_MESSAGE_LEN",
-    "format_turn_usage_footer",
-    "markdown_to_telegram_html",
-    "render_telegram_html_chunks",
+    "MIN_TELEGRAM_CHUNK_LEN", "TELEGRAM_ALLOWED_TAGS", "TELEGRAM_MAX_MESSAGE_LEN",
+    "format_turn_usage_footer", "markdown_to_telegram_html", "render_telegram_html_chunks",
+    "split_plain_utf16", "strip_telegram_html_to_plain", "utf16_len",
 ]
 
 
-# 单个已解析 Markdown 逻辑块（保留与前块之间的自然分隔符及原始纯文本以便安全分块与兜底）
+# 单个已解析 Markdown 逻辑块（保留块间自然分隔符与原始行供纯文本兜底）
 @dataclass(frozen=True, slots=True)
 class _MarkdownBlock:
     kind: str
@@ -88,77 +82,65 @@ class _MarkdownBlock:
     rows: tuple[tuple[str, ...], ...] = ()
 
 
-# 轻量 HTML 转纯文本解析器：供超长单行切分后同步产出严格有界的纯文本兜底
-class _PlainTextExtractor(HTMLParser):
-    # 初始化纯文本片段缓冲，开启实体自动解码
-    def __init__(self) -> None:
-        super().__init__(convert_charrefs=True)
-        self._parts: list[str] = []
-
-    # 收集文本节点内容
-    def handle_data(self, data: str) -> None:
-        self._parts.append(data)
-
-    # 返回提取后的完整纯文本
-    def text(self) -> str:
-        return "".join(self._parts)
+# 计算字符串占用的 UTF-16 码元数（与 Telegram Bot API 4096 限制口径严格一致）
+def utf16_len(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
 
 
-# 将 Telegram HTML 片段剥离标签并反转义为长度严格不大于原 HTML 的纯文本
-def _html_to_plain(html_text: str) -> str:
-    parser = _PlainTextExtractor()
-    parser.feed(html_text)
-    parser.close()
-    return parser.text()
+# 剥离本模块白名单 HTML 标签并反转义实体，返回严格不长于原 HTML 的纯文本
+def strip_telegram_html_to_plain(html_text: str) -> str:
+    return html.unescape(_TAG_STRIP_RE.sub("", html_text))
 
 
-# 从指定私用区码位段挑选首个未出现在输入中的防撞哨兵；耗尽时回退递增字符串令牌
-def _pick_sentinel(source: str, start: int, end: int, fallback_prefix: str) -> str:
-    for code in range(start, end):
-        ch = chr(code)
-        if ch not in source:
-            return ch
-    idx = 0
-    while f"{fallback_prefix}{idx}" in source:
-        idx += 1
-    return f"{fallback_prefix}{idx}"
+# 按用户感知字素簇拆分文本（保护 ZWJ 复合 emoji、变体选择符、肤色修饰符、组合音标与国旗对不被腰斩）
+def _iter_grapheme_clusters(text: str) -> list[str]:
+    clusters: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        start, cp = i, ord(text[i])
+        i += 1
+        if 0x1F1E6 <= cp <= 0x1F1FF and i < n and 0x1F1E6 <= ord(text[i]) <= 0x1F1FF:
+            i += 1
+        while i < n:
+            ch = text[i]
+            if ch == "\u200d":
+                i = min(n, i + 2)
+            elif ch in {"\ufe0e", "\ufe0f"} or 0x1F3FB <= ord(ch) <= 0x1F3FF or unicodedata.combining(ch):
+                i += 1
+            else:
+                break
+        clusters.append(text[start:i])
+    return clusters
 
 
-# 动态生成绝不与用户输入冲突的占位符哨兵对，彻底杜绝输入自带 \ue000 等字符伪造占位符
-def _allocate_sentinel_pair(source: str) -> tuple[str, str]:
-    open_tok = _pick_sentinel(source, 0xE000, 0xF000, "\ue000TGPHA")
-    close_tok = _pick_sentinel(source, 0xF000, 0xF900, "\ue001TGPHZ")
-    return open_tok, close_tok
-
-
-# 单次渲染上下文内的防撞占位符表：把已生成的合法 HTML 节点封印起来，阻断后续正则误改与标签交叉
+# 单次渲染防撞占位符表：动态挑选输入中不存在的起止哨兵，阻断伪造、哨兵泄露与标签交叉
 class _PlaceholderStore:
-    # 基于原始文本动态分配防撞起止哨兵并预编译单遍还原正则
+    # 基于原始文本动态分配私用区起止哨兵（耗尽时回退递增令牌）
     def __init__(self, source: str) -> None:
-        self._open, self._close = _allocate_sentinel_pair(source)
+        self._open = next((chr(c) for c in range(0xE000, 0xF000) if chr(c) not in source), "")
+        if not self._open:
+            self._open = next(f"\ue000TGPHA{i}" for i in range(len(source) + 1) if f"\ue000TGPHA{i}" not in source)
+        self._close = next((chr(c) for c in range(0xF000, 0xF900) if chr(c) not in source), "")
+        if not self._close:
+            self._close = next(f"\ue001TGPHZ{i}" for i in range(len(source) + 1) if f"\ue001TGPHZ{i}" not in source)
         self._items: list[str] = []
-        self._pattern = re.compile(
-            re.escape(self._open) + r"(\d+)" + re.escape(self._close)
-        )
+        self._pattern = re.compile(re.escape(self._open) + r"(\d+)" + re.escape(self._close))
 
-    # 存储一个最终态 HTML 片段并返回占位符令牌
+    # 存储最终态 HTML 片段并返回占位符令牌
     def store(self, html_fragment: str) -> str:
-        idx = len(self._items)
         self._items.append(html_fragment)
-        return f"{self._open}{idx}{self._close}"
+        return f"{self._open}{len(self._items) - 1}{self._close}"
 
-    # 单遍无回扫还原文本中的全部占位符（回调返回值不再被二次扫描，免疫递归注入）
+    # 单遍无回扫还原文本中的全部占位符
     def restore(self, text: str) -> str:
-        if not self._items or self._open not in text:
-            return text
-        return self._pattern.sub(lambda m: self._items[int(m.group(1))], text)
+        return self._pattern.sub(lambda m: self._items[int(m.group(1))], text) if (self._items and self._open in text) else text
 
 
-# 校验链接 URL 是否属于严格协议白名单（拒绝控制字符、空白以及 javascript:/data:/file: 等协议）
-def _is_safe_url(raw_url: str) -> bool:
-    if not raw_url:
+# 校验链接 URL 是否属于严格协议白名单且不含哨兵、空白、控制符或未编码非法字符
+def _is_safe_url(raw_url: str, store: _PlaceholderStore) -> bool:
+    if not raw_url or store._open in raw_url or store._close in raw_url:
         return False
-    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_url):
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F or ch in _FORBIDDEN_URL_CHARS for ch in raw_url):
         return False
     lower = raw_url.lower()
     for scheme in _ALLOWED_URL_SCHEMES:
@@ -166,66 +148,11 @@ def _is_safe_url(raw_url: str) -> bool:
             rest = raw_url[len(scheme) :]
             if not rest:
                 return False
-            if scheme in {"http://", "https://"}:
-                host = rest.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
-                return bool(host)
-            return True
+            return bool(rest.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]) if scheme in {"http://", "https://"} else True
     return False
 
 
-# 从指定起点查找与起始反引号长度精确匹配的闭合反引号索引（前后不可紧贴额外反引号），未找到返回 -1
-def _find_matching_backticks(text: str, start: int, tick_len: int) -> int:
-    pos = start
-    n = len(text)
-    while pos < n:
-        if text[pos] == "`":
-            end = pos
-            while end < n and text[end] == "`":
-                end += 1
-            if (end - pos) == tick_len:
-                return pos
-            pos = end
-        else:
-            pos += 1
-    return -1
-
-
-# 扫描单行内的反引号行内代码片段（支持单/双/多反引号精确配对与 CommonMark 首尾单空格剥离），替换为占位符
-def _extract_inline_code(text: str, store: _PlaceholderStore) -> str:
-    if "`" not in text:
-        return text
-    out: list[str] = []
-    i = 0
-    n = len(text)
-    while i < n:
-        if text[i] != "`":
-            out.append(text[i])
-            i += 1
-            continue
-        run_end = i
-        while run_end < n and text[run_end] == "`":
-            run_end += 1
-        tick_len = run_end - i
-        close_start = _find_matching_backticks(text, run_end, tick_len)
-        if close_start == -1:
-            out.append(text[i:run_end])
-            i = run_end
-            continue
-        code_body = text[run_end:close_start]
-        if (
-            len(code_body) >= 2
-            and code_body.startswith(" ")
-            and code_body.endswith(" ")
-            and code_body.strip(" ")
-        ):
-            code_body = code_body[1:-1]
-        escaped = html.escape(code_body, quote=False)
-        out.append(store.store(f"<code>{escaped}</code>"))
-        i = close_start + tick_len
-    return "".join(out)
-
-
-# 解析 `[label](url)` 中括号起点的 URL（支持维基百科式平衡圆括号、尖括号包裹与可选标题），返回 (url, 闭合右括号后索引)
+# 解析 `[label](url)` 括号内 URL（支持平衡圆括号、\( \) 反转义、尖括号与可选标题）
 def _parse_link_destination(text: str, open_paren_idx: int) -> tuple[str, int] | None:
     n = len(text)
     pos = open_paren_idx + 1
@@ -233,82 +160,34 @@ def _parse_link_destination(text: str, open_paren_idx: int) -> tuple[str, int] |
         pos += 1
     if pos >= n:
         return None
-
-    # 支持 `<https://example.com/a(b)>` 尖括号目标形式
     if text[pos] == "<":
-        close_angle = text.find(">", pos + 1)
-        if close_angle == -1 or "\n" in text[pos:close_angle]:
-            return None
-        url = text[pos + 1 : close_angle].strip()
-        tail = close_angle + 1
-        while tail < n and text[tail] in {" ", "\t"}:
-            tail += 1
-        if tail < n and text[tail] == ")":
-            return url, tail + 1
-        return None
-
-    start = pos
-    paren_depth = 0
-    url_end = -1
-    while pos < n:
+        end_ang = text.find(">", pos + 1)
+        tail = _LINK_TITLE_CLOSE_RE.match(text, end_ang + 1) if (end_ang != -1 and "\n" not in text[pos:end_ang]) else None
+        return (text[pos + 1 : end_ang].strip(), tail.end()) if tail is not None else None
+    chars, depth = [], 0
+    while pos < n and text[pos] != "\n":
         ch = text[pos]
-        if ch == "\n":
-            return None
-        if ch == "\\":
-            if pos + 1 < n and text[pos + 1] in {"(", ")", "\\"}:
-                pos += 2
-                continue
+        if ch == "\\" and pos + 1 < n and text[pos + 1] in {"(", ")"}:
+            chars.append(text[pos + 1])
+            pos += 2
+            continue
         if ch == "(":
-            paren_depth += 1
-            pos += 1
-            continue
-        if ch == ")":
-            if paren_depth == 0:
-                url = text[start:pos].strip()
-                return url, pos + 1
-            paren_depth -= 1
-            pos += 1
-            continue
-        if ch in {" ", "\t"} and paren_depth == 0:
-            url_end = pos
-            break
+            depth += 1
+        elif ch == ")":
+            if depth == 0:
+                return "".join(chars).strip(), pos + 1
+            depth -= 1
+        elif ch in {" ", "\t"} and depth == 0:
+            tail = _LINK_TITLE_CLOSE_RE.match(text, pos)
+            return ("".join(chars).strip(), tail.end()) if tail is not None else None
+        chars.append(ch)
         pos += 1
-
-    if url_end == -1:
-        return None
-
-    # 允许链接后附带可选标题，如 `[label](https://example.com "title")`
-    url = text[start:url_end].strip()
-    rest = url_end
-    while rest < n and text[rest] in {" ", "\t"}:
-        rest += 1
-    if rest < n and text[rest] == ")":
-        return url, rest + 1
-    if rest < n and text[rest] in {'"', "'"}:
-        quote_ch = text[rest]
-        rest += 1
-        while rest < n and text[rest] != quote_ch:
-            if text[rest] == "\n":
-                return None
-            if text[rest] == "\\" and rest + 1 < n:
-                rest += 2
-                continue
-            rest += 1
-        if rest >= n:
-            return None
-        rest += 1
-        while rest < n and text[rest] in {" ", "\t"}:
-            rest += 1
-        if rest < n and text[rest] == ")":
-            return url, rest + 1
     return None
 
 
-# 扫描 `[label]` 方括号段：允许非链接嵌套方括号（如 `[WIP]`），遇到内嵌链接 `](` 时放弃外层避免嵌套 <a>
-def _find_label_close(text: str, open_bracket_idx: int) -> int:
-    depth = 1
-    pos = open_bracket_idx + 1
-    n = len(text)
+# 查找 `[label]` 闭合右方括号：支持非链接嵌套方括号，遇内嵌链接 `](` 则放弃外层防嵌套 <a>
+def _find_label_close(text: str, open_idx: int) -> int:
+    depth, pos, n = 1, open_idx + 1, len(text)
     while pos < n:
         ch = text[pos]
         if ch == "\n":
@@ -321,7 +200,6 @@ def _find_label_close(text: str, open_bracket_idx: int) -> int:
         elif ch == "]":
             if depth == 1:
                 return pos
-            # 内层 `]` 紧跟 `(` 说明内部已是一个链接，按 CommonMark 放弃外层链接匹配
             if pos + 1 < n and text[pos + 1] == "(":
                 return -1
             depth -= 1
@@ -329,7 +207,7 @@ def _find_label_close(text: str, open_bracket_idx: int) -> int:
     return -1
 
 
-# 仅对已提取行内代码且不含链接的文本执行 HTML 转义与行内样式（加粗/斜体/删除线），杜绝标签交叉
+# 对不含链接的文本执行 HTML 转义与递归封印行内样式，结构上杜绝交叉 HTML 标签
 def _apply_emphasis_and_escape(
     text: str,
     store: _PlaceholderStore,
@@ -339,895 +217,583 @@ def _apply_emphasis_and_escape(
 ) -> str:
     work = text if already_escaped else html.escape(text, quote=False)
 
-    # 递归渲染匹配到的样式内部并立刻用占位符封印，使后续正则无法跨越已闭合标签
-    def _seal(inner: str, open_tag: str, close_tag: str, extra_disabled: set[str]) -> str:
-        rendered_inner = _apply_emphasis_and_escape(
-            inner,
-            store,
-            already_escaped=True,
-            disabled=disabled | extra_disabled,
-        )
-        final_inner = store.restore(rendered_inner)
-        return store.store(f"{open_tag}{final_inner}{close_tag}")
+    # 递归渲染样式内部并立即封印为占位符，阻断后续正则跨标签匹配
+    def _seal(inner: str, open_tag: str, close_tag: str, extra: frozenset[str]) -> str:
+        rendered = _apply_emphasis_and_escape(inner, store, already_escaped=True, disabled=disabled | extra)
+        return store.store(f"{open_tag}{store.restore(rendered)}{close_tag}")
 
-    if "bold" not in disabled and "italic" not in disabled and "***" in work:
-        work = _TRIPLE_STAR_RE.sub(
-            lambda m: _seal(m.group(1), "<b><i>", "</i></b>", {"bold", "italic"}),
-            work,
-        )
+    for flag, trigger, pattern, open_tag, close_tag, extra in _EMPHASIS_RULES:
+        if (flag == "triple" and ("bold" in disabled or "italic" in disabled)) or (flag != "triple" and flag in disabled):
+            continue
+        if trigger in work:
+            work = pattern.sub(lambda m, o=open_tag, c=close_tag, e=extra: _seal(m.group(1), o, c, e), work)
+        if flag == "bold" and "__" in work:
+            # 跳过常见 Python 双下划线魔术名与紧跟左括号的方法调用，保留普通 __粗体__
+            def _sub_under(match: re.Match[str]) -> str:
+                inner = match.group(1)
+                if inner in _PYTHON_DUNDER_NAMES or (match.end() < len(work) and work[match.end()] == "("):
+                    return match.group(0)
+                return _seal(inner, "<b>", "</b>", frozenset({"bold"}))
 
-    if "bold" not in disabled and "**" in work:
-        work = _DOUBLE_STAR_RE.sub(
-            lambda m: _seal(m.group(1), "<b>", "</b>", {"bold"}),
-            work,
-        )
-
-    if "bold" not in disabled and "__" in work:
-        # 跳过 Python 常见 dunder 标识符及紧跟左括号的方法调用，保留普通 __粗体__
-        def _replace_double_under(match: re.Match[str]) -> str:
-            inner = match.group(1)
-            end_pos = match.end()
-            if inner in _PYTHON_DUNDER_NAMES:
-                return match.group(0)
-            if end_pos < len(work) and work[end_pos] == "(":
-                return match.group(0)
-            return _seal(inner, "<b>", "</b>", {"bold"})
-
-        work = _DOUBLE_UNDER_RE.sub(_replace_double_under, work)
-
-    if "strike" not in disabled and "~~" in work:
-        work = _STRIKE_RE.sub(
-            lambda m: _seal(m.group(1), "<s>", "</s>", {"strike"}),
-            work,
-        )
-
-    if "italic" not in disabled and "*" in work:
-        work = _SINGLE_STAR_RE.sub(
-            lambda m: _seal(m.group(1), "<i>", "</i>", {"italic"}),
-            work,
-        )
-
-    if "italic" not in disabled and "_" in work:
-        work = _SINGLE_UNDER_RE.sub(
-            lambda m: _seal(m.group(1), "<i>", "</i>", {"italic"}),
-            work,
-        )
-
+            work = _DOUBLE_UNDER_RE.sub(_sub_under, work)
     return work
 
 
-# 提取并转换 `[label](url)` 与 `![alt](url)`（白名单校验协议，拒绝非法协议并退回转义纯文本）
+# 提取 `[label](url)` 与 `![alt](url)`（拒绝非白名单或含哨兵 URL 并还原内部代码，绝不泄露哨兵）
 def _extract_links(text: str, store: _PlaceholderStore) -> str:
     if "[" not in text or "](" not in text:
         return text
     out: list[str] = []
-    i = 0
-    n = len(text)
+    i, n = 0, len(text)
     while i < n:
-        is_image = text[i] == "!" and i + 1 < n and text[i + 1] == "["
-        if not is_image and text[i] != "[":
+        is_img = text[i] == "!" and i + 1 < n and text[i + 1] == "["
+        if not is_img and text[i] != "[":
             out.append(text[i])
             i += 1
             continue
-        bracket_start = i + 1 if is_image else i
-        bracket_end = _find_label_close(text, bracket_start)
-        if bracket_end == -1 or bracket_end + 1 >= n or text[bracket_end + 1] != "(":
-            out.append(text[i])
-            i += 1
-            continue
-        dest = _parse_link_destination(text, bracket_end + 1)
+        b_start = i + 1 if is_img else i
+        b_end = _find_label_close(text, b_start)
+        dest = _parse_link_destination(text, b_end + 1) if (b_end != -1 and b_end + 1 < n and text[b_end + 1] == "(") else None
         if dest is None:
             out.append(text[i])
             i += 1
             continue
         raw_url, next_idx = dest
-        raw_label = text[bracket_start + 1 : bracket_end]
-        if not _is_safe_url(raw_url):
-            # 非白名单协议（javascript:/data:/file: 等）退回转义纯文本，严禁生成 <a> 标签
-            raw_literal = text[i:next_idx]
-            escaped_literal = store.restore(html.escape(raw_literal, quote=False))
-            out.append(store.store(escaped_literal))
+        if not _is_safe_url(raw_url, store):
+            out.append(store.store(store.restore(html.escape(text[i:next_idx], quote=False))))
             i = next_idx
             continue
-        safe_href = html.escape(raw_url, quote=True)
-        if raw_label.strip():
-            rendered_label = _apply_emphasis_and_escape(raw_label, store)
-            label_html = store.restore(rendered_label)
-        else:
-            label_html = html.escape(raw_url, quote=False)
-        out.append(store.store(f'<a href="{safe_href}">{label_html}</a>'))
+        raw_label = text[b_start + 1 : b_end]
+        label_html = (
+            store.restore(_apply_emphasis_and_escape(raw_label, store))
+            if raw_label.strip()
+            else html.escape(raw_url, quote=False)
+        )
+        out.append(store.store(f'<a href="{html.escape(raw_url, quote=True)}">{label_html}</a>'))
         i = next_idx
     return "".join(out)
 
 
-# 执行完整五步防撞占位符行内渲染管线：行内代码 -> 链接/图片 -> HTML 转义 -> 粗体/删除线/斜体 -> 还原占位符
+# 执行五步防撞占位符行内渲染管线：行内代码 -> 链接/图片 -> HTML 转义 -> 行内样式 -> 还原占位符
 def _render_inline(text: str) -> str:
     if not text:
         return ""
     store = _PlaceholderStore(text)
-    step1 = _extract_inline_code(text, store)
-    step2 = _extract_links(step1, store)
-    step3_4 = _apply_emphasis_and_escape(step2, store)
-    return store.restore(step3_4)
+    if "`" in text:
+        # 提取单/双/多反引号行内代码片段为 <code> 占位符（遵循 CommonMark 首尾单空格剥离）
+        def _sub_code(match: re.Match[str]) -> str:
+            body = match.group(2)
+            if len(body) >= 2 and body.startswith(" ") and body.endswith(" ") and body.strip(" "):
+                body = body[1:-1]
+            return store.store(f"<code>{html.escape(body, quote=False)}</code>")
+
+        text = _INLINE_CODE_RE.sub(_sub_code, text)
+    return store.restore(_apply_emphasis_and_escape(_extract_links(text, store), store))
 
 
-# 为整段已渲染 HTML 安全包裹单层 <b>...</b>，剥离内部冗余 <b>/</b> 防止产生 <b><b> 双层嵌套
+# 安全包裹单层 <b>...</b>，剥离内部冗余 <b>/</b> 防止双层嵌套
 def _wrap_bold(rendered_html: str) -> str:
-    if not rendered_html:
-        return ""
     cleaned = _BOLD_TAG_RE.sub("", rendered_html)
-    if not cleaned:
-        return ""
-    return f"<b>{cleaned}</b>"
+    return f"<b>{cleaned}</b>" if cleaned else ""
 
 
-# 拆分 Markdown 表格单行单元格：支持转义 \| 与单/双反引号行内代码内的竖线不误拆列
-def _split_table_row(line: str) -> list[str]:
+# 判定单行是否为合法围栏代码块起点（反引号围栏 info 不得含反引号），返回 (围栏串, info)
+def _match_fence_open(line: str) -> tuple[str, str] | None:
+    match = _FENCE_OPEN_RE.match(line)
+    if match is None or (match.group(1)[0] == "`" and "`" in match.group(2)):
+        return None
+    return match.group(1), match.group(2)
+
+
+# 单源表格行扫描器：复用行内代码正则拆分单元格并报告是否含未转义竖线（支持 \| 与 `a|b`）
+def _scan_table_row(line: str) -> tuple[list[str], bool]:
     stripped = line.strip()
     if not stripped:
-        return []
+        return [], False
     cells: list[str] = []
     buf: list[str] = []
-    i = 0
-    n = len(stripped)
-    in_code_ticks = 0
-    had_leading_pipe = False
-    had_trailing_pipe = False
-
-    while i < n:
-        ch = stripped[i]
-        if in_code_ticks == 0 and ch == "\\" and i + 1 < n and stripped[i + 1] == "|":
+    last, n = 0, len(stripped)
+    has_pipe = ended_with_pipe = False
+    for m in _TABLE_TOKEN_RE.finditer(stripped):
+        if m.start() > last:
+            buf.append(stripped[last : m.start()])
+        tok = m.group(0)
+        if tok == r"\|":
             buf.append("|")
-            i += 2
-            continue
-        if ch == "`":
-            run_end = i
-            while run_end < n and stripped[run_end] == "`":
-                run_end += 1
-            tick_len = run_end - i
-            if in_code_ticks == 0:
-                if _find_matching_backticks(stripped, run_end, tick_len) != -1:
-                    in_code_ticks = tick_len
-            elif tick_len == in_code_ticks:
-                in_code_ticks = 0
-            buf.append(stripped[i:run_end])
-            i = run_end
-            continue
-        if in_code_ticks == 0 and ch == "|":
-            if i == 0 and not buf and not cells:
-                had_leading_pipe = True
-                i += 1
-                continue
-            if i == n - 1:
-                had_trailing_pipe = True
-                i += 1
-                continue
-            cells.append("".join(buf).strip())
-            buf.clear()
-            i += 1
-            continue
-        buf.append(ch)
-        i += 1
-
-    if buf or had_trailing_pipe or (not had_leading_pipe and cells):
-        if buf or not had_trailing_pipe:
-            cells.append("".join(buf).strip())
-        elif had_trailing_pipe and not cells:
-            cells.append("")
-    return cells
+        elif tok == "|":
+            has_pipe = True
+            if not (m.start() == 0 and not buf and not cells):
+                ended_with_pipe = m.end() == n
+                cells.append("".join(buf).strip())
+                buf.clear()
+        else:
+            buf.append(tok)
+        last = m.end()
+    if last < n:
+        buf.append(stripped[last:])
+    if buf or not ended_with_pipe:
+        cells.append("".join(buf).strip())
+    return cells, has_pipe
 
 
-# 判断某行是否包含未转义且不在行内代码中的竖线分隔符（用于识别表格起止）
-def _has_unescaped_table_pipe(line: str) -> bool:
-    i = 0
-    n = len(line)
-    in_code_ticks = 0
-    while i < n:
-        ch = line[i]
-        if in_code_ticks == 0 and ch == "\\" and i + 1 < n and line[i + 1] == "|":
-            i += 2
-            continue
-        if ch == "`":
-            run_end = i
-            while run_end < n and line[run_end] == "`":
-                run_end += 1
-            tick_len = run_end - i
-            if in_code_ticks == 0:
-                if _find_matching_backticks(line, run_end, tick_len) != -1:
-                    in_code_ticks = tick_len
-            elif tick_len == in_code_ticks:
-                in_code_ticks = 0
-            i = run_end
-            continue
-        if in_code_ticks == 0 and ch == "|":
-            return True
-        i += 1
-    return False
-
-
-# 判断相邻两行是否构成合法 Markdown 表格头（表头行 + 全列匹配 :?-{1,}:? 的分隔行）
-def _try_parse_table_header(
-    header_line: str,
-    sep_line: str,
-) -> tuple[str, ...] | None:
-    if not _has_unescaped_table_pipe(header_line) or not _has_unescaped_table_pipe(sep_line):
+# 判定相邻两行是否构成合法 Markdown 表格头（列数一致且分隔行全列匹配 :?-{1,}:?）
+def _try_parse_table_header(header_line: str, sep_line: str) -> tuple[str, ...] | None:
+    h_cells, h_pipe = _scan_table_row(header_line)
+    s_cells, s_pipe = _scan_table_row(sep_line)
+    if not h_pipe or not s_pipe or not h_cells or len(h_cells) != len(s_cells):
         return None
-    header_cells = _split_table_row(header_line)
-    sep_cells = _split_table_row(sep_line)
-    if not header_cells or len(header_cells) != len(sep_cells):
+    if len(s_cells) == 1 and not (header_line.strip().startswith("|") or header_line.strip().endswith("|")):
         return None
-    if len(sep_cells) == 1 and not (
-        header_line.strip().startswith("|") or header_line.strip().endswith("|")
-    ):
-        return None
-    if not all(_TABLE_SEP_CELL_RE.fullmatch(cell) for cell in sep_cells):
-        return None
-    return tuple(header_cells)
+    return tuple(h_cells) if all(_TABLE_SEP_CELL_RE.fullmatch(c) for c in s_cells) else None
 
 
-# 归一化单行列表项为带层级项目符号或复选框（☑/☐）的 Telegram HTML 行
+# 判定第 idx 行是否为独立块级语法起点（供段落与表格边界复用）
+def _is_block_start(lines: list[str], idx: int, *, include_list: bool = True) -> bool:
+    cand = lines[idx]
+    if _match_fence_open(cand) or _HR_RE.match(cand) or _HEADING_RE.match(cand) or _QUOTE_RE.match(cand):
+        return True
+    if include_list and (_UL_RE.match(cand) or _OL_RE.match(cand)):
+        return True
+    return idx + 1 < len(lines) and _try_parse_table_header(cand, lines[idx + 1]) is not None
+
+
+# 渲染单行列表项（支持顶层 •、缩进嵌套   ◦、复选框 ☑/☐ 与有序列表）
 def _render_list_line(line: str) -> str:
-    ul_match = _UL_RE.match(line)
-    if ul_match is not None:
-        indent_raw, _, body = ul_match.groups()
-        indent_spaces = len(indent_raw.replace("\t", "  "))
-        depth = indent_spaces // 2
-        cb_match = _CHECKBOX_RE.match(body)
-        if cb_match is not None:
-            mark = "☑" if cb_match.group(1).lower() == "x" else "☐"
-            rest = cb_match.group(2) or ""
-            prefix = ("  " * depth) + mark
-            rendered = _render_inline(rest)
+    if (ul_m := _UL_RE.match(line)) is not None:
+        indent, _, body = ul_m.groups()
+        depth = len(indent.replace("\t", "  ")) // 2
+        if (cb_m := _CHECKBOX_RE.match(body)) is not None:
+            prefix = ("  " * depth) + ("☑" if cb_m.group(1).lower() == "x" else "☐")
+            rendered = _render_inline(cb_m.group(2) or "")
             return f"{prefix} {rendered}" if rendered else prefix
-        bullet = "• " if depth == 0 else ("  " * depth) + "◦ "
-        return f"{bullet}{_render_inline(body)}"
-
-    ol_match = _OL_RE.match(line)
-    if ol_match is not None:
-        indent_raw, num, body = ol_match.groups()
-        indent_spaces = len(indent_raw.replace("\t", "  "))
-        prefix = ("  " * (indent_spaces // 2)) + f"{num}. "
-        return f"{prefix}{_render_inline(body)}"
-
+        return f"{'• ' if depth == 0 else ('  ' * depth) + '◦ '}{_render_inline(body)}"
+    if (ol_m := _OL_RE.match(line)) is not None:
+        indent, num, body = ol_m.groups()
+        return f"{'  ' * (len(indent.replace('\t', '  ')) // 2)}{num}. {_render_inline(body)}"
     return _render_inline(line)
 
 
-# 渲染单行标题（剥离可选尾部 #+ 装饰符并防双层 <b><b>）
+# 渲染单行标题（剥离可选尾部 #+ 装饰并防双层 <b><b>）
 def _render_heading_line(line: str) -> str:
     match = _HEADING_RE.match(line)
     if match is None:
         return _render_inline(line)
-    raw_title = match.group(1).strip()
-    cleaned_title = _TRAILING_HASH_RE.sub("", raw_title).strip()
-    if cleaned_title and set(cleaned_title) == {"#"}:
-        cleaned_title = ""
-    if not cleaned_title:
-        return ""
-    return _wrap_bold(_render_inline(cleaned_title))
+    cleaned = _TRAILING_HASH_RE.sub("", match.group(1).strip()).strip()
+    return _wrap_bold(_render_inline(cleaned)) if (cleaned and set(cleaned) != {"#"}) else ""
 
 
-# 将整个 Markdown 文本拆解为有序逻辑块序列，保留相邻块之间的自然换行分隔
+# 将 Markdown 全文拆解为有序逻辑块序列，保留块间自然换行分隔
 def _parse_markdown_blocks(markdown_text: str) -> list[_MarkdownBlock]:
-    normalized = markdown_text.replace("\r\n", "\n").replace("\r", "\n")
-    raw_lines = normalized.split("\n")
+    lines = markdown_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     blocks: list[_MarkdownBlock] = []
-    i = 0
-    n = len(raw_lines)
-    pending_blank = False
+    i, n, pending_blank = 0, len(lines), False
 
-    # 计算当前块与前一个已产出块之间的自然分隔符
-    def _consume_sep() -> str:
+    # 消费并返回当前块与前块之间的自然分隔符
+    def _sep() -> str:
         nonlocal pending_blank
-        if not blocks:
-            pending_blank = False
-            return ""
-        sep = "\n\n" if pending_blank else "\n"
+        sep = "" if not blocks else ("\n\n" if pending_blank else "\n")
         pending_blank = False
         return sep
 
     while i < n:
-        line = raw_lines[i]
+        line = lines[i]
         if not line.strip():
             pending_blank = True
             i += 1
             continue
-
-        # 1) 围栏代码块（```lang 或 ~~~lang，容忍 EOF 未闭合围栏）
-        fence_match = _FENCE_OPEN_RE.match(line)
-        if fence_match is not None:
-            fence_seq, info = fence_match.groups()
-            fence_char = fence_seq[0]
-            # CommonMark 规则：反引号围栏的 info 字符串不可含反引号（否则属于单行行内代码）
-            if not (fence_char == "`" and "`" in info):
-                sep = _consume_sep()
-                lang_token = info.strip().split()[0] if info.strip() else ""
-                valid_lang = lang_token if _CODE_LANG_RE.fullmatch(lang_token) else ""
-                close_re = re.compile(
-                    rf"^[ \t]{{0,3}}{re.escape(fence_char)}{{{len(fence_seq)},}}[ \t]*$"
-                )
-                code_lines: list[str] = []
+        if (fence := _match_fence_open(line)) is not None:
+            seq, info = fence
+            lang_tok = info.strip().split()[0] if info.strip() else ""
+            close_re = re.compile(rf"^[ \t]{{0,3}}{re.escape(seq[0])}{{{len(seq)},}}[ \t]*$")
+            code_lines: list[str] = []
+            i += 1
+            while i < n and not close_re.match(lines[i]):
+                code_lines.append(lines[i])
                 i += 1
-                while i < n and not close_re.match(raw_lines[i]):
-                    code_lines.append(raw_lines[i])
-                    i += 1
-                if i < n:
-                    i += 1
-                blocks.append(
-                    _MarkdownBlock(
-                        kind="code",
-                        lines=tuple(code_lines),
-                        sep_before=sep,
-                        lang=valid_lang,
-                    )
-                )
-                continue
-
-        # 2) Markdown 表格（表头行 + 分隔行 + 0 或多行数据）
-        if i + 1 < n:
-            headers = _try_parse_table_header(line, raw_lines[i + 1])
-            if headers is not None:
-                sep = _consume_sep()
-                table_raw_lines = [line, raw_lines[i + 1]]
-                data_rows: list[tuple[str, ...]] = []
-                i += 2
-                while i < n:
-                    cand = raw_lines[i]
-                    if not cand.strip():
-                        break
-                    if (
-                        _FENCE_OPEN_RE.match(cand) is not None
-                        or _HEADING_RE.match(cand) is not None
-                        or _QUOTE_RE.match(cand) is not None
-                        or _HR_RE.match(cand) is not None
-                    ):
-                        break
-                    if not _has_unescaped_table_pipe(cand):
-                        break
-                    row_cells = _split_table_row(cand)
-                    if len(row_cells) < len(headers):
-                        row_cells.extend([""] * (len(headers) - len(row_cells)))
-                    data_rows.append(tuple(row_cells))
-                    table_raw_lines.append(cand)
-                    i += 1
-                blocks.append(
-                    _MarkdownBlock(
-                        kind="table",
-                        lines=tuple(table_raw_lines),
-                        sep_before=sep,
-                        headers=headers,
-                        rows=tuple(data_rows),
-                    )
-                )
-                continue
-
-        # 3) 独立分割线（须置于无序列表之前，避免 * * * 或 - - - 被误认成列表）
-        if _HR_RE.match(line) is not None:
-            blocks.append(_MarkdownBlock(kind="hr", lines=(line,), sep_before=_consume_sep()))
-            i += 1
-            continue
-
-        # 4) 标题（#{1,6}）
-        if _HEADING_RE.match(line) is not None:
-            blocks.append(
-                _MarkdownBlock(kind="heading", lines=(line,), sep_before=_consume_sep())
-            )
-            i += 1
-            continue
-
-        # 5) 引用块（合并连续 > 行）
-        if _QUOTE_RE.match(line) is not None:
-            sep = _consume_sep()
-            quote_lines: list[str] = []
-            while i < n:
-                q_match = _QUOTE_RE.match(raw_lines[i])
-                if q_match is None:
+            i = min(n, i + 1)
+            blocks.append(_MarkdownBlock("code", tuple(code_lines), _sep(), lang=lang_tok if _CODE_LANG_RE.fullmatch(lang_tok) else ""))
+        elif i + 1 < n and (headers := _try_parse_table_header(line, lines[i + 1])) is not None:
+            raw_table, rows = [line, lines[i + 1]], []
+            i += 2
+            while i < n and lines[i].strip() and not _is_block_start(lines, i, include_list=False):
+                cells, has_pipe = _scan_table_row(lines[i])
+                if not has_pipe:
                     break
-                quote_lines.append(q_match.group(1))
+                if len(cells) < len(headers):
+                    cells.extend([""] * (len(headers) - len(cells)))
+                rows.append(tuple(cells))
+                raw_table.append(lines[i])
                 i += 1
-            blocks.append(
-                _MarkdownBlock(kind="quote", lines=tuple(quote_lines), sep_before=sep)
-            )
-            continue
-
-        # 6) 无序/有序列表块
-        if _UL_RE.match(line) is not None or _OL_RE.match(line) is not None:
-            sep = _consume_sep()
-            list_lines: list[str] = []
-            while i < n:
-                cand = raw_lines[i]
-                if not cand.strip():
-                    break
-                if _HR_RE.match(cand) is not None:
-                    break
-                if _UL_RE.match(cand) is not None or _OL_RE.match(cand) is not None:
-                    list_lines.append(cand)
-                    i += 1
-                else:
-                    break
-            blocks.append(
-                _MarkdownBlock(kind="list", lines=tuple(list_lines), sep_before=sep)
-            )
-            continue
-
-        # 7) 普通段落（直到空行或其他块级语法起点）
-        sep = _consume_sep()
-        para_lines: list[str] = []
-        while i < n:
-            cand = raw_lines[i]
-            if not cand.strip():
-                break
-            if para_lines and (
-                _FENCE_OPEN_RE.match(cand) is not None
-                or _HR_RE.match(cand) is not None
-                or _HEADING_RE.match(cand) is not None
-                or _QUOTE_RE.match(cand) is not None
-                or _UL_RE.match(cand) is not None
-                or _OL_RE.match(cand) is not None
-                or (i + 1 < n and _try_parse_table_header(cand, raw_lines[i + 1]) is not None)
-            ):
-                break
-            para_lines.append(cand)
+            blocks.append(_MarkdownBlock("table", tuple(raw_table), _sep(), headers=headers, rows=tuple(rows)))
+        elif _HR_RE.match(line):
+            blocks.append(_MarkdownBlock("hr", (line,), _sep()))
             i += 1
-        blocks.append(
-            _MarkdownBlock(kind="paragraph", lines=tuple(para_lines), sep_before=sep)
-        )
-
+        elif _HEADING_RE.match(line):
+            blocks.append(_MarkdownBlock("heading", (line,), _sep()))
+            i += 1
+        elif _QUOTE_RE.match(line):
+            q_lines: list[str] = []
+            while i < n and (q_m := _QUOTE_RE.match(lines[i])) is not None:
+                q_lines.append(q_m.group(1))
+                i += 1
+            blocks.append(_MarkdownBlock("quote", tuple(q_lines), _sep()))
+        elif _UL_RE.match(line) or _OL_RE.match(line):
+            l_lines: list[str] = []
+            while i < n and lines[i].strip() and not _HR_RE.match(lines[i]) and (_UL_RE.match(lines[i]) or _OL_RE.match(lines[i])):
+                l_lines.append(lines[i])
+                i += 1
+            blocks.append(_MarkdownBlock("list", tuple(l_lines), _sep()))
+        else:
+            p_lines: list[str] = []
+            while i < n and lines[i].strip() and (not p_lines or not _is_block_start(lines, i)):
+                p_lines.append(lines[i])
+                i += 1
+            blocks.append(_MarkdownBlock("paragraph", tuple(p_lines), _sep()))
     return blocks
 
 
-# 渲染引用块单行内容（剥离额外嵌套 >，并支持引用内标题、列表、分割线与行内语法，杜绝嵌套 <blockquote>）
-def _render_quote_inner_line(raw_line: str) -> str:
-    clean = raw_line
-    while True:
-        nested = _QUOTE_RE.match(clean)
-        if nested is None:
-            break
-        clean = nested.group(1)
-    if not clean.strip():
-        return ""
-    if _HR_RE.match(clean) is not None:
-        return _HR_LINE
-    if _HEADING_RE.match(clean) is not None:
-        return _render_heading_line(clean)
-    if _UL_RE.match(clean) is not None or _OL_RE.match(clean) is not None:
-        return _render_list_line(clean)
-    return _render_inline(clean)
+# 渲染引用块内部行列表：剥离多余嵌套 >，引用内围栏代码块仅纯文本 HTML 转义（不解析行内 Markdown）
+def _render_quote_inner_lines(lines: tuple[str, ...]) -> list[tuple[str, str]]:
+    out: list[tuple[str, str]] = []
+    fence_close_re: re.Pattern[str] | None = None
+    for raw_line in lines:
+        clean = raw_line
+        while (nested := _QUOTE_RE.match(clean)) is not None:
+            clean = nested.group(1)
+        plain = f"> {clean}" if clean else ">"
+        if fence_close_re is not None:
+            if fence_close_re.match(clean):
+                fence_close_re = None
+            else:
+                out.append((html.escape(clean, quote=False), plain))
+            continue
+        if (fence := _match_fence_open(clean)) is not None:
+            seq = fence[0]
+            fence_close_re = re.compile(rf"^[ \t]{{0,3}}{re.escape(seq[0])}{{{len(seq)},}}[ \t]*$")
+            continue
+        rendered = (
+            ""
+            if not clean.strip()
+            else _HR_LINE
+            if _HR_RE.match(clean)
+            else _render_heading_line(clean)
+            if _HEADING_RE.match(clean)
+            else _render_list_line(clean)
+            if (_UL_RE.match(clean) or _OL_RE.match(clean))
+            else _render_inline(clean)
+        )
+        out.append((rendered, plain))
+    while out and not out[0][0]:
+        out.pop(0)
+    while out and not out[-1][0]:
+        out.pop()
+    return out
 
 
-# 判断 3+ 列表的第 0 列是否为序号/排名列（表头命中排名词集，或全部数据行第 0 列均为纯数字序号）
-def _is_rank_column(headers: tuple[str, ...], rows: tuple[tuple[str, ...], ...]) -> bool:
-    header0 = headers[0].strip().strip("*_").strip().lower() if headers else ""
-    if header0 in _RANK_HEADERS:
-        return True
+# 将 Markdown 表格转换为卡片 HTML 列表与条目间分隔符（1/2 列保留多余列，3+ 列自动识别序号列）
+def _render_table_cards(headers: tuple[str, ...], rows: tuple[tuple[str, ...], ...]) -> tuple[list[str], str]:
     if not rows:
-        return False
-    return all(
-        _RANK_CELL_RE.fullmatch(row[0].strip().strip("*_").strip()) is not None
-        for row in rows
-    )
+        hdrs = [_wrap_bold(_render_inline(h)) for h in headers if h.strip()]
+        return ([" | ".join(hdrs)] if hdrs else []), "\n"
 
-
-# 将 Markdown 表格转换为按条目拆分的可读卡片列表，返回 (卡片 HTML 列表, 条目间分隔符)
-def _render_table_cards(
-    headers: tuple[str, ...],
-    rows: tuple[tuple[str, ...], ...],
-) -> tuple[list[str], str]:
-    num_cols = len(headers)
-    if not rows:
-        rendered_headers = [_wrap_bold(_render_inline(h)) for h in headers if h.strip()]
-        return ([" | ".join(rendered_headers)] if rendered_headers else []), "\n"
-
-    if num_cols == 1:
-        items = [f"• {_render_inline(row[0])}" for row in rows if row and row[0].strip()]
+    if len(headers) <= 2:
+        items: list[str] = []
+        for row in rows:
+            if len(headers) == 1:
+                parts = [_render_inline(c.strip()) for c in row if c.strip()]
+                if parts:
+                    items.append(f"• {' | '.join(parts)}")
+                continue
+            c0, extras = (row[0].strip() if row else ""), [c.strip() for c in row[1:] if c.strip()]
+            if not c0 and not extras:
+                continue
+            c0_h = _wrap_bold(_render_inline(c0)) if c0 else ""
+            c1_h = " | ".join(_render_inline(p) for p in extras)
+            items.append(f"• {c0_h}：{c1_h}" if (c0_h and c1_h) else f"• {c0_h or c1_h}")
         return items, "\n"
 
-    if num_cols == 2:
-        items_2: list[str] = []
-        for row in rows:
-            c0 = row[0].strip() if len(row) > 0 else ""
-            c1 = row[1].strip() if len(row) > 1 else ""
-            if not c0 and not c1:
-                continue
-            c0_html = _wrap_bold(_render_inline(c0)) if c0 else ""
-            c1_html = _render_inline(c1) if c1 else ""
-            if c0_html and c1_html:
-                items_2.append(f"• {c0_html}：{c1_html}")
-            elif c0_html:
-                items_2.append(f"• {c0_html}")
-            else:
-                items_2.append(f"• {c1_html}")
-        return items_2, "\n"
-
-    is_rank = _is_rank_column(headers, rows)
+    header0 = headers[0].strip().strip("*_").strip().lower()
+    is_rank = (header0 in _RANK_HEADERS) or all(
+        _RANK_CELL_RE.fullmatch(row[0].strip().strip("*_").strip()) is not None for row in rows
+    )
     header_htmls = [_render_inline(h.strip()) if h.strip() else "" for h in headers]
     cards: list[str] = []
-
     for row in rows:
         card_lines: list[str] = []
         if is_rank:
-            raw_rank = row[0].strip() if len(row) > 0 else ""
-            raw_title = row[1].strip() if len(row) > 1 else ""
-            rank_norm = _BOLD_TAG_RE.sub("", _render_inline(raw_rank)).rstrip(".)").strip()
-            title_html = _render_inline(raw_title) if raw_title else ""
-            if rank_norm and title_html:
-                card_lines.append(_wrap_bold(f"{rank_norm}. {title_html}"))
-            elif title_html:
-                card_lines.append(_wrap_bold(title_html))
-            elif rank_norm:
-                card_lines.append(_wrap_bold(rank_norm))
+            rank_norm = _BOLD_TAG_RE.sub("", _render_inline(row[0].strip())).rstrip(".)").strip()
+            title_h = _render_inline(row[1].strip()) if len(row) > 1 and row[1].strip() else ""
+            head = f"{rank_norm}. {title_h}" if (rank_norm and title_h) else (title_h or rank_norm)
+            if head:
+                card_lines.append(_wrap_bold(head))
             start_col = 2
         else:
-            raw_head = row[0].strip() if len(row) > 0 else ""
-            if raw_head:
-                card_lines.append(_wrap_bold(_render_inline(raw_head)))
+            if row and row[0].strip():
+                card_lines.append(_wrap_bold(_render_inline(row[0].strip())))
             start_col = 1
-
-        for col_idx in range(start_col, len(row)):
-            raw_cell = row[col_idx].strip()
-            if not raw_cell:
-                continue
-            cell_html = _render_inline(raw_cell)
-            hdr_html = header_htmls[col_idx] if col_idx < len(header_htmls) else ""
-            if hdr_html:
-                card_lines.append(f"• {hdr_html}：{cell_html}")
-            else:
-                card_lines.append(f"• {cell_html}")
-
+        for idx in range(start_col, len(row)):
+            if cell := row[idx].strip():
+                hdr = header_htmls[idx] if idx < len(header_htmls) else ""
+                card_lines.append(f"• {hdr}：{_render_inline(cell)}" if hdr else f"• {_render_inline(cell)}")
         if card_lines:
             cards.append("\n".join(card_lines))
-
     return cards, "\n\n"
 
 
-# 渲染单个 Markdown 逻辑块为合法 Telegram HTML 字符串
-def _render_block_html(block: _MarkdownBlock) -> str:
-    if block.kind == "code":
-        code_body = html.escape("\n".join(block.lines), quote=False)
-        if block.lang:
-            return f'<pre><code class="language-{block.lang}">{code_body}</code></pre>'
-        return f"<pre><code>{code_body}</code></pre>"
-    if block.kind == "table":
-        cards, joiner = _render_table_cards(block.headers, block.rows)
-        return joiner.join(cards)
-    if block.kind == "hr":
-        return _HR_LINE
-    if block.kind == "heading":
-        return _render_heading_line(block.lines[0])
-    if block.kind == "quote":
-        rendered_lines = [_render_quote_inner_line(line) for line in block.lines]
-        inner = "\n".join(rendered_lines).strip("\n")
-        return f"<blockquote>{inner}</blockquote>" if inner else ""
-    if block.kind == "list":
-        return "\n".join(_render_list_line(line) for line in block.lines)
-    return "\n".join(_render_inline(line) for line in block.lines)
-
-
-# 将 Markdown 全文转换为严格闭合且仅含 Telegram 支持标签子集的 HTML 文本
-def markdown_to_telegram_html(text: str) -> str:
-    if not text or not text.strip():
-        return ""
-    blocks = _parse_markdown_blocks(text)
-    out: list[str] = []
-    for block in blocks:
-        rendered = _render_block_html(block)
-        if not rendered:
-            continue
-        if out:
-            out.append(block.sep_before or "\n")
-        out.append(rendered)
-    return "".join(out)
-
-
-# 清理 HTML 切分边界可能残留的空标签对（如 <b></b>），保持分块整洁合法
+# 剥离可能产生的空标签对（如 <b></b>），确保零空标签输出
 def _strip_empty_tags(fragment: str) -> str:
-    prev = fragment
-    while True:
-        cleaned = _EMPTY_TAG_PAIR_RE.sub("", prev)
-        if cleaned == prev:
-            return cleaned
-        prev = cleaned
+    while (cleaned := _EMPTY_TAG_PAIR_RE.sub("", fragment)) != fragment:
+        fragment = cleaned
+    return fragment
 
 
-# 将超长单行合法 Telegram HTML 按 max_len 安全切分，自动闭合与重开活动标签且绝不腰斩标签或 HTML 实体
-def _split_html_atom(html_text: str, max_len: int) -> list[tuple[str, str]]:
-    if not html_text:
+# 按 UTF-16 限额基于字素簇安全切分纯文本，复用 _pack_chunks 同步产出可选 HTML 转义版（不劈断复合 emoji）
+def _split_utf16_clusters(text: str, max_len: int, *, escape_html: bool) -> list[tuple[str, str]]:
+    units: list[tuple[str, str, str]] = []
+    for cluster in _iter_grapheme_clusters(text):
+        out_c = html.escape(cluster, quote=False) if escape_html else cluster
+        if utf16_len(out_c) <= max_len:
+            units.append(("", out_c, cluster))
+        else:
+            units.extend(("", html.escape(ch, quote=False) if escape_html else ch, ch) for ch in cluster)
+    return _pack_chunks(units, max_html_len=max_len, max_plain_len=max_len, default_sep="")
+
+
+# 将纯文本按 UTF-16 限额安全切分为非空纯文本列表（供 400 纯文本兜底复用，不劈断复合 emoji）
+def split_plain_utf16(text: str, max_len: int = TELEGRAM_MAX_MESSAGE_LEN) -> list[str]:
+    limit = require_positive_int(max_len, "max_len")
+    clean = text.strip()
+    if not clean:
         return []
-    plain_full = _html_to_plain(html_text)
-    if len(html_text) <= max_len and len(plain_full) <= max_len:
-        return [(html_text, plain_full)]
+    if utf16_len(clean) <= limit:
+        return [clean]
+    return [piece.strip() for _, piece in _split_utf16_clusters(clean, limit, escape_html=False) if piece.strip()]
 
-    tokens = _HTML_TOKEN_RE.findall(html_text)
+
+# 仅对单个超出 max_len 的 <a href="..."> 局部降级为 `label (url)`，保留完整 URL 且零破坏同行其余格式
+def _degrade_oversized_anchors(html_text: str, max_len: int) -> str:
+    if "<a " not in html_text:
+        return html_text
+
+    # 局部替换无法装入 max_len 的超长 <a> 节点（预留外层闭合标签余量 16）
+    def _replace(match: re.Match[str]) -> str:
+        escaped_href, inner_html = match.group(1), match.group(2)
+        if utf16_len(f'<a href="{escaped_href}">') + len("</a>") + 16 < max_len:
+            return match.group(0)
+        raw_url = html.unescape(escaped_href)
+        safe_url = html.escape(raw_url, quote=False)
+        return safe_url if strip_telegram_html_to_plain(inner_html) == raw_url else f"{inner_html} ({safe_url})"
+
+    return _ANCHOR_RE.sub(_replace, html_text)
+
+
+# 将单行合法 Telegram HTML 按 UTF-16 max_len 标签与字素簇感知切分，自动闭合与重开活动标签
+def _split_html_atom(html_text: str, max_len: int) -> list[tuple[str, str]]:
+    prepared = _strip_empty_tags(_degrade_oversized_anchors(html_text, max_len))
+    plain_full = strip_telegram_html_to_plain(prepared)
+    if not prepared or not plain_full.strip():
+        return []
+    if utf16_len(prepared) <= max_len and utf16_len(plain_full) <= max_len:
+        return [(prepared, plain_full)]
+
+    tokens: list[str] = []
+    for raw_tok in _HTML_TOKEN_RE.findall(prepared):
+        tokens.extend([raw_tok] if raw_tok.startswith(("<", "&")) else _iter_grapheme_clusters(raw_tok))
+
     chunks: list[tuple[str, str]] = []
     stack: list[tuple[str, str]] = []
     buf: list[str] = []
-    buf_len = 0
+    buf_u16 = 0
 
-    # 生成当前活跃标签栈对应的闭合尾串
-    def _close_suffix() -> str:
-        return "".join(f"</{name}>" for name, _ in reversed(stack))
-
-    # 生成当前活跃标签栈对应的重开头串
-    def _reopen_prefix() -> str:
-        return "".join(open_tag for _, open_tag in stack)
-
-    # 切出当前已累积缓冲并补齐闭合标签，随后用重开标签初始化下一块
+    # 闭合当前活跃标签并提交可见文本非空的分块，随后用重开标签初始化下一块
     def _flush() -> None:
-        nonlocal buf, buf_len
+        nonlocal buf, buf_u16
         if not buf:
             return
-        piece = _strip_empty_tags("".join(buf) + _close_suffix())
-        if piece:
-            piece_plain = _html_to_plain(piece)
-            chunks.append((piece, piece_plain))
-        reopen = _reopen_prefix()
-        buf = [reopen] if reopen else []
-        buf_len = len(reopen)
+        piece = _strip_empty_tags("".join(buf) + "".join(f"</{n}>" for n, _ in reversed(stack)))
+        piece_p = strip_telegram_html_to_plain(piece)
+        if piece and piece_p.strip():
+            chunks.append((piece, piece_p))
+        reopen = "".join(o for _, o in stack)
+        buf, buf_u16 = ([reopen] if reopen else []), utf16_len(reopen)
 
     for tok in tokens:
-        if tok.startswith("</"):
-            close_m = _CLOSE_TAG_NAME_RE.match(tok)
-            if close_m is not None:
-                # 闭合标签长度已被当前 _close_suffix() 计入预算，直接落入缓冲并出栈不会增加总长
-                buf.append(tok)
-                buf_len += len(tok)
-                if stack and stack[-1][0] == close_m.group(1):
-                    stack.pop()
-                continue
-
-        if tok.startswith("<") and not tok.startswith("</"):
-            open_m = _OPEN_TAG_NAME_RE.match(tok)
-            if open_m is not None:
-                tag_name = open_m.group(1)
-                close_len = len(f"</{tag_name}>")
-                needed = len(tok) + close_len + len(_close_suffix())
-                # 极端小 max_len 或超长 href 导致重开前缀+当前开闭标签已占满限额时，退化为安全转义纯文本硬切
-                if len(_reopen_prefix()) + needed >= max_len:
-                    return _split_escaped_plain(plain_full, max_len)
-                if buf and buf_len + needed >= max_len:
-                    _flush()
-                buf.append(tok)
-                buf_len += len(tok)
-                stack.append((tag_name, tok))
-                continue
-
-        close_len = len(_close_suffix())
-        if buf_len + len(tok) + close_len > max_len:
-            if not buf or (len(buf) == 1 and buf_len == len(_reopen_prefix())):
-                # 当前活跃标签头尾已占满限额，改按转义纯文本安全切分保底不超限
-                return _split_escaped_plain(plain_full, max_len)
+        if tok.startswith("</") and (c_m := _CLOSE_TAG_NAME_RE.match(tok)) is not None:
+            buf.append(tok)
+            buf_u16 += utf16_len(tok)
+            if stack and stack[-1][0] == c_m.group(1):
+                stack.pop()
+            continue
+        close_u16 = sum(len(n) + 3 for n, _ in stack)
+        reopen_u16 = sum(utf16_len(o) for _, o in stack)
+        if tok.startswith("<") and (o_m := _OPEN_TAG_NAME_RE.match(tok)) is not None:
+            tag_name = o_m.group(1)
+            needed = utf16_len(tok) + len(tag_name) + 3 + close_u16
+            if reopen_u16 + needed >= max_len:
+                return _split_utf16_clusters(plain_full, max_len, escape_html=True)
+            if buf and buf_u16 + needed >= max_len:
+                _flush()
+            buf.append(tok)
+            buf_u16 += utf16_len(tok)
+            stack.append((tag_name, tok))
+            continue
+        tok_u16 = utf16_len(tok)
+        if buf_u16 + tok_u16 + close_u16 > max_len:
+            if not buf or (len(buf) == 1 and buf_u16 == reopen_u16):
+                return _split_utf16_clusters(plain_full, max_len, escape_html=True)
             _flush()
-            if buf_len + len(tok) + len(_close_suffix()) > max_len:
-                return _split_escaped_plain(plain_full, max_len)
+            if buf_u16 + tok_u16 + close_u16 > max_len:
+                return _split_utf16_clusters(plain_full, max_len, escape_html=True)
         buf.append(tok)
-        buf_len += len(tok)
-
+        buf_u16 += tok_u16
     _flush()
     return chunks
 
 
-# 将纯文本逐字符做 HTML 转义并按 max_len 硬切，保证绝不劈断实体且双形态均 <= max_len
-def _split_escaped_plain(plain_text: str, max_len: int) -> list[tuple[str, str]]:
-    chunks: list[tuple[str, str]] = []
-    html_buf: list[str] = []
-    plain_buf: list[str] = []
-    html_len = 0
-    for ch in plain_text:
-        esc = html.escape(ch, quote=False)
-        if html_buf and html_len + len(esc) > max_len:
-            chunks.append(("".join(html_buf), "".join(plain_buf)))
-            html_buf = []
-            plain_buf = []
-            html_len = 0
-        if len(esc) > max_len:
-            # 极罕见 max_len < 5 兜底，仅确保不无限循环
-            chunks.append((ch[:max_len], ch[:max_len]))
-            continue
-        html_buf.append(esc)
-        plain_buf.append(ch)
-        html_len += len(esc)
-    if html_buf:
-        chunks.append(("".join(html_buf), "".join(plain_buf)))
-    return chunks
-
-
-# 将超大围栏代码块按行（超长单行按转义后长度硬切）拆分为多个各自闭合的 <pre><code> 块
-def _split_code_block(block: _MarkdownBlock, max_len: int) -> list[tuple[str, str]]:
-    open_tag = f'<pre><code class="language-{block.lang}">' if block.lang else "<pre><code>"
-    close_tag = "</code></pre>"
-    if len(open_tag) + len(close_tag) >= max_len:
-        open_tag = "<pre><code>"
-    if len(open_tag) + len(close_tag) >= max_len:
-        return _split_escaped_plain("\n".join(block.lines), max_len)
-
-    budget = max_len - len(open_tag) - len(close_tag)
-    chunks: list[tuple[str, str]] = []
-    cur_esc: list[str] = []
-    cur_raw: list[str] = []
-    cur_esc_len = 0
-
-    # 提交当前已打包的代码行片段
-    def _emit_current() -> None:
-        nonlocal cur_esc, cur_raw, cur_esc_len
-        if not cur_esc:
-            return
-        chunks.append((f"{open_tag}{''.join(cur_esc)}{close_tag}", "".join(cur_raw)))
-        cur_esc = []
-        cur_raw = []
-        cur_esc_len = 0
-
-    # 按字符硬切单条超长代码行，避免切断 HTML 转义实体
-    def _append_oversized_line(raw_line: str) -> None:
-        _emit_current()
-        for esc_sub, raw_sub in _split_escaped_plain(raw_line, budget):
-            chunks.append((f"{open_tag}{esc_sub}{close_tag}", raw_sub))
-
-    if not block.lines:
-        return [(f"{open_tag}{close_tag}", "")]
-
-    for line in block.lines:
-        esc_line = html.escape(line, quote=False)
-        if len(esc_line) > budget:
-            _append_oversized_line(line)
-            continue
-        sep_len = 1 if cur_esc else 0
-        if cur_esc and cur_esc_len + sep_len + len(esc_line) > budget:
-            _emit_current()
-            sep_len = 0
-        if sep_len:
-            cur_esc.append("\n")
-            cur_raw.append("\n")
-            cur_esc_len += 1
-        cur_esc.append(esc_line)
-        cur_raw.append(line)
-        cur_esc_len += len(esc_line)
-
-    _emit_current()
-    return chunks
-
-
-# 将超大引用块按行安全切分，使每一块都包裹在独立闭合的 <blockquote>...</blockquote> 内
-def _split_quote_block(block: _MarkdownBlock, max_len: int) -> list[tuple[str, str]]:
-    open_tag = "<blockquote>"
-    close_tag = "</blockquote>"
-    if len(open_tag) + len(close_tag) >= max_len:
-        inner_html = "\n".join(_render_quote_inner_line(line) for line in block.lines).strip("\n")
-        return _split_html_atom(inner_html, max_len)
-
-    budget = max_len - len(open_tag) - len(close_tag)
-    atom_lines: list[tuple[str, str]] = []
-    for raw_line in block.lines:
-        rendered = _render_quote_inner_line(raw_line)
-        plain_line = f"> {raw_line}" if raw_line else ">"
-        if len(rendered) <= budget and len(plain_line) <= max_len:
-            atom_lines.append((rendered, plain_line))
-        else:
-            for sub_html, sub_plain in _split_html_atom(rendered, budget):
-                prefixed_plain = f"> {sub_plain}" if len(sub_plain) + 2 <= max_len else sub_plain
-                atom_lines.append((sub_html, prefixed_plain))
-
-    packed = _pack_pairs(atom_lines, sep="\n", max_html_len=budget, max_plain_len=max_len)
-    result: list[tuple[str, str]] = []
-    for html_body, plain_body in packed:
-        stripped = html_body.strip("\n")
-        if stripped:
-            result.append((f"{open_tag}{stripped}{close_tag}", plain_body))
-    return result
-
-
-# 将任意原子 (html, plain) 条目列表按双形态长度上限贪心装箱
-def _pack_pairs(
-    items: list[tuple[str, str]],
+# 单一 O(N) UTF-16 双形态贪心装箱原语：统一服务于字素簇切分、代码块、引用块、表格与顶层分块
+def _pack_chunks(
+    items: list[tuple[str, str, str]],
     *,
-    sep: str,
     max_html_len: int,
     max_plain_len: int,
+    default_sep: str = "\n",
 ) -> list[tuple[str, str]]:
     packed: list[tuple[str, str]] = []
-    cur_h = ""
-    cur_p = ""
-    for item_h, item_p in items:
+    h_parts: list[str] = []
+    p_parts: list[str] = []
+    h_u16 = p_u16 = 0
+    for sep, item_h, item_p in items:
         if not item_h and not item_p:
             continue
-        if not cur_h:
-            cur_h = item_h
-            cur_p = item_p
+        ih, ip = utf16_len(item_h), utf16_len(item_p)
+        if not h_parts:
+            h_parts, p_parts, h_u16, p_u16 = [item_h], [item_p], ih, ip
             continue
-        cand_h = f"{cur_h}{sep}{item_h}"
-        cand_p = f"{cur_p}{sep}{item_p}"
-        if len(cand_h) <= max_html_len and len(cand_p) <= max_plain_len:
-            cur_h = cand_h
-            cur_p = cand_p
+        joiner = sep or default_sep
+        j_len = utf16_len(joiner)
+        if h_u16 + j_len + ih <= max_html_len and p_u16 + j_len + ip <= max_plain_len:
+            h_parts.extend((joiner, item_h) if joiner else (item_h,))
+            p_parts.extend((joiner, item_p) if joiner else (item_p,))
+            h_u16 += j_len + ih
+            p_u16 += j_len + ip
         else:
-            packed.append((cur_h, cur_p))
-            cur_h = item_h
-            cur_p = item_p
-    if cur_h or cur_p:
-        packed.append((cur_h, cur_p))
+            packed.append(("".join(h_parts), "".join(p_parts)))
+            h_parts, p_parts, h_u16, p_u16 = [item_h], [item_p], ih, ip
+    if h_parts:
+        packed.append(("".join(h_parts), "".join(p_parts)))
     return packed
 
 
-# 将单个 Markdown 块渲染为一组满足 len(html)<=max_len 且 len(plain)<=max_len 的安全子块
-def _block_to_safe_pieces(block: _MarkdownBlock, max_len: int) -> list[tuple[str, str, str]]:
-    full_html = _render_block_html(block)
-    if not full_html:
+# 将带外层容器标签的块（<pre><code> 或 <blockquote>）按 UTF-16 限额安全装箱并包裹闭合标签
+def _pack_wrapped_block(
+    sep_before: str,
+    open_tag: str,
+    close_tag: str,
+    inner_lines: list[tuple[str, str]],
+    max_len: int | None,
+    *,
+    is_code: bool,
+) -> list[tuple[str, str, str]]:
+    if not inner_lines:
         return []
-    full_plain = "\n".join(block.lines)
-    if len(full_html) <= max_len and len(full_plain) <= max_len:
-        return [(block.sep_before, full_html, full_plain)]
+    if max_len is None:
+        body_h, body_p = "\n".join(h for h, _ in inner_lines), "\n".join(p for _, p in inner_lines)
+        visible = body_p if is_code else strip_telegram_html_to_plain(body_h)
+        return [(sep_before, f"{open_tag}{body_h}{close_tag}", body_p)] if visible.strip() else []
+    if is_code and utf16_len(open_tag) + len(close_tag) >= max_len:
+        open_tag = "<pre><code>"
+    if utf16_len(open_tag) + len(close_tag) >= max_len:
+        full_src = "\n".join(p if is_code else h for h, p in inner_lines)
+        split = _split_utf16_clusters(full_src, max_len, escape_html=True) if is_code else _split_html_atom(full_src, max_len)
+        return [(sep_before if idx == 0 else "\n", h, p) for idx, (h, p) in enumerate(split) if p.strip()]
 
+    budget = max_len - utf16_len(open_tag) - len(close_tag)
+    atoms: list[tuple[str, str, str]] = []
+    for line_h, line_p in inner_lines:
+        if utf16_len(line_h) <= budget and utf16_len(line_p) <= max_len:
+            atoms.append(("\n", line_h, line_p))
+        elif is_code:
+            atoms.extend(("\n", esc, raw) for esc, raw in _split_utf16_clusters(line_p, budget, escape_html=True))
+        else:
+            atoms.extend(
+                ("\n", sh, f"> {sp}" if utf16_len(sp) + 2 <= max_len else sp)
+                for sh, sp in _split_html_atom(line_h, budget)
+            )
+    out: list[tuple[str, str, str]] = []
+    for idx, (h_body, p_body) in enumerate(_pack_chunks(atoms, max_html_len=budget, max_plain_len=max_len)):
+        clean_body = h_body if is_code else h_body.strip("\n")
+        if (p_body if is_code else strip_telegram_html_to_plain(clean_body)).strip():
+            out.append((sep_before if idx == 0 else "\n", f"{open_tag}{clean_body}{close_tag}", p_body))
+    return out
+
+
+# 单源块渲染器：max_len=None 时产出整块 HTML，否则按 UTF-16 限额安全拆分（零双轨重渲、零空标签）
+def _render_block_pieces(block: _MarkdownBlock, max_len: int | None) -> list[tuple[str, str, str]]:
     if block.kind == "code":
-        pieces = _split_code_block(block, max_len)
-        return [
-            (block.sep_before if idx == 0 else "\n", h, p)
-            for idx, (h, p) in enumerate(pieces)
-        ]
-
+        if not "\n".join(block.lines).strip():
+            return []
+        open_tag = f'<pre><code class="language-{block.lang}">' if block.lang else "<pre><code>"
+        return _pack_wrapped_block(
+            block.sep_before, open_tag, "</code></pre>",
+            [(html.escape(line, quote=False), line) for line in block.lines], max_len, is_code=True,
+        )
     if block.kind == "quote":
-        pieces = _split_quote_block(block, max_len)
-        return [
-            (block.sep_before if idx == 0 else "\n", h, p)
-            for idx, (h, p) in enumerate(pieces)
-        ]
+        return _pack_wrapped_block(
+            block.sep_before, "<blockquote>", "</blockquote>",
+            _render_quote_inner_lines(block.lines), max_len, is_code=False,
+        )
 
+    atoms: list[tuple[str, str, str]] = []
+    joiner = "\n"
     if block.kind == "table":
         cards, joiner = _render_table_cards(block.headers, block.rows)
-        card_atoms: list[tuple[str, str]] = []
         for card in cards:
-            card_plain = _html_to_plain(card)
-            if len(card) <= max_len and len(card_plain) <= max_len:
-                card_atoms.append((card, card_plain))
+            card_p = strip_telegram_html_to_plain(card)
+            if max_len is None or (utf16_len(card) <= max_len and utf16_len(card_p) <= max_len):
+                atoms.append((joiner, card, card_p))
             else:
-                line_atoms: list[tuple[str, str]] = []
-                for card_line in card.split("\n"):
-                    line_atoms.extend(_split_html_atom(card_line, max_len))
-                card_atoms.extend(
-                    _pack_pairs(
-                        line_atoms,
-                        sep="\n",
-                        max_html_len=max_len,
-                        max_plain_len=max_len,
-                    )
-                )
-        packed_cards = _pack_pairs(
-            card_atoms,
-            sep=joiner,
-            max_html_len=max_len,
-            max_plain_len=max_len,
-        )
-        return [
-            (block.sep_before if idx == 0 else joiner, h, p)
-            for idx, (h, p) in enumerate(packed_cards)
-        ]
+                for idx_l, c_line in enumerate(card.split("\n")):
+                    atoms.extend((joiner if idx_l == 0 else "\n", sh, sp) for sh, sp in _split_html_atom(c_line, max_len))
+    else:
+        for raw_line in block.lines:
+            rendered = (
+                _render_list_line(raw_line) if block.kind == "list"
+                else _render_heading_line(raw_line) if block.kind == "heading"
+                else _HR_LINE if block.kind == "hr"
+                else _render_inline(raw_line)
+            )
+            if not rendered or not strip_telegram_html_to_plain(rendered).strip():
+                continue
+            if max_len is None or (utf16_len(rendered) <= max_len and utf16_len(raw_line) <= max_len):
+                atoms.append(("\n", rendered, raw_line))
+            else:
+                atoms.extend(("\n", sh, sp) for sh, sp in _split_html_atom(rendered, max_len))
 
-    # 列表、段落、标题等按行拆分并对超长单行执行标签感知切分
-    line_pairs: list[tuple[str, str]] = []
-    for raw_line in block.lines:
-        if block.kind == "list":
-            rendered = _render_list_line(raw_line)
-        elif block.kind == "heading":
-            rendered = _render_heading_line(raw_line)
-        elif block.kind == "hr":
-            rendered = _HR_LINE
-        else:
-            rendered = _render_inline(raw_line)
-        if len(rendered) <= max_len and len(raw_line) <= max_len:
-            line_pairs.append((rendered, raw_line))
-        else:
-            line_pairs.extend(_split_html_atom(rendered, max_len))
-
-    packed_lines = _pack_pairs(
-        line_pairs,
-        sep="\n",
-        max_html_len=max_len,
-        max_plain_len=max_len,
-    )
+    if not atoms:
+        return []
+    if max_len is None:
+        return [(block.sep_before, joiner.join(h for _, h, _ in atoms), joiner.join(p for _, _, p in atoms))]
     return [
-        (block.sep_before if idx == 0 else "\n", h, p)
-        for idx, (h, p) in enumerate(packed_lines)
+        (block.sep_before if idx == 0 else joiner, h, p)
+        for idx, (h, p) in enumerate(_pack_chunks(atoms, max_html_len=max_len, max_plain_len=max_len))
     ]
 
 
-# 将 Markdown 正文按逻辑块渲染并贪心装箱为 <= max_len 的 (html_chunk, plain_chunk) 序列，并在末尾智能附带可选脚注
+# 将 Markdown 全文转换为严格闭合、零空标签且仅含 Telegram 支持标签子集的 HTML 文本
+def markdown_to_telegram_html(text: str) -> str:
+    if not text or not text.strip():
+        return ""
+    out: list[str] = []
+    for block in _parse_markdown_blocks(text):
+        for sep, rendered, _ in _render_block_pieces(block, max_len=None):
+            if rendered:
+                if out:
+                    out.append(sep or "\n")
+                out.append(rendered)
+    return "".join(out)
+
+
+# 将 Markdown 正文按逻辑块渲染并按 UTF-16 max_len 装箱为 (html_chunk, plain_chunk) 序列，末尾智能附带可选脚注
 def render_telegram_html_chunks(
     markdown_text: str,
     *,
@@ -1236,117 +802,81 @@ def render_telegram_html_chunks(
     footer_plain: str = "",
 ) -> list[tuple[str, str]]:
     limit = require_positive_int(max_len, "max_len")
+    if limit < MIN_TELEGRAM_CHUNK_LEN:
+        raise ValueError(f"max_len 必须是不小于 {MIN_TELEGRAM_CHUNK_LEN} 的正整数。")
     if not markdown_text or not markdown_text.strip():
         return []
 
-    blocks = _parse_markdown_blocks(markdown_text)
     pieces: list[tuple[str, str, str]] = []
-    for block in blocks:
-        pieces.extend(_block_to_safe_pieces(block, limit))
+    for block in _parse_markdown_blocks(markdown_text):
+        pieces.extend(_render_block_pieces(block, max_len=limit))
 
     chunks: list[tuple[str, str]] = []
-    cur_html = ""
-    cur_plain = ""
-    for sep, piece_html, piece_plain in pieces:
-        if not piece_html:
-            continue
-        if not cur_html:
-            cur_html = piece_html
-            cur_plain = piece_plain
-            continue
-        joiner = sep or "\n"
-        cand_html = f"{cur_html}{joiner}{piece_html}"
-        cand_plain = f"{cur_plain}{joiner}{piece_plain}"
-        if len(cand_html) <= limit and len(cand_plain) <= limit:
-            cur_html = cand_html
-            cur_plain = cand_plain
-        else:
-            chunks.append((cur_html, cur_plain))
-            cur_html = piece_html
-            cur_plain = piece_plain
-    if cur_html:
-        chunks.append((cur_html, cur_plain))
-
+    for h_chunk, p_chunk in _pack_chunks(pieces, max_html_len=limit, max_plain_len=limit):
+        clean_h = _strip_empty_tags(h_chunk)
+        visible = strip_telegram_html_to_plain(clean_h)
+        if clean_h and visible.strip():
+            chunks.append((clean_h, p_chunk if p_chunk.strip() else visible.strip()))
     if not chunks:
-        # 极端退化输入（如孤立 ">" 或空表头）渲染全空时仍回退转义原文，绝不静默吞掉非空回复
-        chunks = _split_escaped_plain(markdown_text.strip(), limit)
-    if not chunks:
-        return []
+        # 极端退化输入（如孤立 ">" 或空代码块 ```\n```）回退转义原文，绝不静默丢弃且零空标签
+        chunks = [
+            (h, p)
+            for h, p in _split_utf16_clusters(markdown_text.strip(), limit, escape_html=True)
+            if p.strip()
+        ]
 
-    clean_fh = footer_html.strip()
+    clean_fh = _strip_empty_tags(footer_html.strip())
     clean_fp = footer_plain.strip()
+    if clean_fh and not strip_telegram_html_to_plain(clean_fh).strip():
+        clean_fh = ""
     if not clean_fh and not clean_fp:
         return chunks
-    if clean_fh and not clean_fp:
-        clean_fp = _html_to_plain(clean_fh)
-    elif clean_fp and not clean_fh:
-        clean_fh = html.escape(clean_fp, quote=False)
+    clean_fp = clean_fp or strip_telegram_html_to_plain(clean_fh).strip()
+    clean_fh = clean_fh or html.escape(clean_fp, quote=False)
 
-    last_html, last_plain = chunks[-1]
-    cand_last_html = f"{last_html}\n\n{clean_fh}"
-    cand_last_plain = f"{last_plain}\n\n{clean_fp}"
-    if len(cand_last_html) <= limit and len(cand_last_plain) <= limit:
-        chunks[-1] = (cand_last_html, cand_last_plain)
-    elif len(clean_fh) <= limit and len(clean_fp) <= limit:
+    last_h, last_p = chunks[-1]
+    cand_h, cand_p = f"{last_h}\n\n{clean_fh}", f"{last_p}\n\n{clean_fp}"
+    if utf16_len(cand_h) <= limit and utf16_len(cand_p) <= limit:
+        chunks[-1] = (cand_h, cand_p)
+    elif utf16_len(clean_fh) <= limit and utf16_len(clean_fp) <= limit:
         chunks.append((clean_fh, clean_fp))
     else:
         chunks.extend(_split_html_atom(clean_fh, limit))
     return chunks
 
 
-# 严格解析可选非负整数计数（缺省/None 返回 0；遇到 bool、负数、非整数返回 None 标识非法）
-def _parse_optional_non_negative_int(raw: object) -> int | None:
+# 严格解析可选非负整数计数（缺省/None 返回 0；bool/负数/非整数返回 None）
+def _parse_non_negative_int(raw: object) -> int | None:
     if raw is None:
         return 0
-    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
-        return None
-    return raw
-
-
-# 严格解析可选非负有限浮点数命中率并夹紧至 [0.0, 1.0]（拒绝 bool、NaN、Inf 与负数）
-def _parse_optional_hit_rate(raw: object) -> float | None:
-    if raw is None or isinstance(raw, bool) or not isinstance(raw, (int, float)):
-        return None
-    val = float(raw)
-    if not math.isfinite(val) or val < 0.0:
-        return None
-    return min(1.0, val)
+    return raw if (isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0) else None
 
 
 # 将单轮对话缓存摘要格式化为精简单行 Token 消耗与缓存命中率脚注，返回 (html_footer, plain_footer)
 def format_turn_usage_footer(cache: Mapping[str, object] | None) -> tuple[str, str]:
     if not isinstance(cache, Mapping):
         return "", ""
-
-    prompt_tokens = _parse_optional_non_negative_int(cache.get("prompt_tokens"))
-    completion_tokens = _parse_optional_non_negative_int(cache.get("completion_tokens"))
-    if prompt_tokens is None or completion_tokens is None:
-        return "", ""
-    if prompt_tokens <= 0 and completion_tokens <= 0:
+    prompt_tokens = _parse_non_negative_int(cache.get("prompt_tokens"))
+    completion_tokens = _parse_non_negative_int(cache.get("completion_tokens"))
+    if prompt_tokens is None or completion_tokens is None or (prompt_tokens <= 0 and completion_tokens <= 0):
         return "", ""
 
     raw_calls = cache.get("llm_calls")
-    llm_calls = (
-        raw_calls
-        if isinstance(raw_calls, int) and not isinstance(raw_calls, bool) and raw_calls > 0
-        else 0
-    )
-    calls_part = f" · {llm_calls}次" if llm_calls > 1 else ""
-
+    calls_part = f" · {raw_calls}次" if (isinstance(raw_calls, int) and not isinstance(raw_calls, bool) and raw_calls > 1) else ""
     if prompt_tokens > 0:
         total = prompt_tokens + completion_tokens
-        hit_rate = _parse_optional_hit_rate(cache.get("server_cache_hit_rate"))
-        if hit_rate is None and "cached_tokens" in cache and cache.get("cached_tokens") is not None:
-            cached_tokens = _parse_optional_non_negative_int(cache.get("cached_tokens"))
-            if cached_tokens is not None:
-                hit_rate = min(cached_tokens, prompt_tokens) / prompt_tokens
+        raw_rate = cache.get("server_cache_hit_rate")
+        hit_rate: float | None = None
+        if isinstance(raw_rate, (int, float)) and not isinstance(raw_rate, bool):
+            val = float(raw_rate)
+            if math.isfinite(val) and val >= 0.0:
+                hit_rate = min(1.0, val) + 0.0
+        if hit_rate is None and cache.get("cached_tokens") is not None:
+            cached = _parse_non_negative_int(cache.get("cached_tokens"))
+            if cached is not None:
+                hit_rate = (min(cached, prompt_tokens) / prompt_tokens) + 0.0
         hit_str = f"{hit_rate * 100:.1f}%" if hit_rate is not None else "N/A"
-        plain_line = (
-            f"⚡ {total:,} tok（入 {prompt_tokens:,} / 出 {completion_tokens:,}{calls_part}）"
-            f"· 缓存 {hit_str}"
-        )
+        plain_line = f"⚡ {total:,} tok（入 {prompt_tokens:,} / 出 {completion_tokens:,}{calls_part}）· 缓存 {hit_str}"
     else:
         plain_line = f"⚡ {completion_tokens:,} tok（出 {completion_tokens:,}{calls_part}）"
-
-    html_line = f"<i>{html.escape(plain_line, quote=False)}</i>"
-    return html_line, plain_line
+    return f"<i>{html.escape(plain_line, quote=False)}</i>", plain_line
