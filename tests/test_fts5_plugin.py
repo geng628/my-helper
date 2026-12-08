@@ -360,27 +360,28 @@ def test_fts5_hierarchical_doc_line_fusion_ranks_cross_line_above_single_line_de
     mem_dir = data_dir / "memory"
     mem_dir.mkdir(parents=True)
 
-    # 正主文档（中性文件名与标题）：实体/年份与主题分散在相隔 10 行的不同正文行
+    # 正主文档（中性文件名与标题）：实体 Mercury/2026 与主题“容灾”分散在相隔 10 行的不同正文行，整篇覆盖 3/3 查询词
     padding = "\n".join(f"- 常规例会记录第 {i} 项：核对日常监控指标与告警阈值。" for i in range(1, 11))
     (mem_dir / "alpha_record.md").write_text(
         "# 年度项目纪要\n"
         "- [2026-08] Mercury 核心团队启动年度稳定性治理项目。\n"
         f"{padding}\n"
-        "- 最终结论：落地异地双活主备切换方案应对突发流量。\n",
+        "- 最终结论：落地异地容灾切换方案应对突发流量。\n",
         encoding="utf-8",
     )
-    # 干扰文档：标题与正文同句重叠命中“双活主备”（单行局部强度高于正主任意单行），但整篇缺 Mercury 与 2026
-    (mem_dir / "beta_manual.md").write_text(
-        "# 双活主备运维手册\n"
-        "- 异地双活主备切换方案是高可用演练的常见备选架构。\n"
-        "- 日常巡检需检查磁盘水位与备份任务。\n",
+    # 干扰文档（相近篇幅）：文件名与正文同句撞上“容灾”+2026（单行局部得分严格高于正主任意单行），但整篇缺稀有实体 Mercury
+    (mem_dir / "beta_容灾.md").write_text(
+        "# 通用运维手册\n"
+        "- 2026 演练模板：常规异地容灾检查清单与值班流程。\n"
+        f"{padding}\n",
         encoding="utf-8",
     )
-    # 填充背景文档使总块数 >= 10，走完整 BM25 门控与 IDF 路径
+    # 填充背景文档（filler_0 提及一次 Mercury 使 Mercury 与“容灾”DF 相同，保证纯单行下 beta 更高、两层融合下 alpha 胜出）
     for idx in range(5):
+        extra_note = "Mercury 周边模块例行巡检。" if idx == 0 else "检查数据库连接池与日志轮转。"
         (mem_dir / f"filler_{idx}.md").write_text(
             f"# 背景文档 {idx}\n"
-            f"- 常规记录 {idx}：检查数据库连接池与日志轮转。\n"
+            f"- 常规记录 {idx}：{extra_note}\n"
             f"- 常规记录 {idx} 补充：同步依赖版本与静态检查。\n",
             encoding="utf-8",
         )
@@ -388,12 +389,12 @@ def test_fts5_hierarchical_doc_line_fusion_ranks_cross_line_above_single_line_de
     retriever = FTS5Retriever()
     memory = MemoryStore(data_dir, create_dirs=False, retriever=retriever)
     try:
-        hits = memory.search_hits("Mercury 2026 双活主备", limit=5, today=date(2026, 11, 20))
+        hits = memory.search_hits("Mercury 2026 容灾", limit=5, today=date(2026, 11, 20))
         assert hits
         assert hits[0].path == "data/memory/alpha_record.md"
         # 单文件内合并两个非相邻互补窗口，同时包含实体/年份与主题结论
         assert "Mercury" in hits[0].snippet
-        assert "双活主备" in hits[0].snippet
+        assert "容灾" in hits[0].snippet
         assert "\n  ...\n" in hits[0].snippet
     finally:
         retriever.close()
@@ -492,6 +493,100 @@ def test_fts5_expired_lines_never_boost_doc_score_or_leak_into_merged_snippet(tm
         retriever.close()
 
 
+# 回归测试：过期行绝不污染微型语料活跃 chunk 计数门控、限时有效行与等价永久行同分、空目录彻底清理孤儿且超大文件走 MATCH 精准命中
+def test_fts5_active_chunk_gate_timed_parity_empty_dir_cleanup_and_large_file_match(tmp_path: Path) -> None:
+    from plugins.fts5_retriever import FTS5Config, FTS5Retriever
+
+    # 1. Must-Fix 1：2 条有效行 + 20 条已过期行，活跃 chunk 数 <10，应与物理删除过期行完全等值
+    d_gate = tmp_path / "gate"
+    (d_gate / "memory").mkdir(parents=True)
+    expired_bulk = "\n".join(f"- 过期噪音条目 {i} (until: 2026-06-01)" for i in range(20))
+    (d_gate / "memory" / "tiny.md").write_text(
+        f"# 微型笔记\n- alpha 有效事实一\n- alpha 有效事实二\n{expired_bulk}\n",
+        encoding="utf-8",
+    )
+    d_gate_clean = tmp_path / "gate_clean"
+    (d_gate_clean / "memory").mkdir(parents=True)
+    (d_gate_clean / "memory" / "tiny.md").write_text(
+        "# 微型笔记\n- alpha 有效事实一\n- alpha 有效事实二\n",
+        encoding="utf-8",
+    )
+    strict_cfg = FTS5Config(min_term_coverage=0.22, min_bm25_score=10.0)
+    r_gate, r_clean = FTS5Retriever(strict_cfg), FTS5Retriever(strict_cfg)
+    try:
+        h_exp = MemoryStore(d_gate, create_dirs=False, retriever=r_gate).search_hits(
+            "alpha oov1 oov2", limit=5, today=date(2026, 6, 2)
+        )
+        h_clean = MemoryStore(d_gate_clean, create_dirs=False, retriever=r_clean).search_hits(
+            "alpha oov1 oov2", limit=5, today=date(2026, 6, 2)
+        )
+        assert len(h_exp) == 1 and len(h_clean) == 1
+        assert h_exp[0].score == h_clean[0].score
+    finally:
+        r_gate.close()
+        r_clean.close()
+
+    # 2. Must-Fix 2a：目录内文件全删空后再次检索，必须彻底清理 SQLite 与内存文档级倒排孤儿
+    d_empty = tmp_path / "empty_cleanup"
+    (d_empty / "memory").mkdir(parents=True)
+    f_only = d_empty / "memory" / "only.md"
+    f_only.write_text("# 唯一笔记\n- perm_token 永久行\n- timed_token 限时行 (until: 2026-12-31)\n", encoding="utf-8")
+    r_empty = FTS5Retriever()
+    m_empty = MemoryStore(d_empty, create_dirs=False, retriever=r_empty)
+    try:
+        assert m_empty.search_hits("perm_token", limit=5, today=date(2026, 6, 2))
+        f_only.unlink()
+        assert m_empty.search_hits("perm_token", limit=5, today=date(2026, 6, 2)) == []
+        idx_obj = next(iter(r_empty._indices.values()))  # noqa: SLF001
+        assert idx_obj.fingerprints == {}
+        assert idx_obj.file_lines == {}
+        assert idx_obj.doc_entries == {}
+        assert idx_obj.term_to_perm_docs == {}
+        assert idx_obj.term_to_timed_docs == {}
+        assert idx_obj.conn.execute("SELECT COUNT(*) FROM chunks_meta").fetchone()[0] == 0
+    finally:
+        r_empty.close()
+
+    # 3. Must-Fix 2b：未过期限时行正文词与文件名重合时，不得与永久元数据补位叠加致 tf 翻倍
+    d_timed, d_perm = tmp_path / "timed_parity", tmp_path / "perm_parity"
+    (d_timed / "memory").mkdir(parents=True)
+    (d_perm / "memory").mkdir(parents=True)
+    (d_timed / "memory" / "hyperdrive_plan.md").write_text(
+        "# Plan\n- routine note\n- hyperdrive launch (until: 2026-12-31)\n", encoding="utf-8"
+    )
+    (d_perm / "memory" / "hyperdrive_plan.md").write_text(
+        "# Plan\n- routine note\n- hyperdrive launch\n", encoding="utf-8"
+    )
+    r_timed, r_perm = FTS5Retriever(), FTS5Retriever()
+    try:
+        ht = MemoryStore(d_timed, create_dirs=False, retriever=r_timed).search_hits(
+            "hyperdrive launch", limit=5, today=date(2026, 6, 2)
+        )
+        hp = MemoryStore(d_perm, create_dirs=False, retriever=r_perm).search_hits(
+            "hyperdrive launch", limit=5, today=date(2026, 6, 2)
+        )
+        assert ht and hp and ht[0].score == hp[0].score
+    finally:
+        r_timed.close()
+        r_perm.close()
+
+    # 4. Must-Fix 4：超 2000 行大文件自动走 FTS5 MATCH + LIMIT 分流路径并精准命中稀有词
+    d_big = tmp_path / "big_file"
+    (d_big / "memory").mkdir(parents=True)
+    big_lines = ["# Large Log"] + [f"- Line {i}: routine heartbeat ok." for i in range(1, 2400)]
+    big_lines[1800] = "- Line 1800: rareneedle deployed on cluster omega."
+    (d_big / "memory" / "huge.md").write_text("\n".join(big_lines) + "\n", encoding="utf-8")
+    r_big = FTS5Retriever()
+    try:
+        hb = MemoryStore(d_big, create_dirs=False, retriever=r_big).search_hits(
+            "rareneedle omega", limit=5, today=date(2026, 6, 2)
+        )
+        assert hb and hb[0].path == "data/memory/huge.md" and hb[0].line == 1801
+        assert "rareneedle" in hb[0].snippet
+    finally:
+        r_big.close()
+
+
 # 测试单文件严格仅占 1 个 Top-K 槽位，以及单文件内多高分窗口的互补选取、重叠区间合并与省略号分隔
 def test_fts5_single_slot_per_file_and_merged_multi_snippet_windows(tmp_path: Path) -> None:
     from plugins.fts5_retriever import FTS5Config, FTS5Retriever
@@ -580,7 +675,7 @@ def test_english_stemming_consistency_identifier_protection_and_zero_false_posit
     from personal_assistant.shared.text_search import tokenize_text
     from plugins.fts5_retriever import FTS5Retriever
 
-    # 1. 同族词形归一化一致（哑音 e、-ed/-ing、-ts/-rs 复数、常见派生与不规则动词）
+    # 1. 同族词形归一化一致（哑音 e、-ed/-ing、双元音/短双辅音保护、-ts/-rs 复数与基础不规则动词）
     equivalent_groups = [
         ("practice", "practices", "practiced", "practicing"),
         ("create", "creates", "created", "creating"),
@@ -594,14 +689,16 @@ def test_english_stemming_consistency_identifier_protection_and_zero_false_posit
         ("write", "writes", "wrote", "written", "writing"),
         ("choose", "chooses", "chose", "chosen", "choosing"),
         ("leave", "leaves", "left", "leaving"),
-        ("injure", "injured", "injuring", "injury", "injuries"),
-        ("expire", "expired", "expiring", "expiry"),
-        ("adopt", "adopted", "adopting", "adoption"),
-        ("organize", "organized", "organizing", "organization"),
+        ("injure", "injures", "injured", "injuring"),
+        ("see", "saw", "seen", "seeing"),
+        ("agree", "agreed", "agreeing"),
+        ("free", "freed", "freeing"),
+        ("add", "added", "adding"),
+        ("err", "erred", "erring"),
+        ("embed", "embedded", "embedding"),
         ("project", "projects"),
         ("user", "users"),
         ("server", "servers"),
-        ("agree", "agreed"),
         ("teach", "taught"),
         ("grow", "grew", "grown"),
         ("break", "broke", "broken"),
@@ -611,9 +708,14 @@ def test_english_stemming_consistency_identifier_protection_and_zero_false_posit
         assert all(len(s) == 1 for s in stems), f"词形组 {group} 分词长度异常：{stems}"
         assert len({s[0] for s in stems}) == 1, f"词形组 {group} 未归一化到同一词干：{stems}"
 
-    # 2. 保护代码标识符、短扩展名、-eed 原形词与易碰撞短词，绝不把 note/theme 误裁为停用词
-    for protected in ("macos", "js", "ts", "rs", "nodejs", "redis", "atlas", "status", "string", "spring", "speed", "need", "feed", "seed", "proceed"):
+    # 2. 保护代码标识符、协议名、短缩写、-eed 原形词与常见技术名词，绝不误伤或撞进停用词
+    for protected in (
+        "macos", "js", "ts", "rs", "nodejs", "redis", "atlas", "status", "https",
+        "string", "spring", "speed", "need", "feed", "seed", "proceed",
+        "exception", "subscription", "function", "led", "sat",
+    ):
         assert tokenize_text(protected, for_query=False) == [protected]
+    assert tokenize_text("https", for_query=True) != tokenize_text("http", for_query=True)
     assert tokenize_text("note noted noting", for_query=True) == ["note", "note", "note"]
     assert tokenize_text("theme themes", for_query=True) == ["theme", "theme"]
     assert tokenize_text("hope hoped", for_query=True) != tokenize_text("hop hopped", for_query=True)
@@ -628,7 +730,7 @@ def test_english_stemming_consistency_identifier_protection_and_zero_false_posit
     morph_doc.write_text(
         "# Weekly Engineering Journal\n"
         "- Yesterday users practiced incident drills after servers were configured.\n"
-        "- One runner injured an ankle while creating new trail maps.\n"
+        "- One runner embedded custom trail maps while creating new alerts.\n"
         "- Atlas gateway listens on port 9092 with SQLite WAL mode.\n",
         encoding="utf-8",
     )
@@ -645,7 +747,7 @@ def test_english_stemming_consistency_identifier_protection_and_zero_false_posit
     try:
         h1 = memory.search_hits("user practice server configure", limit=3)
         assert h1 and h1[0].path == "data/memory/journal.md"
-        h2 = memory.search_hits("ankle injury create trail", limit=3)
+        h2 = memory.search_hits("embed create trail alert", limit=3)
         assert h2 and h2[0].path == "data/memory/journal.md"
 
         # 跨行负例：仅 1 个常见词 Atlas 命中，其余全 OOV 词，必须 0 误召回
@@ -655,7 +757,7 @@ def test_english_stemming_consistency_identifier_protection_and_zero_false_posit
 
         # 删除文件后增量同步应彻底清理文档级倒排表，避免幽灵召回
         morph_doc.unlink()
-        assert memory.search_hits("ankle injury create trail", limit=3) == []
+        assert memory.search_hits("embed create trail alert", limit=3) == []
     finally:
         retriever.close()
 
