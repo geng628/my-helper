@@ -1505,13 +1505,18 @@ async def test_start_new_session_shielded_commit_boundary_and_auto_compact_conso
             assistant_content: str,
             *,
             created_at: str | None = None,
+            trace: object = None,
         ) -> tuple[int, int]:
             if not gated_once[0] and chat_id == "chat-shield":
                 gated_once[0] = True
                 commit_entered.set()
                 await allow_commit.wait()
             return await orig_append_turn(
-                chat_id, user_content, assistant_content, created_at=created_at
+                chat_id,
+                user_content,
+                assistant_content,
+                created_at=created_at,
+                trace=trace,
             )
 
         with monkeypatch.context() as mp:

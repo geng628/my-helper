@@ -4,12 +4,14 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import inspect
+import json
+import math
 import os
 import time
 import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -143,10 +145,145 @@ class TurnExecutionOutcome:
     aborted: bool = False
 
 
+_MAX_PERSISTED_TRACE_STEPS = 24
+_MAX_PERSISTED_TOOL_ARG_CHARS = 512
+_MAX_PERSISTED_TOOL_OBS_CHARS = 1024
+
+
 # 从前端 ModelInvoker 剥离 TrackingModelClient 监控包装并提取底层 ModelProfile（非标准客户端返回 None）
 def _resolve_model_profile(invoker: ModelInvoker) -> ModelProfile | None:
     current = unwrap_invoker(invoker)
     return current.profile if isinstance(current, ModelClient) else None
+
+
+# 提取当前调用器实际使用的模型标识（优先 ModelProfile.model，其次别名或自定义 model 属性）
+def _resolve_model_label(invoker: ModelInvoker) -> str:
+    profile = _resolve_model_profile(invoker)
+    if profile is not None:
+        return (profile.model or profile.name).strip()
+    current = unwrap_invoker(invoker)
+    return str(getattr(current, "model", "") or "").strip()
+
+
+# 先全量脱敏再按上限截断文本，杜绝敏感凭据跨越截断边界导致前缀残留
+def _redact_and_clip(text: str, *, redactor: Callable[[str], str], limit: int) -> str:
+    cleaned = redactor(text)
+    if len(cleaned) <= limit:
+        return cleaned
+    return cleaned[:limit] + "…"
+
+
+# 拒绝非标准 JSON 常量（NaN / Infinity），避免结构化解析误接非标准数值
+def _reject_json_constant(token: str) -> object:
+    raise ValueError(f"非标准 JSON 常量：{token}")
+
+
+# 先执行结构化脱敏（识别敏感键名与反转义后的动态凭据）再全文正则脱敏与有界截断
+def _redact_structured_text(raw: object, *, redactor: SecretRedactor, limit: int) -> str:
+    structured: object | None = raw if isinstance(raw, (Mapping, list, tuple)) else None
+    text = "" if structured is not None else str(raw or "")
+    if structured is None:
+        stripped = text.strip()
+        if stripped.startswith(("{", "[")):
+            try:
+                parsed = json.loads(stripped, parse_constant=_reject_json_constant)
+            except (ValueError, TypeError):
+                parsed = None
+            if isinstance(parsed, (dict, list)):
+                structured = parsed
+    if structured is not None:
+        text = json.dumps(
+            redactor.redact_value(structured),
+            ensure_ascii=False,
+            separators=(",", ":"),
+            default=str,
+        )
+    return _redact_and_clip(text, redactor=redactor.redact_text, limit=limit)
+
+
+# 将观测耗时规整为非负有限毫秒数（拒绝布尔值、非数值、非有限数与负数，非法值返回 None）
+def _finite_non_neg_ms(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    val = float(value)
+    if not math.isfinite(val) or val < 0.0:
+        return None
+    return round(val, 3)
+
+
+# 安全提取非负整数统计值（过滤布尔值、非整数与负数，避免遥测脏值打断落盘）
+def _safe_non_neg_int(value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return 0
+    return value
+
+
+# 将本轮 ReAct 工具轨迹、Token/缓存统计与分阶段耗时整理为可安全落盘的有界字典
+def _build_persisted_turn_trace(
+    *,
+    model: str,
+    cache_summary: Mapping[str, object],
+    traces: list[dict[str, object]],
+    total_ms: float,
+    ttft_ms: float | None,
+    llm_ms: float,
+    tool_ms: float,
+    redactor: SecretRedactor,
+) -> dict[str, object]:
+    sanitized_steps: list[dict[str, object]] = []
+    tool_errors_count = 0
+    for idx, step in enumerate(traces):
+        is_err = bool(step.get("is_error"))
+        if is_err:
+            tool_errors_count += 1
+        if idx >= _MAX_PERSISTED_TRACE_STEPS:
+            continue
+        sanitized_steps.append(
+            {
+                "tool": _redact_and_clip(
+                    str(step.get("tool") or ""), redactor=redactor.redact_text, limit=64
+                ),
+                "label": _redact_and_clip(
+                    str(step.get("label") or ""), redactor=redactor.redact_text, limit=128
+                ),
+                "call_id": _redact_and_clip(
+                    str(step.get("call_id") or ""), redactor=redactor.redact_text, limit=64
+                ),
+                "arguments": _redact_structured_text(
+                    step.get("arguments"),
+                    redactor=redactor,
+                    limit=_MAX_PERSISTED_TOOL_ARG_CHARS,
+                ),
+                "observation": _redact_structured_text(
+                    step.get("observation"),
+                    redactor=redactor,
+                    limit=_MAX_PERSISTED_TOOL_OBS_CHARS,
+                ),
+                "duration_ms": _finite_non_neg_ms(step.get("duration_ms")) or 0.0,
+                "is_error": is_err,
+            }
+        )
+    raw_prefix = cache_summary.get("mean_prefix_reuse_rate")
+    prefix_rate: float | None = None
+    if isinstance(raw_prefix, (int, float)) and not isinstance(raw_prefix, bool):
+        parsed_prefix = float(raw_prefix)
+        if math.isfinite(parsed_prefix) and 0.0 <= parsed_prefix <= 1.0:
+            prefix_rate = parsed_prefix
+    return {
+        "model": model,
+        "llm_calls": _safe_non_neg_int(cache_summary.get("llm_calls")),
+        "prompt_tokens": _safe_non_neg_int(cache_summary.get("prompt_tokens")),
+        "cached_tokens": _safe_non_neg_int(cache_summary.get("cached_tokens")),
+        "completion_tokens": _safe_non_neg_int(cache_summary.get("completion_tokens")),
+        "prefix_reuse_rate": prefix_rate,
+        "total_ms": _finite_non_neg_ms(total_ms) or 0.0,
+        "ttft_ms": _finite_non_neg_ms(ttft_ms),
+        "llm_ms": _finite_non_neg_ms(llm_ms) or 0.0,
+        "tool_ms": _finite_non_neg_ms(tool_ms) or 0.0,
+        "tool_calls_count": len(traces),
+        "tool_errors_count": tool_errors_count,
+        "tool_calls": sanitized_steps,
+    }
 
 
 # 将 ModelProfile 转换为纯脱敏摘要字典（绝不包含 api_key 或带凭据的 base_url）
@@ -1038,6 +1175,16 @@ class AssistantApp:
     def now(self) -> datetime:
         return self._scheduler_now()
 
+    # 计算用量统计窗口的北京时间起始 ISO 时间戳（days=1 为今日零点，days>1 为近 N 天含今日，非正整数/布尔/溢出返回 None）
+    def usage_since_iso(self, days: int | None) -> str | None:
+        if isinstance(days, bool) or not isinstance(days, int) or days <= 0:
+            return None
+        day_start = self.now().replace(hour=0, minute=0, second=0, microsecond=0)
+        try:
+            return (day_start - timedelta(days=days - 1)).isoformat()
+        except OverflowError:
+            return None
+
     # 在应用启动时一次性构建受白名单管控的常驻工具注册表（跨轮复用，动态上下文走执行期 tool_context）
     def _build_base_registry(self) -> ToolRegistry:
         return self.tools_config.build_registry(
@@ -1295,7 +1442,7 @@ class AssistantApp:
         thinking_parts: list[str],
         traces: list[dict[str, object]],
         outbound_files: tuple[OutboundFile, ...],
-        start_idx: int,
+        turn_cache: Mapping[str, object],
     ) -> dict[str, object]:
         if fact_used:
             self.memory.finalize_turn_fact(turn_tag, message_id=user_msg_id)
@@ -1330,7 +1477,7 @@ class AssistantApp:
             "message_id": assistant_msg_id,
             "tool_calls": traces,
             "files": [item.to_dict() for item in outbound_files],
-            "cache": self.cache_monitor.summary(since=start_idx, session_key=chat_id),
+            "cache": dict(turn_cache),
             "consolidation_scheduled": scheduled,
             "compaction_scheduled": compact_scheduled,
         }
@@ -1341,7 +1488,7 @@ class AssistantApp:
             done_payload["telemetry"] = telemetry
         return done_payload
 
-    # 不可半途取消的落库与收尾临界区：保证 SQLite 写入、facts 定稿、后台触发与 done 帧严格同生共死
+    # 不可半途取消的落库与收尾临界区：保证 SQLite 消息与轨迹同事务写入、facts 定稿、后台触发与 done 帧严格同生共死
     async def _commit_and_finalize_turn(
         self,
         *,
@@ -1357,7 +1504,8 @@ class AssistantApp:
         thinking_parts: list[str],
         traces: list[dict[str, object]],
         outbound_files: tuple[OutboundFile, ...],
-        start_idx: int,
+        turn_cache: Mapping[str, object],
+        turn_trace: Mapping[str, object],
         frame_queue: asyncio.Queue[dict[str, object] | _TurnSentinel] | None,
         persisted_flag: list[bool],
     ) -> TurnExecutionOutcome:
@@ -1366,6 +1514,7 @@ class AssistantApp:
             clean_text,
             reply,
             created_at=turn_created_at,
+            trace=turn_trace,
         )
         persisted_flag[0] = True
         done_payload = await self._finalize_persisted_turn(
@@ -1380,7 +1529,7 @@ class AssistantApp:
             thinking_parts=thinking_parts,
             traces=traces,
             outbound_files=outbound_files,
-            start_idx=start_idx,
+            turn_cache=turn_cache,
         )
         if not self.bus.closed:
             raw_cache = done_payload.get("cache")
@@ -1448,6 +1597,11 @@ class AssistantApp:
             thinking_parts: list[str] = []
             reply = ""
             aborted_reason: str | None = None
+            turn_model = _resolve_model_label(active_llm)
+            ttft_ms: float | None = None
+            llm_ms = 0.0
+            tool_ms = 0.0
+            total_ms = 0.0
             start_idx = self.cache_monitor.snapshot_index()
             guarded_llm = GuardedTurnLLM(
                 self.cache_monitor.wrap(active_llm, session_key=chat_id),
@@ -1491,6 +1645,14 @@ class AssistantApp:
                         chat_id=chat_id,
                         correlation_id=corr_id,
                     )
+                    if isinstance(event, StreamDone):
+                        if ttft_ms is None and event.ttft_ms is not None:
+                            parsed_ttft = _finite_non_neg_ms(event.ttft_ms)
+                            if parsed_ttft is not None:
+                                ttft_ms = parsed_ttft
+                        llm_ms += _finite_non_neg_ms(event.latency_ms) or 0.0
+                    elif isinstance(event, AgentToolStep):
+                        tool_ms += _finite_non_neg_ms(event.duration_ms) or 0.0
                     if isinstance(event, StreamError):
                         if event.reason == "aborted":
                             aborted_reason = event.error_message or "请求已取消"
@@ -1499,6 +1661,7 @@ class AssistantApp:
                     if isinstance(event, TurnEnd):
                         turn_ended = True
                         reply = event.reply
+                        total_ms = _finite_non_neg_ms(event.total_ms) or 0.0
                         continue
                     frame = self._stream_event_to_frame(
                         event,
@@ -1533,6 +1696,17 @@ class AssistantApp:
                 raise asyncio.CancelledError
 
             outbound_files = outbound_collector.snapshot()
+            turn_cache = self.cache_monitor.summary(since=start_idx, session_key=chat_id)
+            turn_trace = _build_persisted_turn_trace(
+                model=turn_model,
+                cache_summary=turn_cache,
+                traces=traces,
+                total_ms=total_ms,
+                ttft_ms=ttft_ms,
+                llm_ms=llm_ms,
+                tool_ms=tool_ms,
+                redactor=self.bus.redactor,
+            )
             commit_task = asyncio.create_task(
                 self._commit_and_finalize_turn(
                     chat_id=chat_id,
@@ -1547,7 +1721,8 @@ class AssistantApp:
                     thinking_parts=thinking_parts,
                     traces=traces,
                     outbound_files=outbound_files,
-                    start_idx=start_idx,
+                    turn_cache=turn_cache,
+                    turn_trace=turn_trace,
                     frame_queue=frame_queue,
                     persisted_flag=turn_persisted,
                 ),
@@ -1914,10 +2089,12 @@ class AssistantApp:
             "tools": self._tool_registry.names,
         }
 
-    # 返回系统运行状态摘要（复用 runtime_status_snapshot 单一信源，并补充插件、观测与双异步后台状态）
+    # 返回系统运行状态摘要（复用 runtime_status_snapshot 单一信源，并补充插件、观测、持久化用量与双异步后台状态）
     async def status(self) -> dict[str, object]:
         snapshot = await self.runtime_status_snapshot()
         degraded_stats = await self.state.degraded_session_stats()
+        usage_today = await self.state.usage_summary(since_iso=self.usage_since_iso(1))
+        usage_all = await self.state.usage_summary()
         return {
             "status": "ok",
             **snapshot,
@@ -1925,6 +2102,10 @@ class AssistantApp:
             "observers": [obs.name for obs in self.observers],
             "telemetry": self._collect_telemetry(),
             "cache": self.cache_monitor.summary(),
+            "usage": {
+                "today": usage_today,
+                "all_time": usage_all,
+            },
             "consolidation": self.background_consolidator.status(),
             "compaction": {
                 **self.background_compactor.status(),
