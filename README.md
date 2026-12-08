@@ -141,7 +141,7 @@ uv run python -m evals --mode memory --model deepseek --workers 3 --output /tmp/
 
 ## 测试基线与评测结果
 
-- **当前质量基线**：确定性单测 **`508 passed`**（含 6 场全链路整车黑盒联合测试、真实无头 Chrome/Chromium 浏览器 CDP E2E、离线新手用户旅程、Telegram HTML/UTF-16 模糊分块与 Node 前端纯函数/XSS 校验），语句覆盖率 **`92.04%`**（CI 门禁 `>= 90%`），离线检索 `fts5_bm25` 回归 **`38/40 (95.0%)`**，统一由 [scripts/check.py](scripts/check.py) 与 GitHub Actions Linux CI（受 `main` 分支保护 `verify` + `docker-sandbox` 强制门禁）同步守卫 13 项门禁：单测、覆盖率、离线检索、5 树 AST 中文注释、4 树零 `# type: ignore`、TOML/JSON/YAML/CI `bash -n`/Compose、ADR 0003 依赖白名单、隐私/怪字符、测试棘轮、Markdown 0 断链、文档体积上限与只读 Docker 沙箱实容器验真。
+- **当前质量基线**：确定性单测 **`513 passed`**（含 6 场全链路整车黑盒联合测试、真实无头 Chrome/Chromium 浏览器 CDP E2E、离线新手用户旅程、Telegram HTML/UTF-16 模糊分块与 Node 前端纯函数/XSS 校验），语句覆盖率 **`92.15%`**（CI 门禁 `>= 90%`），离线检索 `fts5_bm25` 回归 **`38/40 (95.0%)`**，统一由 [scripts/check.py](scripts/check.py) 与 GitHub Actions Linux CI（受 `main` 分支保护 `verify` + `docker-sandbox` 强制门禁）同步守卫 13 项门禁：单测、覆盖率、离线检索、5 树 AST 中文注释、4 树零 `# type: ignore`、TOML/JSON/YAML/CI `bash -n`/Compose、ADR 0003 依赖白名单、隐私/怪字符、测试棘轮、Markdown 0 断链、文档体积上限与只读 Docker 沙箱实容器验真。
 - **评测方法与局限说明**（当前基线见 [docs/dev-log.md](docs/dev-log.md)，历史逐轮明细见 [docs/archive/dev-log-history.md](docs/archive/dev-log-history.md)）：
   1. [evals/sample_cases.jsonl](evals/sample_cases.jsonl)（40 题）与 [evals/memory_scenarios.jsonl](evals/memory_scenarios.jsonl)（16 场景）为**仓库内开发回归集**，外部泛化请重点参考公开集。
   2. `LongMemEval_oracle` 为仅含证据会话的官方 Oracle 子集分层抽样（`70/500`，每类 10 题），衡量多轮提炼、更新与时序问答准确率，**非全库噪声检索召回率**。
@@ -152,13 +152,13 @@ uv run python -m evals --mode memory --model deepseek --workers 3 --output /tmp/
 
 | 基准集 | 规模与性质 | 最新基线 | 说明与局限 |
 | --- | --- | --- | --- |
-| [evals/sample_cases.jsonl](evals/sample_cases.jsonl) | 仓内离线检索（40 题） | `fts5_bm25` **`38/40`（`95.0%`）**，MRR `0.948` | `linear` 基线 `32/40`（`80.0%`）；负例干净度 `100%` |
-| `LoCoMo Search`（ACL 2024） | 公开多对话检索（200 题 / 272 篇） | `fts5_bm25` **`105/200`（`52.5%`）**，Recall `68.5%` | 较 `linear`（`28.5%` / Recall `42.8%`）提升 **+24.0 pp**；多跳受词面限制 |
+| [evals/sample_cases.jsonl](evals/sample_cases.jsonl) | 仓内离线检索（40 题） | `fts5_bm25` **`38/40`（`95.0%`）**，MRR `0.931` | `linear` 基线 `32/40`（`80.0%`）；负例干净度 `100%` |
+| `LoCoMo Search`（ACL 2024） | 公开多对话检索（200 题 / 272 篇） | `fts5_bm25` **`121/200`（`60.5%`）**，Recall **`73.8%`**，MRR `0.690` | 经文档级+行级两层融合与单文件多段合并从 `52.5%` 提升 **+8.0 pp**（较 `linear` `28.5%` **+32.0 pp**）；`single-hop` / `temporal` 均达 **`94%`**（Recall `98%`/`96%`），零词面重合多跳仍受词法上限约束 |
 | [evals/memory_scenarios.jsonl](evals/memory_scenarios.jsonl) | 仓内实模记忆（16 场景，`v2-neutral`） | 历史 `1b421d2` **`15/16`（`93.8%`）**；最新 `ca7fbd1` 严格文件断言 **`13/16`（`81.3%`）** | `ca7fbd1` 16/16 语义答对、142 次调用服务端缓存命中 `77.3%`（前缀复用 `93.4%`）；其中 2 例因 [ADR 0004](docs/decisions/0004-single-mode-sandbox-shell.md) 放开完整 Bash 后模型绕过 `edit_file` 直写 `projects.md` 保留 `[v1]` 历史串所致 |
 | `LoCoMo Memory`（`conv-26`） | 公开 19 会话长对话（100 QA，`v2-neutral`） | **`80/100`（`80.0%`）**，CI `[71.1%, 86.7%]` | 去泄漏后较旧 `v1` Judge（`84/100`）回落 4 题 |
 | `LongMemEval_oracle`（ICLR 2025） | 公开证据会话抽样（`70/500`，`v2-neutral`） | **`63/70`（`90.0%`）**，CI `[80.8%, 95.1%]` | 拒答/单会话类均 `10/10`；失分集中于时序推理（`7/10`） |
 
-### 系统工程与消融量化基准（[evals/system_bench.py](evals/system_bench.py)，`ca7fbd1` 实测）
+### 系统工程与消融量化基准（[evals/system_bench.py](evals/system_bench.py)，`f61ab8e` / `ca7fbd1` 实测）
 
 ![DeepSeek 实模 KV Cache 前缀冻结消融实验](docs/assets/bench-kv-ablation.svg)
 
@@ -167,7 +167,7 @@ uv run python -m evals --mode memory --model deepseek --workers 3 --output /tmp/
 | 维度 | 对照 / 负载口径 | 实测结果 | 关键结论与诚实边界 |
 | --- | --- | --- | --- |
 | **KV Cache 前缀冻结消融**（实模 `deepseek-chat`） | 8 轮受控对话、23 生产工具、首轮 `4,895` tok、`tool_calls=0`、保守先跑实验组 | 未冻结对照命中 **`20.2%`**（`7/7` 断档，未命中 `37,951` tok，TTFT `718.7ms`）→ 冻结方案命中 **`86.5%`**（热轮 T2–T8 **`96.2%`**，`0/7` 断档，未命中 `6,535` tok，TTFT `610.6ms`） | 未命中输入 **-82.8%**，按 0.1× 缓存计费估算输入费用 **-72.5%**，均值 TTFT **-108.0ms（-15.0%）**；TTFT 受公网波动影响 |
-| **记忆检索扩展性**（`Linear` vs `FTS5 BM25`） | 双语高干扰语料（`~3.8 KB/篇`，`avg_df ~19%`，50 题），`100 → 500 → 2,000 → 5,000` 篇 | Top-5 命中：`Linear` `100%→90%→20%→10%` vs `FTS5` 全程 **`100%`**；P95：`18.7/82.5/336.8/864.5ms` → **`12.3/47.9/172.6/675.1ms`**（最高 **1.95×**） | 5,000 篇高干扰下 `FTS5` 命中率领先 **10×**；端到端延迟包含 `iter_searchable_files` 实时安全目录 `O(N) stat` 校验（防脏索引与越权） |
+| **记忆检索扩展性**（`Linear` vs `FTS5 BM25`） | 双语高干扰语料（`~3.8 KB/篇`，`avg_df ~19%`，50 题），`100 → 500 → 2,000 → 5,000` 篇 | Top-5 命中：`Linear` `100%→90%→20%→10%` vs `FTS5` 全程 **`100%`**；P95：`17.0/81.9/361.6/825.8ms` → **`15.7/50.9/181.6/450.6ms`**（最高 **1.99×**） | 5,000 篇高干扰下 `FTS5` 命中率领先 **10×**、延迟快 **1.83×**；端到端含 `iter_searchable_files` 实时安全目录 `O(N) stat` 校验 |
 | **毫秒级确定性取消**（单线程微内核） | 流式 SSE 中断（20 轮）、`/new` 队列排空（10 轮）、POSIX 进程组杀父子孙进程树（10 轮） | 流式取消 P95 **`0.37ms`**（0 脏写、0 SSE 泄漏）；`/new` P95 **`1.25ms`**；进程组取消 P95 **`0.72ms`**（取消前验活，0 孤儿进程） | 基于本机回环流式服务（macOS arm64，Python 3.12）消除外网抖动 |
 | **多会话并发与内存水位** | `1 → 10 → 32` 并发会话（每回合 ~60ms 流式 IO）+ Linux 实机只读 Docker 生产容器 | 吞吐 **`14.0 → 92.3 → 112.7 turns/s`**（**8.06×**），事件循环 P95 抖动 **`0.76 → 1.50 → 3.80ms`**，并发新增 OS 线程 **`0`**（恒定 2 线程），Python 堆峰值 `0.31 → 1.66 MiB`（0 串话） | 实机只读 Docker 容器（Web + Telegram + 调度 + 值班全开）常驻仅 **`41.0 MiB / 512 MiB`（`8.0%`）**、CPU `0.28%`、`4 PIDs` |
 | **Telegram HTML 富文本排版** | 含表格卡片/代码块/链接/emoji/Token 脚注综合样本（500 次） | 吞吐 **`2,494 msgs/s`**（P50 `0.35ms` / P95 `0.63ms`），100% 通过严格 HTML 标签白名单与 UTF-16 4096 校验 | 离线解析器吞吐，不含 Telegram 远端 API 网络往返 |
