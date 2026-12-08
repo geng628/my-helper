@@ -196,6 +196,19 @@ class AsyncBackgroundRunner(Generic[TResult]):
                 self._in_flight.discard(chat_id)
                 self._tasks.pop(chat_id, None)
 
+    # 取消指定会话的在途后台协程并清除失败冷却记录（防止陈旧后台结果或失败计数倒灌新会话）
+    async def cancel_session(self, chat_id: str, *, timeout: float = 5.0) -> None:
+        valid_timeout = require_non_negative_float(timeout, "timeout")
+        task = self._tasks.get(chat_id)
+        if task is not None:
+            if not task.done():
+                task.cancel()
+            done, _ = await asyncio.wait({task}, timeout=valid_timeout)
+            for finished in done:
+                with contextlib.suppress(BaseException):
+                    finished.result()
+        self._failures.pop(chat_id, None)
+
     # 等待当前所有在途后台协程在有界超时内完成（超时不强杀，供测试与显式刷新使用）
     async def wait(self, timeout: float = 15.0) -> None:
         valid_timeout = require_non_negative_float(timeout, "timeout")

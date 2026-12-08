@@ -1098,6 +1098,13 @@ class AssistantApp:
         if chat_id is not None:
             await self.state.reset_compaction_degraded(chat_id)
 
+    # 开启指定会话的全新空白上下文：先取消在途后台压缩防陈旧摘要倒灌，再原子推进压缩游标并清空摘要，最后刷新系统提示词与观测状态
+    async def start_new_session(self, chat_id: str) -> int:
+        await self.background_compactor.cancel_session(chat_id)
+        cleared_until = await self.state.clear_session_context(chat_id)
+        await self.reset_session_prompt(chat_id)
+        return cleared_until
+
     # 默认邮箱执行器：在单会话 FIFO 消费者内执行单条入站消息
     async def _execute_mailbox_turn(self, message: InboundMessage) -> None:
         await self.execute_inbound_message(message)

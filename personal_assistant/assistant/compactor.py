@@ -362,6 +362,10 @@ class BackgroundCompactor:
             return False
         return await self._runner.maybe_schedule(chat_id, on_complete=on_complete)
 
+    # 取消指定会话的在途后台压缩协程并清空失败冷却记录（供开启新会话防旧摘要倒灌）
+    async def cancel_session(self, chat_id: str, *, timeout: float = 5.0) -> None:
+        await self._runner.cancel_session(chat_id, timeout=timeout)
+
     # 等待当前所有在途后台压缩协程结束
     async def wait(self, timeout: float = 15.0) -> None:
         await self._runner.wait(timeout=timeout)

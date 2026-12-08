@@ -87,7 +87,8 @@ _HELP_TEXT = (
     "/log [YYYY-MM-DD] - 查看今日或指定日期的值班决策流水\n"
     "/model [名称] - 查看或热切换已配置模型\n"
     "/memory - 查看 MEMORY.md 索引、规则与最近备忘\n"
-    "/new（或 /refresh） - 刷新系统提示词并重置压缩降级状态"
+    "/new - 开启全新空白对话（不带入历史上下文，旧记录仍保留可检索）\n"
+    "/refresh - 刷新系统提示词并重置压缩降级状态（保留当前上下文）"
 )
 
 TelegramClientFactory = Callable[[str, str, str, float], TelegramClient]
@@ -1404,7 +1405,10 @@ class TelegramChannel:
             return await self._handle_model_command(cfg, arg)
         if cmd_raw == "/memory":
             return self.app.memory_overview()
-        if cmd_raw in {"/refresh", "/new"}:
+        if cmd_raw == "/new":
+            await self.app.start_new_session(cfg.chat_id)
+            return "已开启全新空白对话（历史聊天记录已保留，不会再带入当前上下文）。"
+        if cmd_raw == "/refresh":
             await self.app.reset_session_prompt(cfg.chat_id)
             return "已刷新系统提示词并重置压缩状态。"
         return f"未知命令：{cmd_raw}\n\n{_HELP_TEXT}"

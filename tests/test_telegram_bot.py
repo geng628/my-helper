@@ -288,6 +288,7 @@ class _FakeAsyncTelegramLLM:
         self.cached_tokens = cached_tokens
         self.started_event = asyncio.Event()
         self.calls: int = 0
+        self.contexts: list[Context] = []
         self.last_usage: TokenUsage | None = None
 
     # 异步流式产出测试回复，或在阻塞模式下等待被协程取消
@@ -296,7 +297,8 @@ class _FakeAsyncTelegramLLM:
         context: Context,
         options: StreamOptions | None = None,
     ) -> AsyncIterator[AssistantMessageEvent]:
-        del context, options
+        del options
+        self.contexts.append(context)
         self.calls += 1
         self.started_event.set()
         if self.block_until_cancelled:
@@ -819,7 +821,12 @@ async def test_telegram_channel_allowlist_foreign_reject_commands_live_stop_and_
             assert any(s.scope == "models" and s.detail == "openai" for s in observed_states)
             assert any("MEMORY.md" in t for t in texts)
             assert any("嘱托清单（WATCH.md）为空" in t for t in texts)
-            assert any("已刷新" in t for t in texts)
+            help_msgs = [t for t in texts if t.startswith("可用命令：")]
+            assert len(help_msgs) == 1
+            assert "/new - 开启全新空白对话" in help_msgs[0]
+            assert "/refresh - 刷新系统提示词" in help_msgs[0]
+            assert any("已开启全新空白对话" in t for t in texts)
+            assert any("已刷新系统提示词并重置压缩状态。" in t for t in texts)
             assert any("未知命令：/nope" in t for t in texts)
             assert all(str(m["chat_id"]) == "777" for m in mock.sent_messages)
 
@@ -1522,3 +1529,166 @@ async def test_telegram_channel_lifecycle_race_injected_restart_disabled_deliver
         await ch_dis.stop()
     finally:
         await app.aclose()
+
+
+# 端到端回归：验证 Telegram /new 开启真正空白上下文（清旧消息与摘要、零空 system-reminder、保留可检索历史与沉淀游标）且 /refresh 保留上下文
+async def test_telegram_slash_new_vs_refresh_context_isolation(tmp_path: Path) -> None:
+    from personal_assistant.ai import UserMessage
+    from plugins.tools.history_tools import execute_search_chat_history
+
+    secret_token = "999111:AA-REAL-NEW-CMD-TEST"
+    mock = _AsyncMockTelegramServer(secret_token)
+    await mock.start()
+    try:
+        cfg = TelegramStoredConfig(
+            bot_token=secret_token,
+            allowed_chat_id="777",
+            api_base=mock.base_url,
+            poll_timeout=0,
+        )
+        llm = _FakeAsyncTelegramLLM(
+            [
+                ("收到，记住暗号 OrionStar99。", []),
+                ("继续讨论中。", []),
+                ("这是全新空白话题的回复。", []),
+                ("连续 /new 后的全新回复。", []),
+            ]
+        )
+        app = await AssistantApp.create(
+            data_root=tmp_path / "data",
+            project_root=Path(__file__).resolve().parent.parent,
+            llm=llm,
+            auto_consolidate=False,
+            auto_compact=False,
+            today_fn=lambda: date(2026, 12, 8),
+        )
+        observed_states: list[StateChanged] = []
+
+        # 记录总线状态变更事件，验证 /new 发布 sessions 失效事件
+        def _tap_state(ev: BaseEvent) -> None:
+            if isinstance(ev, StateChanged):
+                observed_states.append(ev)
+
+        app.bus.subscribe(StateChanged, _tap_state)
+        channel = TelegramChannel(
+            app=app,
+            config=cfg,
+            offset_path=tmp_path / "data" / "state" / "telegram_offset.json",
+            retry_base_seconds=0.05,
+            retry_max_seconds=0.1,
+            log_stream=io.StringIO(),
+        )
+        runtime = AssistantRuntime(app, start_scheduler=False, start_watchman=False)
+        runtime.register_channel(channel)
+        # 轮询等待指定会话已持久化消息数达到目标值
+        async def _wait_msg_count(expected: int, *, timeout: float = 4.0) -> bool:
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                if await app.state.count_messages(cfg.chat_id) >= expected:
+                    return True
+                await asyncio.sleep(0.01)
+            return await app.state.count_messages(cfg.chat_id) >= expected
+
+        try:
+            await runtime.start()
+            assert await channel.wait_until_ready(timeout=2.0) is True
+
+            # 0) 空会话先发 /new 必须幂等成功且不写入多余消息
+            mock.updates.append({"update_id": 1, "message": {"chat": {"id": 777}, "text": "/new"}})
+            assert await _wait_until(
+                lambda: any("已开启全新空白对话" in str(m["text"]) for m in mock.sent_messages)
+            )
+            comp_empty, active_empty = await app.state.get_context_snapshot(cfg.chat_id)
+            assert comp_empty["summary"] == ""
+            assert comp_empty["compacted_until_id"] == 0
+            assert active_empty == []
+
+            # 1) 首轮正常对话并注入前情压缩摘要、降级标记与独立沉淀游标
+            mock.updates.append(
+                {"update_id": 2, "message": {"chat": {"id": 777}, "text": "我的专属暗号是 OrionStar99"}}
+            )
+            assert await _wait_until(lambda: llm.calls == 1)
+            assert await _wait_msg_count(2)
+            await app.state.save_compaction(cfg.chat_id, "早期前情摘要：猫娘人设与白名单限制。", 0)
+            await app.state.record_compaction_failure(cfg.chat_id, retry_budget=1)
+            await app.state.advance_consolidation_cursor(cfg.chat_id, 1)
+            app.memory.save_rule("回复保持简明", "回复尽量简短。")
+
+            # 2) /refresh 仅刷新系统提示词并解除降级，必须保留活跃历史与前情摘要
+            before_ref = len(mock.sent_messages)
+            mock.updates.append({"update_id": 3, "message": {"chat": {"id": 777}, "text": "/refresh"}})
+            assert await _wait_until(lambda: len(mock.sent_messages) >= before_ref + 1)
+            assert str(mock.sent_messages[-1]["text"]) == "已刷新系统提示词并重置压缩状态。"
+            assert (await app.state.get_compaction(cfg.chat_id))["degraded"] is False
+
+            mock.updates.append({"update_id": 4, "message": {"chat": {"id": 777}, "text": "接着刚才聊"}})
+            assert await _wait_until(lambda: llm.calls == 2)
+            assert await _wait_msg_count(4)
+            ctx_after_refresh = llm.contexts[1]
+            refresh_dump = "\n".join(
+                m.content if isinstance(m, UserMessage) else getattr(m, "text", "")
+                for m in ctx_after_refresh.messages
+            )
+            assert "OrionStar99" in refresh_dump
+            assert "早期前情摘要：猫娘人设与白名单限制。" in refresh_dump
+            assert "<system-reminder>" in refresh_dump
+            assert "回复保持简明" in ctx_after_refresh.system_prompt
+
+            # 3) /new 开启真正空白对话：清旧消息与摘要、发 clear_session_context 变更、刷新提示词、不删历史且不改沉淀游标
+            await app.state.record_compaction_failure(cfg.chat_id, retry_budget=1)
+            app.memory.save_rule("新对话强制直奔主题", "首句直给结论。")
+            observed_states.clear()
+            before_new = len(mock.sent_messages)
+            mock.updates.append({"update_id": 5, "message": {"chat": {"id": 777}, "text": "/new"}})
+            assert await _wait_until(lambda: len(mock.sent_messages) >= before_new + 1)
+            assert str(mock.sent_messages[-1]["text"]) == (
+                "已开启全新空白对话（历史聊天记录已保留，不会再带入当前上下文）。"
+            )
+            assert any(
+                s.scope == "sessions" and s.chat_id == cfg.chat_id and s.detail == "clear_session_context"
+                for s in observed_states
+            )
+            comp_cleared, active_cleared = await app.state.get_context_snapshot(cfg.chat_id)
+            assert comp_cleared["summary"] == ""
+            assert comp_cleared["compacted_until_id"] == 4
+            assert comp_cleared["retry_failures"] == 0
+            assert comp_cleared["degraded"] is False
+            assert active_cleared == []
+
+            mock.updates.append({"update_id": 6, "message": {"chat": {"id": 777}, "text": "开始全新话题：量子计算"}})
+            assert await _wait_until(lambda: llm.calls == 3)
+            assert await _wait_msg_count(6)
+            ctx_after_new = llm.contexts[2]
+            assert len(ctx_after_new.messages) == 1
+            assert isinstance(ctx_after_new.messages[0], UserMessage)
+            only_msg = ctx_after_new.messages[0].content
+            assert "开始全新话题：量子计算" in only_msg
+            assert "OrionStar99" not in only_msg
+            assert "猫娘人设" not in only_msg
+            assert "<system-reminder>" not in only_msg
+            assert "新对话强制直奔主题" in ctx_after_new.system_prompt
+
+            # 4) 连续两次 /new 幂等，且历史消息仍完整保留可检索、沉淀游标原封未动
+            before_dup = len(mock.sent_messages)
+            mock.updates.extend(
+                [
+                    {"update_id": 7, "message": {"chat": {"id": 777}, "text": "/new"}},
+                    {"update_id": 8, "message": {"chat": {"id": 777}, "text": "/new"}},
+                ]
+            )
+            assert await _wait_until(lambda: len(mock.sent_messages) >= before_dup + 2)
+            assert (await app.state.get_compaction(cfg.chat_id))["compacted_until_id"] == 6
+            mock.updates.append({"update_id": 9, "message": {"chat": {"id": 777}, "text": "再次新开第一句"}})
+            assert await _wait_until(lambda: llm.calls == 4)
+            assert await _wait_msg_count(8)
+            assert len(llm.contexts[3].messages) == 1
+            assert await app.state.count_messages(cfg.chat_id) == 8
+            assert (await app.state.get_consolidation_cursor(cfg.chat_id))["consolidated_until_id"] == 1
+            recalled = await execute_search_chat_history(
+                app.state.db_path, "OrionStar99", chat_id=cfg.chat_id
+            )
+            assert "OrionStar99" in recalled
+        finally:
+            await runtime.aclose()
+    finally:
+        await mock.aclose()

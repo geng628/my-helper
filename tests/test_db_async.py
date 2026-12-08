@@ -153,7 +153,7 @@ async def test_state_store_open_schema_migration_and_basic_crud(tmp_path: Path) 
         await store.count_messages()
 
 
-# 回归测试（PR #170 异步演进）：外部连接持 BEGIN IMMEDIATE 写锁造成全部 7 个写入口忙超时，均必须干净回滚且零快照污染与 WAL 阻塞
+# 回归测试（PR #170 异步演进）：外部连接持 BEGIN IMMEDIATE 写锁造成全部 8 个写入口忙超时，均必须干净回滚且零快照污染与 WAL 阻塞
 async def test_state_store_write_contention_rolls_back_all_mutators_without_snapshot_poisoning(
     tmp_path: Path,
 ) -> None:
@@ -178,6 +178,7 @@ async def test_state_store_write_contention_rolls_back_all_mutators_without_snap
             ("save_compaction", lambda: store.save_compaction("s1", "new-summary", 2)),
             ("record_compaction_failure", lambda: store.record_compaction_failure("s1", retry_budget=2)),
             ("reset_compaction_degraded", lambda: store.reset_compaction_degraded("s1")),
+            ("clear_session_context", lambda: store.clear_session_context("s1")),
             ("advance_consolidation_cursor", lambda: store.advance_consolidation_cursor("s1", 2)),
         ]
 
@@ -427,5 +428,99 @@ async def test_state_store_post_commit_on_change_lock_free_sync_async_and_fail_o
         u3, a3 = await store.append_turn("s-cb", "异步回调炸了", "照样落库")
         assert (u3, a3) == (3, 4)
         assert await store.count_messages("s-cb") == 4
+    finally:
+        await store.close()
+
+
+# 验证 clear_session_context 非破坏性翻页、空会话/连续幂等、不触碰原始消息与沉淀游标、跨会话隔离与取消回滚
+async def test_state_store_clear_session_context_non_destructive_and_idempotent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    observed: list[tuple[str, str, str]] = []
+    store = await StateStore.open(
+        tmp_path / "state" / "clear_ctx.sqlite3",
+        on_change=lambda scope, cid, detail: observed.append((scope, cid, detail)),
+    )
+    try:
+        # 1. 空会话（max_id=0）幂等翻页，返回 0 且快照为空
+        assert await store.clear_session_context("empty-chat") == 0
+        assert await store.clear_session_context("empty-chat") == 0
+        comp_empty, active_empty = await store.get_context_snapshot("empty-chat")
+        assert comp_empty["summary"] == ""
+        assert comp_empty["compacted_until_id"] == 0
+        assert comp_empty["retry_failures"] == 0
+        assert comp_empty["degraded"] is False
+        assert active_empty == []
+
+        # 2. 有历史消息、前情摘要、降级标记与独立沉淀游标的会话翻页，且绝不误伤其他会话
+        await store.append_turn("s-main", "第一轮问题", "第一轮答复")
+        await store.append_turn("s-main", "第二轮问题", "第二轮答复")
+        await store.append_turn("s-other", "其他会话提问", "其他会话答复")
+        u3, a3 = await store.append_turn("s-main", "第三轮问题", "第三轮答复")
+        assert a3 == 8
+
+        await store.save_compaction("s-main", "旧前情摘要：猫娘与白名单。", 2)
+        await store.record_compaction_failure("s-main", retry_budget=1)
+        await store.advance_consolidation_cursor("s-main", 2)
+        await store.save_compaction("s-other", "其他会话摘要", 5)
+
+        observed.clear()
+        cleared_until = await store.clear_session_context("s-main")
+        assert cleared_until == a3
+        assert observed == [("sessions", "s-main", "clear_session_context")]
+
+        comp_main, active_main = await store.get_context_snapshot("s-main")
+        assert comp_main["summary"] == ""
+        assert comp_main["compacted_until_id"] == a3
+        assert comp_main["retry_failures"] == 0
+        assert comp_main["degraded"] is False
+        assert active_main == []
+
+        # 原始消息与沉淀游标 100% 原封未动；其他会话不受任何影响
+        assert await store.count_messages("s-main") == 6
+        assert (await store.get_consolidation_cursor("s-main"))["consolidated_until_id"] == 2
+        assert [int(str(m["id"])) for m in await store.unconsolidated_messages("s-main")] == [3, 4, u3, a3]
+        comp_other, active_other = await store.get_context_snapshot("s-other")
+        assert comp_other["summary"] == "其他会话摘要"
+        assert [int(str(m["id"])) for m in active_other] == [6]
+
+        # 紧接着调用 reset_compaction_degraded 因 retry_failures=0 且 degraded=0 不应误发重复通知
+        observed.clear()
+        await store.reset_compaction_degraded("s-main")
+        assert observed == []
+
+        # 3. 连续再次调用 clear_session_context 幂等，之后新写入仅出现在新活跃窗口
+        assert await store.clear_session_context("s-main") == a3
+        u_new, a_new = await store.append_turn("s-main", "全新话题第一问", "全新话题第一答")
+        comp_after, active_after = await store.get_context_snapshot("s-main")
+        assert comp_after["summary"] == ""
+        assert comp_after["compacted_until_id"] == a3
+        assert [int(str(m["id"])) for m in active_after] == [u_new, a_new]
+
+        # 4. 事务中途遭遇 CancelledError 时必须完整回滚，保留既有摘要与游标且不残留悬挂事务
+        await store.save_compaction("s-main", "新阶段摘要", u_new)
+        orig_get_comp = store._get_compaction_locked  # noqa: SLF001
+        mid_clear = asyncio.Event()
+
+        # 事务中途读取旧压缩状态时挂起，制造确定性取消点
+        async def _hang_on_clear(chat_id: str) -> dict[str, object]:
+            res = await orig_get_comp(chat_id)
+            mid_clear.set()
+            await asyncio.Future()
+            return res
+
+        with monkeypatch.context() as mp:
+            mp.setattr(store, "_get_compaction_locked", _hang_on_clear)
+            cancel_task = asyncio.create_task(store.clear_session_context("s-main"))
+            await asyncio.wait_for(mid_clear.wait(), timeout=2.0)
+            cancel_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await cancel_task
+
+        assert store.conn.in_transaction is False
+        comp_intact = await store.get_compaction("s-main")
+        assert comp_intact["summary"] == "新阶段摘要"
+        assert comp_intact["compacted_until_id"] == u_new
     finally:
         await store.close()
