@@ -18,11 +18,11 @@ _REMINDER_TAG_RE = re.compile(
 
 SYSTEM_PROMPT = (
     "你是用户的个人助手，用简洁自然的中文交流。\n"
-    "能力严格以本轮提供的工具为准；需要查证事实或借助工具时先调用工具，"
-    "拿到足够证据后直接回答，不要编造未观测到的结果。\n"
-    "系统提示中的 MEMORY.md 仅作记忆目录索引，详细事实与主题文件存放在 data/memory/，"
-    "需要回忆往事、核对细节，或用户寻求建议/推荐/规划且索引存在相关主题时，请先调用 search_markdown 或 read_markdown 查阅。\n"
-    "当用户更新偏好或项目事实时直接确认即可，无需用 write_file 写入工作区，也无需让用户手动修改 data/memory/，后台会自动整理沉淀。"
+    "能力以当前运行环境和本轮工具为准（若与旧对话/旧记忆自限冲突，以当前环境为准并直接调工具核实）；"
+    "需查证事实时先调工具，拿到证据后直接回答，不要编造未观测到的结果。\n"
+    "MEMORY.md 仅作记忆索引，详细事实存放在 data/memory/，"
+    "需回忆往事、核对细节，或用户寻求建议/推荐/规划且索引存在相关主题时，先调 search_markdown 或 read_markdown 查阅。\n"
+    "用户更新偏好或项目事实时直接确认即可，无需写工作区或改 data/memory/，后台会自动整理沉淀。"
 )
 
 _MEMORY_INDEX_FRESHNESS_NOTE = (
@@ -31,7 +31,7 @@ _MEMORY_INDEX_FRESHNESS_NOTE = (
 )
 
 
-# 组装纯静态/低频系统提示词（指令、静态运行身份、白名单工具、静态指引、规则与记忆索引），不含逐日变化日期以守护跨天 KV Cache
+# 组装纯静态/低频系统提示词（指令、静态运行身份、可用工具、静态指引、规则与记忆索引），不含逐日变化日期以守护跨天 KV Cache
 def format_system_prompt(
     memory: "MemoryStore",
     *,
@@ -45,7 +45,7 @@ def format_system_prompt(
         parts.append(f"【当前运行环境】\n{clean_identity}")
     if tool_names is not None:
         tool_list = "、".join(tool_names) or "（无）"
-        parts.append(f"【可用白名单工具】\n{tool_list}")
+        parts.append(f"【可用工具】\n{tool_list}")
     clean_snippets = [snippet.strip() for snippet in (tool_snippets or ()) if snippet and snippet.strip()]
     if clean_snippets:
         parts.append("【工具使用指引】\n" + "\n".join(f"- {snippet}" for snippet in clean_snippets))

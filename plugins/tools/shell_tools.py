@@ -14,11 +14,11 @@ import sys
 import tempfile
 import time
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal
 
-from personal_assistant.agent.tools import ToolExecutionResult, ToolUpdateCallback, ToolUpdateStream, tool
+from personal_assistant.agent.tools import Tool, ToolExecutionResult, ToolUpdateCallback, ToolUpdateStream, tool
 from personal_assistant.shared.files_policy import (
     DEFAULT_REJECT_PATHS,
     DEFAULT_REJECT_SEGMENTS,
@@ -1988,6 +1988,43 @@ def _prepare_task_id_args(raw: Mapping[str, object]) -> Mapping[str, object]:
         if key in cleaned and isinstance(cleaned[key], float) and cleaned[key].is_integer():
             cleaned[key] = str(int(cleaned[key]))
     return cleaned
+
+
+_RUN_COMMAND_SANDBOX_DESCRIPTION = (
+    "在当前 Docker 容器沙箱中直接执行完整 bash 命令（支持管道、重定向、任意容器内已安装系统命令与可选 cwd）；"
+    "支持后台运行（run_in_background=true）与统一 execution_id 句柄"
+    "（超时未结束自动返回 execution_id，供 read_task_output 增量读取与 stop_task 按进程组终止）。"
+)
+_RUN_COMMAND_HOST_READONLY_DESCRIPTION = (
+    "执行宿主机受控只读命令（当前处于宿主机只读白名单模式，仅放行 ls/find/grep/rg/cat/git 只读/pytest 等只读命令，"
+    "禁管道与拼接；如需完整 bash 与后台任务，请启用 Docker 沙箱模式 MY_HELPER_SANDBOX_SHELL=1）。"
+)
+
+
+# 按当前运行模式（docker-sandbox / host-readonly）动态裁剪 run_command 的工具描述，避免沙箱模式下误导模型自我审查
+def adapt_tool_spec(spec: Tool, context: Mapping[str, object]) -> Tool:
+    if spec.name != "run_command":
+        return spec
+    raw_shell_cfg = context.get("shell_config")
+    if raw_shell_cfg is None:
+        raw_shell_cfg = spec.bound_kwargs.get("shell_config")
+    shell_cfg = raw_shell_cfg if isinstance(raw_shell_cfg, Mapping) else None
+    params = dict(spec.parameters)
+    if is_sandbox_shell_enabled(shell_cfg):
+        params["command"] = "要执行的 bash 命令字符串（当前沙箱模式支持完整 bash 语法、管道与系统命令）"
+        return replace(
+            spec,
+            description=_RUN_COMMAND_SANDBOX_DESCRIPTION,
+            parameters=params,
+            label="执行沙箱命令",
+        )
+    params["command"] = "要执行的单条宿主机只读白名单命令字符串"
+    return replace(
+        spec,
+        description=_RUN_COMMAND_HOST_READONLY_DESCRIPTION,
+        parameters=params,
+        label="执行受控命令",
+    )
 
 
 # 插件异步工具入口：宿主机默认执行只读白名单，开启 MY_HELPER_SANDBOX_SHELL=1 时启用完整沙箱 bash/后台执行协议并实时推送 ToolUpdate

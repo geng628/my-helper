@@ -244,6 +244,10 @@ class Plugin(ABC):
     def terminate(self) -> None | Awaitable[None]:
         return None
 
+    # 按构建期上下文按需定制工具声明（默认原样返回，插件可重写以按运行模式生成精准描述）
+    def adapt_tool(self, spec: Tool, context: Mapping[str, object]) -> Tool:
+        return spec
+
 
 # 收集单个已解析路径（单文件或目录）下的候选插件 .py 文件列表
 def _collect_target_py_files(target: Path) -> list[Path]:
@@ -382,10 +386,14 @@ class PluginManager(ToolsetProvider):
     def build_tools(self, context: Mapping[str, object] | None = None) -> list[Tool]:
         if not self.tool_specs:
             return []
-        if not context:
-            return list(self.tool_specs)
-        merged = {**self.bindings, **context}
-        return [bind_tool_context(spec, merged) for spec in self.tool_specs]
+        merged = {**self.bindings, **(context or {})}
+        built: list[Tool] = []
+        for spec in self.tool_specs:
+            adapted = bind_tool_context(spec, merged) if context else spec
+            for plugin in self.plugins:
+                adapted = plugin.adapt_tool(adapted, merged)
+            built.append(adapted)
+        return built
 
     # 统一异步触发全部已加载 Plugin 实例的 terminate() 停止清理钩子（单项出错不阻断后续插件清理）
     async def terminate_all(self) -> None:

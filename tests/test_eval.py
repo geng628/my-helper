@@ -663,7 +663,7 @@ def test_agent_eval_isolates_per_case_sandbox_prompt_and_cache(tmp_path: Path) -
     report = evaluate_agent(IsolatingAgentLLM(), data_dir, cases, git_commit="iso-sha")
 
     assert len(seen_system_prompts) == 2
-    assert "【可用白名单工具】" in seen_system_prompts[0]
+    assert "【可用工具】" in seen_system_prompts[0]
     assert "search_markdown" in seen_system_prompts[0]
     assert "LEAKED_RULE_MARKER" not in seen_system_prompts[1]
 
