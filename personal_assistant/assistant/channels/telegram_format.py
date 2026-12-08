@@ -570,31 +570,42 @@ def split_plain_utf16(text: str, max_len: int = TELEGRAM_MAX_MESSAGE_LEN) -> lis
     return [piece.strip() for _, piece in _split_utf16_clusters(clean, limit, escape_html=False) if piece.strip()]
 
 
-# 仅对单个超出 max_len 的 <a href="..."> 局部降级为 `label (url)`，保留完整 URL 且零破坏同行其余格式
-def _degrade_oversized_anchors(html_text: str, max_len: int) -> str:
-    if "<a " not in html_text:
-        return html_text
-
-    # 局部替换无法装入 max_len 的超长 <a> 节点（预留外层闭合标签余量 16）
-    def _replace(match: re.Match[str]) -> str:
-        escaped_href, inner_html = match.group(1), match.group(2)
-        if utf16_len(f'<a href="{escaped_href}">') + len("</a>") + 16 < max_len:
-            return match.group(0)
-        raw_url = html.unescape(escaped_href)
-        safe_url = html.escape(raw_url, quote=False)
-        return safe_url if strip_telegram_html_to_plain(inner_html) == raw_url else f"{inner_html} ({safe_url})"
-
-    return _ANCHOR_RE.sub(_replace, html_text)
+# 将单个 <a> 标签展开为保留完整 URL 的可读 HTML 文本（label 与 url 一致时不重复）
+def _expand_anchor(escaped_href: str, inner_html: str) -> str:
+    raw_url = html.unescape(escaped_href)
+    safe_url = html.escape(raw_url, quote=False)
+    return safe_url if strip_telegram_html_to_plain(inner_html) == raw_url else f"{inner_html} ({safe_url})"
 
 
-# 将单行合法 Telegram HTML 按 UTF-16 max_len 标签与字素簇感知切分，自动闭合与重开活动标签
+# 将单行合法 Telegram HTML 按 UTF-16 max_len 标签与字素簇感知切分，超限 <a> 按需局部展开绝不蒸发 URL
 def _split_html_atom(html_text: str, max_len: int) -> list[tuple[str, str]]:
-    prepared = _strip_empty_tags(_degrade_oversized_anchors(html_text, max_len))
+    prepared = _strip_empty_tags(html_text)
     plain_full = strip_telegram_html_to_plain(prepared)
     if not prepared or not plain_full.strip():
         return []
     if utf16_len(prepared) <= max_len and utf16_len(plain_full) <= max_len:
         return [(prepared, plain_full)]
+
+    # 遇到单块无法容纳的 <a> 时仅局部展开该 <a> 并重试标签切分；无 <a> 残留时才安全退化为纯文本切分
+    def _fallback_or_degrade(offending_anchor_open: str | None = None) -> list[tuple[str, str]]:
+        if offending_anchor_open is not None:
+            href_m = re.match(r'^<a href="([^"]*)">$', offending_anchor_open)
+            if href_m is not None:
+                esc_href = href_m.group(1)
+                degraded = re.sub(
+                    re.escape(offending_anchor_open) + r"(.*?)</a>",
+                    lambda m: _expand_anchor(esc_href, m.group(1)),
+                    prepared,
+                    count=1,
+                    flags=re.DOTALL,
+                )
+                if degraded != prepared:
+                    return _split_html_atom(degraded, max_len)
+        if "<a " in prepared:
+            degraded_all = _ANCHOR_RE.sub(lambda m: _expand_anchor(m.group(1), m.group(2)), prepared)
+            if degraded_all != prepared:
+                return _split_html_atom(degraded_all, max_len)
+        return _split_utf16_clusters(plain_full, max_len, escape_html=True)
 
     tokens: list[str] = []
     for raw_tok in _HTML_TOKEN_RE.findall(prepared):
@@ -630,7 +641,8 @@ def _split_html_atom(html_text: str, max_len: int) -> list[tuple[str, str]]:
             tag_name = o_m.group(1)
             needed = utf16_len(tok) + len(tag_name) + 3 + close_u16
             if reopen_u16 + needed >= max_len:
-                return _split_utf16_clusters(plain_full, max_len, escape_html=True)
+                active_a = tok if tag_name == "a" else next((o for n, o in reversed(stack) if n == "a"), None)
+                return _fallback_or_degrade(active_a)
             if buf and buf_u16 + needed >= max_len:
                 _flush()
             buf.append(tok)
@@ -639,11 +651,12 @@ def _split_html_atom(html_text: str, max_len: int) -> list[tuple[str, str]]:
             continue
         tok_u16 = utf16_len(tok)
         if buf_u16 + tok_u16 + close_u16 > max_len:
+            active_a = next((o for n, o in reversed(stack) if n == "a"), None)
             if not buf or (len(buf) == 1 and buf_u16 == reopen_u16):
-                return _split_utf16_clusters(plain_full, max_len, escape_html=True)
+                return _fallback_or_degrade(active_a)
             _flush()
             if buf_u16 + tok_u16 + close_u16 > max_len:
-                return _split_utf16_clusters(plain_full, max_len, escape_html=True)
+                return _fallback_or_degrade(active_a)
         buf.append(tok)
         buf_u16 += tok_u16
     _flush()
