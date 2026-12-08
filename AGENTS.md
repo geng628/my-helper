@@ -11,7 +11,7 @@
    - `plugins/` 禁导 `personal_assistant.assistant.*`（仅 `fts5_retriever.py` 白名单放行 `memory`/`memory_lifecycle`）；工具入 [plugins/tools/](plugins/tools/)，其余写 `plugins/*.py`。
 3. **安全与隐私**：
    - `write_root=data/workspace`、APFS Unicode/Inode 隔离、凭据 `0600` 存 `data/config/`、DNS Pinning 防 SSRF、同轮联网锁 `save_rule`；禁 LLM 写 `plugins/`/`personal_assistant/`。
-   - Shell 见 [ADR 0001](docs/decisions/0001-docker-sandbox-full-shell.md)（宿主 `host-readonly`，Docker `MY_HELPER_SANDBOX_SHELL=1` 启 `SandboxProcessManager`+`edit_file`）；附件/自省见 [ADR 0002](docs/decisions/0002-channel-attachments-and-runtime-introspection.md)。
+   - Shell 见 [ADR 0004](docs/decisions/0004-single-mode-sandbox-shell.md)（单轨 `SandboxProcessManager` 完整沙箱 Shell + `edit_file`，内核隔离靠只读 Docker）；附件/自省见 [ADR 0002](docs/decisions/0002-channel-attachments-and-runtime-introspection.md)。
    - 禁提交 `.env`/`data/`/`evals/public/`；禁改父目录旧仓库。
 
 ## 二、研发纪律与测试验真
