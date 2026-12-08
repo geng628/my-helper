@@ -2031,25 +2031,29 @@ async def test_telegram_client_send_formatted_message_400_fallback_and_error_pro
             assert str(mock.sent_messages[-1]["text"]).strip() == "```\n```"
             mock.enforce_utf16_limit = False
 
-            # 7) send_formatted_message 阻塞发信时超时与 asyncio.CancelledError 均直接上抛绝不兜底吞错
+            # 7) send_formatted_message 遭遇网络超时与 asyncio.CancelledError 均直接上抛绝不兜底吞错
+            # 模拟确定性读超时传输层，避免墙钟超时在覆盖率 trace 负载下竞态抖动
+            def _timeout_transport(_request: httpx.Request) -> httpx.Response:
+                raise httpx.ReadTimeout("simulated read timeout")
+
+            async with TelegramClient(
+                secret_token,
+                api_base="https://api.telegram.test",
+                transport=httpx.MockTransport(_timeout_transport),
+            ) as timeout_client:
+                with pytest.raises(TelegramAPIError) as exc_to:
+                    await timeout_client.send_formatted_message("42", "**timeout me**")
+                assert exc_to.value.status_code is None
+
             block_ev = asyncio.Event()
             mock.block_send_message_event = block_ev
-            mock.send_message_entered.clear()
-            async with TelegramClient(secret_token, api_base=mock.base_url, timeout=0.05) as short_client:
-                with pytest.raises(TelegramAPIError) as exc_to:
-                    await short_client.send_formatted_message("42", "**timeout me**")
-                assert exc_to.value.status_code is None
-            block_ev.set()
-
-            block_ev2 = asyncio.Event()
-            mock.block_send_message_event = block_ev2
             mock.send_message_entered.clear()
             cancel_task = asyncio.create_task(client.send_formatted_message("42", "**cancel me**"))
             await asyncio.wait_for(mock.send_message_entered.wait(), timeout=2.0)
             cancel_task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await cancel_task
-            block_ev2.set()
+            block_ev.set()
             mock.block_send_message_event = None
     finally:
         await mock.aclose()

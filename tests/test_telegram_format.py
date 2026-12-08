@@ -740,6 +740,28 @@ def test_l2_adversarial_utf16_sentinel_oversized_url_empty_code_and_markdown_edg
     assert "• <b>链接</b>：" in tbl_url_chunks[0][0]
     assert long_url in "".join(strip_telegram_html_to_plain(h) for h, _ in tbl_url_chunks)
 
+    # 3b) 嵌套样式 ~~***[...]***~~ + 复合 emoji 链接击穿固定余量场景：完整保留 URL 且不丢同行 <b>前置</b>
+    for url_tail_len, limit in ((4036, TELEGRAM_MAX_MESSAGE_LEN), (40, 100)):
+        nested_url = "https://example.com/" + ("x" * url_tail_len)
+        nested_md = f"**前置** ~~***[{zwj_emoji}]({nested_url})***~~ 尾巴"
+        nested_chunks = render_telegram_html_chunks(nested_md, max_len=limit)
+        assert len(nested_chunks) >= 2
+        for h_c, p_c in nested_chunks:
+            _assert_valid_chunk(h_c, p_c, limit)
+        assert "<b>前置</b>" in nested_chunks[0][0]
+        assert nested_url in "".join(strip_telegram_html_to_plain(h) for h, _ in nested_chunks)
+        assert nested_url in "".join(p for _, p in nested_chunks)
+
+    # 3c) 同行存在短链接与超长链接时：短链接仍保留可点击 <a>，仅局部展开超长链接且零 URL 蒸发
+    mixed_chunks = render_telegram_html_chunks(
+        f"**头** [短链](https://ok.example.com) 与 [长链]({long_url})"
+    )
+    assert len(mixed_chunks) >= 2
+    for h_c, p_c in mixed_chunks:
+        _assert_valid_chunk(h_c, p_c, TELEGRAM_MAX_MESSAGE_LEN)
+    assert '<a href="https://ok.example.com">短链</a>' in mixed_chunks[0][0]
+    assert long_url in "".join(strip_telegram_html_to_plain(h) for h, _ in mixed_chunks)
+
     # 4) 空/纯空白代码块零空标签且 max_len < 5 明确拒收（绝不输出未转义 < >）
     for empty_code in ("```\n```", "```python\n   \n```"):
         ec_chunks = render_telegram_html_chunks(empty_code)
