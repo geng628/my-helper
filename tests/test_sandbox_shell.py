@@ -763,3 +763,55 @@ async def test_sandbox_explicit_manager_error_env_scrubbing_formatting_and_callb
         assert final_tool.is_error is False and "退出码：0" in final_tool.content
     finally:
         await cfg.plugin_manager.terminate_all()
+
+
+# 回归测试：run_command 工具描述随运行模式动态适配（沙箱模式零“白名单”暗示）、系统提示词与记忆整理器禁止自限固化
+async def test_sandbox_mode_aware_tool_description_and_anti_stale_self_limitation_prompts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from personal_assistant.assistant.consolidator import CONSOLIDATION_SYSTEM_PROMPT
+    from personal_assistant.assistant.memory import MemoryStore
+    from personal_assistant.assistant.prompts import format_system_prompt
+
+    # 1. 沙箱模式下 run_command 声明不得出现任何“白名单”误导词，且明确声明完整 bash 能力
+    monkeypatch.setenv("MY_HELPER_SANDBOX_SHELL", "1")
+    sb_cfg, sb_registry = _build_tools_registry(tmp_path / "sb_data")
+    try:
+        sb_schema = next(s for s in sb_registry.schemas() if s.name == "run_command")
+        assert "白名单" not in sb_schema.description
+        assert "白名单" not in sb_schema.parameters["command"]
+        assert "完整 bash" in sb_schema.description
+        assert sb_registry.display_label("run_command") == "执行沙箱命令"
+    finally:
+        await sb_cfg.plugin_manager.terminate_all()
+
+    # 2. 切回宿主机只读模式后（且无跨实例全局污染），run_command 准确描述只读白名单约束
+    monkeypatch.delenv("MY_HELPER_SANDBOX_SHELL", raising=False)
+    ro_cfg, ro_registry = _build_tools_registry(tmp_path / "ro_data")
+    try:
+        ro_schema = next(s for s in ro_registry.schemas() if s.name == "run_command")
+        assert "只读白名单" in ro_schema.description
+        assert "只读白名单" in ro_schema.parameters["command"]
+        assert ro_registry.display_label("run_command") == "执行受控命令"
+
+        # 验证 build_tools(context=None) 遵循 shell_config 绑定，且传入 shell_config=None 时回退 bound_kwargs 不分裂
+        sb_tools = ro_cfg.plugin_manager.build_tools({"shell_config": {"sandbox_shell": True}})
+        sb_tool = next(t for t in sb_tools if t.name == "run_command")
+        assert "白名单" not in sb_tool.description and sb_tool.label == "执行沙箱命令"
+        assert sb_tool.param_enums.get("run_in_background") == ("true", "false")
+        assert sb_tool.prepare_arguments is not None
+        adapted_none = ro_cfg.plugin_manager.plugins[0].adapt_tool(sb_tool, {"shell_config": None})
+        assert "白名单" not in adapted_none.description and adapted_none.label == "执行沙箱命令"
+    finally:
+        await ro_cfg.plugin_manager.terminate_all()
+
+    # 3. 系统提示词使用【可用工具】而非【可用白名单工具】，并强调当前运行环境优先于旧记忆自限描述
+    mem = MemoryStore(tmp_path / "mem_data")
+    prompt = format_system_prompt(mem, tool_names=["run_command"], runtime_identity="- 执行模式：docker-sandbox")
+    assert "【可用工具】" in prompt
+    assert "【可用白名单工具】" not in prompt
+    assert "以当前环境为准" in prompt
+
+    # 4. 后台记忆整理提示词明确禁止固化助手自限/命令白名单，并指示 op=remove 清理过时条目
+    assert "严禁把助手自身当前的权限限制" in CONSOLIDATION_SYSTEM_PROMPT
+    assert "op=remove" in CONSOLIDATION_SYSTEM_PROMPT
