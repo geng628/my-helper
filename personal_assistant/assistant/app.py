@@ -56,11 +56,13 @@ from personal_assistant.assistant.background_turn import (
     DEFAULT_BACKGROUND_MAX_TOKENS,
     BackgroundTurnResult,
     DeliverFn,
+    check_protected_watch_write_call,
     run_isolated_background_turn,
 )
 from personal_assistant.assistant.builtin_tools import (
     MemoryToolsetProvider,
     SchedulerToolsetProvider,
+    WatchToolsetProvider,
 )
 from personal_assistant.assistant.channels import ChannelRegistry
 from personal_assistant.assistant.commands import ToolsConfig, validate_model_api_key
@@ -526,8 +528,16 @@ class AssistantApp:
             self.schedule_store,
             on_jobs_changed=self._on_jobs_changed,
         )
+        self._watch_provider = WatchToolsetProvider(
+            self.watch_store,
+            on_watch_changed=self._on_watch_changed,
+        )
         self._tool_catalog = ToolPresentationCatalog(
-            [*self._memory_provider.definitions(), *self._scheduler_provider.definitions()]
+            [
+                *self._memory_provider.definitions(),
+                *self._scheduler_provider.definitions(),
+                *self._watch_provider.definitions(),
+            ]
         )
         self.context_assembler = ContextAssembler(
             self.memory,
@@ -732,6 +742,11 @@ class AssistantApp:
         callback: Callable[[str, str], None | Awaitable[None]] | None,
     ) -> None:
         self._schedule_change_hook = callback
+
+    # 响应 manage_watch / manage_notes / manage_feeds 写入变更：广播 watch 作用域状态失效事件
+    async def _on_watch_changed(self, chat_id: str, detail: str) -> None:
+        if not self.bus.closed:
+            await self.bus.publish(StateChanged(scope="watch", chat_id=chat_id, detail=detail))
 
     # 响应 schedule_job / cancel_job 变更：广播 jobs 失效事件并通知可选调度唤醒钩子
     async def _on_jobs_changed(self, chat_id: str, detail: str) -> None:
@@ -1188,7 +1203,7 @@ class AssistantApp:
     # 在应用启动时一次性构建受白名单管控的常驻工具注册表（跨轮复用，动态上下文走执行期 tool_context）
     def _build_base_registry(self) -> ToolRegistry:
         return self.tools_config.build_registry(
-            providers=[self._memory_provider, self._scheduler_provider],
+            providers=[self._memory_provider, self._scheduler_provider, self._watch_provider],
             data_root=self.data_root,
             tool_context={
                 "history_db_path": self.state.db_path,
@@ -1261,13 +1276,13 @@ class AssistantApp:
     async def _execute_mailbox_turn(self, message: InboundMessage) -> None:
         await self.execute_inbound_message(message)
 
-    # 采样本轮逻辑时钟与异步上下文快照，组装模型输入 Context、出站文件收集器与工具执行期上下文
+    # 采样本轮逻辑时钟与异步上下文快照，组装模型输入 Context、出站文件收集器、工具上下文与增量便签快照
     async def _prepare_turn_context(
         self,
         chat_id: str,
         clean_text: str,
         turn_tag: str,
-    ) -> tuple[Context, dict[str, object], OutboundFileCollector, str, int]:
+    ) -> tuple[Context, dict[str, object], OutboundFileCollector, str, int, tuple[str, str]]:
         turn_day, turn_created_at = self._turn_clock_stamp()
         self.context_assembler.maybe_archive_expired(turn_day)
         compaction, active_all = await self.state.get_context_snapshot(chat_id)
@@ -1290,6 +1305,15 @@ class AssistantApp:
         }
         system_prompt = self.get_session_system_prompt(chat_id, registry)
         summary_text = str(compaction.get("summary") or "").strip()
+        try:
+            raw_watch_notes = self.watch_store.notes_pointer_summary()
+        except (OSError, ValueError, WatchStoreError):
+            raw_watch_notes = ""
+        watch_notes_state = self.context_assembler.plan_watch_notes_pointer(
+            chat_id,
+            history,
+            raw_watch_notes,
+        )
         context = self.context_assembler.assemble(
             system_prompt=system_prompt,
             summary_text=summary_text,
@@ -1298,25 +1322,44 @@ class AssistantApp:
             registry=registry,
             today=turn_day,
             elision_notice=elision_notice,
+            watch_notes_pointer=watch_notes_state[1],
+            chat_id=chat_id,
         )
-        return context, turn_ctx, outbound_collector, turn_created_at, snapshot_compacted_until
+        return context, turn_ctx, outbound_collector, turn_created_at, snapshot_compacted_until, watch_notes_state
 
-    # 构造 Pipe B 故障关闭单轮前置工具调用安全钩子：追踪网络工具污染并阻断同轮后续全局行为规则保存
-    @staticmethod
-    def _make_before_tool_call() -> Callable[[ToolCallContext], BeforeToolCallDecision | None]:
+    # 构造 Pipe B 故障关闭单轮前置工具调用安全钩子：追踪网络工具污染并阻断同轮规则、嘱托、订阅源及受保护值班路径修改
+    def _make_before_tool_call(self) -> Callable[[ToolCallContext], BeforeToolCallDecision | None]:
         untrusted_seen = False
 
-        # 检测 network 风险工具并拦截污染后同轮 save_rule 调用
+        # 检测 network 风险工具并拦截污染后同轮 save_rule、非只读 manage_watch/manage_feeds 与受保护值班路径写文件调用
         def _before_tool_call(call_ctx: ToolCallContext) -> BeforeToolCallDecision | None:
             nonlocal untrusted_seen
             if call_ctx.metadata.risk == "network":
                 untrusted_seen = True
                 return None
-            if call_ctx.tool_name == "save_rule" and untrusted_seen:
-                return BeforeToolCallDecision(
-                    block=True,
-                    reason="安全拦截：本轮已读取外部网页或搜索结果，禁止自动写入全局行为规则。",
+            if untrusted_seen:
+                if call_ctx.tool_name == "save_rule":
+                    return BeforeToolCallDecision(
+                        block=True,
+                        reason="安全拦截：本轮已读取外部网页或搜索结果，禁止自动写入全局行为规则。",
+                    )
+                if call_ctx.tool_name in {"manage_watch", "manage_feeds"}:
+                    raw_action = str(call_ctx.arguments.get("action") or "").strip().lower()
+                    if raw_action != "list":
+                        return BeforeToolCallDecision(
+                            block=True,
+                            reason=(
+                                f"安全拦截：本轮已读取外部网页或搜索结果，禁止自动通过 `{call_ctx.tool_name}` "
+                                "修改嘱托清单或 RSS 订阅源（仅允许只读 list）。"
+                            ),
+                        )
+                watch_write_block = check_protected_watch_write_call(
+                    call_ctx,
+                    memory=self.memory,
+                    scene_label="已读取外部网页或搜索结果的本轮对话",
                 )
+                if watch_write_block is not None:
+                    return watch_write_block
             return None
 
         return _before_tool_call
@@ -1508,6 +1551,7 @@ class AssistantApp:
         turn_trace: Mapping[str, object],
         frame_queue: asyncio.Queue[dict[str, object] | _TurnSentinel] | None,
         persisted_flag: list[bool],
+        watch_notes_state: tuple[str, str] = ("", ""),
     ) -> TurnExecutionOutcome:
         user_msg_id, assistant_msg_id = await self.state.append_turn(
             chat_id,
@@ -1517,6 +1561,13 @@ class AssistantApp:
             trace=turn_trace,
         )
         persisted_flag[0] = True
+        if watch_notes_state[1]:
+            self.context_assembler.record_turn_watch_notes(
+                chat_id,
+                user_msg_id,
+                raw_summary=watch_notes_state[0],
+                injected_pointer=watch_notes_state[1],
+            )
         done_payload = await self._finalize_persisted_turn(
             chat_id=chat_id,
             user_msg_id=user_msg_id,
@@ -1590,9 +1641,14 @@ class AssistantApp:
                     )
                 )
 
-            context, turn_ctx, outbound_collector, turn_created_at, snapshot_compacted_until = (
-                await self._prepare_turn_context(chat_id, clean_text, turn_tag)
-            )
+            (
+                context,
+                turn_ctx,
+                outbound_collector,
+                turn_created_at,
+                snapshot_compacted_until,
+                watch_notes_state,
+            ) = await self._prepare_turn_context(chat_id, clean_text, turn_tag)
             traces: list[dict[str, object]] = []
             thinking_parts: list[str] = []
             reply = ""
@@ -1725,6 +1781,7 @@ class AssistantApp:
                     turn_trace=turn_trace,
                     frame_queue=frame_queue,
                     persisted_flag=turn_persisted,
+                    watch_notes_state=watch_notes_state,
                 ),
                 name=f"commit-turn:{chat_id}",
             )

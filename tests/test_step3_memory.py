@@ -135,7 +135,8 @@ def test_core_memory_rules_and_workspace_backup(tmp_path: Path) -> None:
 
 # 测试内置记忆/文件工具在 ReAct 循环中的完整检索、读取、记忆与写入联动
 async def test_memory_tools_and_react_integration(tmp_path: Path) -> None:
-    from personal_assistant.assistant.builtin_tools import SchedulerToolsetProvider
+    from personal_assistant.assistant.builtin_tools import SchedulerToolsetProvider, WatchToolsetProvider
+    from personal_assistant.assistant.watch_store import WatchStore
 
     repo_root = Path(__file__).resolve().parent.parent
     cfg = ToolsConfig.load(repo_root / "config" / "tools.json", project_root=repo_root)
@@ -152,6 +153,7 @@ async def test_memory_tools_and_react_integration(tmp_path: Path) -> None:
             providers=[
                 MemoryToolsetProvider(memory),
                 SchedulerToolsetProvider(ScheduleStore(data_root / "state" / "schedules.json")),
+                WatchToolsetProvider(WatchStore(data_root)),
             ]
         )
         assert set(cfg.enabled_tools).issubset(set(registry.names))

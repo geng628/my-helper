@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from datetime import date, datetime
 from typing import TYPE_CHECKING
 
@@ -27,6 +27,7 @@ from personal_assistant.shared.primitives import (
 )
 from personal_assistant.assistant.memory import MemoryStore
 from personal_assistant.assistant.prompts import (
+    WATCH_NOTES_CLEARED_NOTICE,
     format_compaction_summary,
     format_system_prompt,
     format_user_envelope,
@@ -188,8 +189,12 @@ def append_alternating_message(
     messages.append(message)
 
 
-# 将持久化历史记录转换为中立消息列表：按记录日期还原用户信封并合并异常连续同角色，保持前缀字节级稳定
-def build_history_messages(history: list[dict[str, object]]) -> list[Message]:
+# 将持久化历史记录转换为中立消息列表：按记录日期与可选内存便签快照还原用户信封并合并异常连续同角色，保持前缀字节级稳定
+def build_history_messages(
+    history: list[dict[str, object]],
+    *,
+    watch_notes_by_msg_id: Mapping[int, str] | None = None,
+) -> list[Message]:
     result: list[Message] = []
     for msg in history:
         role = str(msg.get("role") or "")
@@ -200,7 +205,17 @@ def build_history_messages(history: list[dict[str, object]]) -> list[Message]:
             content = content[:MAX_HISTORY_ITEM_CHARS] + "…"
         if role == "user":
             msg_day = message_shanghai_date(msg.get("created_at"))
-            rendered = format_user_envelope(content, today=msg_day) if msg_day is not None else content
+            mid = _valid_msg_id(msg.get("id"))
+            replay_notes = (
+                watch_notes_by_msg_id.get(mid, "")
+                if (watch_notes_by_msg_id and mid is not None)
+                else ""
+            )
+            rendered = (
+                format_user_envelope(content, today=msg_day, watch_notes_pointer=replay_notes)
+                if msg_day is not None
+                else content
+            )
             item: Message = UserMessage(content=rendered)
         else:
             item = AssistantMessage.from_text(content)
@@ -347,6 +362,8 @@ class ContextAssembler:
         self._runtime_identity_provider = runtime_identity_provider
         self._session_prompts: dict[str, tuple[str, float]] = {}
         self._history_trim_floors: dict[str, int] = {}
+        # 有界内存映射：记录各会话已提交用户消息在发送时携带的 (原始便签摘要, 实际注入文本)，用于多轮 0 断档精确回放
+        self._turn_watch_notes: dict[str, dict[int, tuple[str, str]]] = {}
         self._last_archive_day = ""
 
     # 解析当前生效的会话 LRU 容量上限（未显式指定时读取模块默认常量）
@@ -390,14 +407,16 @@ class ContextAssembler:
         self._session_prompts[chat_id] = (prompt, now)
         return prompt
 
-    # 主动重置指定会话（或全部会话）冻结的系统提示词与历史切块边界，用于沉淀改写索引或手动刷新
+    # 主动重置指定会话（或全部会话）冻结的系统提示词、历史切块边界与便签回放快照，用于沉淀改写索引或手动刷新
     def reset_session(self, chat_id: str | None = None) -> None:
         if chat_id is None:
             self._session_prompts.clear()
             self._history_trim_floors.clear()
+            self._turn_watch_notes.clear()
         else:
             self._session_prompts.pop(chat_id, None)
             self._history_trim_floors.pop(chat_id, None)
+            self._turn_watch_notes.pop(chat_id, None)
 
     # 仅重置指定会话的历史切块游标（例如后台沉淀推进了压缩边界但未改写 MEMORY.md 时保留热 system_prompt）
     def clear_history_floor(self, chat_id: str) -> None:
@@ -445,9 +464,63 @@ class ContextAssembler:
             if active_floor > 0
             else ""
         )
+        # 同步修剪已滑出当前活跃历史窗口的值班便签回放映射，保持内存有界且与历史窗口严格对齐
+        existing_notes = self._turn_watch_notes.get(chat_id)
+        if existing_notes is not None:
+            visible_ids = {
+                mid for msg in selected if (mid := _valid_msg_id(msg.get("id"))) is not None
+            }
+            pruned_notes = {mid: val for mid, val in existing_notes.items() if mid in visible_ids}
+            if pruned_notes:
+                self._turn_watch_notes[chat_id] = pruned_notes
+            else:
+                self._turn_watch_notes.pop(chat_id, None)
         return selected, elision_notice
 
-    # 按变化频率分层组装中立 Context：静态 system 前缀 -> <system-reminder> 隔离前情摘要/省略提示 + 稳定历史 -> 带日期信封的当前提问
+    # 对比当前历史窗口内最近一次可见便签状态，决策本轮增量注入内容（未变跳过、变更更新、非空变清空注入一次性清空提示）
+    def plan_watch_notes_pointer(
+        self,
+        chat_id: str,
+        history: Sequence[Mapping[str, object]],
+        current_summary: str,
+    ) -> tuple[str, str]:
+        clean_current = current_summary.strip()
+        session_notes = self._turn_watch_notes.get(chat_id)
+        last_visible_raw = ""
+        if session_notes:
+            for msg in history:
+                mid = _valid_msg_id(msg.get("id"))
+                if mid is not None and mid in session_notes:
+                    last_visible_raw = session_notes[mid][0]
+        if clean_current == last_visible_raw:
+            return clean_current, ""
+        if clean_current:
+            return clean_current, clean_current
+        return "", WATCH_NOTES_CLEARED_NOTICE
+
+    # 在回合成功落库后绑定 (chat_id, user_msg_id) 对应的便签注入快照（受会话 LRU 与单会话容量双上限约束，中止轮绝不写入）
+    def record_turn_watch_notes(
+        self,
+        chat_id: str,
+        user_msg_id: int,
+        *,
+        raw_summary: str,
+        injected_pointer: str,
+    ) -> None:
+        clean_injected = injected_pointer.strip()
+        if not clean_injected:
+            return
+        cap = self._session_cap()
+        existing = self._turn_watch_notes.pop(chat_id, None)
+        session_map = dict(existing) if existing is not None else {}
+        session_map[user_msg_id] = (raw_summary.strip(), clean_injected)
+        while len(session_map) > MAX_ADAPTIVE_HISTORY_MESSAGES:
+            session_map.pop(next(iter(session_map)))
+        while len(self._turn_watch_notes) >= cap:
+            self._turn_watch_notes.pop(next(iter(self._turn_watch_notes)))
+        self._turn_watch_notes[chat_id] = session_map
+
+    # 按变化频率分层组装中立 Context：静态 system 前缀 -> <system-reminder> 隔离前情摘要/省略提示 + 字节一致历史回放 -> 带日期与增量便签信封的当前提问
     def assemble(
         self,
         *,
@@ -458,12 +531,20 @@ class ContextAssembler:
         registry: ToolRegistry,
         today: date | None = None,
         elision_notice: str = "",
+        watch_notes_pointer: str = "",
+        chat_id: str | None = None,
     ) -> Context:
         messages: list[Message] = []
         rendered_summary = format_compaction_summary(summary_text, elision_notice=elision_notice)
         if rendered_summary:
             messages.append(UserMessage(content=rendered_summary))
-        for msg in build_history_messages(history):
+        session_notes = self._turn_watch_notes.get(chat_id) if chat_id is not None else None
+        replay_map = (
+            {mid: injected for mid, (_, injected) in session_notes.items()}
+            if session_notes
+            else None
+        )
+        for msg in build_history_messages(history, watch_notes_by_msg_id=replay_map):
             append_alternating_message(messages, msg)
         if messages and isinstance(messages[0], AssistantMessage):
             messages.insert(
@@ -476,7 +557,11 @@ class ContextAssembler:
                     )
                 ),
             )
-        envelope = format_user_envelope(user_text, today=today or today_shanghai())
+        envelope = format_user_envelope(
+            user_text,
+            today=today or today_shanghai(),
+            watch_notes_pointer=watch_notes_pointer,
+        )
         append_alternating_message(messages, UserMessage(content=envelope))
         return Context(
             system_prompt=system_prompt,
