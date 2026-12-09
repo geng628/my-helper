@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import unicodedata
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
@@ -40,6 +41,11 @@ MAX_FEEDS_COUNT = 100
 MAX_FEED_NAME_CHARS = 80
 MAX_WATCH_ITEM_CHARS = 1000
 MAX_NOTE_ITEM_CHARS = 1000
+MAX_CHECKBACK_HORIZON_DAYS = 30
+MAX_CHECKBACK_ITEM_CHARS = 300
+MAX_CHECKBACK_REASON_CHARS = 200
+CHECKBACK_TAG = "[回看]"
+TENTATIVE_TAG = "[试探]"
 
 _INBOX_DATE_RE = re.compile(r"^-\s*\[(\d{4}-\d{2}-\d{2})(?:\s+\d{2}:\d{2})?\]", re.ASCII)
 _EVENT_FILE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})\.jsonl$", re.ASCII)
@@ -47,23 +53,35 @@ _CANONICAL_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$", re.ASCII)
 _WATCH_UNTIL_RE = re.compile(r"\(until:\s*(\d{4}-\d{2}-\d{2})\)", re.IGNORECASE)
 _WATCH_AT_TOKEN_RE = re.compile(r"\(at:\s*([^)]*)\)", re.IGNORECASE)
 _WATCH_AT_VALUE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})(?:(?:[\s]+|T)(\d{1,2}):(\d{2}))?$", re.ASCII)
+_CHECKBACK_AT_VALUE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})\s+(\d{1,2}):(\d{2})$", re.ASCII)
 _WATCH_ONCE_RE = re.compile(r"\(once\)", re.IGNORECASE)
+_CHECKBACK_META_FRAGMENT_RE = re.compile(r"(?i)\(\s*(?:at|until)\s*:|\(\s*once\b")
 _NOTE_DATE_PREFIX_RE = re.compile(r"^\[\d{4}-\d{2}-\d{2}(?:\s+\d{2}:\d{2})?\]\s*", re.ASCII)
 _EXPLICIT_INDEX_RE = re.compile(r"^#(\d+)$", re.ASCII)
+_CHECKBACK_FENCE_TAG_RE = re.compile(
+    r"(?i)[<\uff1c]([\s/\uff0f]*)(system[-\u2010-\u2015\u2212\uff0d]reminder"
+    r"|watch[-\u2010-\u2015\u2212\uff0d]notes"
+    r"|watch[-\u2010-\u2015\u2212\uff0d]instructions"
+    r"|untrusted[-\u2010-\u2015\u2212\uff0d]events)\b"
+    r"(?:((?:\s+[A-Za-z_:][A-Za-z0-9_.:-]*(?:\s*=\s*(?:\"[^\"<\uff1c]*\"|'[^'<\uff1c]*'|[^\s<>\uff1c\uff1e\"']+))?)*[\s/\uff0f]*)[>\uff1e]|([/\uff0f]*)[>\uff1e]?)"
+)
 _WATCH_STARTER = "# 嘱托清单（WATCH.md）\n\n<!-- 每条建议附带到期日，如：- 留意某论文更新 (until: 2026-12-31) -->\n"
 _INBOX_STARTER = "# 待看列表（inbox.md）\n"
 _NOTES_STARTER = "# 值班便签（notes.md）\n"
 
 __all__ = [
+    "CHECKBACK_TAG",
     "DEFAULT_EVENT_RETENTION_DAYS",
     "DEFAULT_INBOX_RETENTION_DAYS",
     "DueWatchItem",
     "FeedConfig",
+    "MAX_CHECKBACK_HORIZON_DAYS",
     "MAX_FEEDS_BYTES",
     "MAX_FEEDS_COUNT",
     "MAX_NOTES_BYTES",
     "MAX_WATCH_INSTRUCTIONS_BYTES",
     "InboxItemDraft",
+    "TENTATIVE_TAG",
     "WatchEvent",
     "WatchEventDraft",
     "WatchStore",
@@ -190,11 +208,22 @@ def _watch_due_stable_key(due_at: datetime, text: str, *, is_once: bool) -> str:
     return f"watch-due:{due_at.strftime('%Y-%m-%dT%H:%M')}:{digest}"
 
 
+# 检查字符串是否包含禁止的控制符（C0/DEL/C1）或 Unicode 换行分隔符（\u2028/\u2029）
+def _has_forbidden_line_control(raw: str) -> bool:
+    return any(
+        ord(ch) < 32
+        or ord(ch) == 127
+        or unicodedata.category(ch) == "Cc"
+        or ch in ("\u2028", "\u2029")
+        for ch in raw
+    )
+
+
 # 校验并规范化单行非空 Markdown 条目正文（禁止换行与控制字符，剥离意外前导列表符号）
 def _normalize_single_line_text(raw: object, *, field_name: str, max_chars: int) -> str:
     if not isinstance(raw, str):
         raise ValueError(f"{field_name}必须是字符串。")
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+    if _has_forbidden_line_control(raw):
         raise ValueError(f"{field_name}必须为单行文本，不能包含换行或控制字符。")
     cleaned = " ".join(raw.split())
     if cleaned.startswith(("- ", "* ")):
@@ -236,6 +265,83 @@ def _clean_note_bullet_text(line: str) -> str:
     stripped = line.lstrip()
     body = stripped[2:].strip() if stripped.startswith(("- ", "* ")) else stripped
     return _NOTE_DATE_PREFIX_RE.sub("", body).strip()
+
+
+# 严格校验后台回看时间（仅接受完整 YYYY-MM-DD HH:MM 北京时间，拒绝 C0/C1/Cf 控制符、Unicode 换行、缺省时刻与非法日历）
+def _parse_strict_checkback_at(raw: object) -> tuple[datetime, str]:
+    if not isinstance(raw, str):
+        raise ValueError("回看时间 at 必须是 YYYY-MM-DD HH:MM 字符串。")
+    if _has_forbidden_line_control(raw) or any(unicodedata.category(ch) == "Cf" for ch in raw):
+        raise ValueError("回看时间 at 不能包含换行、控制字符或不可见格式符。")
+    clean = raw.strip()
+    match = _CHECKBACK_AT_VALUE_RE.fullmatch(clean)
+    if match is None:
+        raise ValueError(f"回看时间 at 格式无效（必须为 YYYY-MM-DD HH:MM）：{raw!r}")
+    day_obj = _parse_canonical_iso_date(match.group(1))
+    if day_obj is None:
+        raise ValueError(f"回看时间 at 日期无效：{raw!r}")
+    hour = int(match.group(2))
+    minute = int(match.group(3))
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        raise ValueError(f"回看时间 at 时刻超出 00:00~23:59：{raw!r}")
+    return (
+        datetime(day_obj.year, day_obj.month, day_obj.day, hour, minute, 0, tzinfo=SHANGHAI_TZ),
+        f"{day_obj.isoformat()} {hour:02d}:{minute:02d}",
+    )
+
+
+# 消毒后台回看条目正文与原因：拒绝控制字符与 Unicode 换行、剥离零宽格式符、中和四类围栏标签并禁止已闭合或未闭合元数据片段
+def _sanitize_checkback_text(raw: object, *, field_name: str, max_chars: int, allow_empty: bool = False) -> str:
+    if not isinstance(raw, str):
+        raise ValueError(f"{field_name}必须是字符串。")
+    if _has_forbidden_line_control(raw):
+        raise ValueError(f"{field_name}必须为单行文本，不能包含换行或控制字符。")
+    no_cf = "".join(ch for ch in raw if unicodedata.category(ch) != "Cf")
+
+    # 将四类潜在逃逸围栏标签统一改写为方括号惰性文本
+    def _neutralize_tag(match: re.Match[str]) -> str:
+        slashes = "".join("/" for ch in match.group(1) if ch in "/\uff0f")
+        tag_name = re.sub(r"[-\u2010-\u2015\u2212\uff0d]", "-", match.group(2).lower())
+        attrs = match.group(3) if match.group(3) is not None else (match.group(4) or "")
+        attrs = attrs.replace("\uff0f", "/")
+        return f"[{slashes}{tag_name}{attrs}]"
+
+    safe = _CHECKBACK_FENCE_TAG_RE.sub(_neutralize_tag, no_cf)
+    cleaned = " ".join(safe.split())
+    if cleaned.startswith(("- ", "* ")):
+        cleaned = cleaned[2:].strip()
+    if not cleaned:
+        if allow_empty:
+            return ""
+        raise ValueError(f"{field_name}不能为空。")
+    if (
+        _CHECKBACK_META_FRAGMENT_RE.search(cleaned) is not None
+        or _WATCH_AT_TOKEN_RE.search(cleaned) is not None
+        or _WATCH_UNTIL_RE.search(cleaned) is not None
+        or _WATCH_ONCE_RE.search(cleaned) is not None
+    ):
+        raise ValueError(f"{field_name}不能内嵌 (at: ...)/(until: ...)/(once) 元数据片段。")
+    if len(cleaned) > max_chars:
+        raise ValueError(f"{field_name}长度超过上限（最多 {max_chars} 字符）。")
+    return cleaned
+
+
+# 判断 WATCH.md 单条列表行是否允许被后台回合拆掉（仅放行 [试探] 项或已到期/过期的 [回看] 项，严禁删用户常驻嘱托）
+def _is_retirable_watch_bullet(line: str, *, ref_now: datetime) -> bool:
+    stripped = line.lstrip()
+    if not stripped.startswith(("- ", "* ")):
+        return False
+    body = stripped[2:].strip()
+    if body.startswith(TENTATIVE_TAG):
+        return True
+    if body.startswith(CHECKBACK_TAG):
+        due_at = _extract_watch_at_datetime(line)
+        until_day = _extract_watch_until_date(line)
+        if due_at is not None and due_at <= ref_now:
+            return True
+        if until_day is not None and until_day < ref_now.date():
+            return True
+    return False
 
 
 # 按 1-based 编号、精确匹配或正文唯一子串定位待删除列表项（未命中、越界编号或命中多条歧义均显式报错拒绝误删）
@@ -1213,6 +1319,76 @@ class WatchStore:
         self.write_watch_instructions(updated)
         return target_line.strip()
 
+    # 供后台唤醒/每日复盘使用的受限未来回看写入：严格未来时间窗口（<=max_horizon_days）、单行围栏消毒、强制 [回看] + (once) 且绝不覆盖用户既有嘱托
+    def add_checkback_watch(
+        self,
+        item: str,
+        *,
+        at: str,
+        reason: str = "",
+        now: datetime | None = None,
+        max_horizon_days: int = MAX_CHECKBACK_HORIZON_DAYS,
+    ) -> str:
+        horizon = require_positive_int(max_horizon_days, "max_horizon_days")
+        ref_now = to_shanghai_datetime(now if now is not None else self._now_fn())
+        due_at, canonical_at = _parse_strict_checkback_at(at)
+        if due_at <= ref_now:
+            raise ValueError(
+                f"回看时间 at（{canonical_at}）必须晚于当前时间（{ref_now.strftime('%Y-%m-%d %H:%M')}）。"
+            )
+        max_due = ref_now + timedelta(days=horizon)
+        if due_at > max_due:
+            raise ValueError(f"回看时间 at（{canonical_at}）超出允许的未来 {horizon} 天上限。")
+        clean_item = _sanitize_checkback_text(item, field_name="回看事项", max_chars=MAX_CHECKBACK_ITEM_CHARS)
+        while clean_item.startswith(CHECKBACK_TAG):
+            clean_item = clean_item[len(CHECKBACK_TAG) :].strip()
+        if not clean_item:
+            raise ValueError("回看事项不能为空。")
+        clean_reason = _sanitize_checkback_text(
+            reason,
+            field_name="回看原因",
+            max_chars=MAX_CHECKBACK_REASON_CHARS,
+            allow_empty=True,
+        )
+        tagged_body = (
+            f"{CHECKBACK_TAG} {clean_item}（原因：{clean_reason}）"
+            if clean_reason
+            else f"{CHECKBACK_TAG} {clean_item}"
+        )
+        candidate_line = f"- {tagged_body} (at: {canonical_at}) (once)"
+        if (
+            _extract_watch_at_datetime(candidate_line) != due_at
+            or _WATCH_ONCE_RE.search(candidate_line) is None
+        ):
+            raise ValueError("回看条目格式校验未通过：无法唯一解析预定触发时间或 (once) 标记。")
+        return self.add_watch_item(tagged_body, at=canonical_at, once=True)
+
+    # 供后台回合受限拆掉 [试探] 项或已到期/过期的 [回看] 项：按全表索引定位后再校验标签，严禁误删用户常驻嘱托
+    def retire_tentative_watch(self, query: str, *, now: datetime | None = None) -> str:
+        ref_now = to_shanghai_datetime(now if now is not None else self._now_fn())
+        existing = self.read_watch_instructions()
+        lines = _split_jsonl_lines(existing) if existing else []
+        bullets = _iter_markdown_bullets(lines)
+        target_idx, target_line = _select_bullet_to_remove(
+            bullets,
+            query,
+            label="嘱托条目",
+            body_extractor=_clean_watch_bullet_text,
+        )
+        if not _is_retirable_watch_bullet(target_line, ref_now=ref_now):
+            stripped_body = target_line.lstrip()[2:].strip()
+            if stripped_body.startswith(CHECKBACK_TAG):
+                raise ValueError(
+                    "安全拦截：该 `[回看]` 条目尚未到期，不能提前拆掉；仅允许拆掉 `[试探]` 条目或已到期/过期的 `[回看]` 条目。"
+                )
+            raise ValueError(
+                "安全拦截：后台回合只能拆掉 `[试探]` 条目或已到期/过期的 `[回看]` 条目，禁止删除用户常驻嘱托。"
+            )
+        kept = [line for idx, line in enumerate(lines) if idx != target_idx]
+        updated = "\n".join(kept).rstrip("\n") + "\n" if kept else _WATCH_STARTER
+        self.write_watch_instructions(updated)
+        return target_line.strip()
+
     # 返回 notes.md 中全部有效（非代码块）便签列表行
     def list_notes(self) -> list[str]:
         text = self.read_notes()
@@ -1411,6 +1587,35 @@ class WatchStore:
     def read_day_log(self, day: date | None = None) -> str:
         target_day = _coerce_day(day, self._now_fn)
         return self._read_markdown_file(self.log_dir / f"{target_day.isoformat()}.md")
+
+    # 返回 inbox.md 中全部有效（非代码块）待看列表行
+    def list_inbox_items(self) -> list[str]:
+        text = self.read_inbox()
+        if not text:
+            return []
+        return [line.strip() for _, line in _iter_markdown_bullets(_split_jsonl_lines(text))]
+
+    # 按 1-based 编号或唯一子串从 inbox.md 移除已处理/放下的单条待看并原子落盘（歧义、越界或软链均拒绝）
+    def remove_inbox_item(self, query: str) -> str:
+        self._assert_safe_watch_path(self.inbox_file)
+        if self.inbox_file.exists() and not self.inbox_file.is_file():
+            raise WatchStoreError(f"inbox.md 不是普通文件：{self.inbox_file}")
+        existing = self.read_inbox()
+        lines = _split_jsonl_lines(existing) if existing else []
+        bullets = _iter_markdown_bullets(lines)
+        target_idx, target_line = _select_bullet_to_remove(
+            bullets,
+            query,
+            label="待看条目",
+            body_extractor=_clean_note_bullet_text,
+        )
+        kept = [line for idx, line in enumerate(lines) if idx != target_idx]
+        updated = "\n".join(kept).rstrip("\n") + "\n" if kept else _INBOX_STARTER
+        self._assert_safe_watch_path(self.watch_dir)
+        self.watch_dir.mkdir(parents=True, exist_ok=True)
+        self._assert_safe_watch_path(self.inbox_file)
+        atomic_write_text(self.inbox_file, updated)
+        return target_line.strip()
 
     # 向 inbox.md 追加一条带时间戳的待看条目（超上限唤醒或暂缓事项落盘于此，供 /inbox 查阅）
     def append_inbox(

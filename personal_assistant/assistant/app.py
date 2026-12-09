@@ -50,6 +50,7 @@ from personal_assistant.ai import (
 from personal_assistant.ai.providers import AsyncProviderHttpClient
 from personal_assistant.assistant.attachments import OutboundFile, OutboundFileCollector
 from personal_assistant.assistant.background_turn import (
+    DEFAULT_BACKGROUND_MAX_CHECKBACKS,
     DEFAULT_BACKGROUND_MAX_PUSHES,
     DEFAULT_BACKGROUND_MAX_SECONDS,
     DEFAULT_BACKGROUND_MAX_STEPS,
@@ -105,7 +106,7 @@ from personal_assistant.assistant.mailbox import (
     TurnAbortedError,
 )
 from personal_assistant.assistant.memory import MemoryStore
-from personal_assistant.assistant.schedule_store import ScheduleStore
+from personal_assistant.assistant.schedule_store import ScheduleStore, to_shanghai_datetime
 from personal_assistant.assistant.tool_definitions import ToolPresentationCatalog
 from personal_assistant.assistant.turn_guard import GuardedTurnLLM
 from personal_assistant.assistant.watch_store import WatchStore, WatchStoreError
@@ -1944,12 +1945,20 @@ class AssistantApp:
         llm: ModelInvoker | None = None,
         skip_if_busy: bool = True,
         max_pushes: int = DEFAULT_BACKGROUND_MAX_PUSHES,
+        max_checkbacks: int = DEFAULT_BACKGROUND_MAX_CHECKBACKS,
         max_steps: int = DEFAULT_BACKGROUND_MAX_STEPS,
         max_tokens: int = DEFAULT_BACKGROUND_MAX_TOKENS,
         max_seconds: float = DEFAULT_BACKGROUND_MAX_SECONDS,
+        turn_now: datetime | None = None,
     ) -> BackgroundTurnResult:
         active_llm = llm if llm is not None else self.llm
-        turn_day, turn_created_at = self._turn_clock_stamp()
+        if turn_now is not None:
+            ref_dt = to_shanghai_datetime(turn_now)
+            turn_day = ref_dt.date()
+            turn_created_at = ref_dt.isoformat()
+        else:
+            turn_day, turn_created_at = self._turn_clock_stamp()
+        scoped_watch_store = self.watch_store if purpose in {"watch_wake", "daily_review"} else None
         return await run_isolated_background_turn(
             prompt=prompt,
             target_chat_id=target_chat_id,
@@ -1966,11 +1975,14 @@ class AssistantApp:
             purpose=purpose,
             skip_if_busy=skip_if_busy,
             max_pushes=max_pushes,
+            max_checkbacks=max_checkbacks,
             max_steps=max_steps,
             max_tokens=max_tokens,
             max_seconds=max_seconds,
             max_repeated_tool_calls=self.max_repeated_tool_calls,
             clock=self._clock,
+            watch_store=scoped_watch_store,
+            on_watch_changed=self._on_watch_changed if scoped_watch_store is not None else None,
         )
 
     # 构造绑定当前应用存储、无锁忙态检查、异步主动投影与后台回合能力的定时调度引擎
