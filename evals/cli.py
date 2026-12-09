@@ -15,6 +15,7 @@ from personal_assistant.assistant.memory import MemoryStore
 from evals.agent_eval import evaluate_agent
 from evals.common import load_cases, resolve_eval_paths, safe_write_report
 from evals.memory_eval import evaluate_memory, load_scenarios
+from evals.proactive_eval import evaluate_proactive
 from evals.public_benchmarks import prepare_public_datasets
 from evals.search_eval import evaluate_search
 from evals.system_bench import (
@@ -120,9 +121,13 @@ def _resolve_bench_locomo_paths(
 def main(argv: list[str] | None = None) -> int:
     load_dotenv()
     parser = argparse.ArgumentParser(
-        description="My Helper 评测运行器（search 离线检索 / agent 单轮 / memory 多轮记忆 / download 下载公开基准 / bench 系统量化基准）"
+        description="My Helper 评测运行器（search 离线检索 / agent 单轮 / memory 多轮记忆 / proactive 主动行为 / download 下载公开基准 / bench 系统量化基准）"
     )
-    parser.add_argument("--mode", choices=["search", "agent", "memory", "download", "bench"], default="search")
+    parser.add_argument(
+        "--mode",
+        choices=["search", "agent", "memory", "proactive", "download", "bench"],
+        default="search",
+    )
     parser.add_argument("--data-dir", default="evals/sample_data", help="评测数据目录（含 memory/、workspace/）")
     parser.add_argument(
         "--cases",
@@ -135,13 +140,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--category", default=None, help="仅运行指定 category 分类的案例/场景")
     parser.add_argument("--max-cases", type=int, default=None, help="最多运行的案例/场景条数（便于抽样快测）")
     parser.add_argument("--no-judge", action="store_true", help="memory 模式关闭 LLM-as-a-Judge，改用离线词面兜底评分")
-    parser.add_argument("--model", default=None, help="agent/memory 模式指定待测模型（models.dsl 档案名、预设名如 reasoner 或模型 ID）")
+    parser.add_argument("--offline", action="store_true", help="proactive 模式启用零网络离线确定性评测（不调用真实模型）")
+    parser.add_argument("--model", default=None, help="agent/memory/proactive 模式指定待测模型（models.dsl 档案名、预设名如 reasoner 或模型 ID）")
+    parser.add_argument("--watch-model", default=None, help="proactive 模式指定值班模型（缺省按 models.dsl 的 watch 角色或复用待测模型）")
     parser.add_argument("--consolidator-model", default=None, help="memory 模式指定后台沉淀专用模型（缺省按 models.dsl 的 consolidator 或复用待测模型）")
     parser.add_argument("--judge-model", default=None, help="memory 模式指定独立 Judge 模型（同上；未指定时默认复用待测模型）")
     parser.add_argument("--workers", type=int, default=1, help="memory 模式并发场景数（默认 1 串行；>1 并发执行各独立场景）")
     parser.add_argument("--config", default=None, help="tools.json 路径（默认 config/tools.json）")
     parser.add_argument("--output", default=None, help="保存完整 JSON 评测报告的路径")
-    parser.add_argument("--fail-under", type=float, default=None, help="search/memory 模式最低通过率阈值（0.0~1.0），低于则返回退出码 1")
+    parser.add_argument("--fail-under", type=float, default=None, help="search/memory/proactive 模式最低通过率阈值（0.0~1.0），低于则返回退出码 1")
     # 以下参数专用于 --mode download 下载并转换公开学术基准（默认落盘到 evals/public）
     parser.add_argument("--dataset", choices=["longmemeval", "locomo", "all"], default="all", help="download 模式目标公开集")
     parser.add_argument("--out-dir", default="evals/public", help="download 模式输出目录（默认 evals/public，已由 .gitignore 忽略）")
@@ -235,7 +242,7 @@ def main(argv: list[str] | None = None) -> int:
     cfg_path = Path(args.config) if args.config else None
 
     loaded_cfg: ToolsConfig | None = None
-    kv_llm_to_close: ModelInvoker | None = None
+    llms_to_close: list[ModelInvoker] = []
     try:
         if args.mode == "bench":
             bench_scales = _parse_positive_int_list(args.bench_scales, "--bench-scales")
@@ -245,7 +252,7 @@ def main(argv: list[str] | None = None) -> int:
             kv_llm: ModelInvoker | None = None
             if args.live_kv_ablation:
                 kv_llm = _build_eval_llm(loaded_cfg, tools_cfg_path, args.model)
-                kv_llm_to_close = kv_llm
+                llms_to_close.append(kv_llm)
             report = run_system_benchmark(
                 scales=bench_scales,
                 queries=args.bench_queries,
@@ -265,6 +272,39 @@ def main(argv: list[str] | None = None) -> int:
                 config_path=cfg_path,
                 tools_config=loaded_cfg,
             )
+        elif args.mode == "proactive":
+            tools_cfg_path, loaded_cfg = _load_tools_config(cfg_path)
+            if args.offline:
+                report = evaluate_proactive(
+                    category=args.category,
+                    max_cases=args.max_cases,
+                    config_path=cfg_path,
+                    tools_config=loaded_cfg,
+                )
+            else:
+                llm = _build_eval_llm(loaded_cfg, tools_cfg_path, args.model)
+                llms_to_close.append(llm)
+                watch_name = (args.watch_model or "").strip() or None
+                if loaded_cfg is not None:
+                    watch_llm: ModelInvoker = loaded_cfg.build_watch_llm(
+                        tools_cfg_path.parent,
+                        fallback_llm=llm,
+                        model_name=watch_name,
+                    )
+                elif watch_name is not None:
+                    watch_llm = _build_eval_llm(None, tools_cfg_path, watch_name)
+                else:
+                    watch_llm = llm
+                if watch_llm is not llm:
+                    llms_to_close.append(watch_llm)
+                report = evaluate_proactive(
+                    llm=llm,
+                    watch_llm=watch_llm,
+                    category=args.category,
+                    max_cases=args.max_cases,
+                    config_path=cfg_path,
+                    tools_config=loaded_cfg,
+                )
         elif args.mode == "search":
             cases = _filter_items(load_cases(cases_path), category=args.category, max_cases=args.max_cases)
             retriever = None
@@ -336,8 +376,8 @@ def main(argv: list[str] | None = None) -> int:
                 on_setup_done=_report_setup_done,
             )
     finally:
-        if kv_llm_to_close is not None:
-            asyncio.run(kv_llm_to_close.aclose())
+        for invoker in llms_to_close:
+            asyncio.run(invoker.aclose())
         if loaded_cfg is not None:
             asyncio.run(loaded_cfg.plugin_manager.terminate_all())
 
@@ -358,7 +398,7 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 1
-    if args.fail_under is not None and args.mode in {"search", "memory"}:
+    if args.fail_under is not None and args.mode in {"search", "memory", "proactive"}:
         summary_obj = report.get("summary")
         pass_rate = summary_obj.get("pass_rate") if isinstance(summary_obj, dict) else None
         if not isinstance(pass_rate, (int, float)) or float(pass_rate) < args.fail_under:
