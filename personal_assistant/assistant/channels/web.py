@@ -81,7 +81,11 @@ from personal_assistant.assistant.mailbox import (
     TurnAbortedError,
 )
 from personal_assistant.assistant.runtime import AssistantRuntime
-from personal_assistant.assistant.watch_store import WatchStoreError
+from personal_assistant.assistant.watch_store import (
+    WatchStoreError,
+    inbox_exact_match_keys,
+    parse_canonical_iso_date,
+)
 from personal_assistant.assistant.watchman import (
     DEFAULT_DAILY_REVIEW_TIME,
     DEFAULT_MAX_WAKES_PER_DAY,
@@ -107,6 +111,15 @@ _MAX_TG_PROBE_JSON_BYTES = 16 * 1024 * 1024
 _MAX_TG_PROBE_ERR_BYTES = 64 * 1024
 _MAX_USAGE_DAYS = 36500
 _MAX_USAGE_LIMIT = 100
+_MAX_WATCH_DAY_EVENTS = 50
+_MAX_WATCH_EVENT_TEXT_CHARS = 300
+_MAX_WATCH_LOG_ENTRIES = 200
+_WATCH_LOG_HEADING_RE = re.compile(r"^##\s+(\d{2}:\d{2}(?::\d{2})?)\b", re.ASCII)
+_WATCH_INLINE_TIME_RE = re.compile(r"^\[(\d{2}:\d{2}(?::\d{2})?)\]\s*", re.ASCII)
+_WATCH_LEDGER_DECISION_RE = re.compile(r"^`evt-\d+`\s+\[[^\]]+\]\s+\*\*(wake|inbox|log)\*\*", re.ASCII)
+_INBOX_STAMP_RE = re.compile(r"^\[(\d{4}-\d{2}-\d{2}(?:\s+\d{2}:\d{2})?)\]\s*", re.ASCII)
+_INBOX_SOURCE_RE = re.compile(r"^\[([^\[\]]+)\]\s*")
+_INBOX_TRAILING_URL_RE = re.compile(r"\s+\((https?://[^\s()]+)\)\s*$", re.IGNORECASE)
 _ACTIVE_WEB_MIME_TYPES = frozenset(
     {"text/html", "application/xhtml+xml", "image/svg+xml", "text/xml", "application/xml"}
 )
@@ -147,6 +160,136 @@ def is_local_owner_chat_id(chat_id: str) -> bool:
     if not isinstance(chat_id, str) or chat_id != chat_id.strip():
         return False
     return chat_id in {"web", "default"} or (chat_id.startswith("web-") and len(chat_id) > 4)
+
+
+# 校验外链 URL 仅放行安全单行 http/https 链接，非安全协议或含控制符一律降级为空串
+def _safe_http_url_or_empty(raw: str) -> str:
+    clean = str(raw or "").strip()
+    if not clean or len(clean) > 2048:
+        return ""
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in clean):
+        return ""
+    parsed = urlparse(clean)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        return ""
+    return clean
+
+
+# 先执行脱敏再按字符上限裁剪文本，避免敏感令牌在截断边界逃逸
+def _clip_redacted_text(raw: str, *, redactor: Callable[[str], str], max_chars: int) -> str:
+    safe = redactor(str(raw or ""))
+    if len(safe) <= max_chars:
+        return safe
+    if max_chars <= 1:
+        return safe[:max_chars]
+    return safe[: max_chars - 1].rstrip() + "…"
+
+
+# 将单条 inbox.md 列表行解析为带编号、来源、安全外链与消歧查询键的结构化待看项
+def _parse_inbox_item_line(
+    raw_line: str,
+    *,
+    index: int,
+    redactor: Callable[[str], str],
+    unique_raw: bool,
+) -> dict[str, object]:
+    stripped = raw_line.strip()
+    body = stripped[2:].strip() if stripped.startswith(("- ", "* ")) else stripped
+    stamp = ""
+    source = ""
+    stamp_m = _INBOX_STAMP_RE.match(body)
+    if stamp_m is not None:
+        stamp = stamp_m.group(1)
+        body = body[stamp_m.end() :].strip()
+    src_m = _INBOX_SOURCE_RE.match(body)
+    if src_m is not None:
+        source = src_m.group(1).strip()
+        body = body[src_m.end() :].strip()
+    url = ""
+    url_m = _INBOX_TRAILING_URL_RE.search(body)
+    if url_m is not None:
+        candidate_url = _safe_http_url_or_empty(url_m.group(1))
+        if candidate_url:
+            url = _safe_http_url_or_empty(redactor(candidate_url))
+            prefix_text = body[: url_m.start()].strip()
+            if prefix_text:
+                body = prefix_text
+    raw_redacted = redactor(stripped)
+    text_redacted = redactor(body or stripped)
+    source_redacted = redactor(source) if source else ""
+    resolve_query = raw_redacted if (unique_raw and raw_redacted == stripped) else f"#{index}"
+    return {
+        "index": index,
+        "raw": raw_redacted,
+        "at": stamp,
+        "source": source_redacted,
+        "text": text_redacted,
+        "url": url,
+        "resolve_query": resolve_query,
+    }
+
+
+# 按既有值班流水语义对单条日志正文分类为 audit / wake / review / error / info
+def _classify_watch_log_line(clean_text: str) -> str:
+    if "后台变更留痕" in clean_text:
+        return "audit"
+    decision_m = _WATCH_LEDGER_DECISION_RE.match(clean_text)
+    if decision_m is not None:
+        return "wake" if decision_m.group(1) == "wake" else "info"
+    if any(tok in clean_text for tok in ("失败", "异常", "错误")) or clean_text.lower().startswith("error"):
+        return "error"
+    if any(tok in clean_text for tok in ("每日晚间复盘", "每日复盘", "晚间复盘")):
+        return "review"
+    if clean_text.startswith("唤醒结果：") or "唤醒" in clean_text:
+        return "wake"
+    return "info"
+
+
+# 将当日值班日志 watch/log/YYYY-MM-DD.md 解析为结构化脱敏条目列表（保留时间块与缩进错误明细归属）
+def _parse_watch_day_log_entries(
+    day_log: str,
+    *,
+    redactor: Callable[[str], str],
+) -> list[dict[str, object]]:
+    entries: list[dict[str, object]] = []
+    current_time = ""
+    for raw_line in str(day_log or "").splitlines():
+        if not raw_line.strip():
+            continue
+        stripped = raw_line.strip()
+        if stripped.startswith("# ") and not stripped.startswith("## "):
+            continue
+        head_m = _WATCH_LOG_HEADING_RE.match(stripped)
+        if head_m is not None:
+            current_time = head_m.group(1)
+            continue
+        if (raw_line.startswith("  ") or raw_line.startswith("\t")) and entries:
+            cont = redactor(stripped)
+            prev = entries[-1]
+            prev["text"] = f"{prev['text']}\n{cont}"
+            if prev["kind"] == "audit" and "memory/" in cont:
+                prev["memory_changed"] = True
+            continue
+        body = stripped[2:].strip() if stripped.startswith(("- ", "* ")) else stripped
+        entry_time = current_time
+        inline_m = _WATCH_INLINE_TIME_RE.match(body)
+        if inline_m is not None:
+            if not entry_time:
+                entry_time = inline_m.group(1)
+            body = body[inline_m.end() :].strip()
+        if not body:
+            continue
+        kind = _classify_watch_log_line(body)
+        redacted_body = redactor(body)
+        entries.append(
+            {
+                "time": entry_time,
+                "kind": kind,
+                "text": redacted_body,
+                "memory_changed": kind == "audit" and "memory/" in redacted_body,
+            }
+        )
+    return entries[-_MAX_WATCH_LOG_ENTRIES:]
 
 
 # 标记 POST 请求 Content-Type 非 application/json 时的 415 协议错误
@@ -1671,6 +1814,9 @@ class WebChannel:
             Route("/api/telegram/setup", self._handle_telegram_setup, methods=["POST"]),
             Route("/api/watch", self._handle_watch, methods=["GET"]),
             Route("/api/watch/instructions", self._handle_watch_instructions, methods=["POST"]),
+            Route("/api/watch/notes", self._handle_watch_notes, methods=["POST"]),
+            Route("/api/watch/feeds", self._handle_watch_feeds, methods=["POST"]),
+            Route("/api/watch/inbox/resolve", self._handle_watch_inbox_resolve, methods=["POST"]),
             Route("/api/jobs", self._handle_jobs, methods=["GET"]),
             Route("/api/jobs/cancel", self._handle_jobs_cancel, methods=["POST"]),
             Route("/{path:path}", self._handle_not_found, methods=["GET", "POST", "PUT", "DELETE", "PATCH"]),
@@ -2836,19 +2982,133 @@ class WebChannel:
         status_dict = safe_status if isinstance(safe_status, dict) else {}
         return self._json_response(200, {"ok": True, "telegram": {"available": True, **status_dict}})
 
-    # GET /api/watch：读取 WATCH.md 嘱托清单、inbox.md 待看箱、今日值班日志与摘要
-    async def _handle_watch(self, request: Request) -> Response:
-        del request
+    # 读取并脱敏状态摘要（防止事件损坏错误信息暴露敏感路径令牌）
+    def _serialize_watch_summary(self) -> dict[str, object]:
+        summary = dict(self._app.watch_store.status_summary())
+        if isinstance(summary.get("error"), str):
+            summary["error"] = self._runtime.bus.redactor.redact_text(summary["error"])
+        return summary
+
+    # 读取并序列化 feeds.json 订阅源列表（故障宽容返回空列表与脱敏错误，不拖垮整个值班面板）
+    def _serialize_watch_feeds(self) -> tuple[list[dict[str, object]], str]:
+        redactor = self._runtime.bus.redactor.redact_text
         try:
-            payload: dict[str, object] = {
-                "watch_md": self._app.watch_store.read_watch_instructions(),
-                "inbox_md": self._app.watch_store.read_inbox(),
-                "day_log": self._app.watch_store.read_day_log(),
-                "today": self._app.watch_store.now().date().isoformat(),
-                "summary": self._app.watch_store.status_summary(),
-            }
+            raw_feeds = self._app.watch_store.list_feeds()
         except (ValueError, WatchStoreError) as exc:
-            return self._json_response(400, {"error": str(exc)})
+            return [], redactor(str(exc))
+        items: list[dict[str, object]] = []
+        for feed in raw_feeds:
+            items.append(
+                {
+                    "name": redactor(feed.name),
+                    "url": redactor(feed.url),
+                    "enabled": feed.enabled,
+                    "max_items": feed.max_items,
+                }
+            )
+        return items, ""
+
+    # 读取并序列化 inbox.md 待看条目结构化列表（复用 inbox_exact_match_keys 精确防碰撞，供前端逐条一键「已处理」消费）
+    def _serialize_watch_inbox_items(self) -> list[dict[str, object]]:
+        redactor = self._runtime.bus.redactor.redact_text
+        raw_lines = self._app.watch_store.list_inbox_items()
+        key_counts: dict[str, int] = {}
+        for line in raw_lines:
+            for match_key in inbox_exact_match_keys(line):
+                key_counts[match_key] = key_counts.get(match_key, 0) + 1
+        return [
+            _parse_inbox_item_line(
+                line,
+                index=idx,
+                redactor=redactor,
+                unique_raw=key_counts.get(line.strip().casefold(), 0) == 1,
+            )
+            for idx, line in enumerate(raw_lines, start=1)
+        ]
+
+    # GET /api/watch：读取嘱托、便签、订阅源、待看条目、指定日期日志/留痕与脱敏事件流（100% 兼容既有字段）
+    async def _handle_watch(self, request: Request) -> Response:
+        redactor = self._runtime.bus.redactor.redact_text
+        raw_date = request.query_params.get("date")
+        today_day = self._app.watch_store.now().date()
+        if raw_date is None or raw_date == "":
+            selected_day = today_day
+        else:
+            parsed_day = parse_canonical_iso_date(raw_date)
+            if parsed_day is None:
+                return self._json_response(
+                    400,
+                    {"error": f"date 参数格式无效（需为 YYYY-MM-DD）：{raw_date!r}"},
+                )
+            selected_day = parsed_day
+
+        try:
+            watch_md = self._app.watch_store.read_watch_instructions()
+            inbox_md = redactor(self._app.watch_store.read_inbox())
+            notes_md = self._app.watch_store.read_notes()
+            inbox_items = self._serialize_watch_inbox_items()
+        except (ValueError, WatchStoreError) as exc:
+            return self._json_response(400, {"error": redactor(str(exc))})
+
+        day_log = ""
+        log_entries: list[dict[str, object]] = []
+        log_error = ""
+        try:
+            raw_day_log = self._app.watch_store.read_day_log(selected_day)
+            day_log = redactor(raw_day_log)
+            log_entries = _parse_watch_day_log_entries(raw_day_log, redactor=redactor)
+        except (ValueError, WatchStoreError) as exc:
+            log_error = redactor(str(exc))
+
+        feeds, feeds_error = self._serialize_watch_feeds()
+
+        day_events: list[dict[str, object]] = []
+        events_error = ""
+        try:
+            raw_events = self._app.watch_store.read_day_events(
+                selected_day,
+                limit=_MAX_WATCH_DAY_EVENTS,
+            )
+            for ev in raw_events:
+                safe_url = _safe_http_url_or_empty(ev.url)
+                if safe_url:
+                    safe_url = _safe_http_url_or_empty(redactor(safe_url))
+                day_events.append(
+                    {
+                        "id": ev.id,
+                        "source": redactor(ev.source),
+                        "at": ev.at,
+                        "title": redactor(ev.title),
+                        "text": _clip_redacted_text(
+                            ev.text,
+                            redactor=redactor,
+                            max_chars=_MAX_WATCH_EVENT_TEXT_CHARS,
+                        ),
+                        "url": safe_url,
+                    }
+                )
+        except (ValueError, WatchStoreError) as exc:
+            events_error = redactor(str(exc))
+
+        payload: dict[str, object] = {
+            "watch_md": watch_md,
+            "inbox_md": inbox_md,
+            "day_log": day_log,
+            "today": today_day.isoformat(),
+            "selected_date": selected_day.isoformat(),
+            "notes_md": notes_md,
+            "feeds": feeds,
+            "inbox_items": inbox_items,
+            "day_events": day_events,
+            "log_entries": log_entries,
+            "summary": self._serialize_watch_summary(),
+        }
+        if log_error:
+            payload["log_error"] = log_error
+        if feeds_error:
+            payload["feeds_error"] = feeds_error
+        if events_error:
+            payload["events_error"] = events_error
         return self._json_response(200, payload)
 
     # POST /api/watch/instructions：原子保存 WATCH.md（64 KiB 上限与防软链）并广播 watch 失效事件
@@ -2860,13 +3120,14 @@ class WebChannel:
         except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             return self._json_response(400, {"error": str(exc)})
 
+        redactor = self._runtime.bus.redactor.redact_text
         content = body.get("content")
         if not isinstance(content, str):
             return self._json_response(400, {"error": "content 必须是字符串。"})
         try:
             saved_md = self._app.watch_store.write_watch_instructions(content)
         except (ValueError, WatchStoreError) as exc:
-            return self._json_response(400, {"error": str(exc)})
+            return self._json_response(400, {"error": redactor(str(exc))})
         if not self._runtime.bus.closed:
             await self._runtime.bus.publish(StateChanged(scope="watch", detail="instructions_updated"))
         return self._json_response(
@@ -2874,7 +3135,110 @@ class WebChannel:
             {
                 "ok": True,
                 "watch_md": saved_md,
-                "summary": self._app.watch_store.status_summary(),
+                "summary": self._serialize_watch_summary(),
+            },
+        )
+
+    # POST /api/watch/notes：原子保存 notes.md（32 KiB 上限与防软链）并广播 watch 失效事件
+    async def _handle_watch_notes(self, request: Request) -> Response:
+        try:
+            body = await self._read_json_body(request)
+        except _UnsupportedMediaTypeError as exc:
+            return self._json_response(415, {"error": str(exc)})
+        except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return self._json_response(400, {"error": str(exc)})
+
+        redactor = self._runtime.bus.redactor.redact_text
+        content = body.get("content")
+        if not isinstance(content, str):
+            return self._json_response(400, {"error": "content 必须是字符串。"})
+        try:
+            saved_notes = self._app.watch_store.write_notes(content)
+        except (ValueError, WatchStoreError) as exc:
+            return self._json_response(400, {"error": redactor(str(exc))})
+        if not self._runtime.bus.closed:
+            await self._runtime.bus.publish(StateChanged(scope="watch", detail="notes_updated"))
+        return self._json_response(
+            200,
+            {
+                "ok": True,
+                "notes_md": saved_notes,
+                "summary": self._serialize_watch_summary(),
+            },
+        )
+
+    # POST /api/watch/feeds：新增或移除 RSS/Atom 订阅源（复用离线 SSRF/FQDN/凭据/去重/防软链校验）并广播 watch 失效事件
+    async def _handle_watch_feeds(self, request: Request) -> Response:
+        try:
+            body = await self._read_json_body(request)
+        except _UnsupportedMediaTypeError as exc:
+            return self._json_response(415, {"error": str(exc)})
+        except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return self._json_response(400, {"error": str(exc)})
+
+        redactor = self._runtime.bus.redactor.redact_text
+        try:
+            action = (_opt_str(body, "action") or "").strip().lower()
+            name = (_opt_str(body, "name") or "").strip()
+            url = (_opt_str(body, "url") or "").strip()
+            if action == "add":
+                added = self._app.watch_store.add_feed(name, url)
+                detail = f"feed_added:{added.name}"
+            elif action == "remove":
+                target = name or url
+                if not target:
+                    raise ValueError("删除订阅源时必须提供 name 或 url。")
+                removed = self._app.watch_store.remove_feed(target)
+                detail = f"feed_removed:{removed.name}"
+            else:
+                raise ValueError("action 仅支持 add 或 remove。")
+            feeds, feeds_error = self._serialize_watch_feeds()
+            if feeds_error:
+                raise WatchStoreError(feeds_error)
+        except (ValueError, WatchStoreError) as exc:
+            return self._json_response(400, {"error": redactor(str(exc))})
+
+        if not self._runtime.bus.closed:
+            await self._runtime.bus.publish(StateChanged(scope="watch", detail=detail))
+        return self._json_response(
+            200,
+            {
+                "ok": True,
+                "feeds": feeds,
+                "summary": self._serialize_watch_summary(),
+            },
+        )
+
+    # POST /api/watch/inbox/resolve：按 1-based 编号或唯一关键词消解 inbox.md 待看条目并广播 watch 失效事件
+    async def _handle_watch_inbox_resolve(self, request: Request) -> Response:
+        try:
+            body = await self._read_json_body(request)
+        except _UnsupportedMediaTypeError as exc:
+            return self._json_response(415, {"error": str(exc)})
+        except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return self._json_response(400, {"error": str(exc)})
+
+        redactor = self._runtime.bus.redactor.redact_text
+        try:
+            query = _opt_str(body, "query")
+            if query is None or not query.strip():
+                raise ValueError("query 必须是非空字符串。")
+            removed_line = self._app.watch_store.remove_inbox_item(query)
+            inbox_md = redactor(self._app.watch_store.read_inbox())
+            inbox_items = self._serialize_watch_inbox_items()
+        except (ValueError, WatchStoreError) as exc:
+            return self._json_response(400, {"error": redactor(str(exc))})
+
+        if not self._runtime.bus.closed:
+            await self._runtime.bus.publish(StateChanged(scope="watch", detail="inbox_resolved"))
+        return self._json_response(
+            200,
+            {
+                "ok": True,
+                "removed": redactor(removed_line),
+                "inbox_md": inbox_md,
+                "inbox_items": inbox_items,
+                "summary": self._serialize_watch_summary(),
             },
         )
 

@@ -86,12 +86,14 @@ __all__ = [
     "WatchEventDraft",
     "WatchStore",
     "WatchStoreError",
+    "inbox_exact_match_keys",
     "normalize_event_url",
+    "parse_canonical_iso_date",
 ]
 
 
 # 严格校验标准 YYYY-MM-DD 自然日字符串（拒绝 20261205、周历或含时间后缀，确保字典序比较与键名精确一致）
-def _parse_canonical_iso_date(raw: object) -> date | None:
+def parse_canonical_iso_date(raw: object) -> date | None:
     if not isinstance(raw, str) or _CANONICAL_ISO_DATE_RE.fullmatch(raw) is None:
         return None
     try:
@@ -152,7 +154,7 @@ class FeedConfig:
 def _extract_watch_until_date(line: str) -> date | None:
     match = _WATCH_UNTIL_RE.search(line)
     raw = match.group(1) if match is not None else extract_until_date(line)
-    return _parse_canonical_iso_date(raw) if raw else None
+    return parse_canonical_iso_date(raw) if raw else None
 
 
 # 严格解析 (at: ...) 内部时间串（支持 YYYY-MM-DD HH:MM 或默认当日 09:00 北京时间的 YYYY-MM-DD），非法返回 None
@@ -163,7 +165,7 @@ def _parse_watch_at_value(raw: str) -> tuple[datetime, str] | None:
     match = _WATCH_AT_VALUE_RE.fullmatch(clean)
     if match is None:
         return None
-    day_obj = _parse_canonical_iso_date(match.group(1))
+    day_obj = parse_canonical_iso_date(match.group(1))
     if day_obj is None:
         return None
     if match.group(2) is None:
@@ -277,7 +279,7 @@ def _parse_strict_checkback_at(raw: object) -> tuple[datetime, str]:
     match = _CHECKBACK_AT_VALUE_RE.fullmatch(clean)
     if match is None:
         raise ValueError(f"回看时间 at 格式无效（必须为 YYYY-MM-DD HH:MM）：{raw!r}")
-    day_obj = _parse_canonical_iso_date(match.group(1))
+    day_obj = parse_canonical_iso_date(match.group(1))
     if day_obj is None:
         raise ValueError(f"回看时间 at 日期无效：{raw!r}")
     hour = int(match.group(2))
@@ -344,6 +346,28 @@ def _is_retirable_watch_bullet(line: str, *, ref_now: datetime) -> bool:
     return False
 
 
+# 计算单条列表行在精确删除匹配中对应的全部规范化小写键集合（供删改与前端消歧单源复用）
+def _bullet_exact_match_keys(line: str, body_extractor: Callable[[str], str]) -> frozenset[str]:
+    keys: set[str] = set()
+    stripped = line.strip()
+    if stripped:
+        keys.add(stripped.casefold())
+    l_stripped = line.lstrip()
+    if l_stripped.startswith(("- ", "* ")):
+        after_bullet = l_stripped[2:].strip()
+        if after_bullet:
+            keys.add(after_bullet.casefold())
+    body = body_extractor(line)
+    if body:
+        keys.add(body.casefold())
+    return frozenset(keys)
+
+
+# 计算 inbox.md 单条列表行参与精确匹配的小写键集合（供 Web 接口构造零碰撞 resolve_query）
+def inbox_exact_match_keys(line: str) -> frozenset[str]:
+    return _bullet_exact_match_keys(line, _clean_note_bullet_text)
+
+
 # 按 1-based 编号、精确匹配或正文唯一子串定位待删除列表项（未命中、越界编号或命中多条歧义均显式报错拒绝误删）
 def _select_bullet_to_remove(
     bullets: Sequence[tuple[int, str]],
@@ -378,10 +402,8 @@ def _select_bullet_to_remove(
     entries_with_body = [(idx, line, body_extractor(line)) for idx, line in bullets]
     exact_matches = [
         (idx, line)
-        for idx, line, body in entries_with_body
-        if line.strip().casefold() == q_lower
-        or line.lstrip()[2:].strip().casefold() == q_lower
-        or (body and body.casefold() == q_lower)
+        for idx, line, _ in entries_with_body
+        if q_lower in _bullet_exact_match_keys(line, body_extractor)
     ]
     if len(exact_matches) == 1:
         return exact_matches[0]
@@ -695,7 +717,7 @@ class WatchStore:
             raise WatchStoreError(f"观察状态文件损坏（{ctx}）：seen_keys 必须为对象。")
         seen: dict[str, str] = {}
         for k, v in raw_seen.items():
-            if not isinstance(k, str) or _parse_canonical_iso_date(v) is None:
+            if not isinstance(k, str) or parse_canonical_iso_date(v) is None:
                 raise WatchStoreError(f"观察状态文件损坏（{ctx}）：seen_keys[{k!r}] 日期非法：{v!r}。")
             seen[k] = v
 
@@ -715,7 +737,7 @@ class WatchStore:
             raise WatchStoreError(f"观察状态文件损坏（{ctx}）：daily_wakes 必须为对象。")
         wakes: dict[str, int] = {}
         for day_k, cnt in raw_wakes.items():
-            if _parse_canonical_iso_date(day_k) is None:
+            if parse_canonical_iso_date(day_k) is None:
                 raise WatchStoreError(f"观察状态文件损坏（{ctx}）：daily_wakes 日期键非法：{day_k!r}。")
             if isinstance(cnt, bool) or not isinstance(cnt, int) or cnt < 0:
                 raise WatchStoreError(f"观察状态文件损坏（{ctx}）：daily_wakes[{day_k!r}] 必须为非负整数：{cnt!r}。")
@@ -725,7 +747,7 @@ class WatchStore:
         if not isinstance(raw_review_day, str):
             raise WatchStoreError(f"观察状态文件损坏（{ctx}）：last_daily_review_date 必须为字符串。")
         clean_review_day = raw_review_day.strip()
-        if clean_review_day and _parse_canonical_iso_date(clean_review_day) is None:
+        if clean_review_day and parse_canonical_iso_date(clean_review_day) is None:
             raise WatchStoreError(f"观察状态文件损坏（{ctx}）：last_daily_review_date 日期非法：{clean_review_day!r}。")
 
         return _WatchState(
@@ -737,6 +759,23 @@ class WatchStore:
             daily_wakes=wakes,
             last_daily_review_date=clean_review_day,
         )
+
+    # 读取并严格校验单个 events/YYYY-MM-DD.jsonl 文件内的全部事件记录（防软链与损坏 JSON）
+    def _read_single_event_file(self, path: Path) -> list[WatchEvent]:
+        self._assert_safe_watch_path(path)
+        if not path.is_file():
+            raise WatchStoreError(f"事件日志异常（非普通文件）：{path}")
+        try:
+            raw_text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise WatchStoreError(f"无法读取事件日志（{path}）：{exc}") from exc
+        events: list[WatchEvent] = []
+        for idx, raw_line in enumerate(_split_jsonl_lines(raw_text), 1):
+            clean = raw_line.strip()
+            if not clean:
+                continue
+            events.append(_parse_event_line(clean, ctx=f"{path}:{idx}"))
+        return events
 
     # 读取并严格校验 events/*.jsonl 全部事件（重复 seq 或非目录/符号链接均 fail-loud），返回 (day_str, WatchEvent) 升序列表
     def _scan_all_events_locked(self) -> list[tuple[str, WatchEvent]]:
@@ -751,25 +790,36 @@ class WatchStore:
             match = _EVENT_FILE_RE.match(path.name)
             if match is None:
                 continue
-            self._assert_safe_watch_path(path)
-            if not path.is_file():
-                raise WatchStoreError(f"事件日志异常（非普通文件）：{path}")
             day_str = match.group(1)
-            try:
-                raw_text = path.read_text(encoding="utf-8")
-            except (OSError, UnicodeDecodeError) as exc:
-                raise WatchStoreError(f"无法读取事件日志（{path}）：{exc}") from exc
-            for idx, raw_line in enumerate(_split_jsonl_lines(raw_text), 1):
-                clean = raw_line.strip()
-                if not clean:
-                    continue
-                ev = _parse_event_line(clean, ctx=f"{path}:{idx}")
+            for ev in self._read_single_event_file(path):
                 if ev.seq in seen_seqs:
-                    raise WatchStoreError(f"事件日志损坏（{path}:{idx}）：发现重复事件序列号 seq={ev.seq}。")
+                    raise WatchStoreError(f"事件日志损坏（{path}）：发现重复事件序列号 seq={ev.seq}。")
                 seen_seqs.add(ev.seq)
                 entries.append((day_str, ev))
         entries.sort(key=lambda item: item[1].seq)
         return entries
+
+    # 读取指定自然日（默认当日）的观察事件列表（最新优先，最多返回 limit 条；软链、非文件或坏 JSON 严格抛 WatchStoreError）
+    def read_day_events(self, day: date | None = None, *, limit: int = 50) -> list[WatchEvent]:
+        max_items = require_positive_int(limit, "limit")
+        target_day = _coerce_day(day, self._now_fn)
+        self._assert_safe_watch_path(self.events_dir)
+        if not self.events_dir.exists():
+            return []
+        if not self.events_dir.is_dir():
+            raise WatchStoreError(f"事件目录异常（非目录）：{self.events_dir}")
+        day_path = self.events_dir / f"{target_day.isoformat()}.jsonl"
+        self._assert_safe_watch_path(day_path)
+        if not day_path.exists():
+            return []
+        raw_events = self._read_single_event_file(day_path)
+        seen_seqs: set[int] = set()
+        for ev in raw_events:
+            if ev.seq in seen_seqs:
+                raise WatchStoreError(f"事件日志损坏（{day_path}）：发现重复事件序列号 seq={ev.seq}。")
+            seen_seqs.add(ev.seq)
+        raw_events.sort(key=lambda item: item.seq, reverse=True)
+        return raw_events[:max_items]
 
     # 启动崩溃对账：若进程在写入 events/*.jsonl 后、提交 watch_state.json 前被强杀，自动补齐尾部状态防游标死锁与丢事件
     def _reconcile_events_tail_locked(self) -> None:
@@ -1096,12 +1146,21 @@ class WatchStore:
         next_offsets[clean_name] = (offset, inode)
         self._commit_state_locked(replace(self._state, jsonl_offsets=next_offsets))
 
-    # 读取透明 Markdown 状态文件（WATCH.md / inbox.md / notes.md），先查符号链接再查存在性
+    # 读取透明 Markdown 状态文件（WATCH.md / inbox.md / notes.md / day_log），先查软链再校验普通文件并统一封装读取异常
     def _read_markdown_file(self, path: Path) -> str:
         self._assert_safe_watch_path(path)
-        if not path.exists():
+        try:
+            exists = path.exists()
+        except OSError as exc:
+            raise WatchStoreError(f"无法访问观察文件（{path}）：{exc}") from exc
+        if not exists:
             return ""
-        return path.read_text(encoding="utf-8")
+        if not path.is_file():
+            raise WatchStoreError(f"观察文件异常（非普通文件）：{path}")
+        try:
+            return path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise WatchStoreError(f"无法读取观察文件（{path}）：{exc}") from exc
 
     # 读取 WATCH.md 嘱托正文
     def read_watch_instructions(self) -> str:
@@ -1270,7 +1329,7 @@ class WatchStore:
             raise ValueError("once 必须是布尔值。")
         clean_until = str(until or "").strip()
         if clean_until:
-            parsed_until = _parse_canonical_iso_date(clean_until)
+            parsed_until = parse_canonical_iso_date(clean_until)
             if parsed_until is None:
                 raise ValueError(f"until 日期格式无效（需为 YYYY-MM-DD）：{until!r}")
             clean_until = parsed_until.isoformat()
@@ -1583,9 +1642,12 @@ class WatchStore:
             max_items=raw_max if isinstance(raw_max, int) and not isinstance(raw_max, bool) else 10,
         )
 
-    # 读取指定日期（默认当日）的值班流水日志 log/YYYY-MM-DD.md
+    # 读取指定日期（默认当日）的值班流水日志 log/YYYY-MM-DD.md（先校验日志目录非软链且为目录）
     def read_day_log(self, day: date | None = None) -> str:
         target_day = _coerce_day(day, self._now_fn)
+        self._assert_safe_watch_path(self.log_dir)
+        if self.log_dir.exists() and not self.log_dir.is_dir():
+            raise WatchStoreError(f"值班日志目录异常（非目录）：{self.log_dir}")
         return self._read_markdown_file(self.log_dir / f"{target_day.isoformat()}.md")
 
     # 返回 inbox.md 中全部有效（非代码块）待看列表行

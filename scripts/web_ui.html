@@ -1244,6 +1244,274 @@
     }
     .btn-cancel-job:hover:not(:disabled) { filter: brightness(0.95); }
 
+    /* 右栏工作台 1：值班动态、变更留痕、事件流、订阅源与交互待看（纯原生纸面风） */
+    .watch-date-bar {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .watch-date-btn {
+      padding: 4px 8px;
+      border-radius: 8px;
+      background: var(--ak-sheet);
+      border: 1px solid var(--ak-rule);
+      color: var(--ak-ink-2);
+      font-size: 11.5px;
+      white-space: nowrap;
+      flex-shrink: 0;
+      transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+    }
+    .watch-date-btn:hover:not(:disabled) {
+      background: var(--ak-raised);
+      border-color: var(--ak-rule-strong);
+      color: var(--ak-ink);
+    }
+    .watch-date-input {
+      flex: 1;
+      min-width: 0;
+      background: var(--ak-canvas);
+      border: 1px solid var(--ak-rule-strong);
+      border-radius: 8px;
+      padding: 3px 8px;
+      color: var(--ak-ink);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11.5px;
+      outline: none;
+    }
+    .watch-date-input:focus { border-color: var(--ak-primary); }
+    .watch-log-list,
+    .watch-events-list,
+    .watch-feeds-list,
+    .watch-inbox-list {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+    .watch-log-list {
+      max-height: 256px;
+      overflow-y: auto;
+      padding-right: 2px;
+    }
+    .watch-log-item {
+      padding: 7px 9px;
+      border-radius: 10px;
+      background: var(--ak-editing);
+      border: 1px solid var(--ak-rule);
+      border-left: 3px solid var(--ak-rule-strong);
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .watch-log-item.kind-audit {
+      border-left-color: var(--ak-primary);
+      background: var(--ak-editing);
+    }
+    .watch-log-item.kind-audit.mem-diff {
+      border-left-color: var(--ak-warn);
+    }
+    .watch-log-item.kind-wake { border-left-color: var(--ak-warn); }
+    .watch-log-item.kind-review { border-left-color: var(--ak-ok); }
+    .watch-log-item.kind-error {
+      border-left-color: var(--ak-err);
+      background: var(--ak-err-soft);
+    }
+    .watch-log-head {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 5px;
+      font-size: 11px;
+    }
+    .watch-log-time {
+      color: var(--ak-ink-muted);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-variant-numeric: tabular-nums;
+    }
+    .watch-kind-pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 6px;
+      border-radius: 999px;
+      font-size: 10.5px;
+      font-weight: 500;
+      background: var(--ak-sheet);
+      color: var(--ak-ink-2);
+    }
+    .watch-kind-pill.kind-audit { background: var(--ak-primary-soft); color: var(--ak-primary); }
+    .watch-kind-pill.mem-diff { background: var(--ak-warn-soft); color: var(--ak-warn); }
+    .watch-kind-pill.kind-wake { background: var(--ak-warn-soft); color: var(--ak-warn); }
+    .watch-kind-pill.kind-review { background: var(--ak-ok-soft); color: var(--ak-ok); }
+    .watch-kind-pill.kind-error { background: var(--ak-err-soft); color: var(--ak-err); }
+    .watch-log-text {
+      font-size: 12px;
+      line-height: 1.52;
+      color: var(--ak-ink);
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .watch-subdetails {
+      margin-top: 2px;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+    .watch-subdetails-summary {
+      cursor: pointer;
+      user-select: none;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--ak-ink-2);
+      padding: 2px 0;
+    }
+    .watch-subdetails-summary:hover { color: var(--ak-ink); }
+    .watch-event-card {
+      padding: 7px 9px;
+      border-radius: 10px;
+      background: var(--ak-editing);
+      border: 1px solid var(--ak-rule);
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .watch-event-head {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 5px;
+      font-size: 11px;
+    }
+    .watch-src-badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: var(--ak-primary-soft);
+      color: var(--ak-primary);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 10.5px;
+      max-width: 170px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .watch-event-id {
+      margin-left: auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 10.5px;
+      color: var(--ak-ink-muted);
+    }
+    .watch-event-title {
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--ak-ink);
+      line-height: 1.45;
+      word-break: break-word;
+    }
+    .watch-event-text {
+      font-size: 11.5px;
+      line-height: 1.5;
+      color: var(--ak-ink-2);
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .watch-ext-link {
+      color: var(--ak-primary);
+      text-decoration: underline;
+      text-underline-offset: 2px;
+      word-break: break-all;
+    }
+    .watch-ext-link:hover { opacity: 0.85; }
+    .watch-feed-row,
+    .watch-inbox-row {
+      padding: 7px 9px;
+      border-radius: 10px;
+      background: var(--ak-editing);
+      border: 1px solid var(--ak-rule);
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .watch-feed-info,
+    .watch-inbox-body {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      min-width: 0;
+      flex: 1;
+    }
+    .watch-feed-head,
+    .watch-inbox-meta {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 5px;
+      font-size: 11px;
+      color: var(--ak-ink-muted);
+    }
+    .watch-feed-name {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--ak-ink);
+      word-break: break-word;
+    }
+    .watch-feed-url {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+      color: var(--ak-ink-muted);
+      word-break: break-all;
+      line-height: 1.4;
+    }
+    .watch-feed-url.watch-ext-link { color: var(--ak-primary); }
+    .watch-feed-form {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin-top: 2px;
+    }
+    .watch-feed-inputs {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .watch-compact-input {
+      padding: 6px 9px;
+      font-size: 12px;
+      border-radius: 8px;
+    }
+    .watch-feed-actions {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .watch-compact-btn {
+      padding: 5px 11px;
+      font-size: 12px;
+      border-radius: 8px;
+    }
+    .watch-inbox-text {
+      font-size: 12px;
+      line-height: 1.5;
+      color: var(--ak-ink);
+      word-break: break-word;
+    }
+    .watch-inbox-link {
+      font-size: 11px;
+      align-self: flex-start;
+    }
+    .watch-resolve-btn {
+      flex-shrink: 0;
+      padding: 3px 8px;
+      border-radius: 7px;
+      font-size: 11.5px;
+      font-weight: 500;
+      color: var(--ak-ok);
+      background: var(--ak-ok-soft);
+      white-space: nowrap;
+    }
+    .watch-resolve-btn:hover:not(:disabled) { filter: brightness(0.95); }
+
     .mono-box {
       margin: 0;
       padding: 10px 11px;
@@ -1928,13 +2196,76 @@
         </button>
       </div>
 
-      <!-- 工作台 1：值班与提醒（嘱托与待看） -->
+      <!-- 工作台 1：值班与提醒（动态留痕 / 订阅源 / 便签 / 待看 / 嘱托 / 定时任务） -->
       <div id="wb-watch" class="wb-pane">
         <div id="wbWatchMeta" class="wb-meta-strip"></div>
 
+        <div id="watchActivitySection" class="wb-section">
+          <div class="wb-sec-head">
+            <span id="wbWatchActivityHeading" class="wb-sec-title">今日值班动态与留痕</span>
+            <button id="btnReloadWatch" type="button" class="wb-link-btn">刷新</button>
+          </div>
+          <div class="watch-date-bar">
+            <button id="btnWatchPrevDay" type="button" class="watch-date-btn" title="查看前一天">← 前一天</button>
+            <input id="watchDateInput" type="date" class="watch-date-input" aria-label="选择值班日期" />
+            <button id="btnWatchToday" type="button" class="watch-date-btn" title="回到今天">今天</button>
+          </div>
+          <div id="watchActivityMsg" class="setup-msg hidden" style="min-height:0;"></div>
+          <div id="watchLogEntries" class="watch-log-list"></div>
+          <details id="watchEventsDetails" class="watch-subdetails">
+            <summary id="watchEventsSummary" class="watch-subdetails-summary">当日事件流（0）</summary>
+            <div id="watchEventsError" class="job-error hidden"></div>
+            <div id="watchEventsList" class="watch-events-list"></div>
+          </details>
+          <details id="watchRawLogDetails" class="watch-subdetails">
+            <summary id="wbDayLogSummary" class="watch-subdetails-summary">今日值班日志</summary>
+            <pre id="watchLogPreview" class="mono-box">（今日暂无值班日志）</pre>
+          </details>
+        </div>
+
+        <div id="watchFeedsSection" class="wb-section">
+          <div class="wb-sec-head">
+            <span id="watchFeedsHeading" class="wb-sec-title">订阅信息源（RSS/Atom）</span>
+          </div>
+          <div id="watchFeedsError" class="job-error hidden"></div>
+          <div id="watchFeedsList" class="watch-feeds-list"></div>
+          <form id="watchFeedForm" class="watch-feed-form">
+            <div class="watch-feed-inputs">
+              <input id="watchFeedNameInput" type="text" class="ak-input watch-compact-input" placeholder="名称（如 arXiv CS.AI）" />
+              <input id="watchFeedUrlInput" type="text" class="ak-input watch-compact-input" placeholder="https://example.com/feed.xml" />
+            </div>
+            <div class="watch-feed-actions">
+              <div id="watchFeedsMsg" class="setup-msg" style="min-height:0;flex:1;"></div>
+              <button id="btnAddFeed" type="submit" class="ak-btn primary watch-compact-btn">添加</button>
+            </div>
+          </form>
+        </div>
+
+        <form id="watchNotesForm" class="wb-section">
+          <div class="wb-sec-head">
+            <span class="wb-sec-title">值班便签（notes.md）</span>
+            <button id="btnSaveNotes" type="submit" class="wb-link-btn">保存</button>
+          </div>
+          <textarea id="watchNotesInput" rows="4" class="ak-input" placeholder="# 值班便签（notes.md）&#10;- 记录暂缓提醒或下次聊天顺带一提的背景进展"></textarea>
+          <div id="watchNotesMsg" class="setup-msg"></div>
+        </form>
+
+        <div id="watchInboxSection" class="wb-section">
+          <div class="wb-sec-head">
+            <span id="wbInboxHeading" class="wb-sec-title">待看清单（inbox.md）</span>
+            <button id="btnAskInbox" type="button" class="wb-link-btn hidden">发进对话梳理</button>
+          </div>
+          <div id="watchInboxMsg" class="setup-msg hidden" style="min-height:0;"></div>
+          <div id="watchInboxItems" class="watch-inbox-list"></div>
+          <details id="watchInboxRawDetails" class="watch-subdetails">
+            <summary class="watch-subdetails-summary">查看原始 inbox.md</summary>
+            <pre id="watchInboxPreview" class="mono-box">加载中…</pre>
+          </details>
+        </div>
+
         <form id="watchForm" class="wb-section">
           <div class="wb-sec-head">
-            <span class="wb-sec-title">嘱托与待看（WATCH.md）</span>
+            <span class="wb-sec-title">嘱托清单（WATCH.md）</span>
             <button id="btnSaveWatch" type="submit" class="wb-link-btn">保存</button>
           </div>
           <textarea id="watchInstructionsInput" rows="5" class="ak-input" placeholder="# 嘱托清单（WATCH.md）&#10;- 留意某事项或复习卡片到期提醒 (until: 2026-12-31)"></textarea>
@@ -1944,24 +2275,10 @@
         <div class="wb-section">
           <div class="wb-sec-head">
             <span id="wbJobsHeading" class="wb-sec-title">定时提醒</span>
-            <button id="btnReloadWatch" type="button" class="wb-link-btn">刷新</button>
           </div>
           <div id="jobsMsg" class="setup-msg"></div>
           <div id="jobsList" style="display:flex;flex-direction:column;gap:8px;"></div>
         </div>
-
-        <div class="wb-section">
-          <div class="wb-sec-head">
-            <span class="wb-sec-title">待看清单（inbox.md）</span>
-            <button id="btnAskInbox" type="button" class="wb-link-btn hidden">发进对话梳理</button>
-          </div>
-          <pre id="watchInboxPreview" class="mono-box">加载中…</pre>
-        </div>
-
-        <details class="wb-section">
-          <summary id="wbDayLogSummary" class="wb-sec-title" style="cursor:pointer;">今日值班日志</summary>
-          <pre id="watchLogPreview" class="mono-box" style="margin-top:8px;">（今日暂无值班日志）</pre>
-        </details>
       </div>
 
       <!-- 工作台 2：长期记忆 -->
@@ -2185,6 +2502,11 @@
     let knownSessions = [];
     let currentModelLabel = "";
     let watchInstructionsDirty = false;
+    let watchNotesDirty = false;
+    let watchSelectedDate = "";
+    let watchPendingDate = null;
+    let watchTodayDate = "";
+    let watchRequestSeq = 0;
     const MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
 
     function escapeHtml(text) {
@@ -4330,7 +4652,26 @@
       }
     }
 
-    /* ============ 右侧工作台：值班与提醒（WATCH.md / 定时任务 / 待看） ============ */
+    /* ============ 右侧工作台：值班与提醒（动态留痕 / 订阅源 / 便签 / 待看 / 嘱托 / 定时任务） ============ */
+    function isSafeWatchHref(rawUrl) {
+      const url = String(rawUrl || "").trim();
+      if (!url || url.length > 2048) return false;
+      if (!/^https?:\/\/[^/\s]+/i.test(url)) return false;
+      if (/[\x00-\x1f\x7f\s`"<>']/.test(url)) return false;
+      return true;
+    }
+
+    function shiftIsoDate(isoDate, deltaDays) {
+      const match = String(isoDate || "").trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+      if (!match) return "";
+      const dt = new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]) + Number(deltaDays || 0)));
+      if (!Number.isFinite(dt.getTime())) return "";
+      const y = String(dt.getUTCFullYear()).padStart(4, "0");
+      const m = String(dt.getUTCMonth() + 1).padStart(2, "0");
+      const d = String(dt.getUTCDate()).padStart(2, "0");
+      return `${y}-${m}-${d}`;
+    }
+
     function shouldOverwriteWatchInput(
       watchInput,
       isDirty = watchInstructionsDirty,
@@ -4340,6 +4681,318 @@
       if (isDirty) return false;
       if (activeEl && activeEl === watchInput) return false;
       return true;
+    }
+
+    function formatWatchEventTime(isoStr) {
+      const raw = String(isoStr || "").trim();
+      if (!raw) return "";
+      const m = raw.match(/^\d{4}-(\d{2}-\d{2})[T ](\d{2}:\d{2})/);
+      if (m) return `${m[1]} ${m[2]}`;
+      return formatTraceTime(raw);
+    }
+
+    function orderWatchLogEntriesNewestBlockFirst(entries) {
+      const blocks = [];
+      for (const entry of entries) {
+        if (!entry || typeof entry !== "object") continue;
+        const timeKey = String(entry.time || "").trim();
+        const prev = blocks.length > 0 ? blocks[blocks.length - 1] : null;
+        if (prev && prev.time === timeKey) {
+          prev.items.push(entry);
+        } else {
+          blocks.push({ time: timeKey, items: [entry] });
+        }
+      }
+      const ordered = [];
+      for (let i = blocks.length - 1; i >= 0; i -= 1) {
+        for (const item of blocks[i].items) {
+          ordered.push(item);
+        }
+      }
+      return ordered;
+    }
+
+    function renderWatchLogEntries(container, entries) {
+      if (!container) return;
+      container.textContent = "";
+      const items = orderWatchLogEntriesNewestBlockFirst(Array.isArray(entries) ? entries : []);
+      if (items.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "setup-hint";
+        empty.textContent = "当日暂无值班动态或留痕记录。";
+        container.appendChild(empty);
+        return;
+      }
+      const kindLabels = {
+        audit: "变更留痕",
+        wake: "唤醒",
+        review: "晚间复盘",
+        error: "异常",
+        info: "记录",
+      };
+      for (const entry of items) {
+        const rawKind = String(entry.kind || "info");
+        const kind = Object.prototype.hasOwnProperty.call(kindLabels, rawKind) ? rawKind : "info";
+        const memChanged = Boolean(entry.memory_changed);
+
+        const card = document.createElement("div");
+        card.className = `watch-log-item kind-${kind}${memChanged ? " mem-diff" : ""}`;
+        card.setAttribute("data-log-kind", kind);
+
+        const head = document.createElement("div");
+        head.className = "watch-log-head";
+
+        const badge = document.createElement("span");
+        badge.className = `watch-kind-pill kind-${kind}`;
+        badge.textContent = kindLabels[kind];
+        head.appendChild(badge);
+
+        if (memChanged) {
+          const memPill = document.createElement("span");
+          memPill.className = "watch-kind-pill mem-diff";
+          memPill.textContent = "含记忆变动";
+          head.appendChild(memPill);
+        }
+
+        const timeStr = String(entry.time || "").trim();
+        if (timeStr) {
+          const timeEl = document.createElement("span");
+          timeEl.className = "watch-log-time";
+          timeEl.textContent = timeStr;
+          head.appendChild(timeEl);
+        }
+
+        const textEl = document.createElement("div");
+        textEl.className = "watch-log-text";
+        textEl.textContent = String(entry.text || "");
+
+        card.appendChild(head);
+        card.appendChild(textEl);
+        container.appendChild(card);
+      }
+    }
+
+    function renderWatchDayEvents(listEl, summaryEl, errEl, events, eventsError = "") {
+      const items = Array.isArray(events) ? events : [];
+      if (summaryEl) {
+        summaryEl.textContent = `当日事件流（${items.length}）`;
+      }
+      if (errEl) {
+        const cleanErr = String(eventsError || "").trim();
+        errEl.classList.toggle("hidden", !cleanErr);
+        errEl.textContent = cleanErr ? `事件流读取异常：${cleanErr}` : "";
+      }
+      if (!listEl) return;
+      listEl.textContent = "";
+      if (items.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "setup-hint";
+        empty.textContent = eventsError ? "当前日期的事件文件异常，已跳过展示。" : "当日暂无采集到的观察事件。";
+        listEl.appendChild(empty);
+        return;
+      }
+      for (const ev of items) {
+        if (!ev || typeof ev !== "object") continue;
+        const card = document.createElement("div");
+        card.className = "watch-event-card";
+
+        const head = document.createElement("div");
+        head.className = "watch-event-head";
+
+        const srcBadge = document.createElement("span");
+        srcBadge.className = "watch-src-badge";
+        srcBadge.textContent = String(ev.source || "unknown");
+        srcBadge.title = String(ev.source || "");
+        head.appendChild(srcBadge);
+
+        const atStr = String(ev.at || "").trim();
+        if (atStr) {
+          const timeEl = document.createElement("span");
+          timeEl.className = "watch-log-time";
+          timeEl.textContent = formatWatchEventTime(atStr);
+          head.appendChild(timeEl);
+        }
+
+        const idStr = String(ev.id || "").trim();
+        if (idStr) {
+          const idEl = document.createElement("span");
+          idEl.className = "watch-event-id";
+          idEl.textContent = idStr;
+          head.appendChild(idEl);
+        }
+        card.appendChild(head);
+
+        const titleText = String(ev.title || "（无标题）");
+        const safeUrl = String(ev.url || "").trim();
+        if (isSafeWatchHref(safeUrl)) {
+          const link = document.createElement("a");
+          link.className = "watch-event-title watch-ext-link";
+          link.href = safeUrl;
+          link.target = "_blank";
+          link.rel = "noopener noreferrer";
+          link.textContent = titleText;
+          card.appendChild(link);
+        } else {
+          const titleDiv = document.createElement("div");
+          titleDiv.className = "watch-event-title";
+          titleDiv.textContent = titleText;
+          card.appendChild(titleDiv);
+        }
+
+        const bodyText = String(ev.text || "").trim();
+        if (bodyText) {
+          const textDiv = document.createElement("div");
+          textDiv.className = "watch-event-text";
+          textDiv.textContent = bodyText;
+          card.appendChild(textDiv);
+        }
+        listEl.appendChild(card);
+      }
+    }
+
+    function renderWatchFeeds(listEl, headingEl, errEl, feeds, feedsError = "", { onRemove = null } = {}) {
+      const items = Array.isArray(feeds) ? feeds : [];
+      if (headingEl) {
+        headingEl.textContent = items.length > 0 ? `订阅信息源（RSS/Atom · ${items.length}）` : "订阅信息源（RSS/Atom）";
+      }
+      if (errEl) {
+        const cleanErr = String(feedsError || "").trim();
+        errEl.classList.toggle("hidden", !cleanErr);
+        errEl.textContent = cleanErr ? `feeds.json 读取异常：${cleanErr}` : "";
+      }
+      if (!listEl) return;
+      listEl.textContent = "";
+      if (items.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "setup-hint";
+        empty.textContent = feedsError ? "订阅配置文件异常，请修复后再添加。" : "暂未配置 RSS/Atom 订阅源，可在下方直接添加。";
+        listEl.appendChild(empty);
+        return;
+      }
+      for (const feed of items) {
+        if (!feed || typeof feed !== "object") continue;
+        const row = document.createElement("div");
+        row.className = "watch-feed-row";
+
+        const info = document.createElement("div");
+        info.className = "watch-feed-info";
+
+        const head = document.createElement("div");
+        head.className = "watch-feed-head";
+
+        const nameEl = document.createElement("span");
+        nameEl.className = "watch-feed-name";
+        nameEl.textContent = String(feed.name || "");
+        head.appendChild(nameEl);
+
+        if (feed.enabled === false) {
+          const disPill = document.createElement("span");
+          disPill.className = "ak-pill";
+          disPill.textContent = "已停用";
+          head.appendChild(disPill);
+        }
+        info.appendChild(head);
+
+        const rawUrl = String(feed.url || "").trim();
+        if (isSafeWatchHref(rawUrl)) {
+          const link = document.createElement("a");
+          link.className = "watch-feed-url watch-ext-link";
+          link.href = rawUrl;
+          link.target = "_blank";
+          link.rel = "noopener noreferrer";
+          link.textContent = rawUrl;
+          info.appendChild(link);
+        } else {
+          const urlSpan = document.createElement("span");
+          urlSpan.className = "watch-feed-url";
+          urlSpan.textContent = rawUrl;
+          info.appendChild(urlSpan);
+        }
+        row.appendChild(info);
+
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "btn-cancel-job watch-feed-del-btn";
+        delBtn.setAttribute("data-feed-name", String(feed.name || ""));
+        delBtn.textContent = "删除";
+        if (typeof onRemove === "function") {
+          delBtn.addEventListener("click", () => onRemove(feed, delBtn));
+        }
+        row.appendChild(delBtn);
+        listEl.appendChild(row);
+      }
+    }
+
+    function renderWatchInboxItems(listEl, headingEl, items, { onResolve = null } = {}) {
+      const rows = Array.isArray(items) ? items : [];
+      if (headingEl) {
+        headingEl.textContent = rows.length > 0 ? `待看清单（inbox.md · ${rows.length}）` : "待看清单（inbox.md）";
+      }
+      if (!listEl) return;
+      listEl.textContent = "";
+      if (rows.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "setup-hint";
+        empty.textContent = "（暂无待看事项）";
+        listEl.appendChild(empty);
+        return;
+      }
+      for (const item of rows) {
+        if (!item || typeof item !== "object") continue;
+        const row = document.createElement("div");
+        row.className = "watch-inbox-row";
+
+        const body = document.createElement("div");
+        body.className = "watch-inbox-body";
+
+        const atStr = String(item.at || "").trim();
+        const srcStr = String(item.source || "").trim();
+        if (atStr || srcStr) {
+          const meta = document.createElement("div");
+          meta.className = "watch-inbox-meta";
+          if (srcStr) {
+            const srcBadge = document.createElement("span");
+            srcBadge.className = "watch-src-badge";
+            srcBadge.textContent = srcStr;
+            meta.appendChild(srcBadge);
+          }
+          if (atStr) {
+            const timeEl = document.createElement("span");
+            timeEl.className = "watch-log-time";
+            timeEl.textContent = atStr;
+            meta.appendChild(timeEl);
+          }
+          body.appendChild(meta);
+        }
+
+        const textEl = document.createElement("div");
+        textEl.className = "watch-inbox-text";
+        textEl.textContent = String(item.text || item.raw || "");
+        body.appendChild(textEl);
+
+        const safeUrl = String(item.url || "").trim();
+        if (isSafeWatchHref(safeUrl)) {
+          const link = document.createElement("a");
+          link.className = "watch-ext-link watch-inbox-link";
+          link.href = safeUrl;
+          link.target = "_blank";
+          link.rel = "noopener noreferrer";
+          link.textContent = safeUrl;
+          body.appendChild(link);
+        }
+        row.appendChild(body);
+
+        const resolveBtn = document.createElement("button");
+        resolveBtn.type = "button";
+        resolveBtn.className = "watch-resolve-btn";
+        resolveBtn.setAttribute("data-inbox-index", String(item.index || ""));
+        resolveBtn.textContent = "已处理";
+        if (typeof onResolve === "function") {
+          resolveBtn.addEventListener("click", () => onResolve(item, resolveBtn));
+        }
+        row.appendChild(resolveBtn);
+        listEl.appendChild(row);
+      }
     }
 
     function renderJobsList(jobsListEl, jobs, { onCancel = null } = {}) {
@@ -4409,33 +5062,203 @@
       }
     }
 
-    async function loadWorkbenchWatch() {
+    async function handleRemoveWatchFeed(feed, btn) {
+      const feedsMsg = document.getElementById("watchFeedsMsg");
+      const feedsListEl = document.getElementById("watchFeedsList");
+      const feedsHeading = document.getElementById("watchFeedsHeading");
+      const feedsErrEl = document.getElementById("watchFeedsError");
+      if (btn) btn.disabled = true;
+      if (feedsMsg) {
+        feedsMsg.className = "setup-msg";
+        feedsMsg.textContent = "正在移除订阅源…";
+      }
+      try {
+        const resp = await auth_fetch("/api/watch/feeds", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: "remove",
+            name: String((feed && feed.name) || ""),
+            url: String((feed && feed.url) || ""),
+          }),
+        });
+        const out = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          if (feedsMsg) {
+            feedsMsg.className = "setup-msg err";
+            feedsMsg.textContent = out.error || `删除订阅源失败（HTTP ${resp.status}）`;
+          }
+          if (btn) btn.disabled = false;
+          return;
+        }
+        renderWatchFeeds(feedsListEl, feedsHeading, feedsErrEl, out.feeds || [], "", {
+          onRemove: handleRemoveWatchFeed,
+        });
+        if (feedsMsg) {
+          feedsMsg.className = "setup-msg ok";
+          feedsMsg.textContent = `已移除订阅源：${String((feed && feed.name) || "")}`;
+        }
+        refreshStatus();
+      } catch (err) {
+        if (feedsMsg) {
+          feedsMsg.className = "setup-msg err";
+          feedsMsg.textContent = `删除订阅源异常：${err}`;
+        }
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    async function handleResolveInboxItem(item, btn) {
+      const inboxMsg = document.getElementById("watchInboxMsg");
+      const inboxListEl = document.getElementById("watchInboxItems");
+      const inboxHeading = document.getElementById("wbInboxHeading");
+      const inboxPre = document.getElementById("watchInboxPreview");
+      const askInboxBtn = document.getElementById("btnAskInbox");
+      if (btn) btn.disabled = true;
+      if (inboxMsg) {
+        inboxMsg.className = "setup-msg";
+        inboxMsg.textContent = "正在更新待看清单…";
+      }
+      const query = String((item && (item.resolve_query || (item.index ? `#${item.index}` : item.raw))) || "").trim();
+      try {
+        const resp = await auth_fetch("/api/watch/inbox/resolve", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ query }),
+        });
+        const out = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          if (inboxMsg) {
+            inboxMsg.className = "setup-msg err";
+            inboxMsg.textContent = out.error || `更新待看清单失败（HTTP ${resp.status}）`;
+          }
+          if (btn) btn.disabled = false;
+          return;
+        }
+        const rawInbox = String(out.inbox_md || "").trim();
+        if (inboxPre) inboxPre.textContent = rawInbox || "（暂无待看事项）";
+        const nextItems = Array.isArray(out.inbox_items) ? out.inbox_items : [];
+        if (askInboxBtn) askInboxBtn.classList.toggle("hidden", nextItems.length === 0 && !rawInbox);
+        renderWatchInboxItems(inboxListEl, inboxHeading, nextItems, {
+          onResolve: handleResolveInboxItem,
+        });
+        if (inboxMsg) {
+          inboxMsg.className = "setup-msg ok";
+          inboxMsg.textContent = "已移出待看清单。";
+        }
+        refreshStatus();
+      } catch (err) {
+        if (inboxMsg) {
+          inboxMsg.className = "setup-msg err";
+          inboxMsg.textContent = `更新待看清单异常：${err}`;
+        }
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    async function loadWorkbenchWatch(opts = {}) {
+      const hasExplicitDate = Boolean(opts && typeof opts.date === "string");
+      if (hasExplicitDate && _liveDebounceTimers["watch"]) {
+        clearTimeout(_liveDebounceTimers["watch"]);
+        delete _liveDebounceTimers["watch"];
+      }
+      const pendingFallback = (
+        watchPendingDate !== null &&
+        (watchPendingDate === "" || /^\d{4}-\d{2}-\d{2}$/.test(watchPendingDate))
+      ) ? watchPendingDate : watchSelectedDate;
+      const candidateDate = hasExplicitDate ? opts.date.trim() : pendingFallback;
+      if (hasExplicitDate) {
+        watchPendingDate = candidateDate;
+      }
       const metaEl = document.getElementById("wbWatchMeta");
       const watchInput = document.getElementById("watchInstructionsInput");
+      const notesInput = document.getElementById("watchNotesInput");
       const jobsListEl = document.getElementById("jobsList");
       const jobsHeading = document.getElementById("wbJobsHeading");
       const inboxPre = document.getElementById("watchInboxPreview");
+      const inboxListEl = document.getElementById("watchInboxItems");
+      const inboxHeading = document.getElementById("wbInboxHeading");
+      const inboxMsg = document.getElementById("watchInboxMsg");
       const logPre = document.getElementById("watchLogPreview");
       const logSummary = document.getElementById("wbDayLogSummary");
+      const logEntriesEl = document.getElementById("watchLogEntries");
+      const activityHeading = document.getElementById("wbWatchActivityHeading");
+      const activityMsg = document.getElementById("watchActivityMsg");
+      const dateInput = document.getElementById("watchDateInput");
+      const todayBtn = document.getElementById("btnWatchToday");
+      const eventsListEl = document.getElementById("watchEventsList");
+      const eventsSummaryEl = document.getElementById("watchEventsSummary");
+      const eventsErrEl = document.getElementById("watchEventsError");
+      const feedsListEl = document.getElementById("watchFeedsList");
+      const feedsHeading = document.getElementById("watchFeedsHeading");
+      const feedsErrEl = document.getElementById("watchFeedsError");
       const askInboxBtn = document.getElementById("btnAskInbox");
       const jobsMsg = document.getElementById("jobsMsg");
+
+      const syncCommittedDateControls = () => {
+        const committedStr = watchSelectedDate || watchTodayDate || "";
+        const committedIsToday = !watchSelectedDate || (Boolean(watchTodayDate) && watchSelectedDate === watchTodayDate);
+        if (dateInput) dateInput.value = committedStr;
+        if (todayBtn) todayBtn.disabled = committedIsToday;
+      };
 
       if (jobsMsg) {
         jobsMsg.className = "setup-msg";
         jobsMsg.textContent = "";
       }
+      if (inboxMsg) {
+        inboxMsg.className = "setup-msg hidden";
+        inboxMsg.textContent = "";
+      }
+      if (activityMsg) {
+        activityMsg.className = "setup-msg hidden";
+        activityMsg.textContent = "";
+      }
+
+      const reqSeq = ++watchRequestSeq;
+      const targetDate = candidateDate && candidateDate !== watchTodayDate ? candidateDate : "";
+      const watchUrl = targetDate ? `/api/watch?date=${encodeURIComponent(targetDate)}` : "/api/watch";
+
       try {
-        const [watchRes, jobsRes] = await Promise.all([auth_fetch("/api/watch"), auth_fetch("/api/jobs")]);
+        const [watchRes, jobsRes] = await Promise.all([auth_fetch(watchUrl), auth_fetch("/api/jobs")]);
         const watchData = await watchRes.json().catch(() => ({}));
         const jobsData = await jobsRes.json().catch(() => ({}));
+        if (reqSeq !== watchRequestSeq) return;
         if (!watchRes.ok || !jobsRes.ok) {
-          inboxPre.textContent = watchData.error || jobsData.error || "读取值班与定时任务失败";
+          watchPendingDate = null;
+          syncCommittedDateControls();
+          const errText = watchData.error || jobsData.error || "读取值班与定时任务失败";
+          if (inboxPre && !hasExplicitDate) inboxPre.textContent = errText;
+          if (activityMsg) {
+            activityMsg.className = "setup-msg err";
+            activityMsg.textContent = errText;
+          }
           return;
         }
         const summary = watchData.summary || {};
+        const todayStr = String(watchData.today || "").trim();
+        const selectedStr = String(watchData.selected_date || todayStr || "").trim();
+        if (todayStr) watchTodayDate = todayStr;
+        const isToday = !selectedStr || !todayStr || selectedStr === todayStr;
+        watchPendingDate = null;
+        watchSelectedDate = isToday ? "" : selectedStr;
+
+        if (dateInput) dateInput.value = selectedStr;
+        if (todayBtn) todayBtn.disabled = isToday;
+        if (activityHeading) {
+          activityHeading.textContent = isToday
+            ? "今日值班动态与留痕"
+            : `值班动态与留痕（${selectedStr}）`;
+        }
+        if (activityMsg) {
+          const logErr = String(watchData.log_error || "").trim();
+          activityMsg.className = logErr ? "setup-msg err" : "setup-msg hidden";
+          activityMsg.textContent = logErr ? `值班日志读取异常：${logErr}` : "";
+        }
+
         metaEl.textContent = "";
         for (const pillText of [
-          `日期 ${watchData.today || "-"}`,
+          `日期 ${todayStr || "-"}`,
           `今日唤醒 ${summary.today_wakes ?? 0}`,
           `待处理事件 ${summary.unconsumed_events ?? 0}`,
           `上次复盘 ${summary.last_daily_review_date || "无"}`,
@@ -4446,14 +5269,42 @@
           metaEl.appendChild(pill);
         }
 
-        if (shouldOverwriteWatchInput(watchInput)) {
+        renderWatchLogEntries(logEntriesEl, watchData.log_entries);
+        renderWatchDayEvents(
+          eventsListEl,
+          eventsSummaryEl,
+          eventsErrEl,
+          watchData.day_events,
+          watchData.events_error || ""
+        );
+        renderWatchFeeds(
+          feedsListEl,
+          feedsHeading,
+          feedsErrEl,
+          watchData.feeds,
+          watchData.feeds_error || "",
+          { onRemove: handleRemoveWatchFeed }
+        );
+
+        if (shouldOverwriteWatchInput(watchInput, watchInstructionsDirty)) {
           watchInput.value = watchData.watch_md || "";
         }
+        if (shouldOverwriteWatchInput(notesInput, watchNotesDirty)) {
+          notesInput.value = watchData.notes_md || "";
+        }
+
         const rawInbox = String(watchData.inbox_md || "").trim();
         inboxPre.textContent = rawInbox || "（暂无待看事项）";
-        askInboxBtn.classList.toggle("hidden", !rawInbox);
-        logSummary.textContent = `今日值班日志（${watchData.today || "-"}）`;
-        logPre.textContent = String(watchData.day_log || "").trim() || "（今日暂无值班日志）";
+        const inboxItems = Array.isArray(watchData.inbox_items) ? watchData.inbox_items : [];
+        renderWatchInboxItems(inboxListEl, inboxHeading, inboxItems, {
+          onResolve: handleResolveInboxItem,
+        });
+        askInboxBtn.classList.toggle("hidden", inboxItems.length === 0 && !rawInbox);
+
+        logSummary.textContent = isToday
+          ? `原始值班日志（${selectedStr || "-"}）`
+          : `原始值班日志（${selectedStr}）`;
+        logPre.textContent = String(watchData.day_log || "").trim() || (watchData.log_error ? "（当日日志文件异常，已跳过展示）" : "（当日暂无值班日志）");
 
         const jobs = Array.isArray(jobsData.jobs) ? jobsData.jobs : [];
         jobsHeading.textContent = `定时提醒（${jobs.length}）`;
@@ -4485,7 +5336,15 @@
           },
         });
       } catch (err) {
-        inboxPre.textContent = `读取值班与定时任务失败：${err}`;
+        if (reqSeq !== watchRequestSeq) return;
+        watchPendingDate = null;
+        syncCommittedDateControls();
+        const errText = `读取值班与定时任务失败：${err}`;
+        if (inboxPre && !hasExplicitDate) inboxPre.textContent = errText;
+        if (activityMsg) {
+          activityMsg.className = "setup-msg err";
+          activityMsg.textContent = errText;
+        }
       }
     }
 
@@ -5625,7 +6484,101 @@
         watchMsg.textContent = `保存异常：${err}`;
       }
     });
-    document.getElementById("btnReloadWatch").addEventListener("click", loadWorkbenchWatch);
+
+    document.getElementById("watchNotesInput").addEventListener("input", () => {
+      watchNotesDirty = true;
+    });
+    document.getElementById("watchNotesForm").addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const notesInput = document.getElementById("watchNotesInput");
+      const notesMsg = document.getElementById("watchNotesMsg");
+      notesMsg.className = "setup-msg";
+      notesMsg.textContent = "正在保存 notes.md…";
+      try {
+        const resp = await auth_fetch("/api/watch/notes", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ content: notesInput.value }),
+        });
+        const out = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          notesMsg.className = "setup-msg err";
+          notesMsg.textContent = out.error || `保存失败（HTTP ${resp.status}）`;
+          return;
+        }
+        watchNotesDirty = false;
+        notesInput.value = out.notes_md || "";
+        notesMsg.className = "setup-msg ok";
+        notesMsg.textContent = "notes.md 已保存。";
+        refreshStatus();
+      } catch (err) {
+        notesMsg.className = "setup-msg err";
+        notesMsg.textContent = `保存异常：${err}`;
+      }
+    });
+
+    document.getElementById("watchFeedForm").addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const nameInput = document.getElementById("watchFeedNameInput");
+      const urlInput = document.getElementById("watchFeedUrlInput");
+      const addBtn = document.getElementById("btnAddFeed");
+      const feedsMsg = document.getElementById("watchFeedsMsg");
+      const feedsListEl = document.getElementById("watchFeedsList");
+      const feedsHeading = document.getElementById("watchFeedsHeading");
+      const feedsErrEl = document.getElementById("watchFeedsError");
+      const name = String(nameInput.value || "").trim();
+      const url = String(urlInput.value || "").trim();
+      if (!name || !url) {
+        feedsMsg.className = "setup-msg err";
+        feedsMsg.textContent = "请填写订阅源名称与 http(s) 地址。";
+        return;
+      }
+      addBtn.disabled = true;
+      feedsMsg.className = "setup-msg";
+      feedsMsg.textContent = "正在添加订阅源…";
+      try {
+        const resp = await auth_fetch("/api/watch/feeds", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "add", name, url }),
+        });
+        const out = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          feedsMsg.className = "setup-msg err";
+          feedsMsg.textContent = out.error || `添加订阅源失败（HTTP ${resp.status}）`;
+          return;
+        }
+        nameInput.value = "";
+        urlInput.value = "";
+        renderWatchFeeds(feedsListEl, feedsHeading, feedsErrEl, out.feeds || [], "", {
+          onRemove: handleRemoveWatchFeed,
+        });
+        feedsMsg.className = "setup-msg ok";
+        feedsMsg.textContent = `已添加订阅源：${name}`;
+        refreshStatus();
+      } catch (err) {
+        feedsMsg.className = "setup-msg err";
+        feedsMsg.textContent = `添加订阅源异常：${err}`;
+      } finally {
+        addBtn.disabled = false;
+      }
+    });
+
+    document.getElementById("btnWatchPrevDay").addEventListener("click", () => {
+      const dateInput = document.getElementById("watchDateInput");
+      const activeDate = watchPendingDate !== null ? watchPendingDate : watchSelectedDate;
+      const baseDate = String(activeDate || (dateInput && dateInput.value) || watchTodayDate || "").trim();
+      const prev = shiftIsoDate(baseDate, -1);
+      if (prev) loadWorkbenchWatch({ date: prev });
+    });
+    document.getElementById("btnWatchToday").addEventListener("click", () => {
+      loadWorkbenchWatch({ date: "" });
+    });
+    document.getElementById("watchDateInput").addEventListener("change", (ev) => {
+      const val = String((ev && ev.target && ev.target.value) || "").trim();
+      loadWorkbenchWatch({ date: val });
+    });
+    document.getElementById("btnReloadWatch").addEventListener("click", () => loadWorkbenchWatch());
     document.getElementById("btnAskInbox").addEventListener("click", () => {
       inputEl.value = "帮我梳理一下待看清单（inbox.md）里的事项，看看哪些需要今天优先处理。";
       inputEl.style.height = "auto";

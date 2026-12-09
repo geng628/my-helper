@@ -36,8 +36,10 @@ from personal_assistant.assistant.events import (
     ChannelState,
     EventBus,
     OutboundMessage,
+    StateChanged,
 )
 from personal_assistant.assistant.runtime import AssistantRuntime
+from personal_assistant.assistant.watch_store import WatchEventDraft
 from personal_assistant.assistant.web_auth import WebAuthStore
 from personal_assistant.shared.primitives import REPO_ROOT, SHANGHAI_TZ
 
@@ -1379,6 +1381,434 @@ async def test_real_headless_chromium_history_trace_replay_and_usage_workbench(
                 assert cdp.console_errors == [], f"浏览器出现 console.error：{cdp.console_errors}"
         finally:
             await runtime.aclose(timeout=5.0)
+
+    assert chrome_pid is not None
+    deadline = time.monotonic() + 3.0
+    alive = True
+    while time.monotonic() < deadline:
+        try:
+            os.kill(chrome_pid, 0)
+        except (ProcessLookupError, PermissionError):
+            alive = False
+            break
+        await asyncio.sleep(0.05)
+    assert not alive, f"无头 Chrome 进程 PID={chrome_pid} 泄漏存活"
+
+
+# 真实无头 Chromium 端到端验证：透明值班工作台（添加/删除 RSS 订阅源、编辑保存 notes.md 与 SSE 脏稿防覆写、一键消解 inbox、日期切换查留痕与事件流、全链路 XSS 惰性渲染与 0 报错）
+async def test_real_headless_chromium_watch_panel_transparency_and_xss(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    chrome_bin = _require_or_skip_chrome()
+    for env_key in (
+        "LLM_MODE",
+        "LLM_API_KEY",
+        "TELEGRAM_BOT_TOKEN",
+        "TELEGRAM_ALLOWED_CHAT_ID",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ):
+        monkeypatch.delenv(env_key, raising=False)
+
+    now_today = datetime(2026, 12, 9, 21, 35, tzinfo=SHANGHAI_TZ)
+    now_yesterday = datetime(2026, 12, 8, 10, 15, tzinfo=SHANGHAI_TZ)
+    clock = [now_today]
+    monkeypatch.setattr("personal_assistant.assistant.app.now_shanghai", lambda: clock[0])
+    monkeypatch.setattr("personal_assistant.assistant.watch_store.now_shanghai", lambda: clock[0])
+
+    data_root = tmp_path / "data"
+    user_cfg_dir = data_root / "config"
+    user_cfg_dir.mkdir(parents=True, exist_ok=True)
+    app = await build_app(
+        data_root=data_root,
+        config_root=REPO_ROOT / "config",
+        user_config_dir=user_cfg_dir,
+        project_root=REPO_ROOT,
+        auto_consolidate=False,
+        auto_compact=False,
+    )
+    store = app.watch_store
+    store.ensure_workspace()
+    store.write_watch_instructions("# 嘱托清单\n- 关注 AI 编译器进展 (until: 2026-12-31)\n")
+    store.write_notes('# 值班便签\n- [2026-12-09] 初始便签 <img src=x onerror="window.__watch_xss=1">\n')
+
+    # 手工写入一条含 XSS 名称与 javascript: 危险链接的既有订阅源，强测前端绝不拼出 javascript: <a href>
+    store.feeds_file.write_text(
+        json.dumps(
+            {
+                "feeds": [
+                    {
+                        "name": '恶意源<img src=x onerror="window.__watch_xss=2">',
+                        "url": "javascript:alert(1)",
+                    }
+                ]
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    store.append_inbox(
+        '待看论文 <img src=x onerror="window.__watch_xss=3">',
+        detail="今日优先阅读",
+        source="rss:arXiv",
+        url="https://arxiv.org/abs/2612.00001",
+        now=now_today,
+    )
+    store.append_inbox(
+        "保留第二条待看",
+        detail="稍后处理",
+        source="manual",
+        now=now_today,
+    )
+
+    # 今日与昨日值班日志（含后台变更留痕 + 记忆改动、唤醒、晚间复盘、采集异常与 XSS 载荷）
+    store.append_log(
+        '- [10:15] 后台变更留痕（watch_wake）：notes.md +1/-0；memory 无改动｜摘录：昨日专属留痕 CANARY_YESTERDAY_AUDIT',
+        now=now_yesterday,
+    )
+    store.append_log(
+        "\n".join(
+            [
+                '- [21:30] 后台变更留痕（daily_review）：memory/projects.md +1/-0；inbox.md +0/-1｜摘录：今日记忆留痕 <img src=x onerror="window.__watch_xss=4">',
+                "- 唤醒结果：已唤醒主助手（涉及 1 条事件，实际推送 1 条）",
+                "- 完成每日晚间复盘（实际推送 1 条）",
+                "- 观察源采集失败（1 项）：\n  - `rss:Flaky`：TimeoutError",
+            ]
+        ),
+        now=now_today,
+    )
+
+    # 今日与昨日观察事件（含 XSS 标题/正文与合法 https 链接）
+    store.emit(
+        WatchEventDraft(
+            source="watch:due",
+            title="昨日事件 CANARY_YESTERDAY_EVENT",
+            text="昨日定时回看已触发",
+            url="https://example.com/yesterday",
+            key="yest-e2e-1",
+        ),
+        now=now_yesterday,
+    )
+    store.emit(
+        WatchEventDraft(
+            source="rss:arXiv",
+            title='今日论文 <img src=x onerror="window.__watch_xss=5">',
+            text="正文含 javascript:alert(1) 与关键摘要",
+            url="https://arxiv.org/abs/2612.00001",
+            key="today-e2e-1",
+        ),
+        now=now_today,
+    )
+
+    auth_store = WebAuthStore(app.data_root)
+    runtime = AssistantRuntime(app, start_scheduler=False, start_watchman=False)
+    web = WebChannel(runtime, host="127.0.0.1", port=0, auth_store=auth_store)
+    runtime.register_channel(web)
+
+    chrome_pid: int | None = None
+    try:
+        await runtime.start()
+        login_url = auth_store.build_login_url(web.base_url)
+
+        async with _launch_headless_chrome(chrome_bin, tmp_path / "chrome-watch-profile") as (cdp, proc):
+            chrome_pid = proc.pid
+            await cdp.send("Page.navigate", {"url": login_url})
+            await cdp.wait_for_js(
+                "Boolean(document.getElementById('loginOverlay') && "
+                "!document.getElementById('loginOverlay').classList.contains('open') && "
+                "typeof liveEventsHasConnectedOnce !== 'undefined' && liveEventsHasConnectedOnce === true)",
+                timeout=10.0,
+                desc="登录并连上 /api/events",
+            )
+
+            # 1) 打开右侧「值班与提醒」面板，确认留痕、事件流、订阅源、便签、待看全部就绪
+            await cdp.eval_js(
+                "(() => {"
+                "  const modal = document.getElementById('modal');"
+                "  if (modal) modal.classList.remove('open');"
+                "  document.getElementById('btnWorkbenchWatch').click();"
+                "  return true;"
+                "})()",
+                await_promise=False,
+            )
+            await cdp.wait_for_js(
+                "(() => {"
+                "  const pane = document.getElementById('wb-watch');"
+                "  const logs = document.getElementById('watchLogEntries');"
+                "  const feeds = document.getElementById('watchFeedsList');"
+                "  return pane && !pane.classList.contains('hidden') && "
+                "    logs && logs.querySelectorAll('.watch-log-item').length >= 4 && "
+                "    feeds && feeds.querySelectorAll('.watch-feed-row').length === 1;"
+                "})()",
+                timeout=8.0,
+                desc="值班与提醒面板首次加载完成",
+            )
+
+            # 展开事件流，校验留痕标签、安全外链与 javascript: 危险源未被渲染为 <a>
+            init_check = await cdp.eval_js(
+                "(() => {"
+                "  document.getElementById('watchEventsDetails').open = true;"
+                "  const pane = document.getElementById('wb-watch');"
+                "  const auditEl = pane.querySelector('.watch-log-item.kind-audit');"
+                "  const memPill = pane.querySelector('.watch-kind-pill.mem-diff');"
+                "  const evLink = pane.querySelector('#watchEventsList a.watch-ext-link');"
+                "  const badHref = Array.from(pane.querySelectorAll('a')).some("
+                "    a => !/^https?:\\/\\//i.test(a.getAttribute('href') || '')"
+                "  );"
+                "  return {"
+                "    auditText: auditEl ? auditEl.textContent : '',"
+                "    hasMemPill: Boolean(memPill),"
+                "    evHref: evLink ? evLink.getAttribute('href') : '',"
+                "    evText: document.getElementById('watchEventsList').textContent || '',"
+                "    feedsText: document.getElementById('watchFeedsList').textContent || '',"
+                "    badHref,"
+                "    onerrors: pane.querySelectorAll('[onerror]').length,"
+                "    scripts: pane.querySelectorAll('script').length,"
+                "    xssFired: typeof window.__watch_xss !== 'undefined',"
+                "  };"
+                "})()",
+                await_promise=False,
+            )
+            assert isinstance(init_check, dict)
+            assert "今日记忆留痕" in str(init_check["auditText"])
+            assert init_check["hasMemPill"] is True
+            assert init_check["evHref"] == "https://arxiv.org/abs/2612.00001"
+            assert "今日论文" in str(init_check["evText"])
+            assert "javascript:alert(1)" in str(init_check["feedsText"])
+            assert init_check["badHref"] is False
+            assert init_check["onerrors"] == 0 and init_check["scripts"] == 0 and init_check["xssFired"] is False
+
+            # 2) 通过 UI 添加合法 RSS 订阅源并验证落盘 feeds.json；再一键删除新源
+            await cdp.eval_js(
+                "(() => {"
+                "  document.getElementById('watchFeedNameInput').value = 'HackerNews';"
+                "  document.getElementById('watchFeedUrlInput').value = 'https://news.ycombinator.com/rss';"
+                "  document.getElementById('btnAddFeed').click();"
+                "  return true;"
+                "})()",
+                await_promise=False,
+            )
+            await cdp.wait_for_js(
+                "document.getElementById('watchFeedsList').textContent.includes('HackerNews') && "
+                "document.querySelectorAll('#watchFeedsList .watch-feed-row').length === 2",
+                timeout=8.0,
+                desc="添加 RSS 订阅源显示在列表中",
+            )
+            persisted_feeds = json.loads(store.feeds_file.read_text(encoding="utf-8"))["feeds"]
+            assert any(f["name"] == "HackerNews" and f["url"] == "https://news.ycombinator.com/rss" for f in persisted_feeds)
+
+            # 点击删除按钮移除 HackerNews 并确认 feeds.json 落盘同步删除
+            await cdp.eval_js(
+                "(() => {"
+                "  const btn = document.querySelector('.watch-feed-del-btn[data-feed-name=\"HackerNews\"]');"
+                "  if (btn) btn.click();"
+                "  return Boolean(btn);"
+                "})()",
+                await_promise=False,
+            )
+            await cdp.wait_for_js(
+                "!document.getElementById('watchFeedsList').textContent.includes('HackerNews') && "
+                "document.querySelectorAll('#watchFeedsList .watch-feed-row').length === 1",
+                timeout=8.0,
+                desc="一键删除 RSS 订阅源",
+            )
+            persisted_after_del = json.loads(store.feeds_file.read_text(encoding="utf-8"))["feeds"]
+            assert not any(f["name"] == "HackerNews" for f in persisted_after_del)
+
+            # 3) 编辑 notes.md -> 验证 SSE watch_updated 不覆写未保存脏稿 -> 保存并校验落盘
+            await cdp.eval_js(
+                "(() => {"
+                "  const ta = document.getElementById('watchNotesInput');"
+                "  ta.value = '# 值班便签\\n- 浏览器端已保存便签 <img src=x onerror=\"window.__watch_xss=6\">';"
+                "  ta.dispatchEvent(new Event('input', {bubbles: true}));"
+                "  ta.blur();"
+                "  return true;"
+                "})()",
+                await_promise=False,
+            )
+            # 后端写入哨兵日志并触发 SSE watch_updated，确定性等到哨兵落入 DOM 后再断言脏稿未被覆盖（零盲目 sleep）
+            store.write_notes("# 值班便签\n- 服务端后台并发更新不应覆盖脏稿\n")
+            store.append_log("- CANARY_SSE_DIRTY_GUARD_APPLIED", now=now_today)
+            await runtime.bus.publish(StateChanged(scope="watch", detail="bg_dirty_guard_test"))
+            await cdp.wait_for_js(
+                "document.getElementById('watchLogEntries').textContent.includes('CANARY_SSE_DIRTY_GUARD_APPLIED')",
+                timeout=8.0,
+                desc="SSE watch_updated 哨兵日志真实落入 DOM",
+            )
+            still_dirty_val = str(
+                await cdp.eval_js("document.getElementById('watchNotesInput').value", await_promise=False)
+            )
+            assert "浏览器端已保存便签" in still_dirty_val
+
+            await cdp.eval_js("document.getElementById('btnSaveNotes').click(); true;", await_promise=False)
+            await cdp.wait_for_js(
+                "document.getElementById('watchNotesMsg').textContent.includes('notes.md 已保存')",
+                timeout=6.0,
+                desc="保存 notes.md 成功",
+            )
+            assert "浏览器端已保存便签" in store.read_notes()
+
+            # 4) 点击待看条目的「已处理」按钮 -> 从 UI 与 inbox.md 磁盘移除
+            await cdp.eval_js(
+                "(() => {"
+                "  const btn = document.querySelector('#watchInboxItems .watch-resolve-btn[data-inbox-index=\"1\"]');"
+                "  if (btn) btn.click();"
+                "  return Boolean(btn);"
+                "})()",
+                await_promise=False,
+            )
+            await cdp.wait_for_js(
+                "document.querySelectorAll('#watchInboxItems .watch-inbox-row').length === 1 && "
+                "!document.getElementById('watchInboxItems').textContent.includes('待看论文')",
+                timeout=8.0,
+                desc="一键消解首条待看事项",
+            )
+            assert "待看论文" not in store.read_inbox()
+            assert "保留第二条待看" in store.read_inbox()
+
+            # 5) 点击「← 前一天」切换至 2026-12-08 查昨日留痕与事件，再点「今天」切回 2026-12-09
+            await cdp.eval_js("document.getElementById('btnWatchPrevDay').click(); true;", await_promise=False)
+            await cdp.wait_for_js(
+                "document.getElementById('watchDateInput').value === '2026-12-08' && "
+                "document.getElementById('watchLogEntries').textContent.includes('CANARY_YESTERDAY_AUDIT') && "
+                "document.getElementById('watchEventsList').textContent.includes('CANARY_YESTERDAY_EVENT')",
+                timeout=8.0,
+                desc="切换前一天加载昨日留痕与事件",
+            )
+            # 并发触发后台 watch_updated SSE 同时立即点击「今天」，验证 SSE 防抖刷新绝不把页面拉回昨日
+            await runtime.bus.publish(StateChanged(scope="watch", detail="race_before_today_click"))
+            await cdp.eval_js("document.getElementById('btnWatchToday').click(); true;", await_promise=False)
+            await cdp.wait_for_js(
+                "document.getElementById('watchDateInput').value === '2026-12-09' && "
+                "watchPendingDate === null && watchSelectedDate === '' && "
+                "document.getElementById('watchLogEntries').textContent.includes('今日记忆留痕')",
+                timeout=8.0,
+                desc="点击今天切回当日留痕且不被并发 SSE 拉回昨日",
+            )
+
+            # 5b) 选中今日日期后跨午夜推进到 2026-12-10，连续两次刷新必须始终保持新当日绝不回跳昨日
+            await cdp.eval_js(
+                "(() => {"
+                "  const inp = document.getElementById('watchDateInput');"
+                "  inp.value = '2026-12-09';"
+                "  inp.dispatchEvent(new Event('change', {bubbles: true}));"
+                "  return true;"
+                "})()",
+                await_promise=False,
+            )
+            await cdp.wait_for_js(
+                "watchSelectedDate === '' && document.getElementById('btnWatchToday').disabled === true",
+                timeout=6.0,
+                desc="选中当日归一化 watchSelectedDate 为空串",
+            )
+            now_next_day = datetime(2026, 12, 10, 0, 5, tzinfo=SHANGHAI_TZ)
+            clock[0] = now_next_day
+            store.append_log("- CANARY_MIDNIGHT_ROLLOVER_OK", now=now_next_day)
+            await cdp.eval_js("loadWorkbenchWatch(); true;", await_promise=False)
+            await cdp.wait_for_js(
+                "document.getElementById('watchDateInput').value === '2026-12-10' && "
+                "document.getElementById('watchLogEntries').textContent.includes('CANARY_MIDNIGHT_ROLLOVER_OK')",
+                timeout=8.0,
+                desc="跨午夜首次刷新进入 2026-12-10",
+            )
+            await cdp.eval_js("loadWorkbenchWatch(); true;", await_promise=False)
+            await cdp.wait_for_js(
+                "document.getElementById('watchDateInput').value === '2026-12-10' && "
+                "watchSelectedDate === '' && "
+                "document.getElementById('watchLogEntries').textContent.includes('CANARY_MIDNIGHT_ROLLOVER_OK')",
+                timeout=8.0,
+                desc="跨午夜二次刷新仍停留 2026-12-10 不回跳昨日",
+            )
+
+            # 6) 终态 XSS 与严格零错误守卫（全套正常操作与 XSS 载荷下严格 0 console.error / 0 pageerror）
+            final_xss = await cdp.eval_js(
+                "(() => {"
+                "  const pane = document.getElementById('wb-watch');"
+                "  const badHref = Array.from(pane.querySelectorAll('a')).some("
+                "    a => !/^https?:\\/\\//i.test(a.getAttribute('href') || '')"
+                "  );"
+                "  return {"
+                "    xssFired: typeof window.__watch_xss !== 'undefined',"
+                "    onerrors: pane.querySelectorAll('[onerror]').length,"
+                "    scripts: pane.querySelectorAll('script').length,"
+                "    badHref,"
+                "  };"
+                "})()",
+                await_promise=False,
+            )
+            assert final_xss == {"xssFired": False, "onerrors": 0, "scripts": 0, "badHref": False}
+            assert cdp.runtime_exceptions == [], f"浏览器出现未捕获异常：{cdp.runtime_exceptions}"
+            assert cdp.console_errors == [], f"浏览器出现 console.error：{cdp.console_errors}"
+
+            # 7) 额外验证异常路径：日期切换 400 不锁死状态，SSRF 订阅源显示内联报错，全程零 JS 异常
+            await cdp.eval_js("loadWorkbenchWatch({ date: 'bad-date' }); true;", await_promise=False)
+            date_err_state = await cdp.wait_for_js(
+                "(() => {"
+                "  const msg = document.getElementById('watchActivityMsg');"
+                "  if (!msg || !msg.classList.contains('err') || !msg.textContent) return null;"
+                "  return {"
+                "    selected: watchSelectedDate,"
+                "    inputVal: document.getElementById('watchDateInput').value,"
+                "    todayDisabled: document.getElementById('btnWatchToday').disabled,"
+                "  };"
+                "})()",
+                timeout=6.0,
+                desc="非法日期 400 显示内联报错且保持原状态不锁死",
+            )
+            assert date_err_state == {"selected": "", "inputVal": "2026-12-10", "todayDisabled": True}
+            # 失败后再次刷新必须立刻恢复 200 OK 且仍停在当前正常日期
+            await cdp.eval_js("loadWorkbenchWatch(); true;", await_promise=False)
+            await cdp.wait_for_js(
+                "document.getElementById('watchActivityMsg').classList.contains('hidden') && "
+                "document.getElementById('watchDateInput').value === '2026-12-10'",
+                timeout=6.0,
+                desc="失败后刷新恢复正常",
+            )
+
+            await cdp.eval_js(
+                "(() => {"
+                "  document.getElementById('watchFeedNameInput').value = 'LocalSSRF';"
+                "  document.getElementById('watchFeedUrlInput').value = 'http://127.0.0.1/feed.xml';"
+                "  document.getElementById('btnAddFeed').click();"
+                "  return true;"
+                "})()",
+                await_promise=False,
+            )
+            ssrf_msg = str(
+                await cdp.wait_for_js(
+                    "(() => {"
+                    "  const el = document.getElementById('watchFeedsMsg');"
+                    "  return el && el.classList.contains('err') && el.textContent ? el.textContent : '';"
+                    "})()",
+                    timeout=6.0,
+                    desc="SSRF 订阅源显示内联报错",
+                )
+            )
+            assert ssrf_msg != ""
+            assert cdp.runtime_exceptions == [], f"异常路径出现未捕获异常：{cdp.runtime_exceptions}"
+            unexpected_errors = [
+                err
+                for err in cdp.console_errors
+                if not (
+                    err.get("source") == "network"
+                    and "400" in str(err.get("text") or "")
+                    and (
+                        "/api/watch/feeds" in str(err.get("url") or "")
+                        or "/api/watch?date=bad-date" in str(err.get("url") or "")
+                    )
+                )
+            ]
+            assert unexpected_errors == [], f"异常路径出现非预期控制台错误：{unexpected_errors}"
+    finally:
+        await runtime.aclose(timeout=5.0)
 
     assert chrome_pid is not None
     deadline = time.monotonic() + 3.0
