@@ -23,7 +23,12 @@ from typing import Literal
 from personal_assistant.ai.providers.http import redact_error_tokens
 from personal_assistant.assistant.memory_lifecycle import extract_until_date, parse_memory_bullet
 from personal_assistant.assistant.schedule_store import parse_shanghai_datetime, to_shanghai_datetime
-from personal_assistant.assistant.watch_store import WatchEventDraft, WatchStore, normalize_event_url
+from personal_assistant.assistant.watch_store import (
+    WatchEventDraft,
+    WatchStore,
+    WatchStoreError,
+    normalize_event_url,
+)
 from personal_assistant.shared.net_http import (
     AsyncSafeHttpClient,
     async_resolve_and_validate_public_url,
@@ -920,6 +925,49 @@ def collect_local_signals(
                     status="ok" if emitted else "empty",
                     emitted=len(emitted),
                     deduped=len(deadline_drafts) - len(emitted),
+                )
+            )
+
+    # 3) WATCH.md 定时到期嘱托扫描（任意小节下 (at: YYYY-MM-DD[ HH:MM])，经 seen_keys 幂等去重）
+    try:
+        due_watches = store.find_due_watches(now=ref_now)
+    except (OSError, WatchStoreError) as exc:
+        reports.append(
+            SourceCollectReport(
+                source="watch:due",
+                status="failed",
+                detail=f"读取 WATCH.md 到期嘱托失败：{exc}",
+            )
+        )
+    else:
+        if not due_watches:
+            reports.append(SourceCollectReport(source="watch:due", status="empty", detail="当前无到期嘱托"))
+        else:
+            due_drafts: list[WatchEventDraft] = []
+            for item in due_watches:
+                due_stamp = item.due_at.strftime("%Y-%m-%d %H:%M")
+                once_label = "一次性（触发后自动归档）" if item.is_once else "常驻定时"
+                due_drafts.append(
+                    WatchEventDraft(
+                        source="watch:due",
+                        title=f"嘱托到期（{due_stamp}）：{item.text[:160]}",
+                        text=(
+                            f"到期时间：{due_stamp}\n"
+                            f"嘱托类型：{once_label}\n"
+                            f"嘱托内容：{item.text}\n"
+                            f"原文行（第 {item.line_no} 行）：{item.raw_line}"
+                        ),
+                        key=item.stable_key,
+                        at=item.due_at.isoformat(),
+                    )
+                )
+            emitted_due = store.emit_many(due_drafts, now=ref_now)
+            reports.append(
+                SourceCollectReport(
+                    source="watch:due",
+                    status="ok" if emitted_due else "empty",
+                    emitted=len(emitted_due),
+                    deduped=len(due_drafts) - len(emitted_due),
                 )
             )
     return reports

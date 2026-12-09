@@ -25,7 +25,9 @@ DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 )
-LOCAL_HOST_SUFFIXES = (".local", ".localhost", ".internal")
+LOCAL_HOST_SUFFIXES = (".local", ".localhost", ".internal", ".localdomain")
+_LOCAL_HOSTNAMES = frozenset({"localhost", "ip6-localhost", "ip6-loopback"})
+_DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$", re.ASCII)
 FAKE_IP_NETWORK = ipaddress.ip_network("198.18.0.0/15")
 MAX_REDIRECTS = 5
 REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
@@ -94,6 +96,7 @@ __all__ = [
     "read_bounded_response_bytes",
     "resolve_and_validate_public_url",
     "validate_public_url",
+    "validate_public_url_syntax",
 ]
 
 
@@ -198,7 +201,7 @@ def _parse_and_validate_url_parts(url: str) -> tuple[str, str, str, int, bool, s
     except UnicodeError as error:
         raise ValueError(f"URL 主机名编码无效（{raw_host}）：{error}") from error
     clean_host = host.rstrip(".")
-    if not clean_host or clean_host == "localhost" or clean_host.endswith(LOCAL_HOST_SUFFIXES):
+    if not clean_host or clean_host in _LOCAL_HOSTNAMES or clean_host.endswith(LOCAL_HOST_SUFFIXES):
         raise ValueError(f"禁止访问本机或内网域名：{host}")
     try:
         raw_port = parsed.port
@@ -262,6 +265,42 @@ def resolve_and_validate_public_url(
         ips = _extract_ips_from_addrinfo(infos)
     normalized_ips = _validate_resolved_ips(host, ips, is_literal_ip=is_literal_ip, allow_fake_ip=allow_fake_ip)
     return clean, host, port, normalized_ips[0]
+
+
+# 纯 CPU 校验公网 http/https URL 语法、禁用反斜杠/内嵌凭据、要求多标签 FQDN 或合法公网 IP（不触发 DNS 解析，适合配置期离线校验）
+def validate_public_url_syntax(
+    url: str,
+    *,
+    allow_credentials: bool = False,
+) -> str:
+    clean = (url or "").strip()
+    if not clean or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in clean):
+        raise ValueError("URL 不能为空且不能包含空白或控制字符。")
+    parts = urlsplit(clean)
+    if "\\" in parts.netloc:
+        raise ValueError("URL 主机段不能包含反斜杠。")
+    if not allow_credentials and (
+        parts.username is not None or parts.password is not None or "@" in parts.netloc
+    ):
+        raise ValueError("URL 禁止内嵌用户名或密码凭据。")
+    clean, _, host, _, is_literal_ip, literal_ip = _parse_and_validate_url_parts(clean)
+    if is_literal_ip:
+        if literal_ip is None:
+            raise ValueError(f"禁止配置非规范或无效 IP 字面量：{host}")
+        ip_obj = ipaddress.ip_address(literal_ip)
+        if not is_public_ip(ip_obj, is_literal_ip=True, allow_fake_ip=False):
+            raise ValueError(f"禁止配置非公网地址（SSRF 防护）：{host} -> {ip_obj}")
+        return clean
+    clean_host = host[:-1] if host.endswith(".") else host
+    labels = clean_host.split(".")
+    if (
+        len(clean_host) > 253
+        or len(labels) < 2
+        or any(not _DNS_LABEL_RE.fullmatch(label) for label in labels)
+        or labels[-1].isdigit()
+    ):
+        raise ValueError(f"URL 主机名必须是合法公网多标签域名（FQDN）：{host}")
+    return clean
 
 
 # 同步校验目标 URL 仅限公开 http/https 地址，防止私网或云元数据 SSRF

@@ -319,6 +319,7 @@ class WatchmanEngine:
         self._tick_lock = asyncio.Lock()
         # 投递后落盘失败的内存保底待提交态，防止磁盘恢复前无限重试刷屏目标通道
         self._pending_wake_commit: tuple[int, date, int] | None = None
+        self._pending_once_archive_keys: tuple[str, ...] = ()
         self._pending_review_day: date | None = None
 
     # 返回当前解析出的主动推送目标 chat_id（支持静态字符串或通过 ChannelRegistry 动态解析）
@@ -364,6 +365,8 @@ class WatchmanEngine:
                 f"  at: {ev.at}",
                 f"  title: {_sanitize_untrusted(ev.title)}",
             ]
+            if ev.source == "watch:due":
+                block.append("  hint: 用户在 WATCH.md 主动设定的定时到期嘱托（无外部前置阻塞时优先判为 wake）")
             if ev.text:
                 block.append(f"  text: {_sanitize_untrusted(ev.text[:600])}")
             if ev.url:
@@ -372,7 +375,8 @@ class WatchmanEngine:
 
         system_prompt = (
             "你是轻量只读值班员。你不调用任何工具，也不直接向用户发消息；你的唯一职责是对每条新事件给出去向判定：\n"
-            "- wake：命中用户嘱托（WATCH.md），或这件事等不起（临近截止、关键故障、用户点名要马上知道），需要立刻唤醒主助手处理。\n"
+            "- wake：命中用户嘱托（WATCH.md）、`source=watch:due` 的用户定时到期嘱托（若无明确外部条件阻塞，必须优先判为 wake 及时唤醒主助手，不要静默丢入 log），"
+            "或这件事等不起（临近截止、关键故障、用户点名要马上知道），需要立刻唤醒主助手处理。\n"
             "- inbox：有价值但不必立刻打扰，放入待看列表（inbox.md）供用户稍后或晚间复盘查阅。\n"
             "- log：常规噪声或当前无需关注，仅留档值班日志。\n\n"
             "严格纪律：\n"
@@ -450,6 +454,26 @@ class WatchmanEngine:
         except (OSError, WatchStoreError):
             pass
 
+    # 在批次游标已提交后尽力归档已触发的 (once) 定时嘱托行（仅归档已成功落盘的批次，绝不在失败/中止前提前删除）
+    def _safe_archive_once_watches(
+        self,
+        due_keys: Sequence[str],
+        *,
+        ref_day: date,
+        ref_now: datetime,
+    ) -> int:
+        if not due_keys:
+            return 0
+        try:
+            return self.store.archive_once_watches(due_keys, today=ref_day)
+        except (OSError, WatchStoreError) as exc:
+            safe_err = redact_error_tokens(f"{type(exc).__name__}: {exc}")
+            self._safe_append_log(
+                f"- 归档已触发一次性嘱托失败（游标已提交防重推）：{safe_err}",
+                now=ref_now,
+            )
+            return 0
+
     # 若已绑定未关闭 EventBus，广播值班高信号 WatchSignal 与极简 watch 状态变更通知
     async def _publish_watch_events(
         self,
@@ -494,7 +518,11 @@ class WatchmanEngine:
             return None
         cursor_seq, wake_day, wake_inc = pending
         if self.store.event_cursor >= cursor_seq:
+            pending_keys = self._pending_once_archive_keys
             self._pending_wake_commit = None
+            self._pending_once_archive_keys = ()
+            if pending_keys:
+                self._safe_archive_once_watches(pending_keys, ref_day=wake_day, ref_now=ref_now)
             return None
         try:
             self.store.commit_watch_batch(
@@ -503,7 +531,11 @@ class WatchmanEngine:
                 wake_increment=wake_inc,
                 now=ref_now,
             )
+            pending_keys = self._pending_once_archive_keys
             self._pending_wake_commit = None
+            self._pending_once_archive_keys = ()
+            if pending_keys:
+                self._safe_archive_once_watches(pending_keys, ref_day=wake_day, ref_now=ref_now)
             return None
         except (OSError, WatchStoreError) as exc:
             safe_err = redact_error_tokens(f"{type(exc).__name__}: {exc}")
@@ -627,6 +659,7 @@ class WatchmanEngine:
                 self.store.validate_inbox_writable()
 
             # 若有 wake 决策，先执行隔离后台回合；主会话忙或未推中止时整批让位（不写 inbox、不耗配额、不进游标）
+            due_watch_keys = tuple(ev.key for ev in batch if ev.source == "watch:due" and ev.key)
             wake_increment = 0
             pushed_count = 0
             wake_summary = ""
@@ -654,6 +687,7 @@ class WatchmanEngine:
                 except asyncio.CancelledError:
                     if delivered_during_wake > 0:
                         self._pending_wake_commit = (batch[-1].seq, ref_day, 1)
+                        self._pending_once_archive_keys = due_watch_keys
                     raise
                 except Exception as exc:  # noqa: BLE001
                     safe_err = redact_error_tokens(f"{type(exc).__name__}: {exc}")
@@ -724,11 +758,14 @@ class WatchmanEngine:
                             )
                     if not committed_fallback:
                         self._pending_wake_commit = (batch[-1].seq, ref_day, wake_increment)
+                        self._pending_once_archive_keys = due_watch_keys
                         print(
                             f"[watch] 唤醒后提交状态盘失败（已启用内存游标 seq={batch[-1].seq} 防重推）：{safe_err}",
                             file=self._log_stream,
                             flush=True,
                         )
+                    else:
+                        self._safe_archive_once_watches(due_watch_keys, ref_day=ref_day, ref_now=ref_now)
                     self._safe_append_log(
                         f"- 值班唤醒已送达但状态/待看落盘失败（已防重复推送）：{safe_err}",
                         now=ref_now,
@@ -741,6 +778,9 @@ class WatchmanEngine:
                         detail=safe_err,
                     )
                 raise
+
+            # 仅在 commit_watch_batch 原子提交成功后归档本批已消费的 (once) 嘱托，确保失败或中止绝不丢单
+            self._safe_archive_once_watches(due_watch_keys, ref_day=ref_day, ref_now=ref_now)
 
             self._safe_append_log(
                 self._format_ledger(model_name=model_name, decisions=final_pairs, wake_summary=wake_summary),

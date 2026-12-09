@@ -49,6 +49,8 @@ BLOCKED_BACKGROUND_TOOLS = frozenset(
         "save_study_card",
         "schedule_job",
         "cancel_job",
+        "manage_watch",
+        "manage_feeds",
         "send_file",
         "run_command",
         "read_task_output",
@@ -71,6 +73,7 @@ __all__ = [
     "PushedMessage",
     "build_background_context",
     "build_background_registry",
+    "check_protected_watch_write_call",
     "format_passive_section",
     "format_proactive_section",
     "run_isolated_background_turn",
@@ -159,46 +162,62 @@ def build_background_registry(
     return scoped
 
 
+# 单一共享 Pipe B 路径守卫：阻断 write_file/edit_file 篡改 watch/WATCH.md、watch/sources/ 与 watch/events/（NFKC+casefold 防 APFS 大小写与零宽绕过）
+def check_protected_watch_write_call(
+    call_ctx: ToolCallContext,
+    *,
+    memory: MemoryStore,
+    scene_label: str,
+) -> BeforeToolCallDecision | None:
+    if call_ctx.tool_name not in _BACKGROUND_FILE_WRITE_TOOLS:
+        return None
+    raw_path = call_ctx.arguments.get("path")
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return BeforeToolCallDecision(
+            block=True,
+            reason=f"安全拦截：{scene_label}文件写入必须提供合法的相对路径 path。",
+        )
+    workspace_resolved = memory.workspace_dir.resolve()
+    try:
+        resolved = memory.resolve_path(raw_path, write=True)
+        rel_parts = resolved.relative_to(workspace_resolved).parts
+    except ValueError as exc:
+        return BeforeToolCallDecision(block=True, reason=f"安全拦截：{exc}")
+    norm_parts = tuple(normalize_segment(part) for part in rel_parts)
+    if not norm_parts:
+        return BeforeToolCallDecision(
+            block=True,
+            reason=f"安全拦截：{scene_label}写入路径必须指向工作区内的具体文件。",
+        )
+    if norm_parts[0] == "watch" and (
+        len(norm_parts) == 1 or norm_parts[1] in _PROTECTED_BACKGROUND_WATCH_CHILDREN
+    ):
+        return BeforeToolCallDecision(
+            block=True,
+            reason=(
+                f"安全拦截：{scene_label}禁止修改 data/workspace/watch/WATCH.md、"
+                "sources/ 或 events/（如需整理便签请写入 watch/notes.md 或 watch/draft.md）。"
+            ),
+        )
+    return None
+
+
 # 构建无人值守后台回合的 Pipe B 故障关闭工具前置守卫：阻断受禁工具及对 watch/WATCH.md、watch/sources/、watch/events/ 的篡改
 def _make_background_before_tool_call(
     memory: MemoryStore,
 ) -> Callable[[ToolCallContext], BeforeToolCallDecision | None]:
-    workspace_resolved = memory.workspace_dir.resolve()
-
-    # 在后台 ReAct 每次工具调用前复核权限与写入路径（NFKC + casefold 防 APFS 大小写与零宽绕过）
+    # 在后台 ReAct 每次工具调用前复核权限与写入路径（复用单源受保护值班路径守卫）
     def _before_tool_call(call_ctx: ToolCallContext) -> BeforeToolCallDecision | None:
         if call_ctx.tool_name in BLOCKED_BACKGROUND_TOOLS:
             return BeforeToolCallDecision(
                 block=True,
                 reason=f"安全拦截：无人值守后台回合禁止调用工具 `{call_ctx.tool_name}`。",
             )
-        if call_ctx.tool_name not in _BACKGROUND_FILE_WRITE_TOOLS:
-            return None
-        raw_path = call_ctx.arguments.get("path")
-        if not isinstance(raw_path, str) or not raw_path.strip():
-            return BeforeToolCallDecision(
-                block=True,
-                reason="安全拦截：后台文件写入必须提供合法的相对路径 path。",
-            )
-        try:
-            resolved = memory.resolve_path(raw_path, write=True)
-            rel_parts = resolved.relative_to(workspace_resolved).parts
-        except ValueError as exc:
-            return BeforeToolCallDecision(block=True, reason=f"安全拦截：{exc}")
-        norm_parts = tuple(normalize_segment(part) for part in rel_parts)
-        if not norm_parts:
-            return BeforeToolCallDecision(block=True, reason="安全拦截：后台写入路径必须指向工作区内的具体文件。")
-        if norm_parts[0] == "watch" and (
-            len(norm_parts) == 1 or norm_parts[1] in _PROTECTED_BACKGROUND_WATCH_CHILDREN
-        ):
-            return BeforeToolCallDecision(
-                block=True,
-                reason=(
-                    "安全拦截：无人值守后台回合禁止修改 data/workspace/watch/WATCH.md、"
-                    "sources/ 或 events/（如需整理便签请写入 watch/notes.md 或 watch/draft.md）。"
-                ),
-            )
-        return None
+        return check_protected_watch_write_call(
+            call_ctx,
+            memory=memory,
+            scene_label="无人值守后台回合",
+        )
 
     return _before_tool_call
 

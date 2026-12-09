@@ -13,6 +13,7 @@ from personal_assistant.assistant.attachments import (
     resolve_workspace_outbound_file,
 )
 from personal_assistant.assistant.schedule_store import ScheduleStore, format_jobs_list
+from personal_assistant.assistant.watch_store import WatchStore, WatchStoreError
 from personal_assistant.shared.primitives import parse_iso_date
 from personal_assistant.assistant.tool_definitions import (
     ToolDefinition,
@@ -48,6 +49,60 @@ def _prepare_edit_file_args(raw: Mapping[str, object]) -> Mapping[str, object]:
             cleaned["replace_all"] = "true" if val else "false"
         elif isinstance(val, str):
             cleaned["replace_all"] = val.strip().lower()
+    return cleaned
+
+
+# 故障开放派发可选变更回调（支持同步/异步，普通异常不影响已落盘数据，绝不吞 CancelledError）
+async def _dispatch_change_callback(
+    callback: Callable[[str, str], None | Awaitable[None]] | None,
+    chat_id: str,
+    detail: str,
+) -> None:
+    if callback is None:
+        return
+    try:
+        res = callback(chat_id, detail)
+        if inspect.isawaitable(res):
+            await res
+    except Exception:  # noqa: BLE001
+        return
+
+
+# 预处理 manage_watch 参数：规范化 action/once 布尔枚举与可选字符串参数，空 once 自动忽略以走默认值
+def _prepare_manage_watch_args(raw: Mapping[str, object]) -> Mapping[str, object]:
+    cleaned = dict(raw)
+    if isinstance(cleaned.get("action"), str):
+        cleaned["action"] = str(cleaned["action"]).strip().lower()
+    for key in ("item", "until", "at"):
+        if key in cleaned and cleaned[key] is None:
+            cleaned.pop(key, None)
+        elif key in ("until", "at") and isinstance(cleaned.get(key), str):
+            cleaned[key] = str(cleaned[key]).strip()
+    if "once" in cleaned:
+        val = cleaned["once"]
+        if val is None:
+            cleaned.pop("once", None)
+        elif isinstance(val, bool):
+            cleaned["once"] = "true" if val else "false"
+        elif isinstance(val, str):
+            norm = val.strip().lower()
+            if not norm:
+                cleaned.pop("once", None)
+            else:
+                cleaned["once"] = norm
+    return cleaned
+
+
+# 预处理 manage_notes / manage_feeds 参数：规范化 action 大小写并剔除可选 None 字段
+def _prepare_watch_action_args(raw: Mapping[str, object]) -> Mapping[str, object]:
+    cleaned = dict(raw)
+    if isinstance(cleaned.get("action"), str):
+        cleaned["action"] = str(cleaned["action"]).strip().lower()
+    for key in ("note", "name", "url"):
+        if key in cleaned and cleaned[key] is None:
+            cleaned.pop(key, None)
+        elif key in ("name", "url") and isinstance(cleaned.get(key), str):
+            cleaned[key] = str(cleaned[key]).strip()
     return cleaned
 
 
@@ -417,15 +472,7 @@ class SchedulerToolsetProvider(ToolsetProvider):
 
     # 故障开放派发任务变更通知（普通异常绝不影响已落盘任务，绝不吞 CancelledError）
     async def _notify_jobs_changed(self, chat_id: str, detail: str) -> None:
-        cb = self._on_jobs_changed
-        if cb is None:
-            return
-        try:
-            res = cb(chat_id, detail)
-            if inspect.isawaitable(res):
-                await res
-        except Exception:  # noqa: BLE001
-            return
+        await _dispatch_change_callback(self._on_jobs_changed, chat_id, detail)
 
     # 产出 schedule_job / list_jobs / cancel_job 三个完整 Layer 3 ToolDefinition
     def definitions(self) -> list[ToolDefinition]:
@@ -519,6 +566,214 @@ class SchedulerToolsetProvider(ToolsetProvider):
         ]
 
     # 适配全部定时任务定义为纯净 Layer 2 Tool 列表
+    def build_tools(self, *, context: Mapping[str, object] | None = None) -> list[Tool]:
+        del context
+        return [wrap_tool_definition(defn) for defn in self.definitions()]
+
+
+# Layer 3 主动值班与订阅管理工具集提供方（manage_watch / manage_notes / manage_feeds，写入变更自动广播 watch 失效事件）
+class WatchToolsetProvider(ToolsetProvider):
+    # 绑定当前应用实例的 WatchStore 及可选值班状态变更回调（用于广播 StateChanged(scope="watch")）
+    def __init__(
+        self,
+        store: WatchStore,
+        *,
+        on_watch_changed: Callable[[str, str], None | Awaitable[None]] | None = None,
+    ) -> None:
+        self.store = store
+        self._on_watch_changed = on_watch_changed
+
+    # 绑定或替换值班工作区变更通知回调（支持同步或异步）
+    def set_on_watch_changed(
+        self,
+        callback: Callable[[str, str], None | Awaitable[None]] | None,
+    ) -> None:
+        self._on_watch_changed = callback
+
+    # 故障开放派发值班状态变更通知（普通异常绝不影响已落盘文件，绝不吞 CancelledError）
+    async def _notify_watch_changed(self, chat_id: str, detail: str) -> None:
+        await _dispatch_change_callback(self._on_watch_changed, chat_id, detail)
+
+    # 产出 manage_watch / manage_notes / manage_feeds 三个完整 Layer 3 ToolDefinition
+    def definitions(self) -> list[ToolDefinition]:
+        store = self.store
+
+        # 管理 WATCH.md 嘱托清单：支持 list 查看、add 新增（含 until/at/once）、remove 按编号或唯一关键词删除
+        async def manage_watch(
+            action: str,
+            item: str = "",
+            until: str = "",
+            at: str = "",
+            once: str | bool = "false",
+            *,
+            chat_id: str = "default",
+        ) -> str | ToolExecutionResult:
+            act = str(action or "").strip().lower()
+            try:
+                if act == "list":
+                    items = store.list_watch_items()
+                    if not items:
+                        return "当前嘱托清单（WATCH.md）为空。"
+                    lines = [f"{idx}. {entry}" for idx, entry in enumerate(items, 1)]
+                    return "当前嘱托清单（WATCH.md）：\n" + "\n".join(lines)
+                if act == "add":
+                    if isinstance(once, bool):
+                        is_once = once
+                    else:
+                        norm_once = str(once or "false").strip().lower()
+                        if norm_once not in {"true", "false"}:
+                            raise ValueError("once 只能是 true 或 false。")
+                        is_once = norm_once == "true"
+                    before = store.read_watch_instructions()
+                    line = store.add_watch_item(item, until=until, at=at, once=is_once)
+                    after = store.read_watch_instructions()
+                    if after != before:
+                        await self._notify_watch_changed(chat_id, "manage_watch:add")
+                        return f"已添加嘱托：{line}"
+                    return f"嘱托已存在（未重复添加）：{line}"
+                if act == "remove":
+                    removed = store.remove_watch_item(item)
+                    await self._notify_watch_changed(chat_id, "manage_watch:remove")
+                    return f"已删除嘱托：{removed}"
+                raise ValueError(f"不支持的 action：{action!r}（仅允许 list / add / remove）。")
+            except (ValueError, WatchStoreError) as exc:
+                return ToolExecutionResult(content=f"错误：{exc}", is_error=True)
+
+        # 管理 notes.md 值班便签：支持 list 查看、add 记录、remove 按编号或唯一关键词删除、clear 清空
+        async def manage_notes(
+            action: str,
+            note: str = "",
+            *,
+            chat_id: str = "default",
+        ) -> str | ToolExecutionResult:
+            act = str(action or "").strip().lower()
+            try:
+                if act == "list":
+                    notes = store.list_notes()
+                    if not notes:
+                        return "当前值班便签（notes.md）为空。"
+                    lines = [f"{idx}. {entry}" for idx, entry in enumerate(notes, 1)]
+                    return "当前值班便签（notes.md）：\n" + "\n".join(lines)
+                if act == "add":
+                    before = store.read_notes()
+                    line = store.add_note(note)
+                    after = store.read_notes()
+                    if after != before:
+                        await self._notify_watch_changed(chat_id, "manage_notes:add")
+                        return f"已记录值班便签：{line}"
+                    return f"值班便签已存在（未重复添加）：{line}"
+                if act == "remove":
+                    removed = store.remove_note(note)
+                    await self._notify_watch_changed(chat_id, "manage_notes:remove")
+                    return f"已删除值班便签：{removed}"
+                if act == "clear":
+                    cleared = store.clear_notes()
+                    if cleared > 0:
+                        await self._notify_watch_changed(chat_id, "manage_notes:clear")
+                    return f"已清空值班便签（共移除 {cleared} 条）。"
+                raise ValueError(f"不支持的 action：{action!r}（仅允许 list / add / remove / clear）。")
+            except (ValueError, WatchStoreError) as exc:
+                return ToolExecutionResult(content=f"错误：{exc}", is_error=True)
+
+        # 管理 sources/feeds.json RSS/Atom 订阅源：支持 list 查看、add 新增公开源（防 SSRF/凭据）、remove 按名称或 URL 移除
+        async def manage_feeds(
+            action: str,
+            name: str = "",
+            url: str = "",
+            *,
+            chat_id: str = "default",
+        ) -> str | ToolExecutionResult:
+            act = str(action or "").strip().lower()
+            try:
+                if act == "list":
+                    feeds = store.list_feeds()
+                    if not feeds:
+                        return "当前未配置 RSS/Atom 订阅源（sources/feeds.json）。"
+                    lines = [
+                        f"{idx}. {feed.name} — {feed.url}" + ("（已禁用）" if not feed.enabled else "")
+                        for idx, feed in enumerate(feeds, 1)
+                    ]
+                    return "当前 RSS/Atom 订阅源：\n" + "\n".join(lines)
+                if act == "add":
+                    added = store.add_feed(name, url)
+                    await self._notify_watch_changed(chat_id, f"manage_feeds:add:{added.name}")
+                    return f"已添加 RSS 订阅源：`{added.name}` ({added.url})"
+                if act == "remove":
+                    target = str(name or "").strip() or str(url or "").strip()
+                    if not target:
+                        raise ValueError("remove 操作必须提供订阅源名称 name 或地址 url。")
+                    removed = store.remove_feed(target)
+                    await self._notify_watch_changed(chat_id, f"manage_feeds:remove:{removed.name}")
+                    return f"已删除 RSS 订阅源：`{removed.name}` ({removed.url})"
+                raise ValueError(f"不支持的 action：{action!r}（仅允许 list / add / remove）。")
+            except (ValueError, WatchStoreError) as exc:
+                return ToolExecutionResult(content=f"错误：{exc}", is_error=True)
+
+        return [
+            ToolDefinition(
+                name="manage_watch",
+                label="管理嘱托清单",
+                description=(
+                    "查看、新增或删除 data/workspace/watch/WATCH.md 中的主动值班嘱托"
+                    "（支持 until 有效期、at 定时触发与 once 一次性触发后自动归档）。"
+                ),
+                parameters={
+                    "action": "操作类型：list（查看）/ add（新增）/ remove（删除）",
+                    "item": "add 时填单行嘱托正文；remove 时填 1-based 编号或唯一关键词；list 时留空",
+                    "until": "可选（仅 add）：有效期截止自然日 YYYY-MM-DD",
+                    "at": "可选（仅 add）：定时触发时刻 YYYY-MM-DD HH:MM 或 YYYY-MM-DD（默认当日 09:00 北京时间）",
+                    "once": "可选（仅 add）：是否为一次性触发后自动归档的嘱托，true 或 false（默认 false）",
+                },
+                param_enums={
+                    "action": ("list", "add", "remove"),
+                    "once": ("true", "false"),
+                },
+                required=("action",),
+                execute=manage_watch,
+                risk="write",
+                parallel=False,
+                prepare_arguments=_prepare_manage_watch_args,
+                allow_empty_params=frozenset({"item", "until", "at", "once"}),
+                prompt_snippet="用户要设定、查看或删除长期关注事项或定时嘱托（WATCH.md）时，调用 manage_watch。",
+            ),
+            ToolDefinition(
+                name="manage_notes",
+                label="管理值班便签",
+                description="查看、新增、删除或清空 data/workspace/watch/notes.md 中的轻量值班便签（主对话每轮自动看到紧凑摘要）。",
+                parameters={
+                    "action": "操作类型：list（查看）/ add（新增）/ remove（删除）/ clear（清空）",
+                    "note": "add 时填单行便签正文；remove 时填 1-based 编号或唯一关键词；list/clear 时留空",
+                },
+                param_enums={"action": ("list", "add", "remove", "clear")},
+                required=("action",),
+                execute=manage_notes,
+                risk="write",
+                parallel=False,
+                prepare_arguments=_prepare_watch_action_args,
+                allow_empty_params=frozenset({"note"}),
+                prompt_snippet="需要记下、查看或清理跨值班与主对话共享的临时进展/便签（notes.md）时，调用 manage_notes。",
+            ),
+            ToolDefinition(
+                name="manage_feeds",
+                label="管理订阅源",
+                description="查看、新增或删除 data/workspace/watch/sources/feeds.json 中的公开 http/https RSS/Atom 订阅源。",
+                parameters={
+                    "action": "操作类型：list（查看）/ add（新增）/ remove（删除）",
+                    "name": "add 时必填的订阅源名称；remove 时可填名称或 URL；list 时留空",
+                    "url": "add 时必填的公开 http/https 订阅地址；remove 时若未填 name 可填此项；list 时留空",
+                },
+                param_enums={"action": ("list", "add", "remove")},
+                required=("action",),
+                execute=manage_feeds,
+                risk="write",
+                parallel=False,
+                prepare_arguments=_prepare_watch_action_args,
+                allow_empty_params=frozenset({"name", "url"}),
+                prompt_snippet="用户要订阅、查看或取消 RSS/Atom 外部信息源时，调用 manage_feeds。",
+            ),
+        ]
+
+    # 适配全部值班与订阅管理定义为纯净 Layer 2 Tool 列表
     def build_tools(self, *, context: Mapping[str, object] | None = None) -> list[Tool]:
         del context
         return [wrap_tool_definition(defn) for defn in self.definitions()]
