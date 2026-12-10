@@ -15,6 +15,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from personal_assistant.assistant.app import AssistantApp, build_app
 from personal_assistant.assistant.channels.telegram import TelegramChannel
+from personal_assistant.assistant.channels.telegram_config import load_telegram_config
 from personal_assistant.assistant.channels.web import (
     WebChannel,
     _parse_bind_host,
@@ -110,6 +111,21 @@ async def _serve_async(
         if tg_cfg is not None
         else None
     )
+    # 从持久化用户配置目录按需读取最新值班策略字典，供 ConfigReloadRequested(scope="watch") 真热重载使用
+    def _load_watch_config() -> dict[str, object] | None:
+        cfg_dir = app.user_config_dir
+        if cfg_dir is None:
+            return None
+        loaded = load_telegram_config(cfg_dir / "telegram.json")
+        if loaded is None:
+            return None
+        return {
+            "watch_interval": loaded.watch_interval,
+            "daily_review_time": loaded.daily_review_time,
+            "watch_max_wakes": loaded.watch_max_wakes,
+            "enable_watch_probes": loaded.enable_watch_probes,
+        }
+
     runtime = AssistantRuntime(
         app,
         scheduler_interval=(
@@ -120,6 +136,7 @@ async def _serve_async(
         ),
         watch_policy=watch_policy,
         enable_watch_probes=bool(tg_cfg.enable_watch_probes) if tg_cfg is not None else False,
+        watch_config_loader=_load_watch_config if args.enable_proactive else None,
         start_scheduler=bool(args.enable_proactive),
         start_watchman=bool(args.enable_proactive) and (tg_cfg is None or tg_cfg.watch_interval > 0.0),
     )

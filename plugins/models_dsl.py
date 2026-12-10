@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 from personal_assistant.agent.plugins import Plugin
@@ -153,17 +154,19 @@ def render_models_dsl(
     max_tokens: int | None = None,
     cache_retention: str = "",
     context_window: int | None = None,
+    key_env: str = "",
 ) -> str:
     header = "# 由 My Helper 自动生成（已默认 .gitignore + 0600 权限 + 沙箱屏蔽保护）\n"
     matched = resolve_preset(preset)
     clean_key = api_key.strip()
     clean_model = model.strip()
     clean_url = base_url.strip()
-    clean_name = name.strip(" \t").lower()
+    clean_name = name.strip(" \t")
     clean_api = api.strip(" \t").lower()
     clean_consolidator = consolidator.strip(" \t")
     clean_reasoning = reasoning.strip(" \t").lower()
     clean_cache = cache_retention.strip(" \t").lower()
+    clean_key_env = key_env.strip(" \t")
 
     if clean_name and not _MODEL_NAME_RE.fullmatch(clean_name):
         raise ValueError(f"模型名称 {clean_name!r} 仅允许字母、数字、下划线、点或连字符。")
@@ -179,10 +182,13 @@ def render_models_dsl(
         raise ValueError("max_tokens 必须是正整数。")
     if context_window is not None and (isinstance(context_window, bool) or not isinstance(context_window, int) or context_window < 1):
         raise ValueError("context_window 必须是正整数。")
+    if clean_key_env and ("\n" in clean_key_env or "\r" in clean_key_env):
+        raise ValueError("key_env 不能包含换行符。")
 
     final_api = clean_api or (matched.api if matched else "openai-completions")
     has_advanced = bool(
         clean_url
+        or clean_key_env
         or (matched is not None and clean_name and clean_name != matched.id)
         or (matched is not None and final_api != matched.api)
         or temperature != 0.2
@@ -219,7 +225,7 @@ def render_models_dsl(
         raise ValueError(f"模型名称 {profile_name!r} 仅允许字母、数字、下划线、点或连字符。")
     final_url = clean_url or (matched.base_url if matched else "")
     final_model = clean_model or (matched.default_model if matched else "")
-    final_key = clean_key or ("" if (matched is None or matched.needs_key) else "ollama")
+    final_key = clean_key or ("" if (matched is None or matched.needs_key or clean_key_env) else "ollama")
     if not final_url:
         raise ValueError("自定义模型必须填写接口地址（base_url）。")
     if not final_model:
@@ -246,6 +252,8 @@ def render_models_dsl(
     )
     if final_key:
         lines.append(f"  api_key  {_format_dsl_value(final_key)}")
+    if clean_key_env:
+        lines.append(f"  key_env  {_format_dsl_value(clean_key_env)}")
     if temperature != 0.2:
         lines.append(f"  temp     {temperature}")
     if max_tokens is not None:
@@ -257,6 +265,137 @@ def render_models_dsl(
     if clean_cache and clean_cache != "short":
         lines.append(f"  cache_retention {clean_cache}")
     lines.append("}")
+    return "\n".join(lines) + "\n"
+
+
+# 将完整多模型与角色槽位配置字典无损渲染为标准 models.dsl 文本（单模型简单预设保持极简 use 语法，多模型/角色使用完整块保证 100% 往返一致）
+def render_models_config_dsl(config: Mapping[str, object]) -> str:
+    if not isinstance(config, Mapping):
+        raise ValueError("模型配置必须是映射对象。")
+    raw_models = config.get("models")
+    if not isinstance(raw_models, Mapping) or not raw_models:
+        raise ValueError("模型配置必须包含非空的 models 映射。")
+
+    default_name = str(config.get("default") or "").strip()
+    if not default_name or default_name not in raw_models:
+        raise ValueError(f"default 指向不存在的模型：{default_name!r}")
+    if not _MODEL_NAME_RE.fullmatch(default_name):
+        raise ValueError(f"默认模型名称不合法：{default_name!r}")
+
+    raw_roles = config.get("roles")
+    roles: dict[str, str] = {}
+    if raw_roles is not None:
+        if not isinstance(raw_roles, Mapping):
+            raise ValueError("roles 必须是角色名到模型名的映射对象。")
+        for raw_role, raw_target in raw_roles.items():
+            role_key = str(raw_role).strip()
+            if role_key not in {"consolidator", "watch"}:
+                raise ValueError(f"models.dsl 不支持的角色槽位：{role_key!r}")
+            target_val = str(raw_target or "").strip()
+            if not target_val or target_val not in raw_models:
+                raise ValueError(f"角色 {role_key!r} 指向不存在的模型：{target_val!r}")
+            if not _MODEL_NAME_RE.fullmatch(target_val):
+                raise ValueError(f"角色 {role_key!r} 目标模型名不合法：{target_val!r}")
+            roles[role_key] = target_val
+
+    # 单模型且无额外角色槽位时，若与内置简单预设完全一致则保持极简一行 use 语法
+    if len(raw_models) == 1 and not roles:
+        only_name = next(iter(raw_models))
+        only_entry = raw_models[only_name]
+        matched = resolve_preset(str(only_name))
+        raw_only_temp = only_entry.get("temperature", 0.2) if isinstance(only_entry, Mapping) else None
+        is_default_temp = (
+            isinstance(raw_only_temp, (int, float))
+            and not isinstance(raw_only_temp, bool)
+            and float(raw_only_temp) == 0.2
+        )
+        if (
+            matched is not None
+            and str(only_name) == matched.id
+            and isinstance(only_entry, Mapping)
+            and not str(only_entry.get("key_env") or "").strip()
+            and str(only_entry.get("api") or "openai-completions").strip().lower() == matched.api
+            and str(only_entry.get("base_url") or "").strip() == matched.base_url
+            and is_default_temp
+            and only_entry.get("max_tokens") is None
+            and str(only_entry.get("reasoning") or "off").strip().lower() == "off"
+            and str(only_entry.get("cache_retention") or "short").strip().lower() == "short"
+        ):
+            only_model = str(only_entry.get("model") or "").strip()
+            only_key = str(only_entry.get("api_key") or "").strip()
+            expected_cw = matched.context_window if only_model == matched.default_model else None
+            if only_entry.get("context_window") == expected_cw and (not matched.needs_key or bool(only_key)):
+                return render_models_dsl(
+                    preset=matched.id,
+                    api_key=only_key,
+                    model="" if only_model == matched.default_model else only_model,
+                )
+
+    lines: list[str] = [
+        "# 由 My Helper 自动生成（已默认 .gitignore + 0600 权限 + 沙箱屏蔽保护）",
+        f"default {default_name}",
+    ]
+    if "consolidator" in roles:
+        lines.append(f"consolidator {roles['consolidator']}")
+    if "watch" in roles:
+        lines.append(f"watch {roles['watch']}")
+
+    for raw_name, raw_entry in raw_models.items():
+        alias = str(raw_name).strip()
+        if not _MODEL_NAME_RE.fullmatch(alias):
+            raise ValueError(f"模型名称 {alias!r} 仅允许字母、数字、下划线、点或连字符。")
+        if not isinstance(raw_entry, Mapping):
+            raise ValueError(f"模型 {alias!r} 的配置必须是映射对象。")
+        api_val = str(raw_entry.get("api") or "openai-completions").strip().lower()
+        base_url_val = str(raw_entry.get("base_url") or "").strip()
+        model_val = str(raw_entry.get("model") or "").strip()
+        api_key_val = str(raw_entry.get("api_key") or "").strip()
+        key_env_val = str(raw_entry.get("key_env") or "").strip()
+        raw_temp = raw_entry.get("temperature", 0.2)
+        if isinstance(raw_temp, bool) or not isinstance(raw_temp, (int, float)) or not math.isfinite(float(raw_temp)):
+            raise ValueError(f"模型 {alias!r} 的 temperature 必须是有限数字。")
+        temp_val = float(raw_temp)
+        if not (0.0 <= temp_val <= 2.0):
+            raise ValueError(f"模型 {alias!r} 的 temperature 必须在 [0, 2] 之间。")
+        if not base_url_val or not base_url_val.startswith(("http://", "https://")):
+            raise ValueError(f"模型 {alias!r} 的 base_url 非法。")
+        if not model_val:
+            raise ValueError(f"模型 {alias!r} 缺少非空 model 名称。")
+        max_tokens_val = raw_entry.get("max_tokens")
+        context_window_val = raw_entry.get("context_window")
+        reasoning_val = str(raw_entry.get("reasoning") or "off").strip().lower()
+        cache_val = str(raw_entry.get("cache_retention") or "short").strip().lower()
+        if reasoning_val not in THINKING_LEVELS:
+            raise ValueError(f"模型 {alias!r} 的 reasoning 取值非法：{reasoning_val!r}")
+        if cache_val not in CACHE_RETENTIONS:
+            raise ValueError(f"模型 {alias!r} 的 cache_retention 取值非法：{cache_val!r}")
+
+        lines.append("")
+        lines.append(f"model {alias} {{")
+        if api_val != "openai-completions":
+            lines.append(f"  api {_format_dsl_value(api_val)}")
+        lines.append(f"  base_url {_format_dsl_value(base_url_val)}")
+        lines.append(f"  model    {_format_dsl_value(model_val)}")
+        if api_key_val:
+            lines.append(f"  api_key  {_format_dsl_value(api_key_val)}")
+        if key_env_val:
+            lines.append(f"  key_env  {_format_dsl_value(key_env_val)}")
+        if temp_val != 0.2:
+            lines.append(f"  temp     {temp_val}")
+        if max_tokens_val is not None:
+            if isinstance(max_tokens_val, bool) or not isinstance(max_tokens_val, int) or max_tokens_val < 1:
+                raise ValueError(f"模型 {alias!r} 的 max_tokens 必须是正整数。")
+            lines.append(f"  max_tokens {max_tokens_val}")
+        if context_window_val is not None:
+            if isinstance(context_window_val, bool) or not isinstance(context_window_val, int) or context_window_val < 1:
+                raise ValueError(f"模型 {alias!r} 的 context_window 必须是正整数。")
+            lines.append(f"  context_window {context_window_val}")
+        if reasoning_val != "off":
+            lines.append(f"  reasoning {reasoning_val}")
+        if cache_val != "short":
+            lines.append(f"  cache_retention {cache_val}")
+        lines.append("}")
+
     return "\n".join(lines) + "\n"
 
 
@@ -836,6 +975,7 @@ class ModelsDSLCompiler:
         max_tokens: int | None = None,
         cache_retention: str = "",
         context_window: int | None = None,
+        key_env: str = "",
     ) -> str:
         return render_models_dsl(
             preset=preset,
@@ -850,7 +990,12 @@ class ModelsDSLCompiler:
             max_tokens=max_tokens,
             cache_retention=cache_retention,
             context_window=context_window,
+            key_env=key_env,
         )
+
+    # 将完整多模型与角色槽位配置字典无损渲染为可读 models.dsl 文本
+    def render_config(self, config: Mapping[str, object]) -> str:
+        return render_models_config_dsl(config)
 
 
 # 极简模型配置 DSL 主板插件（外层继承 Plugin ABC，内层向 compilers 插槽注册 ConfigCompilerProtocol 实现）

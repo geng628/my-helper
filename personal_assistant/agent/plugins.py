@@ -76,6 +76,9 @@ class ConfigCompilerProtocol(Protocol):
         temperature: float = 0.2,
     ) -> str: ...
 
+    # 将完整编译态模型配置字典无损渲染回可读 DSL 文本（compile 的逆向往返操作）
+    def render_config(self, config: Mapping[str, object]) -> str: ...
+
 
 # 内层子协议 5：运行期可观测器极简协议（微内核仅按 session_key 广播事件与导出快照）
 @runtime_checkable

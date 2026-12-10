@@ -15,6 +15,7 @@ import socket
 import struct
 import sys
 import time
+from collections import deque
 from collections.abc import AsyncIterator, Callable, Mapping
 from datetime import datetime
 from pathlib import Path
@@ -95,6 +96,7 @@ class _AsyncCDPClient:
         self._reader_task: asyncio.Task[None] | None = None
         self.runtime_exceptions: list[dict[str, object]] = []
         self.console_errors: list[dict[str, object]] = []
+        self._load_event = asyncio.Event()
         self._closed = False
 
     # 完成标准 RFC 6455 客户端握手并拉起异步帧读取协程
@@ -221,6 +223,8 @@ class _AsyncCDPClient:
                     entry = params.get("entry")
                     if isinstance(entry, dict) and entry.get("level") == "error":
                         self.console_errors.append(entry)
+                elif method == "Page.loadEventFired":
+                    self._load_event.set()
         except (asyncio.IncompleteReadError, ConnectionError, OSError, asyncio.CancelledError):
             pass
         finally:
@@ -272,6 +276,17 @@ class _AsyncCDPClient:
         if isinstance(val_obj, dict):
             return val_obj.get("value")
         return None
+
+    # 触发整页重载并等待新文档 Page.loadEventFired 落定，避免重载中途 DOM 未就绪导致竞态异常或误判旧文档
+    async def reload_and_wait(
+        self,
+        *,
+        ignore_cache: bool = True,
+        timeout: float = 10.0,
+    ) -> None:
+        self._load_event.clear()
+        await self.send("Page.reload", {"ignoreCache": ignore_cache}, timeout=timeout)
+        await asyncio.wait_for(self._load_event.wait(), timeout=timeout)
 
     # 有界轮询页面 JS 断言直至返回真值，返回最终求值结果
     async def wait_for_js(
@@ -332,7 +347,20 @@ async def _launch_headless_chrome(
         start_new_session=True,
     )
     cdp_client: _AsyncCDPClient | None = None
-    stderr_lines: list[str] = []
+    stderr_tail: deque[str] = deque(maxlen=40)
+    stderr_drain_task: asyncio.Task[None] | None = None
+
+    # 持续排空无头 Chrome 的 stderr 管道并仅保留最近有界尾部行，防止 64KB 管道写满阻塞浏览器进程
+    async def _drain_chrome_stderr(stream: asyncio.StreamReader) -> None:
+        try:
+            while True:
+                raw = await stream.readline()
+                if not raw:
+                    break
+                stderr_tail.append(raw.decode("utf-8", errors="replace").strip())
+        except (asyncio.CancelledError, OSError, ValueError):
+            return
+
     try:
         assert proc.stderr is not None
         browser_ws_url = ""
@@ -346,29 +374,55 @@ async def _launch_headless_chrome(
             if not raw_line:
                 break
             line = raw_line.decode("utf-8", errors="replace").strip()
-            stderr_lines.append(line)
+            stderr_tail.append(line)
             match = _DEVTOOLS_WS_RE.search(line)
             if match is not None:
                 browser_ws_url = match.group(1)
                 break
         if not browser_ws_url:
-            raise RuntimeError(f"无头 Chrome 启动未输出 DevTools WebSocket 地址：stderr={stderr_lines}")
+            raise RuntimeError(
+                f"无头 Chrome 启动未输出 DevTools WebSocket 地址：returncode={proc.returncode}，stderr={list(stderr_tail)}"
+            )
+
+        stderr_drain_task = asyncio.create_task(
+            _drain_chrome_stderr(proc.stderr),
+            name="chrome-stderr-drain",
+        )
 
         parsed = urlparse(browser_ws_url)
         cdp_http_base = f"http://127.0.0.1:{parsed.port}"
         page_ws_url = ""
-        async with httpx.AsyncClient(base_url=cdp_http_base, trust_env=False, timeout=5.0) as cdp_http:
-            for _ in range(30):
-                targets = (await cdp_http.get("/json/list")).json()
-                for item in targets:
-                    if isinstance(item, dict) and item.get("type") == "page" and item.get("webSocketDebuggerUrl"):
-                        page_ws_url = str(item["webSocketDebuggerUrl"])
-                        break
+        last_poll_err: BaseException | None = None
+        poll_deadline = time.monotonic() + 25.0
+        async with httpx.AsyncClient(base_url=cdp_http_base, trust_env=False) as cdp_http:
+            while time.monotonic() < poll_deadline:
+                if proc.returncode is not None:
+                    break
+                remaining = poll_deadline - time.monotonic()
+                if remaining <= 0.0:
+                    break
+                req_timeout = min(5.0, max(0.5, remaining))
+                try:
+                    resp = await cdp_http.get("/json/list", timeout=req_timeout)
+                    targets = resp.json()
+                except (httpx.TransportError, ValueError) as exc:
+                    last_poll_err = exc
+                    await asyncio.sleep(min(0.1, max(0.02, poll_deadline - time.monotonic())))
+                    continue
+                if isinstance(targets, list):
+                    for item in targets:
+                        if isinstance(item, dict) and item.get("type") == "page" and item.get("webSocketDebuggerUrl"):
+                            page_ws_url = str(item["webSocketDebuggerUrl"])
+                            break
                 if page_ws_url:
                     break
-                await asyncio.sleep(0.05)
+                await asyncio.sleep(min(0.05, max(0.01, poll_deadline - time.monotonic())))
         if not page_ws_url:
-            raise RuntimeError(f"未能从 {cdp_http_base}/json/list 获取 page target WebSocket。")
+            err_desc = f"{type(last_poll_err).__name__}: {last_poll_err}" if last_poll_err is not None else "无"
+            raise RuntimeError(
+                f"未能从 {cdp_http_base}/json/list 获取 page target WebSocket"
+                f"（returncode={proc.returncode}，last_error={err_desc}，stderr={list(stderr_tail)}）。"
+            )
 
         cdp_client = await _AsyncCDPClient.connect(page_ws_url)
         await cdp_client.send("Page.enable")
@@ -391,6 +445,11 @@ async def _launch_headless_chrome(
         else:
             with contextlib.suppress(ProcessLookupError, OSError):
                 os.killpg(proc.pid, signal.SIGKILL)
+        if stderr_drain_task is not None:
+            if not stderr_drain_task.done():
+                stderr_drain_task.cancel()
+            with contextlib.suppress(BaseException):
+                await asyncio.wait_for(stderr_drain_task, timeout=2.0)
 
 
 # 启动单线程回环 ASGI 模拟服务（用于托管本地回环 OpenAI SSE 服务）
@@ -1182,7 +1241,7 @@ async def test_real_headless_chromium_history_trace_replay_and_usage_workbench(
                 )
 
                 # 2) 整页刷新 -> 验证历史助手消息仍完整恢复可折叠工具卡片与缓存/耗时/模型 meta 行
-                await cdp.send("Page.reload", {"ignoreCache": True})
+                await cdp.reload_and_wait(ignore_cache=True)
                 await cdp.wait_for_js(
                     "(() => {"
                     "  const chat = document.getElementById('chat');"
@@ -2177,11 +2236,12 @@ async def test_real_headless_chromium_session_pagination_send_file_and_sse_race(
                 assert await cdp.eval_js("Boolean(document.querySelector('#chat details.thinking'))", await_promise=False) is True
 
                 # 5) 整页刷新 + 切换会话再切回：send_file 下载卡片、工具轨迹与摘要分割条完整保留
-                await cdp.send("Page.reload", {"ignoreCache": True})
+                await cdp.reload_and_wait(ignore_cache=True)
                 await cdp.wait_for_js(
+                    "Boolean(document.getElementById('chat') && "
                     "document.getElementById('chat').textContent.includes('已把复习笔记文件卡片发给你了') && "
                     "document.querySelectorAll('#chat .file-card').length >= 1 && "
-                    "document.querySelectorAll('#chat details.tools').length >= 1",
+                    "document.querySelectorAll('#chat details.tools').length >= 1)",
                     timeout=10.0,
                     desc="刷新页面后完整还原 send_file 卡片与工具轨迹",
                 )
@@ -2228,6 +2288,403 @@ async def test_real_headless_chromium_session_pagination_send_file_and_sse_race(
         finally:
             await runtime.aclose(timeout=5.0)
 
+    assert chrome_pid is not None
+    deadline = time.monotonic() + 3.0
+    alive = True
+    while time.monotonic() < deadline:
+        try:
+            os.kill(chrome_pid, 0)
+        except (ProcessLookupError, PermissionError):
+            alive = False
+            break
+        await asyncio.sleep(0.05)
+    assert not alive, f"无头 Chrome 进程 PID={chrome_pid} 泄漏存活"
+
+
+# 真实无头 Chromium E2E：模型胶囊快捷热切、失败不破坏已提交态、留空 Key 无损更新与值班参数实时热重载（含亮/暗主题可视化校验）
+async def test_real_headless_chromium_model_quick_switch_and_watchman_hot_reload(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from personal_assistant.ai import ModelClient
+    from personal_assistant.assistant.channels.telegram_config import (
+        TelegramStoredConfig,
+        save_telegram_config,
+    )
+    from personal_assistant.assistant.watchman import WatchmanPolicy
+
+    chrome_bin = _require_or_skip_chrome()
+    for env_key in (
+        "LLM_MODE",
+        "LLM_API_KEY",
+        "MISSING_E2E_MODEL_KEY",
+        "TELEGRAM_BOT_TOKEN",
+        "TELEGRAM_ALLOWED_CHAT_ID",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ):
+        monkeypatch.delenv(env_key, raising=False)
+
+    # 模拟回环 Telegram Bot API（供网页端保存值班配置时完成快速 getMe 探测）
+    async def _mock_tg_api(request: Request) -> Response:
+        if request.url.path.endswith("/getMe"):
+            return JSONResponse({"ok": True, "result": {"id": 203, "username": "e2e_watch_bot"}})
+        return JSONResponse({"ok": True, "result": []})
+
+    tg_asgi = Starlette(routes=[Route("/{path:path}", _mock_tg_api, methods=["POST"])])
+
+    chrome_pid: int | None = None
+    async with _run_loopback_asgi(tg_asgi, name="issue203-tg") as tg_api_base:
+        data_root = tmp_path / "data"
+        user_cfg_dir = data_root / "config"
+        user_cfg_dir.mkdir(parents=True, exist_ok=True)
+        (user_cfg_dir / "models.dsl").write_text(
+            "default deepseek\n"
+            "consolidator deepseek\n"
+            "watch qwen\n\n"
+            "model deepseek {\n"
+            "  base_url https://api.deepseek.com/v1\n"
+            "  model deepseek-chat\n"
+            "  api_key sk-e2e-ds-secret\n"
+            "}\n\n"
+            "model qwen {\n"
+            "  base_url https://dashscope.aliyuncs.com/compatible-mode/v1\n"
+            "  model qwen-plus\n"
+            "  api_key sk-e2e-qwen-secret\n"
+            "}\n\n"
+            "model broken_env {\n"
+            "  base_url https://api.openai.com/v1\n"
+            "  model gpt-4o-mini\n"
+            "  key_env MISSING_E2E_MODEL_KEY\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        save_telegram_config(
+            user_cfg_dir / "telegram.json",
+            TelegramStoredConfig(
+                bot_token="123456:E2E-WATCH-BOT-SECRET",
+                allowed_chat_id="667788",
+                api_base=tg_api_base,
+                enabled=True,
+                watch_interval=0.0,
+                watch_max_wakes=5,
+                daily_review_time="21:30",
+                enable_watch_probes=False,
+            ),
+        )
+
+        app = await build_app(
+            data_root=data_root,
+            config_root=REPO_ROOT / "config",
+            user_config_dir=user_cfg_dir,
+            project_root=REPO_ROOT,
+            auto_consolidate=False,
+            auto_compact=False,
+        )
+        auth_store = WebAuthStore(app.data_root)
+        runtime = AssistantRuntime(
+            app,
+            watch_interval=0.0,
+            watch_policy=WatchmanPolicy(max_wakes_per_day=5, daily_review_time="21:30"),
+            enable_watch_probes=False,
+            start_scheduler=False,
+            start_watchman=False,
+            start_idle_consolidator=False,
+        )
+        web = WebChannel(
+            runtime,
+            host="127.0.0.1",
+            port=0,
+            auth_store=auth_store,
+            proactive_enabled=True,
+        )
+        runtime.register_channel(web)
+
+        try:
+            await runtime.start()
+            login_url = auth_store.build_login_url(web.base_url)
+
+            async with _launch_headless_chrome(chrome_bin, tmp_path / "chrome-issue203-profile") as (cdp, proc):
+                chrome_pid = proc.pid
+                await cdp.send("Page.navigate", {"url": login_url})
+                await cdp.wait_for_js(
+                    "Boolean(document.getElementById('loginOverlay') && "
+                    "!document.getElementById('loginOverlay').classList.contains('open') && "
+                    "typeof liveEventsHasConnectedOnce !== 'undefined' && liveEventsHasConnectedOnce === true && "
+                    "document.getElementById('modelPillLabel') && "
+                    "document.getElementById('modelPillLabel').textContent.trim() === 'deepseek-chat')",
+                    timeout=10.0,
+                    desc="登录完成且模型胶囊显示默认模型 deepseek-chat",
+                )
+
+                # 1) 点击模型胶囊展开快捷切换菜单 -> 校验全部已配置模型、激活态、角色徽标与底部配置入口
+                await cdp.eval_js("document.getElementById('btnModelQuick').click(); true;", await_promise=False)
+                await cdp.wait_for_js(
+                    "Boolean(document.getElementById('modelQuickPopover') && "
+                    "!document.getElementById('modelQuickPopover').classList.contains('hidden') && "
+                    "document.querySelectorAll('#modelQuickList .model-quick-item').length === 3)",
+                    timeout=8.0,
+                    desc="模型胶囊快捷切换菜单展开并列出 3 个已配置模型",
+                )
+                menu_state = await cdp.eval_js(
+                    """(() => {
+                      const items = Array.from(document.querySelectorAll('#modelQuickList .model-quick-item'));
+                      return {
+                        aliases: items.map(el => el.getAttribute('data-model-alias')),
+                        activeAliases: items.filter(el => el.classList.contains('active')).map(el => el.getAttribute('data-model-alias')),
+                        texts: items.map(el => el.textContent || ''),
+                        hasConfigBtn: Boolean(document.getElementById('btnModelQuickConfig')),
+                        bodyText: document.body.innerText || '',
+                      };
+                    })()""",
+                    await_promise=False,
+                )
+                assert isinstance(menu_state, dict)
+                assert menu_state["aliases"] == ["deepseek", "qwen", "broken_env"]
+                assert menu_state["activeAliases"] == ["deepseek"]
+                assert any("沉淀" in str(t) for t in menu_state["texts"])
+                assert any("值班" in str(t) for t in menu_state["texts"])
+                assert menu_state["hasConfigBtn"] is True
+                for secret in ("sk-e2e-ds-secret", "sk-e2e-qwen-secret", "E2E-WATCH-BOT-SECRET"):
+                    assert secret not in str(menu_state["bodyText"])
+
+                # 2) 按 ESC 关闭菜单，再次展开后点击外部区域也能关闭菜单
+                await cdp.eval_js(
+                    "document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true})); true;",
+                    await_promise=False,
+                )
+                await cdp.wait_for_js(
+                    "document.getElementById('modelQuickPopover').classList.contains('hidden')",
+                    timeout=5.0,
+                    desc="按 Escape 关闭模型快捷切换菜单",
+                )
+                await cdp.eval_js("document.getElementById('btnModelQuick').click(); true;", await_promise=False)
+                await cdp.wait_for_js(
+                    "!document.getElementById('modelQuickPopover').classList.contains('hidden')",
+                    timeout=5.0,
+                    desc="重新打开模型快捷切换菜单",
+                )
+                await cdp.eval_js("document.getElementById('convHeading').click(); true;", await_promise=False)
+                await cdp.wait_for_js(
+                    "document.getElementById('modelQuickPopover').classList.contains('hidden')",
+                    timeout=5.0,
+                    desc="点击外部区域关闭模型快捷切换菜单",
+                )
+
+                # 3) 切换至缺密钥模型 broken_env（400）-> 展示报错、菜单保持打开且前端已提交态 deepseek-chat 绝不被破坏
+                await cdp.eval_js("document.getElementById('btnModelQuick').click(); true;", await_promise=False)
+                await cdp.wait_for_js(
+                    "document.querySelectorAll('#modelQuickList .model-quick-item').length === 3",
+                    timeout=5.0,
+                    desc="菜单加载完成",
+                )
+                await cdp.eval_js(
+                    "document.querySelector('#modelQuickList .model-quick-item[data-model-alias=\"broken_env\"]').click(); true;",
+                    await_promise=False,
+                )
+                await cdp.wait_for_js(
+                    "document.getElementById('modelQuickMsg').classList.contains('err') && "
+                    "document.getElementById('modelQuickMsg').textContent.includes('API Key')",
+                    timeout=8.0,
+                    desc="切换到缺密钥模型时在菜单内显示错误提示",
+                )
+                assert await cdp.eval_js(
+                    "document.getElementById('modelPillLabel').textContent.trim()",
+                    await_promise=False,
+                ) == "deepseek-chat"
+                assert isinstance(app.llm, ModelClient) and app.llm.profile.name == "deepseek"
+
+                # 4) 一键点击 qwen 热切换 -> HTTP 200 后更新胶囊文案、关闭菜单、后端模型与磁盘默认同步生效且保留全部槽位
+                await cdp.eval_js(
+                    "document.querySelector('#modelQuickList .model-quick-item[data-model-alias=\"qwen\"]').click(); true;",
+                    await_promise=False,
+                )
+                await cdp.wait_for_js(
+                    "document.getElementById('modelQuickPopover').classList.contains('hidden') && "
+                    "document.getElementById('modelPillLabel').textContent.trim() === 'qwen-plus'",
+                    timeout=8.0,
+                    desc="点击 qwen 后完成无刷新热切换并更新胶囊文案",
+                )
+                assert isinstance(app.llm, ModelClient) and app.llm.profile.name == "qwen"
+
+                # 5) 通过菜单底部入口进入「配置模型」弹窗：选 deepseek、留空 Key 仅改模型名为 deepseek-chat-v3 -> 无损保留其余模型与角色
+                await cdp.eval_js("document.getElementById('btnModelQuick').click(); true;", await_promise=False)
+                await cdp.wait_for_js(
+                    "!document.getElementById('modelQuickPopover').classList.contains('hidden')",
+                    timeout=5.0,
+                    desc="展开模型胶囊菜单点击底部配置入口",
+                )
+                await cdp.eval_js("document.getElementById('btnModelQuickConfig').click(); true;", await_promise=False)
+                await cdp.wait_for_js(
+                    "document.getElementById('modal').classList.contains('open') && Boolean(document.getElementById('modelSetupForm'))",
+                    timeout=8.0,
+                    desc="打开模型配置弹窗",
+                )
+                await cdp.eval_js(
+                    """(() => {
+                      const sel = document.getElementById('presetSelect');
+                      sel.value = 'deepseek';
+                      sel.dispatchEvent(new Event('change', {bubbles: true}));
+                      document.getElementById('apiKeyInput').value = '';
+                      document.getElementById('modelNameInput').value = 'deepseek-chat-v3';
+                      document.getElementById('btnModelSave').click();
+                      return true;
+                    })()""",
+                    await_promise=False,
+                )
+                await cdp.wait_for_js(
+                    "document.getElementById('setupMsg').classList.contains('ok') && "
+                    "document.getElementById('modelPillLabel').textContent.trim() === 'deepseek-chat-v3'",
+                    timeout=8.0,
+                    desc="留空 Key 保存 deepseek-chat-v3 并立即热生效",
+                )
+                cfg_after_setup = app.tools_config.load_models_config(user_cfg_dir)
+                assert cfg_after_setup is not None
+                assert cfg_after_setup.default == "deepseek"
+                assert cfg_after_setup.roles == {"consolidator": "deepseek", "watch": "qwen"}
+                assert set(cfg_after_setup.models.keys()) == {"deepseek", "qwen", "broken_env"}
+
+                # 6) 打开右侧值班工作台确认初始为已关闭，再在设置弹窗中修改值班参数保存 -> 免刷新实时热启动并更新面板
+                await cdp.eval_js("document.getElementById('btnCloseModal').click(); true;", await_promise=False)
+                await cdp.eval_js("document.getElementById('btnWorkbenchWatch').click(); true;", await_promise=False)
+                await cdp.wait_for_js(
+                    "Boolean(document.getElementById('watchRuntimeStatusPill')) && "
+                    "document.getElementById('watchRuntimeStatusPill').textContent.includes('巡检已关闭')",
+                    timeout=8.0,
+                    desc="右侧值班工作台呈现初始巡检已关闭状态",
+                )
+
+                await cdp.eval_js("document.getElementById('btnTgStatus').click(); true;", await_promise=False)
+                await cdp.wait_for_js(
+                    "Boolean(document.getElementById('telegramSetupForm')) && Boolean(document.getElementById('tgWatchMaxWakesInput'))",
+                    timeout=8.0,
+                    desc="打开 Telegram 主动值班设置表单",
+                )
+                await cdp.eval_js(
+                    """(() => {
+                      document.getElementById('tgWatchIntervalInput').value = '45';
+                      document.getElementById('tgDailyReviewInput').value = '22:20';
+                      document.getElementById('tgWatchMaxWakesInput').value = '8';
+                      document.getElementById('tgEnableProbesInput').checked = true;
+                      document.getElementById('btnTgSave').click();
+                      return true;
+                    })()""",
+                    await_promise=False,
+                )
+                await cdp.wait_for_js(
+                    "document.getElementById('tgMsg').classList.contains('ok') && "
+                    "document.getElementById('watchRuntimeStatusPill') && "
+                    "document.getElementById('watchRuntimeStatusPill').textContent.includes('巡检运行中 · 每 45s')",
+                    timeout=10.0,
+                    desc="非 10 倍数巡检间隔（45s）不受 step 拦阻并即时热生效",
+                )
+                await cdp.eval_js(
+                    """(() => {
+                      document.getElementById('tgWatchIntervalInput').value = '120';
+                      document.getElementById('btnTgSave').click();
+                      return true;
+                    })()""",
+                    await_promise=False,
+                )
+                await cdp.wait_for_js(
+                    "document.getElementById('tgMsg').classList.contains('ok') && "
+                    "document.getElementById('watchRuntimeStatusPill') && "
+                    "document.getElementById('watchRuntimeStatusPill').textContent.includes('巡检运行中 · 每 120s') && "
+                    "document.getElementById('watchReviewPolicyPill') && "
+                    "document.getElementById('watchReviewPolicyPill').textContent.includes('复盘 22:20 · 上限 8/日') && "
+                    "document.getElementById('watchProbesPolicyPill') && "
+                    "document.getElementById('watchProbesPolicyPill').textContent.includes('脚本探针 已开启')",
+                    timeout=10.0,
+                    desc="保存值班配置后免刷新热生效并同步更新右侧工作台状态条",
+                )
+                assert runtime.watchman_service is not None and runtime.watchman_service.is_running is True
+                assert runtime.watchman_service.poll_interval == 120.0
+                assert runtime.watchman_service.enable_probes is True
+                assert runtime.watchman_engine.policy.daily_review_time == "22:20"
+                assert runtime.watchman_engine.policy.max_wakes_per_day == 8
+                active_wm_tasks = [
+                    t for t in asyncio.all_tasks() if t.get_name() == "my-helper-watchman-service" and not t.done()
+                ]
+                assert len(active_wm_tasks) == 1
+
+                # 关闭弹窗并展开模型胶囊菜单：先在 390px 窄屏视口核验不越界，再切回桌面端拍摄亮/暗主题截图
+                await cdp.eval_js("document.getElementById('btnCloseModal').click(); true;", await_promise=False)
+                await cdp.eval_js("document.getElementById('btnModelQuick').click(); true;", await_promise=False)
+                await cdp.wait_for_js(
+                    "!document.getElementById('modelQuickPopover').classList.contains('hidden') && "
+                    "document.querySelectorAll('#modelQuickList .model-quick-item').length === 3",
+                    timeout=8.0,
+                    desc="展开模型胶囊菜单以供视觉检查",
+                )
+                await cdp.send(
+                    "Emulation.setDeviceMetricsOverride",
+                    {"width": 390, "height": 844, "deviceScaleFactor": 1, "mobile": True},
+                )
+                mobile_rect = await cdp.eval_js(
+                    "(() => { const r = document.getElementById('modelQuickPopover').getBoundingClientRect(); "
+                    "return { left: r.left, right: r.right, vw: window.innerWidth }; })()",
+                    await_promise=False,
+                )
+                assert isinstance(mobile_rect, dict)
+                assert float(mobile_rect["left"]) >= 0.0 and float(mobile_rect["right"]) <= float(mobile_rect["vw"])
+                await cdp.send("Emulation.clearDeviceMetricsOverride")
+                shot_dir_raw = os.getenv("MY_HELPER_SCREENSHOT_DIR", "").strip()
+                if shot_dir_raw:
+                    shot_dir = Path(shot_dir_raw)
+                    shot_dir.mkdir(parents=True, exist_ok=True)
+                    await cdp.eval_js(
+                        "const ts = document.getElementById('toastStack'); if (ts) ts.textContent = ''; true;",
+                        await_promise=False,
+                    )
+                    for theme_id, fname, expected_bg in (
+                        ("paper-light", "issue203-model-quick-watchman-light.png", "rgb(245, 242, 235)"),
+                        ("paper-dark", "issue203-model-quick-watchman-dark.png", "rgb(24, 23, 20)"),
+                    ):
+                        await cdp.eval_js(
+                            f"applyTheme({theme_id!r}, {{persist: false}}); true;",
+                            await_promise=False,
+                        )
+                        await cdp.wait_for_js(
+                            f"document.documentElement.getAttribute('data-theme') === {theme_id!r} && "
+                            f"getComputedStyle(document.body).backgroundColor === {expected_bg!r} && "
+                            "document.getAnimations().every(a => a.playState !== 'running')",
+                            timeout=5.0,
+                            desc=f"切换主题至 {theme_id} 且背景过渡动画收敛",
+                        )
+                        shot = await cdp.send("Page.captureScreenshot", {"format": "png"})
+                        png_b64 = str(shot.get("data") or "")
+                        assert png_b64
+                        (shot_dir / fname).write_bytes(base64.b64decode(png_b64))
+
+                # 7) 整页刷新后验证切换后的模型与值班策略运行态持续保持一致，0 控制台报错与 0 页面异常
+                await cdp.reload_and_wait(ignore_cache=True)
+                await cdp.wait_for_js(
+                    "Boolean(document.getElementById('modelPillLabel') && "
+                    "document.getElementById('modelPillLabel').textContent.trim() === 'deepseek-chat-v3' && "
+                    "document.getElementById('watchRuntimeStatusPill') && "
+                    "document.getElementById('watchRuntimeStatusPill').textContent.includes('巡检运行中 · 每 120s'))",
+                    timeout=10.0,
+                    desc="整页刷新后模型与热重载值班运行态保持一致",
+                )
+                assert cdp.runtime_exceptions == [], f"浏览器出现未捕获异常：{cdp.runtime_exceptions}"
+                unexpected_console_errors = [
+                    entry
+                    for entry in cdp.console_errors
+                    if not (
+                        entry.get("source") == "network"
+                        and "/api/models/switch" in str(entry.get("url") or "")
+                        and "400" in str(entry.get("text") or "")
+                    )
+                ]
+                assert unexpected_console_errors == [], f"浏览器出现非预期 console.error：{unexpected_console_errors}"
+        finally:
+            await runtime.aclose(timeout=5.0)
+
+    assert [t for t in asyncio.all_tasks() if t.get_name() == "my-helper-watchman-service" and not t.done()] == []
     assert chrome_pid is not None
     deadline = time.monotonic() + 3.0
     alive = True

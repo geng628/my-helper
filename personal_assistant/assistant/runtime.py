@@ -72,6 +72,7 @@ class AssistantRuntime:
         enable_watch_probes: bool = False,
         watch_fetch_fn: FeedFetchFn | None = None,
         watch_http_client: AsyncSafeHttpClient | None = None,
+        watch_config_loader: Callable[[], Mapping[str, object] | None] | None = None,
         start_scheduler: bool = True,
         start_watchman: bool = True,
         start_idle_consolidator: bool = True,
@@ -105,9 +106,12 @@ class AssistantRuntime:
         self._idle_consolidate_interval = idle_iv
         self._startup_defer_grace_seconds = grace_sec
         self._clock: Callable[[], float] = clock or time.monotonic
-        self._enable_watch_probes = enable_watch_probes
+        self._enable_watch_probes = bool(enable_watch_probes)
         self._watch_fetch_fn = watch_fetch_fn
         self._watch_http_client = watch_http_client
+        self._watch_config_loader = watch_config_loader
+        self._watchman_lock = asyncio.Lock()
+        self._stopping_watchman_service: WatchmanService | None = None
         self._started = False
         self._closed = False
         self._shutdown_event = asyncio.Event()
@@ -135,13 +139,9 @@ class AssistantRuntime:
             policy=watch_policy,
         )
         self.watchman_service: WatchmanService | None = (
-            WatchmanService(
-                self.watchman_engine,
+            self._build_watchman_service(
                 poll_interval=watch_iv,
-                enable_probes=enable_watch_probes,
-                fetch_fn=watch_fetch_fn,
-                http_client=watch_http_client,
-                log_stream=self._log_stream,
+                enable_probes=self._enable_watch_probes,
             )
             if watch_iv > 0.0
             else None
@@ -153,6 +153,157 @@ class AssistantRuntime:
         # 接入 Pipe B 故障关闭入站鉴权守卫、全部核心总线事件处理器与定时任务变更唤醒钩子
         self._wire_bus_handlers()
         self.app.set_schedule_change_hook(self._on_schedule_changed)
+
+    # 构造绑定共享 WatchmanEngine 的值班周期巡检服务实例（供初始化、启动回滚与热重载单源复用）
+    def _build_watchman_service(
+        self,
+        *,
+        poll_interval: float,
+        enable_probes: bool,
+    ) -> WatchmanService:
+        return WatchmanService(
+            self.watchman_engine,
+            poll_interval=poll_interval,
+            enable_probes=enable_probes,
+            fetch_fn=self._watch_fetch_fn,
+            http_client=self._watch_http_client,
+            log_stream=self._log_stream,
+        )
+
+    # 返回当前值班引擎策略与周期巡检服务的实时只读运行态快照
+    def watchman_status_snapshot(self) -> dict[str, object]:
+        policy = self.watchman_engine.policy
+        return {
+            "running": bool(self.watchman_service is not None and self.watchman_service.is_running),
+            "enabled": self._watch_interval > 0.0,
+            "watch_interval": self._watch_interval,
+            "daily_review_time": policy.daily_review_time,
+            "watch_max_wakes": policy.max_wakes_per_day,
+            "quiet_start_hour": policy.quiet_start_hour,
+            "quiet_end_hour": policy.quiet_end_hour,
+            "max_events_per_tick": policy.max_events_per_tick,
+            "enable_watch_probes": self._enable_watch_probes,
+        }
+
+    # 真热重载值班策略与周期巡检服务：锁外仅校验显式参数，锁内基于最新运行态合并防并发丢更新，跨 await 复核停机标志防双任务与停机竞态
+    async def reconfigure_watchman(
+        self,
+        *,
+        watch_interval: float | None = None,
+        policy: WatchmanPolicy | None = None,
+        daily_review_time: str | None = None,
+        watch_max_wakes: int | None = None,
+        enable_watch_probes: bool | None = None,
+        timeout: float = 5.0,
+        emit_event: bool = True,
+    ) -> dict[str, object]:
+        valid_timeout = require_non_negative_float(timeout, "timeout")
+        explicit_interval = (
+            require_non_negative_float(watch_interval, "watch_interval")
+            if watch_interval is not None
+            else None
+        )
+        if enable_watch_probes is not None and not isinstance(enable_watch_probes, bool):
+            raise ValueError("enable_watch_probes 必须是布尔值。")
+        if policy is not None and not isinstance(policy, WatchmanPolicy):
+            raise ValueError("policy 必须是 WatchmanPolicy 实例。")
+        if daily_review_time is not None and not isinstance(daily_review_time, str):
+            raise ValueError("daily_review_time 必须是字符串。")
+        # 锁外预校验显式传入的策略覆盖项（不读取当前可变态，杜绝并发部分更新发生 Lost Update）
+        if watch_max_wakes is not None or daily_review_time is not None:
+            WatchmanPolicy(
+                max_wakes_per_day=watch_max_wakes if watch_max_wakes is not None else 0,
+                daily_review_time=daily_review_time if daily_review_time is not None else "",
+            )
+
+        async with self._watchman_lock:
+            if self._closed:
+                raise RuntimeError("AssistantRuntime 已关闭，无法热重载值班配置。")
+
+            next_interval = (
+                explicit_interval if explicit_interval is not None else self._watch_interval
+            )
+            next_probes = (
+                enable_watch_probes
+                if enable_watch_probes is not None
+                else self._enable_watch_probes
+            )
+            base_policy = policy if policy is not None else self.watchman_engine.policy
+            next_policy = WatchmanPolicy(
+                max_wakes_per_day=(
+                    watch_max_wakes
+                    if watch_max_wakes is not None
+                    else base_policy.max_wakes_per_day
+                ),
+                quiet_start_hour=base_policy.quiet_start_hour,
+                quiet_end_hour=base_policy.quiet_end_hour,
+                max_events_per_tick=base_policy.max_events_per_tick,
+                daily_review_time=(
+                    daily_review_time
+                    if daily_review_time is not None
+                    else base_policy.daily_review_time
+                ),
+            )
+
+            if next_interval <= 0.0:
+                old_service = self.watchman_service
+                self.watchman_service = None
+                self.watchman_engine.policy = next_policy
+                self._watch_interval = 0.0
+                self._enable_watch_probes = next_probes
+                self._start_watchman = False
+                if old_service is not None:
+                    self._stopping_watchman_service = old_service
+                    try:
+                        await old_service.aclose(timeout=valid_timeout)
+                    finally:
+                        if self._stopping_watchman_service is old_service:
+                            self._stopping_watchman_service = None
+            else:
+                current = self.watchman_service
+                same_service_ok = (
+                    current is not None
+                    and current.poll_interval == next_interval
+                    and current.enable_probes == next_probes
+                    and (not self._started or current.is_running)
+                )
+                if same_service_ok and current is not None:
+                    self.watchman_engine.policy = next_policy
+                    self._watch_interval = next_interval
+                    self._enable_watch_probes = next_probes
+                    self._start_watchman = True
+                    if current.is_running:
+                        current.wake()
+                else:
+                    old_service = self.watchman_service
+                    self.watchman_service = None
+                    if old_service is not None:
+                        self._stopping_watchman_service = old_service
+                        try:
+                            await old_service.aclose(timeout=valid_timeout)
+                        finally:
+                            if self._stopping_watchman_service is old_service:
+                                self._stopping_watchman_service = None
+                    # 跨 await 后复核停机标志，彻底杜绝并发 aclose() 后拉起孤儿巡检任务
+                    if self._closed:
+                        raise RuntimeError("AssistantRuntime 已关闭，无法热重载值班配置。")
+                    new_service = self._build_watchman_service(
+                        poll_interval=next_interval,
+                        enable_probes=next_probes,
+                    )
+                    self.watchman_engine.policy = next_policy
+                    self._watch_interval = next_interval
+                    self._enable_watch_probes = next_probes
+                    self._start_watchman = True
+                    self.watchman_service = new_service
+                    if self._started:
+                        new_service.start()
+
+            snapshot = self.watchman_status_snapshot()
+
+        if emit_event and not self._closed and not self.bus.closed:
+            await self.bus.publish(StateChanged(scope="watch", detail="reconfigured"))
+        return snapshot
 
     # 构造后台空闲记忆沉淀周期巡检循环（复用 AsyncPeriodicLoop 统一异常脱敏隔离与零延迟停机）
     def _build_idle_consolidator_loop(self) -> AsyncPeriodicLoop:
@@ -498,7 +649,7 @@ class AssistantRuntime:
                 )
             )
 
-    # 配置热重载事件处理器：按作用域刷新模型、唤醒值班或广播通道状态失效
+    # 配置热重载事件处理器：按作用域刷新模型、热重载/唤醒值班或广播通道状态失效
     async def _on_config_reload(self, event: BaseEvent) -> None:
         if not isinstance(event, ConfigReloadRequested) or self._closed:
             return
@@ -507,7 +658,40 @@ class AssistantRuntime:
             if not self.bus.closed:
                 await self.bus.publish(StateChanged(scope="models", detail=event.target or "reload"))
         elif event.scope == "watch":
-            if self.watchman_service is not None:
+            reconfigured = False
+            if self._watch_config_loader is not None:
+                try:
+                    raw_cfg = self._watch_config_loader()
+                    if isinstance(raw_cfg, Mapping):
+                        raw_interval = raw_cfg.get("watch_interval")
+                        raw_review = raw_cfg.get("daily_review_time")
+                        raw_wakes = raw_cfg.get("watch_max_wakes")
+                        raw_probes = raw_cfg.get("enable_watch_probes")
+                        raw_policy = raw_cfg.get("policy")
+                        await self.reconfigure_watchman(
+                            watch_interval=(
+                                float(raw_interval)
+                                if isinstance(raw_interval, (int, float))
+                                and not isinstance(raw_interval, bool)
+                                else None
+                            ),
+                            policy=raw_policy if isinstance(raw_policy, WatchmanPolicy) else None,
+                            daily_review_time=raw_review if isinstance(raw_review, str) else None,
+                            watch_max_wakes=(
+                                raw_wakes
+                                if isinstance(raw_wakes, int) and not isinstance(raw_wakes, bool)
+                                else None
+                            ),
+                            enable_watch_probes=(
+                                raw_probes if isinstance(raw_probes, bool) else None
+                            ),
+                            emit_event=False,
+                        )
+                        reconfigured = True
+                except Exception as exc:  # noqa: BLE001
+                    safe = self.bus.redactor.redact_text(f"{type(exc).__name__}: {exc}")
+                    self._log_stream.write(f"[AssistantRuntime] 值班配置热重载失败，已保留原运行态：{safe}\n")
+            if not reconfigured and self.watchman_service is not None:
                 self.watchman_service.wake()
             if not self.bus.closed:
                 await self.bus.publish(StateChanged(scope="watch", detail="reload"))
@@ -574,18 +758,20 @@ class AssistantRuntime:
         if self.idle_consolidator_loop is not None:
             self.idle_consolidator_loop.wake()
 
-    # 返回运行时脱敏聚合状态快照（复用 app.runtime_status_snapshot 并补充周期服务运行态）
+    # 返回运行时脱敏聚合状态快照（复用 app.runtime_status_snapshot 并补充周期服务与值班策略实时运行态）
     async def status_snapshot(self) -> dict[str, object]:
         base = await self.app.runtime_status_snapshot()
+        watchman_snap = self.watchman_status_snapshot()
         base["runtime"] = {
             "running": self.is_running,
             "scheduler_running": self.scheduler_service.is_running,
-            "watchman_running": bool(self.watchman_service and self.watchman_service.is_running),
+            "watchman_running": bool(watchman_snap["running"]),
             "idle_consolidator_running": bool(
                 self.idle_consolidator_loop and self.idle_consolidator_loop.is_running
             ),
             "channels_count": len(self.channels.list_channels()),
         }
+        base["watchman"] = watchman_snap
         return base
 
     # 启动全部已注册通道与周期主动服务，并按需安装原生 SIGINT/SIGTERM 停机信号（中途异常自动逆序回滚）
@@ -617,13 +803,9 @@ class AssistantRuntime:
                 self.idle_consolidator_loop = self._build_idle_consolidator_loop()
             if started_watchman and self.watchman_service is not None:
                 await self.watchman_service.aclose(timeout=2.0)
-                self.watchman_service = WatchmanService(
-                    self.watchman_engine,
+                self.watchman_service = self._build_watchman_service(
                     poll_interval=self._watch_interval,
                     enable_probes=self._enable_watch_probes,
-                    fetch_fn=self._watch_fetch_fn,
-                    http_client=self._watch_http_client,
-                    log_stream=self._log_stream,
                 )
             if started_scheduler:
                 await self.scheduler_service.aclose(timeout=2.0)
@@ -662,6 +844,8 @@ class AssistantRuntime:
             self.idle_consolidator_loop.request_stop()
         if self.watchman_service is not None:
             self.watchman_service.request_stop()
+        if self._stopping_watchman_service is not None:
+            self._stopping_watchman_service.request_stop()
         self.scheduler_service.request_stop()
 
         if self._shutdown_tasks:
@@ -677,8 +861,23 @@ class AssistantRuntime:
 
         if self.idle_consolidator_loop is not None:
             await self.idle_consolidator_loop.aclose(timeout=valid_timeout)
-        if self.watchman_service is not None:
-            await self.watchman_service.aclose(timeout=valid_timeout)
+        # 在有界超时内等待在途 reconfigure_watchman 释放锁并彻底停稳当前/停机中的 WatchmanService，杜绝提前返回留活任务
+        watchman_deadline = time.monotonic() + valid_timeout
+        lock_acquired = False
+        try:
+            await asyncio.wait_for(self._watchman_lock.acquire(), timeout=valid_timeout)
+            lock_acquired = True
+        except TimeoutError:
+            lock_acquired = False
+        try:
+            for candidate in (self._stopping_watchman_service, self.watchman_service):
+                if candidate is None:
+                    continue
+                rem = max(0.0, watchman_deadline - time.monotonic())
+                await candidate.aclose(timeout=rem)
+        finally:
+            if lock_acquired:
+                self._watchman_lock.release()
         await self.scheduler_service.aclose(timeout=valid_timeout)
 
         await self.channels.stop_all()

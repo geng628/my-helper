@@ -604,14 +604,14 @@ async def test_tools_config_and_app_dual_model_consolidator_slot_and_reload(
         assert isinstance(app_dsl.llm, ModelClient) and app_dsl.llm.model == "deepseek-chat"
         assert isinstance(app_dsl.consolidator.llm, ModelClient) and app_dsl.consolidator.llm.model == "qwen-plus"
 
-        # reload_llm(consolidator_model="") 可清空显式覆盖；configure_model() 切单模型时同样必须清空残留槽位
+        # reload_llm(consolidator_model="") 可清空显式覆盖；configure_model() 更新单模型时清空临时覆盖并无损保留文件 consolidator 槽位
         app_dsl.reload_llm(consolidator_model="")
         assert app_dsl._consolidator_model is None
-        app_dsl.reload_llm(consolidator_model="qwen")
-        assert isinstance(app_dsl.consolidator.llm, ModelClient) and app_dsl.consolidator.llm.model == "qwen-plus"
+        app_dsl.reload_llm(consolidator_model="deepseek")
+        assert isinstance(app_dsl.consolidator.llm, ModelClient) and app_dsl.consolidator.llm.model == "deepseek-chat"
         app_dsl.configure_model(preset="deepseek", api_key="sk-single-reset")
         assert app_dsl._consolidator_model is None
-        assert app_dsl.consolidator.llm is app_dsl.llm
+        assert isinstance(app_dsl.consolidator.llm, ModelClient) and app_dsl.consolidator.llm.model == "qwen-plus"
     finally:
         await app_dsl.aclose()
 
@@ -804,7 +804,7 @@ async def test_watch_model_role_wiring_reload_and_configure_model_reset(
     finally:
         await tc.plugin_manager.terminate_all()
 
-    # 2) AssistantApp 初始化与 reload_llm 热切换，以及 configure_model 覆盖单模型时清空 _watch_model 不报错、不裂脑
+    # 2) AssistantApp 初始化与 reload_llm 热切换，以及 configure_model 更新单模型时清空临时 _watch_model 覆盖并保留文件 watch 槽位
     app = await AssistantApp.create(
         data_root=tmp_path / "data",
         config_path=tools_json,
@@ -818,16 +818,17 @@ async def test_watch_model_role_wiring_reload_and_configure_model_reset(
         app.reload_llm(model_name="deepseek", watch_model="deepseek")
         assert isinstance(app.watch_llm, ModelClient) and app.watch_llm.profile.model == "deepseek-chat"
 
-        app.reload_llm(watch_model="qwen")
-        assert isinstance(app.watch_llm, ModelClient) and "qwen" in app.watch_llm.profile.model
+        app.reload_llm(watch_model="deepseek")
+        assert isinstance(app.watch_llm, ModelClient) and app.watch_llm.profile.model == "deepseek-chat"
         app.configure_model(preset="deepseek", api_key="sk-new-only")
         assert isinstance(app.llm, ModelClient) and app.llm.profile.model == "deepseek-chat"
-        assert isinstance(app.watch_llm, ModelClient) and app.watch_llm.profile.model == "deepseek-chat"
+        assert isinstance(app.watch_llm, ModelClient) and "qwen" in app.watch_llm.profile.model
         assert app._watch_model is None
     finally:
         await app.aclose()
 
-    # 3) 当自定义 consolidator_llm 且未自定义 watch_llm 时，reload_llm 保持 watch_llm 回退到自定义 consolidator_llm
+    # 3) 当自定义 consolidator_llm 且文件未声明 watch 槽位时，reload_llm 保持 watch_llm 回退到自定义 consolidator_llm
+    (cfg_dir / "models.dsl").write_text("use deepseek sk-new-only\n", encoding="utf-8")
     custom_cons = NoopModelClient()
     app2 = await AssistantApp.create(
         data_root=tmp_path / "data2",
