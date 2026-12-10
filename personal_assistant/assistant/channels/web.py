@@ -39,6 +39,8 @@ from personal_assistant.assistant.attachments import (
 from personal_assistant.assistant.channels import (
     ChannelCapabilities,
     ChannelRegistry,
+    matches_chat_namespace,
+    split_chat_namespace,
 )
 from personal_assistant.assistant.channels.telegram_config import (
     DEFAULT_TELEGRAM_API_BASE,
@@ -111,6 +113,10 @@ _MAX_TG_PROBE_JSON_BYTES = 16 * 1024 * 1024
 _MAX_TG_PROBE_ERR_BYTES = 64 * 1024
 _MAX_USAGE_DAYS = 36500
 _MAX_USAGE_LIMIT = 100
+_DEFAULT_HISTORY_LIMIT = 40
+_MAX_HISTORY_LIMIT = 100
+_SQLITE_MAX_INT64 = (1 << 63) - 1
+WEB_CHAT_PREFIXES: tuple[str, ...] = ("web", "web-", "default")
 _MAX_WATCH_DAY_EVENTS = 50
 _MAX_WATCH_EVENT_TEXT_CHARS = 300
 _MAX_WATCH_LOG_ENTRIES = 200
@@ -163,11 +169,9 @@ __all__ = [
 ]
 
 
-# 判断会话标识是否属于本机单人拥有者的网页本地会话（仅放行 web / web-* / default，严禁放行未授权外部通道）
+# 判断会话标识是否属于本机单人拥有者的网页本地会话（单源复用 channels.matches_chat_namespace，严禁放行未授权外部通道）
 def is_local_owner_chat_id(chat_id: str) -> bool:
-    if not isinstance(chat_id, str) or chat_id != chat_id.strip():
-        return False
-    return chat_id in {"web", "default"} or (chat_id.startswith("web-") and len(chat_id) > 4)
+    return matches_chat_namespace(chat_id, WEB_CHAT_PREFIXES)
 
 
 # 校验外链 URL 仅放行安全单行 http/https 链接，非安全协议或含控制符一律降级为空串
@@ -1345,7 +1349,7 @@ class _SecurityBoundaryASGI:
 # 单线程全异步 Starlette + Uvicorn 网页通道适配器（实现 ChannelAdapter，零线程与零死锁优雅停机）
 class WebChannel:
     channel_id: str = "web"
-    chat_prefixes: tuple[str, ...] = ("web", "web-", "default")
+    chat_prefixes: tuple[str, ...] = WEB_CHAT_PREFIXES
     mirrors_proactive_to_peers: bool = True
     receives_proactive_mirror: bool = False
     is_opaque: bool = False
@@ -1458,9 +1462,9 @@ class WebChannel:
     def auth_required(self) -> bool:
         return self._auth_required
 
-    # 判断指定会话是否属于网页本地主控命名空间（web / web-* / default）
+    # 判断指定会话是否属于网页本地主控命名空间（与 _handle_sessions 共享 self.chat_prefixes 单源定义）
     def owns(self, chat_id: str) -> bool:
-        return is_local_owner_chat_id(chat_id)
+        return matches_chat_namespace(chat_id, self.chat_prefixes)
 
     # 判断网页通道当前是否处于运行就绪状态
     def is_ready(self) -> bool:
@@ -2111,7 +2115,7 @@ class WebChannel:
             )
         return self._json_response(200, result)
 
-    # 动态按 ChannelRegistry 不透明通道前缀过滤并返回本地网页历史会话列表（零硬编码通道名）
+    # 按本通道命名空间单源白名单在 SQL 层过滤并返回本地网页历史会话列表（零非网页会话泄漏、零硬编码通道名）
     async def _handle_sessions(self, request: Request) -> Response:
         raw_limit = (request.query_params.get("limit") or "50").strip()
         try:
@@ -2120,19 +2124,50 @@ class WebChannel:
             return self._json_response(400, {"error": "limit 必须是正整数。"})
         if limit <= 0:
             return self._json_response(400, {"error": "limit 必须是正整数。"})
+        include_exact, include_prefixes = split_chat_namespace(self.chat_prefixes)
         opaque_prefixes = self._runtime.channels.opaque_chat_prefixes()
         sessions = await self._app.state.list_sessions(
             limit=min(limit, 100),
             exclude_prefixes=opaque_prefixes,
+            include_exact=include_exact,
+            include_prefixes=include_prefixes,
         )
-        return self._json_response(200, {"sessions": sessions})
+        owned_sessions = [item for item in sessions if self.owns(str(item.get("chat_id") or ""))]
+        return self._json_response(200, {"sessions": owned_sessions})
 
-    # 返回指定本地网页会话的上下文摘要、历史消息及单次批量关联的持久化回合轨迹（拦截非本通道归属会话）
+    # 返回指定本地网页会话的上下文摘要、穿越压缩游标的分页历史消息及单次批量关联的持久化回合轨迹（拦截非本通道归属会话）
     async def _handle_history(self, request: Request) -> Response:
         chat_id = (request.query_params.get("chat_id") or "web").strip() or "web"
         if not self.owns(chat_id):
             return self._json_response(403, {"error": f"拒绝访问非本地网页会话：{chat_id!r}"})
-        compaction, msgs = await self._app.state.get_context_snapshot(chat_id, limit=40)
+
+        raw_limit = (request.query_params.get("limit") or "").strip()
+        if not raw_limit:
+            limit = _DEFAULT_HISTORY_LIMIT
+        else:
+            try:
+                limit = int(raw_limit)
+            except ValueError:
+                return self._json_response(400, {"error": "limit 必须是正整数。"})
+            if limit <= 0:
+                return self._json_response(400, {"error": "limit 必须是正整数。"})
+        limit = min(limit, _MAX_HISTORY_LIMIT)
+
+        raw_before = (request.query_params.get("before_id") or "").strip()
+        before_id: int | None = None
+        if raw_before:
+            try:
+                before_id = int(raw_before)
+            except ValueError:
+                return self._json_response(400, {"error": "before_id 必须是正整数。"})
+            if before_id <= 0 or before_id > _SQLITE_MAX_INT64:
+                return self._json_response(400, {"error": "before_id 必须是有效的正整数。"})
+
+        compaction, msgs, has_more = await self._app.state.get_history_page(
+            chat_id,
+            before_id=before_id,
+            limit=limit,
+        )
         assistant_ids = [
             mid
             for msg in msgs
@@ -2156,16 +2191,24 @@ class WebChannel:
                     item["trace"] = traces[mid]
                 enriched.append(item)
             msgs = enriched
+        next_before_id: int | None = None
+        if has_more and msgs:
+            first_id = msgs[0].get("id")
+            if isinstance(first_id, int) and not isinstance(first_id, bool) and first_id > 0:
+                next_before_id = first_id
         return self._json_response(
             200,
             {
                 "chat_id": chat_id,
                 "summary": compaction.get("summary") or "",
+                "compacted_until_id": int(str(compaction.get("compacted_until_id") or 0)),
                 "messages": msgs,
+                "has_more": has_more,
+                "next_before_id": next_before_id,
             },
         )
 
-    # 按会话归属与不透明通道前缀净化单条持久化轨迹：本地保留脱敏工具步，外部擦除 chat_id 并仅留工具元数据白名单
+    # 按会话归属与不透明通道前缀净化单条持久化轨迹：本地保留脱敏工具步与出站文件，外部擦除 chat_id、清空文件并仅留工具元数据白名单
     def _sanitize_usage_trace(
         self,
         trace: Mapping[str, object],
@@ -2176,12 +2219,15 @@ class WebChannel:
         raw_chat_id = str(item.get("chat_id") or "")
         raw_tools = item.get("tool_calls")
         steps = raw_tools if isinstance(raw_tools, list) else []
+        raw_files = item.get("files")
+        files_list = raw_files if isinstance(raw_files, list) else []
         is_local = self.owns(raw_chat_id) and not any(
             prefix and raw_chat_id.startswith(prefix) for prefix in opaque_prefixes
         )
         if is_local:
             item["channel_scope"] = "local"
             item["tool_calls"] = [dict(step) for step in steps if isinstance(step, Mapping)]
+            item["files"] = [dict(entry) for entry in files_list if isinstance(entry, Mapping)]
             return item
 
         redactor = self._runtime.bus.redactor.redact_text
@@ -2205,6 +2251,7 @@ class WebChannel:
                 }
             )
         item["tool_calls"] = safe_steps
+        item["files"] = []
         return item
 
     # GET /api/usage：返回指定时间窗口内的持久化用量汇总、按模型分组与经隐私闸门净化后的近期回合轨迹

@@ -1821,3 +1821,421 @@ async def test_real_headless_chromium_watch_panel_transparency_and_xss(
             break
         await asyncio.sleep(0.05)
     assert not alive, f"无头 Chrome 进程 PID={chrome_pid} 泄漏存活"
+
+
+# 构造携带 reasoning_content 思考流与文本的 OpenAI SSE 响应帧
+def _sse_thinking_and_text(
+    thinking: str,
+    text: str,
+    *,
+    prompt_tokens: int = 800,
+    cached_tokens: int = 400,
+    completion_tokens: int = 50,
+) -> bytes:
+    frames = [
+        {"choices": [{"index": 0, "delta": {"role": "assistant", "reasoning_content": thinking}, "finish_reason": None}]},
+        {"choices": [{"index": 0, "delta": {"content": text}, "finish_reason": None}]},
+        {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+        {
+            "choices": [],
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "prompt_tokens_details": {"cached_tokens": cached_tokens},
+            },
+        },
+    ]
+    return ("".join(f"data: {json.dumps(f, ensure_ascii=False)}\n\n" for f in frames) + "data: [DONE]\n\n").encode(
+        "utf-8"
+    )
+
+
+# 真实无头 Chromium 端到端验证（Issue #202）：侧栏零非网页泄漏、跨 compacted_until_id 分页与滚动保持、折叠摘要分割条、SSE 竞态不冲刷思考/文件卡片、刷新与切会话保留 send_file 卡片且 0 报错
+async def test_real_headless_chromium_session_pagination_send_file_and_sse_race(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    chrome_bin = _require_or_skip_chrome()
+    for env_key in (
+        "LLM_MODE",
+        "LLM_API_KEY",
+        "TELEGRAM_BOT_TOKEN",
+        "TELEGRAM_ALLOWED_CHAT_ID",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ):
+        monkeypatch.delenv(env_key, raising=False)
+
+    api_key = "sk-issue202-e2e-secret"
+    stream_started = asyncio.Event()
+    release_stream = asyncio.Event()
+
+    # 回环 OpenAI SSE 服务：收到“回传复习笔记”时先调 send_file，再吐出带 reasoning_content 思考流与正文回复（受门控以便验证流中并发主动消息）
+    async def _mock_openai_issue202(request: Request) -> Response:
+        if request.headers.get("authorization", "") != f"Bearer {api_key}":
+            return JSONResponse({"error": {"message": "Unauthorized"}}, status_code=401)
+        body = json.loads((await request.body()).decode("utf-8") or "{}")
+        msgs = body.get("messages") or []
+        last_user_idx = max(i for i, m in enumerate(msgs) if m.get("role") == "user")
+        last_user = str(msgs[last_user_idx].get("content") or "")
+        turn_tools = [m for m in msgs[last_user_idx + 1 :] if m.get("role") == "tool"]
+
+        if "回传复习笔记" in last_user:
+            if not turn_tools:
+                stream_started.set()
+                await asyncio.wait_for(release_stream.wait(), timeout=8.0)
+                return Response(
+                    content=_sse_tool_call(
+                        "call_send_file_202",
+                        "send_file",
+                        {"path": "reports/review_notes.md", "caption": "本轮导出的复习笔记"},
+                    ),
+                    media_type="text/event-stream",
+                )
+            return Response(
+                content=_sse_thinking_and_text(
+                    "先确认文件已通过 send_file 回传，再给用户简短说明。",
+                    "已把复习笔记文件卡片发给你了，刷新页面也会保留。",
+                ),
+                media_type="text/event-stream",
+            )
+        return Response(content=_sse_text_with_cache("收到。"), media_type="text/event-stream")
+
+    openai_asgi = Starlette(routes=[Route("/v1/chat/completions", _mock_openai_issue202, methods=["POST"])])
+
+    chrome_pid: int | None = None
+    async with _run_loopback_asgi(openai_asgi, name="issue202-openai") as openai_origin:
+        data_root = tmp_path / "data"
+        ws_reports = data_root / "workspace" / "reports"
+        ws_reports.mkdir(parents=True, exist_ok=True)
+        (ws_reports / "review_notes.md").write_text("# 期中复习笔记\n- SQLite WAL\n", encoding="utf-8")
+        (ws_reports / "archive_brief.txt").write_text("归档简报正文\n", encoding="utf-8")
+
+        user_cfg_dir = data_root / "config"
+        user_cfg_dir.mkdir(parents=True, exist_ok=True)
+        (user_cfg_dir / "models.dsl").write_text(
+            f'model issue202_llm {{\n'
+            f'  api       openai-reasoning\n'
+            f'  base_url  "{openai_origin}/v1"\n'
+            f'  model     "issue202-e2e-model"\n'
+            f'  api_key   "{api_key}"\n'
+            f'  reasoning medium\n'
+            f'}}\n'
+            f'default issue202_llm\n',
+            encoding="utf-8",
+        )
+
+        app = await build_app(
+            data_root=data_root,
+            config_root=REPO_ROOT / "config",
+            user_config_dir=user_cfg_dir,
+            project_root=REPO_ROOT,
+            auto_consolidate=False,
+            auto_compact=False,
+        )
+        auth_store = WebAuthStore(app.data_root)
+        runtime = AssistantRuntime(
+            app,
+            start_scheduler=False,
+            start_watchman=False,
+            start_idle_consolidator=False,
+        )
+        web = WebChannel(runtime, host="127.0.0.1", port=0, auth_store=auth_store)
+        runtime.register_channel(web)
+
+        # 纯网页模式（不注册 CLI / Telegram）：预置 55 个非网页会话 + 2 个网页会话
+        await app.state.append_turn("cli", "终端泄露探针", "终端回复", created_at="2026-12-10T09:00:00+08:00")
+        for idx in range(55):
+            await app.state.append_turn(
+                f"telegram:{91000 + idx}",
+                f"未注册电报会话 {idx}",
+                "电报回复",
+                created_at=f"2026-12-10T10:{idx:02d}:00+08:00",
+            )
+        await app.state.append_turn("web-second", "第二个网页会话", "第二会话回复", created_at="2026-12-09T09:00:00+08:00")
+
+        # 在 web 会话预置 25 轮（50 条消息）：第 1 轮带归档文件卡片，前 8 轮（16 条）设置压缩游标与带 XSS 探针的摘要
+        web_msg_ids: list[int] = []
+        for idx in range(1, 26):
+            trace_payload: dict[str, object] = {
+                "model": "issue202-e2e-model",
+                "llm_calls": 1,
+                "prompt_tokens": 200 + idx,
+                "cached_tokens": 100,
+                "completion_tokens": 20,
+                "total_ms": 60.0,
+                "llm_ms": 60.0,
+                "tool_ms": 0.0,
+                "tool_calls": [],
+                "files": (
+                    [
+                        {
+                            "rel_path": "reports/archive_brief.txt",
+                            "filename": "archive_brief.txt",
+                            "kind": "file",
+                            "media_type": "text/plain",
+                            "size_bytes": 19,
+                            "caption": "第 1 轮归档附件",
+                        }
+                    ]
+                    if idx == 1
+                    else []
+                ),
+            }
+            u_id, a_id = await app.state.append_turn(
+                "web",
+                f"第 {idx} 轮历史提问",
+                f"第 {idx} 轮历史答复",
+                created_at=f"2026-12-09T11:{idx:02d}:00+08:00",
+                trace=trace_payload,
+            )
+            web_msg_ids.extend((u_id, a_id))
+        compacted_cursor = web_msg_ids[15]  # 第 16 条消息（第 8 轮 assistant）
+        await app.state.save_compaction(
+            "web",
+            '前 8 轮讨论了事件循环与存储边界。<img src=x onerror="window.__summary_xss=1">',
+            compacted_cursor,
+        )
+
+        try:
+            await runtime.start()
+            login_url = auth_store.build_login_url(web.base_url)
+
+            async with _launch_headless_chrome(chrome_bin, tmp_path / "chrome-issue202-profile") as (cdp, proc):
+                chrome_pid = proc.pid
+                await cdp.send("Page.navigate", {"url": login_url})
+                await cdp.wait_for_js(
+                    "Boolean(document.getElementById('loginOverlay') && "
+                    "!document.getElementById('loginOverlay').classList.contains('open') && "
+                    "typeof liveEventsHasConnectedOnce !== 'undefined' && liveEventsHasConnectedOnce === true && "
+                    "document.querySelectorAll('#chat .msg').length === 40 && "
+                    "document.getElementById('btnLoadMoreHistory'))",
+                    timeout=10.0,
+                    desc="登录并加载首屏 40 条历史、摘要分割条与加载更早按钮",
+                )
+
+                # 1) 验证侧栏仅含合法网页会话，摘要为独立折叠分割条（非助手气泡）且 0 XSS
+                init_state = await cdp.eval_js(
+                    """(() => {
+                      const sessIds = Array.from(document.querySelectorAll('#sessionList .session-row'))
+                        .map(el => el.getAttribute('data-chat-id'));
+                      const divider = document.querySelector('#chat details.history-summary-divider');
+                      const chatChildren = Array.from(document.getElementById('chat').children);
+                      const divIdx = divider ? chatChildren.indexOf(divider) : -1;
+                      const prevId = divIdx > 0 ? Number(chatChildren[divIdx - 1].getAttribute('data-msg-id') || 0) : 0;
+                      const nextId = divIdx >= 0 && divIdx + 1 < chatChildren.length
+                        ? Number(chatChildren[divIdx + 1].getAttribute('data-msg-id') || 0) : 0;
+                      const fakeBubbleSummary = Array.from(document.querySelectorAll('#chat .msg.assistant'))
+                        .some(el => (el.textContent || '').includes('【前情摘要】'));
+                      return {
+                        sessIds,
+                        hasDivider: Boolean(divider),
+                        dividerIsMsg: Boolean(divider && divider.classList.contains('msg')),
+                        dividerBody: divider ? (divider.textContent || '') : '',
+                        prevId,
+                        nextId,
+                        fakeBubbleSummary,
+                        summaryXss: typeof window.__summary_xss !== 'undefined',
+                        loadMoreVisible: Boolean(document.getElementById('btnLoadMoreHistory')),
+                      };
+                    })()""",
+                    await_promise=False,
+                )
+                assert isinstance(init_state, dict)
+                assert set(init_state["sessIds"]) == {"web", "web-second"}
+                assert init_state["hasDivider"] is True
+                assert init_state["dividerIsMsg"] is False
+                assert init_state["fakeBubbleSummary"] is False
+                assert init_state["summaryXss"] is False
+                assert "前 8 轮讨论了事件循环与存储边界" in str(init_state["dividerBody"])
+                assert init_state["prevId"] == compacted_cursor
+                assert init_state["nextId"] == web_msg_ids[16]
+                assert init_state["loadMoreVisible"] is True
+
+                # 2) 点击「加载更早消息」：穿越 compacted_until_id 预置全部 50 条、恢复第 1 轮文件卡片并保持滚动位置
+                before_load = await cdp.eval_js(
+                    """(() => {
+                      const chat = document.getElementById('chat');
+                      chat.scrollTop = 120;
+                      return { prevScrollHeight: chat.scrollHeight, prevScrollTop: chat.scrollTop };
+                    })()""",
+                    await_promise=False,
+                )
+                assert isinstance(before_load, dict)
+                await cdp.eval_js("document.getElementById('btnLoadMoreHistory').click(); true;", await_promise=False)
+                await cdp.wait_for_js(
+                    "document.querySelectorAll('#chat .msg').length === 50 && "
+                    "!document.getElementById('btnLoadMoreHistory') && "
+                    "document.getElementById('chat').textContent.includes('第 1 轮历史提问')",
+                    timeout=8.0,
+                    desc="点击加载更早消息后补齐全部 50 条并隐藏按钮",
+                )
+                after_load = await cdp.eval_js(
+                    """(() => {
+                      const chat = document.getElementById('chat');
+                      const ids = Array.from(chat.querySelectorAll('.msg')).map(el => Number(el.getAttribute('data-msg-id') || 0));
+                      const divider = chat.querySelector('details.history-summary-divider');
+                      const kids = Array.from(chat.children);
+                      const divIdx = divider ? kids.indexOf(divider) : -1;
+                      return {
+                        ids,
+                        scrollHeight: chat.scrollHeight,
+                        scrollTop: chat.scrollTop,
+                        archiveCardText: chat.querySelector('.file-card') ? chat.querySelector('.file-card').textContent : '',
+                        prevId: divIdx > 0 ? Number(kids[divIdx - 1].getAttribute('data-msg-id') || 0) : 0,
+                        nextId: divIdx >= 0 && divIdx + 1 < kids.length ? Number(kids[divIdx + 1].getAttribute('data-msg-id') || 0) : 0,
+                      };
+                    })()""",
+                    await_promise=False,
+                )
+                assert isinstance(after_load, dict)
+                assert after_load["ids"] == web_msg_ids
+                assert "archive_brief.txt" in str(after_load["archiveCardText"])
+                assert after_load["prevId"] == compacted_cursor
+                assert after_load["nextId"] == web_msg_ids[16]
+                expected_delta = int(after_load["scrollHeight"]) - int(before_load["prevScrollHeight"])
+                assert expected_delta > 0
+                assert abs(int(after_load["scrollTop"]) - (int(before_load["prevScrollTop"]) + expected_delta)) <= 4
+
+                # 3) 发起一轮带 thinking + send_file 的流式对话；在 busy===true 期间注入并发主动提醒，随后放行并再触发晚到的 SSE chat_updated / save_compaction 竞态
+                await cdp.eval_js(
+                    """(() => {
+                      const el = document.getElementById('input');
+                      el.value = '请帮我回传复习笔记';
+                      el.dispatchEvent(new Event('input', {bubbles: true}));
+                      document.getElementById('btnSend').click();
+                      return true;
+                    })()""",
+                    await_promise=False,
+                )
+                await asyncio.wait_for(stream_started.wait(), timeout=8.0)
+                during_busy_pro_id = await app.state.append_proactive_message(
+                    "web",
+                    "流中并发主动提醒：会议将于 10 分钟后开始。",
+                )
+                await runtime.bus.publish(
+                    StateChanged(scope="messages", chat_id="web", detail="proactive:during-busy")
+                )
+                await asyncio.sleep(0.2)
+                release_stream.set()
+                await cdp.wait_for_js(
+                    "document.getElementById('btnStop').classList.contains('hidden') && "
+                    "document.getElementById('chat').textContent.includes('已把复习笔记文件卡片发给你了') && "
+                    "document.getElementById('chat').textContent.includes('流中并发主动提醒：会议将于 10 分钟后开始。')",
+                    timeout=12.0,
+                    desc="带 thinking 与 send_file 的流式回合完成并自动补拉流中并发主动提醒",
+                )
+                # 立即模拟晚到的 chat_updated (append_turn) 与后台 save_compaction 事件
+                await runtime.bus.publish(StateChanged(scope="messages", chat_id="web", detail="append_turn"))
+                await runtime.bus.publish(StateChanged(scope="sessions", chat_id="web", detail="save_compaction"))
+                await asyncio.sleep(0.4)
+
+                post_race = await cdp.eval_js(
+                    f"""(() => {{
+                      const chat = document.getElementById('chat');
+                      const thinking = chat.querySelector('details.thinking');
+                      const cards = Array.from(chat.querySelectorAll('.file-card')).map(el => el.textContent || '');
+                      const userTurnMatches = Array.from(chat.querySelectorAll('.msg.user'))
+                        .filter(el => (el.textContent || '').includes('请帮我回传复习笔记')).length;
+                      const ids = Array.from(chat.querySelectorAll('.msg'))
+                        .map(el => Number(el.getAttribute('data-msg-id') || 0));
+                      const proIdx = ids.indexOf({during_busy_pro_id});
+                      const isSortedAsc = ids.every((val, idx) => idx === 0 || val > ids[idx - 1]);
+                      return {{
+                        hasThinking: Boolean(thinking),
+                        thinkingText: thinking ? (thinking.textContent || '') : '',
+                        cards,
+                        userTurnMatches,
+                        proVisibleAndOrdered: proIdx >= 0 && isSortedAsc,
+                        stillHasFirstHistorical: (chat.textContent || '').includes('第 1 轮历史提问'),
+                      }};
+                    }})()""",
+                    await_promise=False,
+                )
+                assert isinstance(post_race, dict)
+                assert post_race["hasThinking"] is True
+                assert "先确认文件已通过 send_file 回传" in str(post_race["thinkingText"])
+                assert any("review_notes.md" in str(c) for c in post_race["cards"])
+                assert post_race["userTurnMatches"] == 1
+                assert post_race["proVisibleAndOrdered"] is True
+                assert post_race["stillHasFirstHistorical"] is True
+
+                # 4) 验证真正新到达的主动消息依然实时增量呈现，且不冲刷已有 thinking DOM
+                await app.state.append_proactive_message("web", "主动推送：请核对复习笔记。")
+                await runtime.bus.publish(
+                    StateChanged(scope="messages", chat_id="web", detail="proactive:issue202")
+                )
+                await cdp.wait_for_js(
+                    "document.getElementById('chat').textContent.includes('主动推送：请核对复习笔记。')",
+                    timeout=8.0,
+                    desc="新主动消息实时到达并渲染",
+                )
+                assert await cdp.eval_js("Boolean(document.querySelector('#chat details.thinking'))", await_promise=False) is True
+
+                # 5) 整页刷新 + 切换会话再切回：send_file 下载卡片、工具轨迹与摘要分割条完整保留
+                await cdp.send("Page.reload", {"ignoreCache": True})
+                await cdp.wait_for_js(
+                    "document.getElementById('chat').textContent.includes('已把复习笔记文件卡片发给你了') && "
+                    "document.querySelectorAll('#chat .file-card').length >= 1 && "
+                    "document.querySelectorAll('#chat details.tools').length >= 1",
+                    timeout=10.0,
+                    desc="刷新页面后完整还原 send_file 卡片与工具轨迹",
+                )
+                reloaded_card = await cdp.eval_js(
+                    """(() => {
+                      const card = Array.from(document.querySelectorAll('#chat .file-card'))
+                        .find(el => (el.textContent || '').includes('review_notes.md'));
+                      const link = card ? card.querySelector('a.file-card-dl') : null;
+                      return {
+                        found: Boolean(card),
+                        href: link ? link.getAttribute('href') : '',
+                        text: card ? (card.textContent || '') : '',
+                      };
+                    })()""",
+                    await_promise=False,
+                )
+                assert isinstance(reloaded_card, dict)
+                assert reloaded_card["found"] is True
+                assert reloaded_card["href"] == "/api/workspace/file?path=reports%2Freview_notes.md"
+                assert "本轮导出的复习笔记" in str(reloaded_card["text"])
+
+                # 切换至 web-second 再切回 web，卡片依旧还原
+                await cdp.eval_js(
+                    "document.querySelector('#sessionList .session-row[data-chat-id=\"web-second\"]').click(); true;",
+                    await_promise=False,
+                )
+                await cdp.wait_for_js(
+                    "document.getElementById('chat').textContent.includes('第二会话回复')",
+                    timeout=8.0,
+                    desc="切换至 web-second",
+                )
+                await cdp.eval_js(
+                    "document.querySelector('#sessionList .session-row[data-chat-id=\"web\"]').click(); true;",
+                    await_promise=False,
+                )
+                await cdp.wait_for_js(
+                    "Array.from(document.querySelectorAll('#chat .file-card')).some(el => (el.textContent || '').includes('review_notes.md'))",
+                    timeout=8.0,
+                    desc="切回 web 会话后仍保留 send_file 卡片",
+                )
+
+                assert cdp.runtime_exceptions == [], f"浏览器出现未捕获异常：{cdp.runtime_exceptions}"
+                assert cdp.console_errors == [], f"浏览器出现 console.error：{cdp.console_errors}"
+        finally:
+            await runtime.aclose(timeout=5.0)
+
+    assert chrome_pid is not None
+    deadline = time.monotonic() + 3.0
+    alive = True
+    while time.monotonic() < deadline:
+        try:
+            os.kill(chrome_pid, 0)
+        except (ProcessLookupError, PermissionError):
+            alive = False
+            break
+        await asyncio.sleep(0.05)
+    assert not alive, f"无头 Chrome 进程 PID={chrome_pid} 泄漏存活"

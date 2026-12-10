@@ -510,6 +510,88 @@
       border-color: var(--ak-rule);
     }
 
+    /* 历史分页加载按钮与压缩前情摘要分割条（纸面书房风格） */
+    .history-load-more {
+      display: flex;
+      justify-content: center;
+      padding: 2px 0 4px;
+    }
+    .history-load-more-btn {
+      padding: 6px 16px;
+      border-radius: 999px;
+      background: var(--ak-editing);
+      border: 1px solid var(--ak-rule-strong);
+      color: var(--ak-ink-2);
+      font-size: 12px;
+      font-weight: 500;
+      transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+    }
+    .history-load-more-btn:hover:not(:disabled) {
+      background: var(--ak-sheet);
+      border-color: var(--ak-primary);
+      color: var(--ak-ink);
+    }
+    .history-summary-divider {
+      width: 100%;
+      border-radius: 12px;
+      background: var(--ak-quiet);
+      border: 1px dashed var(--ak-rule-strong);
+      padding: 8px 13px;
+      font-size: 12.5px;
+      color: var(--ak-ink-2);
+    }
+    .history-summary-divider summary {
+      cursor: pointer;
+      user-select: none;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      color: var(--ak-ink-2);
+      font-weight: 500;
+      list-style: none;
+    }
+    .history-summary-divider summary::-webkit-details-marker {
+      display: none;
+    }
+    .history-summary-badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 7px;
+      border-radius: 999px;
+      background: var(--ak-primary-soft);
+      color: var(--ak-primary);
+      font-size: 11px;
+      font-weight: 500;
+      flex-shrink: 0;
+    }
+    .history-summary-title {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .history-summary-hint {
+      margin-left: auto;
+      font-size: 11px;
+      color: var(--ak-ink-muted);
+      flex-shrink: 0;
+    }
+    .history-summary-divider .history-summary-hint::before {
+      content: "点击展开";
+    }
+    .history-summary-divider[open] .history-summary-hint::before {
+      content: "点击收起";
+    }
+    .history-summary-body {
+      margin-top: 8px;
+      padding-top: 8px;
+      border-top: 1px solid var(--ak-rule);
+      white-space: pre-wrap;
+      word-break: break-word;
+      line-height: 1.62;
+      color: var(--ak-ink-2);
+    }
+
     /* 对话消息流 */
     .msg {
       display: flex;
@@ -2951,6 +3033,9 @@
       if (Array.isArray(trace.tool_calls) && trace.tool_calls.length > 0) {
         extra.toolCalls = trace.tool_calls;
       }
+      if (Array.isArray(trace.files) && trace.files.length > 0) {
+        extra.files = trace.files;
+      }
       if (typeof trace.tool_calls_count === "number" && trace.tool_calls_count > 0) {
         extra.toolCallsCount = trace.tool_calls_count;
       }
@@ -3240,7 +3325,7 @@
         const metaEl = document.createElement("div");
         metaEl.className = "file-card-meta";
         const sizeLabel = formatFileSize(file.size_bytes);
-        const mimeLabel = String(file.media_type || "");
+        const mimeLabel = String(file.media_type || file.mime_type || "");
         metaEl.textContent = [sizeLabel, mimeLabel].filter(Boolean).join(" · ");
         info.appendChild(metaEl);
 
@@ -3572,11 +3657,13 @@
       }
     }
 
-    function appendMessage(role, content, extra = {}) {
-      if (emptyEl) emptyEl.style.display = "none";
+    function buildMessageNode(role, content, extra = {}) {
       const wrap = document.createElement("div");
       wrap.className = `msg ${role}${extra.error ? " error" : ""}`;
       wrap.setAttribute("data-raw-content", String(content || ""));
+      if (typeof extra.messageId === "number" && Number.isFinite(extra.messageId) && extra.messageId > 0) {
+        wrap.setAttribute("data-msg-id", String(extra.messageId));
+      }
 
       let displayContent = String(content || "");
       let userChips = Array.isArray(extra.attachments) ? extra.attachments : [];
@@ -3630,7 +3717,18 @@
       }
 
       renderMetaRow(wrap, extra.cache, extra.consolidationScheduled, extra.compactionScheduled, extra.telemetry, extra.model || "");
+      return wrap;
+    }
 
+    function appendMessage(role, content, extra = {}) {
+      if (emptyEl) emptyEl.style.display = "none";
+      const wrap = buildMessageNode(role, content, extra);
+      if (typeof extra.messageId === "number" && Number.isFinite(extra.messageId) && extra.messageId > 0) {
+        if (typeof loadedMessageIds !== "undefined") loadedMessageIds.add(extra.messageId);
+        if (typeof lastRenderedMessageId !== "undefined" && extra.messageId > lastRenderedMessageId) {
+          lastRenderedMessageId = extra.messageId;
+        }
+      }
       chatEl.appendChild(wrap);
       scrollChatToBottomIfPinned({ force: Boolean(extra.forceScroll) });
       return wrap;
@@ -3929,8 +4027,352 @@
       }
     }
 
-    async function loadHistory({ preserveScroll = false } = {}) {
+    const HISTORY_PAGE_LIMIT = 40;
+    const LOCAL_TURN_ECHO_WINDOW_MS = 3000;
+    let historyRequestSeq = 0;
+    let historyLoadingMore = false;
+    let historyHasMore = false;
+    let historyNextBeforeId = null;
+    let historySummary = "";
+    let historyCompactedUntilId = 0;
+    let loadedMessageIds = new Set();
+    let lastRenderedMessageId = 0;
+    let activeStreamSawAppendEcho = false;
+    let lastCompletedLocalTurn = { chatId: "", messageId: 0, atMs: 0, awaitingEcho: false };
+    let pendingBusyHistorySync = { chatId: "", forceRerender: false };
+
+    function resetHistoryViewState() {
+      historyLoadingMore = false;
+      historyHasMore = false;
+      historyNextBeforeId = null;
+      historySummary = "";
+      historyCompactedUntilId = 0;
+      loadedMessageIds = new Set();
+      lastRenderedMessageId = 0;
+      pendingBusyHistorySync = { chatId: "", forceRerender: false };
+    }
+
+    function findChatChildByClass(cls) {
+      if (!chatEl || !chatEl.children) return null;
+      for (const ch of Array.from(chatEl.children)) {
+        if (ch && ch.classList && ch.classList.contains(cls)) return ch;
+      }
+      return null;
+    }
+
+    function findFirstChatMessageNode() {
+      return findChatChildByClass("msg");
+    }
+
+    function buildHistoryMessageExtra(msg) {
+      const role = msg && msg.role === "user" ? "user" : "assistant";
+      const extra = role === "assistant" && msg && msg.trace ? traceToMessageExtra(msg.trace) : {};
+      const msgId = msg && typeof msg.id === "number" && Number.isFinite(msg.id) && msg.id > 0 ? msg.id : 0;
+      if (msgId > 0) extra.messageId = msgId;
+      return { role, extra, msgId };
+    }
+
+    function renderHistoryLoadMoreBar() {
+      if (!chatEl) return;
+      let bar = findChatChildByClass("history-load-more");
+      if (!historyHasMore || !historyNextBeforeId) {
+        if (bar && typeof bar.remove === "function") bar.remove();
+        return;
+      }
+      if (!bar) {
+        bar = document.createElement("div");
+        bar.className = "history-load-more";
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.id = "btnLoadMoreHistory";
+        btn.className = "history-load-more-btn";
+        btn.addEventListener("click", () => {
+          loadOlderHistory();
+        });
+        bar.appendChild(btn);
+      }
+      const btn = bar.querySelector(".history-load-more-btn");
+      if (btn) {
+        btn.disabled = historyLoadingMore;
+        btn.textContent = historyLoadingMore ? "正在加载更早消息…" : "加载更早消息";
+      }
+      if (bar.parentNode) bar.remove();
+      const firstNonEmpty = Array.from(chatEl.children || []).find((ch) => ch !== emptyEl) || null;
+      if (firstNonEmpty) chatEl.insertBefore(bar, firstNonEmpty);
+      else chatEl.appendChild(bar);
+    }
+
+    function syncHistorySummaryDivider() {
+      if (!chatEl) return;
+      let divider = findChatChildByClass("history-summary-divider");
+      const cleanSummary = String(historySummary || "").trim();
+      if (!cleanSummary) {
+        if (divider && typeof divider.remove === "function") divider.remove();
+        return;
+      }
+      if (!divider) {
+        divider = document.createElement("details");
+        divider.className = "history-summary-divider";
+        divider.open = false;
+
+        const sum = document.createElement("summary");
+        const badge = document.createElement("span");
+        badge.className = "history-summary-badge";
+        badge.textContent = "前情摘要";
+        const title = document.createElement("span");
+        title.className = "history-summary-title";
+        title.textContent = "更早对话已压缩为上下文摘要";
+        const hint = document.createElement("span");
+        hint.className = "history-summary-hint";
+        sum.appendChild(badge);
+        sum.appendChild(title);
+        sum.appendChild(hint);
+
+        const body = document.createElement("div");
+        body.className = "history-summary-body";
+        divider.appendChild(sum);
+        divider.appendChild(body);
+      }
+      const bodyEl = divider.querySelector(".history-summary-body");
+      if (bodyEl) bodyEl.textContent = cleanSummary;
+      if (divider.parentNode) divider.remove();
+
+      const kids = Array.from(chatEl.children || []);
+      let anchor = null;
+      if (historyCompactedUntilId > 0) {
+        for (let i = 0; i < kids.length; i += 1) {
+          const ch = kids[i];
+          if (!ch || !ch.classList || !ch.classList.contains("msg")) continue;
+          const mid = Number((ch.getAttribute && ch.getAttribute("data-msg-id")) || 0);
+          if (mid > historyCompactedUntilId) {
+            anchor = ch;
+            const prev = i > 0 ? kids[i - 1] : null;
+            if (
+              prev &&
+              prev.classList &&
+              prev.classList.contains("msg") &&
+              prev.classList.contains("user") &&
+              !Number((prev.getAttribute && prev.getAttribute("data-msg-id")) || 0)
+            ) {
+              anchor = prev;
+            }
+            break;
+          }
+        }
+      } else {
+        anchor = findFirstChatMessageNode();
+      }
+
+      if (anchor) chatEl.insertBefore(divider, anchor);
+      else chatEl.appendChild(divider);
+      if (emptyEl) emptyEl.style.display = "none";
+    }
+
+    function applyHistoryPagePayload(data, { preserveScroll = false, forceRerender = false } = {}) {
+      const serverMessages = Array.isArray(data && data.messages) ? data.messages : [];
+      const serverSummary = String((data && data.summary) || "").trim();
+      const serverCompactedUntil =
+        data && typeof data.compacted_until_id === "number" && Number.isFinite(data.compacted_until_id)
+          ? Math.max(0, Math.floor(data.compacted_until_id))
+          : 0;
+      const serverHasMore = Boolean(data && data.has_more);
+      const serverNextBeforeId =
+        serverHasMore && data && typeof data.next_before_id === "number" && Number.isFinite(data.next_before_id) && data.next_before_id > 0
+          ? Math.floor(data.next_before_id)
+          : null;
+
+      const allHaveIds =
+        serverMessages.length > 0 &&
+        serverMessages.every((m) => m && typeof m.id === "number" && Number.isFinite(m.id) && m.id > 0);
+      if (preserveScroll && !forceRerender && lastRenderedMessageId > 0 && allHaveIds) {
+        const serverMaxId = Number(serverMessages[serverMessages.length - 1].id);
+        const pairedUserNodes = new Map();
+        for (const ch of Array.from(chatEl.children || [])) {
+          if (!ch || !ch.classList || !ch.classList.contains("msg")) continue;
+          const pairedId = Number((ch.getAttribute && ch.getAttribute("data-paired-assistant-id")) || 0);
+          if (pairedId > 0) pairedUserNodes.set(pairedId, ch);
+        }
+        for (let i = 0; i + 1 < serverMessages.length; i += 1) {
+          const cur = serverMessages[i];
+          const nxt = serverMessages[i + 1];
+          if (cur.role === "user" && nxt.role === "assistant") {
+            const pairedNode = pairedUserNodes.get(Number(nxt.id));
+            if (pairedNode) {
+              const uid = Number(cur.id);
+              pairedNode.setAttribute("data-msg-id", String(uid));
+              if (typeof pairedNode.removeAttribute === "function") {
+                pairedNode.removeAttribute("data-paired-assistant-id");
+              } else {
+                pairedNode.setAttribute("data-paired-assistant-id", "");
+              }
+              loadedMessageIds.add(uid);
+              pairedUserNodes.delete(Number(nxt.id));
+            }
+          }
+        }
+
+        let minLoadedId = Infinity;
+        for (const mid of loadedMessageIds) {
+          if (mid > 0 && mid < minLoadedId) minLoadedId = mid;
+        }
+        if (!Number.isFinite(minLoadedId)) minLoadedId = 0;
+
+        const missingInWindow = serverMessages.filter((m) => {
+          const mid = Number(m.id);
+          if (loadedMessageIds.has(mid)) return false;
+          if (mid > lastRenderedMessageId) return true;
+          return !historyHasMore || mid >= minLoadedId;
+        });
+        const newer = missingInWindow.filter((m) => Number(m.id) > lastRenderedMessageId);
+        const isLargeGap =
+          newer.length === serverMessages.length &&
+          serverHasMore &&
+          Number(newer[0].id) > lastRenderedMessageId + 1;
+        if (!isLargeGap && serverMaxId >= lastRenderedMessageId) {
+          for (const msg of missingInWindow) {
+            const { role, extra, msgId } = buildHistoryMessageExtra(msg);
+            const node = buildMessageNode(role, msg.content, extra);
+            if (emptyEl) emptyEl.style.display = "none";
+            let anchor = null;
+            const kids = Array.from(chatEl.children || []);
+            for (let k = 0; k < kids.length; k += 1) {
+              const ch = kids[k];
+              if (!ch || !ch.classList || !ch.classList.contains("msg")) continue;
+              const chId = Number((ch.getAttribute && ch.getAttribute("data-msg-id")) || 0);
+              if (chId > msgId) {
+                anchor = ch;
+                const prev = k > 0 ? kids[k - 1] : null;
+                if (
+                  prev &&
+                  prev.classList &&
+                  prev.classList.contains("msg") &&
+                  prev.classList.contains("user") &&
+                  !Number((prev.getAttribute && prev.getAttribute("data-msg-id")) || 0)
+                ) {
+                  anchor = prev;
+                }
+                break;
+              }
+            }
+            if (anchor) chatEl.insertBefore(node, anchor);
+            else chatEl.appendChild(node);
+            if (msgId > 0) {
+              loadedMessageIds.add(msgId);
+              if (msgId > lastRenderedMessageId) lastRenderedMessageId = msgId;
+            }
+          }
+          const summaryChanged =
+            serverSummary !== historySummary || serverCompactedUntil !== historyCompactedUntilId;
+          historySummary = serverSummary;
+          historyCompactedUntilId = serverCompactedUntil;
+          renderHistoryLoadMoreBar();
+          if (summaryChanged) {
+            syncHistorySummaryDivider();
+          }
+          return "incremental";
+        }
+      }
+
+      chatEl.textContent = "";
+      if (emptyGreetingEl) emptyGreetingEl.textContent = formatGreeting();
+      chatEl.appendChild(emptyEl);
+      emptyEl.style.display = "flex";
+      resetHistoryViewState();
+
+      historyHasMore = serverHasMore;
+      historyNextBeforeId = serverNextBeforeId;
+      historySummary = serverSummary;
+      historyCompactedUntilId = serverCompactedUntil;
+
+      renderHistoryLoadMoreBar();
+      for (const msg of serverMessages) {
+        const { role, extra, msgId } = buildHistoryMessageExtra(msg);
+        const node = buildMessageNode(role, msg.content, extra);
+        if (emptyEl) emptyEl.style.display = "none";
+        chatEl.appendChild(node);
+        if (msgId > 0) {
+          loadedMessageIds.add(msgId);
+          if (msgId > lastRenderedMessageId) lastRenderedMessageId = msgId;
+        }
+      }
+      syncHistorySummaryDivider();
+      if (serverMessages.length > 0 || historySummary) {
+        if (emptyEl) emptyEl.style.display = "none";
+      }
+      return "full";
+    }
+
+    async function loadOlderHistory() {
+      if (historyLoadingMore || !historyHasMore || !historyNextBeforeId) return;
       const targetId = chatId;
+      const reqSeq = historyRequestSeq;
+      const cursorId = historyNextBeforeId;
+      historyLoadingMore = true;
+      renderHistoryLoadMoreBar();
+      try {
+        const res = await auth_fetch(
+          `/api/history?chat_id=${encodeURIComponent(targetId)}&before_id=${encodeURIComponent(cursorId)}&limit=${HISTORY_PAGE_LIMIT}`
+        );
+        if (reqSeq !== historyRequestSeq || chatId !== targetId) return;
+        if (!res.ok) {
+          historyLoadingMore = false;
+          renderHistoryLoadMoreBar();
+          return;
+        }
+        const data = await res.json();
+        if (reqSeq !== historyRequestSeq || chatId !== targetId) return;
+
+        const prevScrollHeight = Number(chatEl.scrollHeight || 0);
+        const prevScrollTop = Number(chatEl.scrollTop || 0);
+
+        const olderMessages = Array.isArray(data && data.messages) ? data.messages : [];
+        historyHasMore = Boolean(data && data.has_more);
+        historyNextBeforeId =
+          historyHasMore && data && typeof data.next_before_id === "number" && Number.isFinite(data.next_before_id) && data.next_before_id > 0
+            ? Math.floor(data.next_before_id)
+            : null;
+        if (data && typeof data.summary === "string") {
+          historySummary = data.summary.trim();
+        }
+        if (data && typeof data.compacted_until_id === "number" && Number.isFinite(data.compacted_until_id)) {
+          historyCompactedUntilId = Math.max(0, Math.floor(data.compacted_until_id));
+        }
+        historyLoadingMore = false;
+
+        const firstMsg = findFirstChatMessageNode();
+        for (const msg of olderMessages) {
+          const { role, extra, msgId } = buildHistoryMessageExtra(msg);
+          if (msgId > 0 && loadedMessageIds.has(msgId)) continue;
+          const node = buildMessageNode(role, msg.content, extra);
+          if (emptyEl) emptyEl.style.display = "none";
+          if (firstMsg) chatEl.insertBefore(node, firstMsg);
+          else chatEl.appendChild(node);
+          if (msgId > 0) {
+            loadedMessageIds.add(msgId);
+            if (msgId > lastRenderedMessageId) lastRenderedMessageId = msgId;
+          }
+        }
+
+        renderHistoryLoadMoreBar();
+        syncHistorySummaryDivider();
+
+        const nextScrollHeight = Number(chatEl.scrollHeight || 0);
+        const delta = nextScrollHeight - prevScrollHeight;
+        chatEl.scrollTop = Math.max(0, prevScrollTop + delta);
+        chatAutoScrollPinned = isChatNearBottom(chatEl);
+        syncScrollBottomBtn();
+      } catch (_) {
+        if (reqSeq === historyRequestSeq && chatId === targetId) {
+          historyLoadingMore = false;
+          renderHistoryLoadMoreBar();
+        }
+      }
+    }
+
+    async function loadHistory({ preserveScroll = false, forceRerender = false } = {}) {
+      const targetId = chatId;
+      const reqSeq = (historyRequestSeq += 1);
+      historyLoadingMore = false;
       const wasPinned = preserveScroll ? (chatAutoScrollPinned && isChatNearBottom(chatEl)) : true;
       const prevScrollTop = preserveScroll ? chatEl.scrollTop : 0;
       if (!preserveScroll) {
@@ -3939,27 +4381,19 @@
         if (emptyGreetingEl) emptyGreetingEl.textContent = formatGreeting();
         chatEl.appendChild(emptyEl);
         emptyEl.style.display = "flex";
+        resetHistoryViewState();
       }
       try {
-        const res = await auth_fetch(`/api/history?chat_id=${encodeURIComponent(targetId)}`);
-        if (!res.ok || chatId !== targetId) return;
+        const res = await auth_fetch(`/api/history?chat_id=${encodeURIComponent(targetId)}&limit=${HISTORY_PAGE_LIMIT}`);
+        if (!res.ok || reqSeq !== historyRequestSeq || chatId !== targetId) return;
         const data = await res.json();
-        if (chatId !== targetId) return;
+        if (reqSeq !== historyRequestSeq || chatId !== targetId) return;
         if (preserveScroll && busy) return;
-        chatEl.textContent = "";
-        if (emptyGreetingEl) emptyGreetingEl.textContent = formatGreeting();
-        chatEl.appendChild(emptyEl);
-        emptyEl.style.display = "flex";
-        chatAutoScrollPinned = wasPinned;
-        if (data.summary) {
-          appendMessage("assistant", `【前情摘要】\n${data.summary}`);
-        }
-        for (const msg of data.messages || []) {
-          const role = msg.role === "user" ? "user" : "assistant";
-          const extra = role === "assistant" && msg.trace ? traceToMessageExtra(msg.trace) : {};
-          appendMessage(role, msg.content, extra);
-        }
-        if (preserveScroll && !wasPinned) {
+        const mode = applyHistoryPagePayload(data, { preserveScroll, forceRerender });
+        if (!preserveScroll || wasPinned) {
+          chatAutoScrollPinned = true;
+          scrollChatToBottomIfPinned({ force: true });
+        } else if (mode === "full") {
           chatEl.scrollTop = Math.min(prevScrollTop, Math.max(0, chatEl.scrollHeight - chatEl.clientHeight));
           chatAutoScrollPinned = isChatNearBottom(chatEl);
         }
@@ -3981,6 +4415,16 @@
         activeAbortController = null;
         activeStreamChatId = null;
       }
+      if (typeof _liveDebounceTimers !== "undefined" && _liveDebounceTimers["history"]) {
+        clearTimeout(_liveDebounceTimers["history"]);
+        delete _liveDebounceTimers["history"];
+      }
+      if (typeof lastCompletedLocalTurn !== "undefined") {
+        lastCompletedLocalTurn = { chatId: "", messageId: 0, atMs: 0, awaitingEcho: false };
+      }
+      if (typeof pendingBusyHistorySync !== "undefined") {
+        pendingBusyHistorySync = { chatId: "", forceRerender: false };
+      }
       pendingAttachments = [];
       renderPendingAttachments();
       setUploadStatus("", false);
@@ -4001,6 +4445,16 @@
         activeAbortController.abort();
         activeAbortController = null;
         activeStreamChatId = null;
+      }
+      if (typeof _liveDebounceTimers !== "undefined" && _liveDebounceTimers["history"]) {
+        clearTimeout(_liveDebounceTimers["history"]);
+        delete _liveDebounceTimers["history"];
+      }
+      if (typeof lastCompletedLocalTurn !== "undefined") {
+        lastCompletedLocalTurn = { chatId: "", messageId: 0, atMs: 0, awaitingEcho: false };
+      }
+      if (typeof pendingBusyHistorySync !== "undefined") {
+        pendingBusyHistorySync = { chatId: "", forceRerender: false };
       }
       pendingAttachments = [];
       renderPendingAttachments();
@@ -4103,6 +4557,7 @@
       const evType = String(eventName || (payload && payload.event) || "state_changed").trim();
       const scope = String((payload && payload.scope) || "").trim();
       const evChatId = String((payload && payload.chat_id) || "").trim();
+      const detail = String((payload && payload.detail) || "").trim();
 
       if (evType === "auth_expired") {
         stopLiveEvents();
@@ -4121,12 +4576,55 @@
         if (wbOpen && wbActiveTab === "usage") {
           scheduleDebouncedTask("usage", () => loadWorkbenchUsage({ quiet: true }));
         }
-        const targetsActiveChat = !evChatId || evChatId === chatId;
-        if (targetsActiveChat && !busy) {
-          scheduleDebouncedTask("history", () => {
-            if (!busy) loadHistory({ preserveScroll: true });
-          });
+        const isSessionMetaOnly =
+          scope === "sessions" &&
+          (detail === "save_compaction" ||
+            detail === "record_compaction_failure" ||
+            detail === "reset_compaction_degraded" ||
+            detail === "advance_consolidation_cursor");
+        if (isSessionMetaOnly) {
+          return;
         }
+        const isAppendTurnEcho =
+          evType === "chat_updated" &&
+          scope === "messages" &&
+          (detail === "append_turn" || !detail);
+        if (busy && activeStreamChatId && evChatId === activeStreamChatId && isAppendTurnEcho) {
+          activeStreamSawAppendEcho = true;
+          if (lastCompletedLocalTurn.chatId === evChatId) {
+            lastCompletedLocalTurn.awaitingEcho = false;
+          }
+          return;
+        }
+        const targetsActiveChat = !evChatId || evChatId === chatId;
+        if (!targetsActiveChat) {
+          return;
+        }
+        const isClearContext = scope === "sessions" && detail === "clear_session_context";
+        if (busy) {
+          if (!isAppendTurnEcho) {
+            pendingBusyHistorySync = {
+              chatId,
+              forceRerender: Boolean(
+                (pendingBusyHistorySync.chatId === chatId && pendingBusyHistorySync.forceRerender) ||
+                  isClearContext
+              ),
+            };
+          }
+          return;
+        }
+        if (
+          isAppendTurnEcho &&
+          lastCompletedLocalTurn.chatId === chatId &&
+          lastCompletedLocalTurn.awaitingEcho &&
+          (Date.now() - lastCompletedLocalTurn.atMs) <= LOCAL_TURN_ECHO_WINDOW_MS
+        ) {
+          lastCompletedLocalTurn.awaitingEcho = false;
+          return;
+        }
+        scheduleDebouncedTask("history", () => {
+          if (!busy) loadHistory({ preserveScroll: true, forceRerender: isClearContext });
+        });
         return;
       }
 
@@ -4182,10 +4680,19 @@
           scheduleDebouncedTask("usage", () => loadWorkbenchUsage({ quiet: true }));
         }
         const targetsActiveChat = !evChatId || evChatId === chatId;
-        if (targetsActiveChat && !busy) {
-          scheduleDebouncedTask("history", () => {
-            if (!busy) loadHistory({ preserveScroll: true });
-          });
+        if (targetsActiveChat) {
+          if (busy) {
+            pendingBusyHistorySync = {
+              chatId,
+              forceRerender: Boolean(
+                pendingBusyHistorySync.chatId === chatId && pendingBusyHistorySync.forceRerender
+              ),
+            };
+          } else {
+            scheduleDebouncedTask("history", () => {
+              if (!busy) loadHistory({ preserveScroll: true });
+            });
+          }
         }
         return;
       }
@@ -4537,7 +5044,7 @@
       }
 
       const targetChatId = chatId;
-      appendMessage("user", text, { attachments: attached, forceScroll: true });
+      const userWrap = appendMessage("user", text, { attachments: attached, forceScroll: true });
       const wrap = appendMessage("assistant", "思考与执行工具中…", { streaming: true });
       const bubble = wrap.querySelector(".bubble");
       const streamCtx = {
@@ -4553,6 +5060,7 @@
       const controller = new AbortController();
       activeAbortController = controller;
       activeStreamChatId = targetChatId;
+      activeStreamSawAppendEcho = false;
 
       function handleSseBlock(block) {
         if (chatId !== targetChatId) return;
@@ -4567,7 +5075,31 @@
         if (parsed.event && !ev.type) {
           ev.type = parsed.event;
         }
-        if (ev.type === "done") turnSucceeded = true;
+        if (ev.type === "done") {
+          turnSucceeded = true;
+          const doneMsgId =
+            typeof ev.message_id === "number" && Number.isFinite(ev.message_id) && ev.message_id > 0
+              ? Math.floor(ev.message_id)
+              : 0;
+          if (doneMsgId > 0) {
+            streamCtx.wrap.setAttribute("data-msg-id", String(doneMsgId));
+            userWrap.setAttribute("data-paired-assistant-id", String(doneMsgId));
+            loadedMessageIds.add(doneMsgId);
+            if (doneMsgId > lastRenderedMessageId) {
+              lastRenderedMessageId = doneMsgId;
+            }
+          }
+          lastCompletedLocalTurn = {
+            chatId: targetChatId,
+            messageId: doneMsgId,
+            atMs: Date.now(),
+            awaitingEcho: !activeStreamSawAppendEcho,
+          };
+          if (_liveDebounceTimers["history"]) {
+            clearTimeout(_liveDebounceTimers["history"]);
+            delete _liveDebounceTimers["history"];
+          }
+        }
         if (ev.type === "done" || ev.type === "error" || ev.type === "aborted") streamClosedCleanly = true;
         applyStreamEvent(streamCtx, ev);
       }
@@ -4648,6 +5180,13 @@
             else if (wbActiveTab === "memory") loadWorkbenchMemory();
             else if (wbActiveTab === "usage") loadWorkbenchUsage({ quiet: true });
           }
+        }
+        if (pendingBusyHistorySync.chatId && pendingBusyHistorySync.chatId === chatId) {
+          const forcePending = Boolean(pendingBusyHistorySync.forceRerender);
+          pendingBusyHistorySync = { chatId: "", forceRerender: false };
+          scheduleDebouncedTask("history", () => {
+            if (!busy) loadHistory({ preserveScroll: true, forceRerender: forcePending });
+          });
         }
       }
     }
