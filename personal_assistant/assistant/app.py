@@ -1315,6 +1315,7 @@ class AssistantApp:
             "turn_tag": turn_tag,
             "today": turn_day,
             "history_db_path": self.state.db_path,
+            "opaque_chat_prefixes": self.channels.opaque_chat_prefixes(),
             "outbound_collector": outbound_collector,
             "on_task_complete": self._make_bg_task_complete_callback(chat_id),
         }

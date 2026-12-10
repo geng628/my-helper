@@ -126,6 +126,14 @@ _ACTIVE_WEB_MIME_TYPES = frozenset(
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "[::1]")
 ALLOWED_SEC_FETCH_SITES = frozenset({"same-origin", "none"})
 _NUMERIC_CHAT_ID_RE = re.compile(r"-?\d+", re.ASCII)
+_EXTERNAL_JOB_PAYLOAD_MASK = "[外部通道定时任务，内容已隐藏]"
+_EXTERNAL_JOB_ERROR_MASK = "[外部通道执行错误，详情已隐藏]"
+_STATUS_SINGLE_CHAT_KEYS: frozenset[str] = frozenset({"chat_id", "session_key", "session_id"})
+_STATUS_SINGLE_CHAT_SUFFIXES: tuple[str, ...] = ("_chat_id", "_session_key", "_session_id")
+_STATUS_LIST_CHAT_KEYS: frozenset[str] = frozenset(
+    {"running_sessions", "chat_ids", "session_keys", "session_ids"}
+)
+_STATUS_LIST_CHAT_SUFFIXES: tuple[str, ...] = ("_chat_ids", "_session_keys", "_session_ids")
 
 _TURN_STREAM_EVENT_TYPES: tuple[type[BaseEvent], ...] = (
     ThinkingDelta,
@@ -183,6 +191,27 @@ def _clip_redacted_text(raw: str, *, redactor: Callable[[str], str], max_chars: 
     if max_chars <= 1:
         return safe[:max_chars]
     return safe[: max_chars - 1].rstrip() + "…"
+
+
+# 按动态收集的不透明通道前缀构造最长优先正则，用于在任意文本中擦除嵌入的外部会话 ID
+def _build_web_opaque_prefix_re(prefixes: tuple[str, ...]) -> re.Pattern[str] | None:
+    clean = sorted({p for p in prefixes if p}, key=len, reverse=True)
+    if not clean:
+        return None
+    joined = "|".join(re.escape(p) for p in clean)
+    return re.compile(r"(?<![A-Za-z0-9])(" + joined + r""")[^\s"'`,;)\]}<>]+""")
+
+
+# 判断规范化后的状态键名是否承载单个会话标识
+def _is_status_chat_key(key: str) -> bool:
+    norm = key.strip().lower().replace("-", "_")
+    return norm in _STATUS_SINGLE_CHAT_KEYS or norm.endswith(_STATUS_SINGLE_CHAT_SUFFIXES)
+
+
+# 判断规范化后的状态键名是否承载会话标识集合
+def _is_status_chat_list_key(key: str) -> bool:
+    norm = key.strip().lower().replace("-", "_")
+    return norm in _STATUS_LIST_CHAT_KEYS or norm.endswith(_STATUS_LIST_CHAT_SUFFIXES)
 
 
 # 将单条 inbox.md 列表行解析为带编号、来源、安全外链与消歧查询键的结构化待看项
@@ -1891,10 +1920,115 @@ class WebChannel:
             extra_headers={"Set-Cookie": format_clear_cookie_header()},
         )
 
-    # 返回系统异步运行态状态摘要
+    # 判断会话标识是否归属本地网页命名空间且不命中任何已注册不透明外部通道前缀（故障关闭）
+    def _is_local_chat_id(self, chat_id: str, opaque_prefixes: tuple[str, ...]) -> bool:
+        return self.owns(chat_id) and not any(
+            prefix and chat_id.startswith(prefix) for prefix in opaque_prefixes
+        )
+
+    # 按网页跨通道隐私边界净化单个会话标识：本地会话做凭据脱敏后保留，外部与未注册非本地会话一律前缀掩码
+    def _mask_chat_id_for_web(self, chat_id: str, opaque_prefixes: tuple[str, ...]) -> str:
+        raw = str(chat_id or "")
+        if not raw:
+            return ""
+        if self._is_local_chat_id(raw, opaque_prefixes):
+            return self._runtime.bus.redactor.redact_text(raw)
+        return mask_opaque_chat_id(raw, opaque_prefixes)
+
+    # 对任意展示文本同步执行嵌入式不透明会话前缀擦除与中心凭据脱敏
+    def _scrub_text_for_web(
+        self,
+        text: str,
+        *,
+        prefix_re: re.Pattern[str] | None,
+    ) -> str:
+        if not text:
+            return text
+        scrubbed = prefix_re.sub(r"\1***", text) if prefix_re is not None else text
+        return self._runtime.bus.redactor.redact_text(scrubbed)
+
+    # 递归净化 /api/status 状态快照：掩码全量外部会话/运行中会话标识并擦除内嵌不透明前缀与密钥
+    def _sanitize_status_payload(self, raw_status: Mapping[str, object]) -> dict[str, object]:
+        opaque_prefixes = self._runtime.channels.opaque_chat_prefixes()
+        prefix_re = _build_web_opaque_prefix_re(opaque_prefixes)
+
+        # 递归遍历状态树并对会话键、会话列表键、键名与普通文本执行隐私净化
+        def _walk(value: object, ancestors: set[int]) -> object:
+            if value is None or isinstance(value, (bool, int, float)):
+                return value
+            if isinstance(value, str):
+                return self._scrub_text_for_web(value, prefix_re=prefix_re)
+            obj_id = id(value)
+            if obj_id in ancestors:
+                return "<cycle>"
+            ancestors.add(obj_id)
+            try:
+                if isinstance(value, Mapping):
+                    out: dict[str, object] = {}
+                    for raw_k, raw_v in value.items():
+                        raw_key = str(raw_k)
+                        safe_key = self._scrub_text_for_web(raw_key, prefix_re=prefix_re)
+                        if _is_status_chat_key(raw_key):
+                            if isinstance(raw_v, str):
+                                out[safe_key] = self._mask_chat_id_for_web(raw_v, opaque_prefixes)
+                            elif isinstance(raw_v, int) and not isinstance(raw_v, bool):
+                                out[safe_key] = "***"
+                            else:
+                                out[safe_key] = _walk(raw_v, ancestors)
+                        elif _is_status_chat_list_key(raw_key) and isinstance(
+                            raw_v, (list, tuple, set, frozenset)
+                        ):
+                            out[safe_key] = [
+                                self._mask_chat_id_for_web(item, opaque_prefixes)
+                                if isinstance(item, str)
+                                else (
+                                    "***"
+                                    if isinstance(item, int) and not isinstance(item, bool)
+                                    else _walk(item, ancestors)
+                                )
+                                for item in raw_v
+                            ]
+                        else:
+                            out[safe_key] = _walk(raw_v, ancestors)
+                    return out
+                if isinstance(value, (list, tuple, set, frozenset)):
+                    return [_walk(item, ancestors) for item in value]
+                return self._scrub_text_for_web(str(value), prefix_re=prefix_re)
+            finally:
+                ancestors.discard(obj_id)
+
+        scrubbed = _walk(raw_status, set())
+        redacted = self._runtime.bus.redactor.redact_value(scrubbed)
+        return redacted if isinstance(redacted, dict) else {}
+
+    # 按跨通道隐私边界净化单条定时任务字典：本地任务脱敏凭据与外嵌前缀，外部任务掩码 chat_id 并隐藏私密正文与错误
+    def _sanitize_job(
+        self,
+        raw_job: Mapping[str, object],
+        *,
+        opaque_prefixes: tuple[str, ...],
+        prefix_re: re.Pattern[str] | None,
+    ) -> dict[str, object]:
+        item = dict(raw_job)
+        raw_chat_id = str(item.get("chat_id") or "")
+        is_local = self._is_local_chat_id(raw_chat_id, opaque_prefixes)
+        item["chat_id"] = self._mask_chat_id_for_web(raw_chat_id, opaque_prefixes)
+        item["channel_scope"] = "local" if is_local else "external"
+        raw_payload = str(item.get("payload") or "")
+        raw_err = str(item.get("last_error") or "")
+        if is_local:
+            item["payload"] = self._scrub_text_for_web(raw_payload, prefix_re=prefix_re)
+            item["last_error"] = self._scrub_text_for_web(raw_err, prefix_re=prefix_re)
+        else:
+            item["payload"] = _EXTERNAL_JOB_PAYLOAD_MASK
+            item["last_error"] = _EXTERNAL_JOB_ERROR_MASK if raw_err.strip() else ""
+        return item
+
+    # 返回系统异步运行态脱敏状态摘要（严防外部会话 ID 与凭据泄漏）
     async def _handle_status(self, request: Request) -> Response:
         del request
-        return self._json_response(200, await self._app.status())
+        raw_status = await self._app.status()
+        return self._json_response(200, self._sanitize_status_payload(raw_status))
 
     # 返回长期记忆索引、规则与最近事实概览
     async def _handle_memory(self, request: Request) -> Response:
@@ -3242,20 +3376,34 @@ class WebChannel:
             },
         )
 
-    # GET /api/jobs：查询全部或仅生效中的持久化定时提醒任务
+    # GET /api/jobs：查询全部或仅生效中的持久化定时提醒任务（按跨通道隐私边界掩码外部会话与脱敏凭据）
     async def _handle_jobs(self, request: Request) -> Response:
         active_only = (request.query_params.get("active_only") or "0").strip().lower() in {
             "1",
             "true",
             "yes",
         }
+        opaque_prefixes = self._runtime.channels.opaque_chat_prefixes()
+        prefix_re = _build_web_opaque_prefix_re(opaque_prefixes)
         jobs = sorted(
             self._app.schedule_store.list_jobs(active_only=active_only),
             key=lambda j: (j.status != "active", j.next_run_at, j.job_id),
         )
-        return self._json_response(200, {"jobs": [j.to_dict() for j in jobs]})
+        return self._json_response(
+            200,
+            {
+                "jobs": [
+                    self._sanitize_job(
+                        j.to_dict(),
+                        opaque_prefixes=opaque_prefixes,
+                        prefix_re=prefix_re,
+                    )
+                    for j in jobs
+                ]
+            },
+        )
 
-    # POST /api/jobs/cancel：取消指定定时任务并广播 jobs 失效事件
+    # POST /api/jobs/cancel：取消指定定时任务并广播 jobs 失效事件（禁止显式指定外部 chat_id 探测并脱敏返回体）
     async def _handle_jobs_cancel(self, request: Request) -> Response:
         try:
             body = await self._read_json_body(request)
@@ -3264,27 +3412,50 @@ class WebChannel:
         except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             return self._json_response(400, {"error": str(exc)})
 
+        opaque_prefixes = self._runtime.channels.opaque_chat_prefixes()
+        prefix_re = _build_web_opaque_prefix_re(opaque_prefixes)
         raw_job_id = body.get("job_id")
         job_id = raw_job_id.strip() if isinstance(raw_job_id, str) else ""
         if not job_id:
             return self._json_response(400, {"error": "job_id 不能为空。"})
+
+        raw_chat = body.get("chat_id")
+        if raw_chat is not None and not isinstance(raw_chat, str):
+            return self._json_response(400, {"error": "chat_id 必须是字符串。"})
+        explicit_chat = raw_chat.strip() if isinstance(raw_chat, str) else ""
+        if explicit_chat and not self._is_local_chat_id(explicit_chat, opaque_prefixes):
+            return self._json_response(403, {"error": "拒绝直接指定非本地网页会话取消任务。"})
+
         try:
             existing_job = self._app.schedule_store.get_job(job_id)
         except KeyError as exc:
-            return self._json_response(404, {"error": str(exc)})
-        raw_chat = body.get("chat_id")
-        target_chat_id = (
-            raw_chat.strip() if isinstance(raw_chat, str) and raw_chat.strip() else existing_job.chat_id
-        )
+            return self._json_response(
+                404,
+                {"error": self._scrub_text_for_web(str(exc), prefix_re=prefix_re)},
+            )
+        target_chat_id = explicit_chat if explicit_chat else existing_job.chat_id
         try:
             cancelled = self._app.schedule_store.cancel_job(job_id, chat_id=target_chat_id)
         except ValueError as exc:
-            return self._json_response(400, {"error": str(exc)})
+            return self._json_response(
+                400,
+                {"error": self._scrub_text_for_web(str(exc), prefix_re=prefix_re)},
+            )
         if not self._runtime.bus.closed:
             await self._runtime.bus.publish(
                 StateChanged(scope="jobs", chat_id=cancelled.chat_id, detail=f"cancelled:{cancelled.job_id}")
             )
-        return self._json_response(200, {"ok": True, "job": cancelled.to_dict()})
+        return self._json_response(
+            200,
+            {
+                "ok": True,
+                "job": self._sanitize_job(
+                    cancelled.to_dict(),
+                    opaque_prefixes=opaque_prefixes,
+                    prefix_re=prefix_re,
+                ),
+            },
+        )
 
     # 未知路由统一返回 404 JSON 错误
     async def _handle_not_found(self, request: Request) -> Response:

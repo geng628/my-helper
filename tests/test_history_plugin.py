@@ -100,7 +100,9 @@ async def test_history_plugin_discovery_allowlist_and_readonly_schema(tmp_path: 
     assert "search_chat_history" in registry.names
     assert registry.metadata("search_chat_history") == ToolMetadata(risk="read", always_on=False, parallel=True)
     tool_obj = next(t for t in registry if t.name == "search_chat_history")
-    assert set(tool_obj.parameters) == {"query"}
+    assert set(tool_obj.parameters) == {"query", "scope"}
+    assert tool_obj.required_names == ("query",)
+    assert tool_obj.param_enums == {"scope": ("current", "all")}
     assert "原对话语言" in tool_obj.parameters["query"]
 
     # 异步调用工具只读检索历史原文，且绝不改动 chat_history.sqlite3 磁盘表结构
