@@ -84,19 +84,21 @@ class TextBlock:
     text: str
 
 
-# 中立思维链内容块（可选携带 Anthropic / Gemini 思考签名）
+# 中立思维链内容块（可选携带签名；redacted=True 时 signature 承载加密隐藏载荷且绝不进入可见 thinking）
 @dataclass(frozen=True)
 class ThinkingBlock:
     text: str
     signature: str = ""
+    redacted: bool = False
 
 
-# 中立工具调用请求块（纯数据结构，不含任何厂商线协议序列化逻辑）
+# 中立工具调用请求块（纯数据结构，不含任何厂商线协议序列化逻辑；可选保留思考签名供多轮回传）
 @dataclass(frozen=True)
 class ToolCall:
     id: str
     name: str
     arguments: str
+    thought_signature: str = ""
 
 
 AssistantBlock = TextBlock | ThinkingBlock | ToolCall
@@ -121,10 +123,14 @@ class AssistantMessage:
     def text(self) -> str:
         return "".join(block.text for block in self.blocks if isinstance(block, TextBlock))
 
-    # 汇总消息内全部 ThinkingBlock 拼接得到的思维链文本
+    # 汇总消息内全部可见 ThinkingBlock 拼接得到的思维链文本（跳过 redacted 加密块防密文泄入展示层）
     @property
     def thinking(self) -> str:
-        return "".join(block.text for block in self.blocks if isinstance(block, ThinkingBlock))
+        return "".join(
+            block.text
+            for block in self.blocks
+            if isinstance(block, ThinkingBlock) and not block.redacted
+        )
 
     # 提取消息内全部 ToolCall 工具调用元组
     @property

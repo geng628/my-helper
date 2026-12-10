@@ -96,7 +96,10 @@ def _serialize_contents(context: Context) -> list[dict[str, object]]:
             model_parts: list[dict[str, object]] = []
             for block in msg.blocks:
                 if isinstance(block, ThinkingBlock):
-                    if block.text:
+                    # 跳过 Anthropic 等异构协议的加密隐藏思维链，防止密文误作为 Gemini thoughtSignature 发出
+                    if block.redacted:
+                        continue
+                    if block.text or block.signature:
                         t_part: dict[str, object] = {"thought": True, "text": block.text}
                         if block.signature:
                             t_part["thoughtSignature"] = block.signature
@@ -105,26 +108,29 @@ def _serialize_contents(context: Context) -> list[dict[str, object]]:
                     if block.text:
                         model_parts.append({"text": block.text})
                 elif isinstance(block, ToolCall):
-                    model_parts.append(
-                        {
-                            "functionCall": {
-                                "name": block.name,
-                                "args": _parse_function_args(block.arguments),
-                            }
-                        }
-                    )
+                    fc_body: dict[str, object] = {
+                        "name": block.name,
+                        "args": _parse_function_args(block.arguments),
+                    }
+                    if block.id:
+                        fc_body["id"] = block.id
+                    fc_part: dict[str, object] = {"functionCall": fc_body}
+                    if block.thought_signature:
+                        fc_part["thoughtSignature"] = block.thought_signature
+                    model_parts.append(fc_part)
             if model_parts:
                 contents.append({"role": "model", "parts": model_parts})
         elif isinstance(msg, ToolResultMessage):
             response_obj: dict[str, object] = (
                 {"error": msg.content} if msg.is_error else {"result": msg.content}
             )
-            fr_part: dict[str, object] = {
-                "functionResponse": {
-                    "name": msg.tool_name,
-                    "response": response_obj,
-                }
+            fr_body: dict[str, object] = {
+                "name": msg.tool_name,
+                "response": response_obj,
             }
+            if msg.tool_call_id:
+                fr_body["id"] = msg.tool_call_id
+            fr_part: dict[str, object] = {"functionResponse": fr_body}
             if contents and contents[-1]["role"] == "user":
                 parts_list = contents[-1]["parts"]
                 assert isinstance(parts_list, list)
@@ -320,8 +326,10 @@ class GoogleGenAIProvider:
                     if not isinstance(part, dict):
                         continue
                     if part.get("thought") is True:
-                        piece = str(part.get("text") or "")
-                        sig = str(part.get("thoughtSignature") or "")
+                        raw_piece = part.get("text")
+                        piece = raw_piece if isinstance(raw_piece, str) else ""
+                        raw_sig = part.get("thoughtSignature")
+                        sig = raw_sig if isinstance(raw_sig, str) else ""
                         if sig:
                             thinking_sig = sig
                         if not piece and not sig:
@@ -367,25 +375,36 @@ class GoogleGenAIProvider:
                             yield closed_text
                         fc = part["functionCall"]
                         call_seq += 1
-                        call_id = str(fc.get("id") or f"gemini_call_{call_seq}")
-                        fn_name = str(fc.get("name") or "")
+                        raw_id = fc.get("id")
+                        call_id = raw_id if isinstance(raw_id, str) and raw_id else f"gemini_call_{call_seq}"
+                        raw_name = fc.get("name")
+                        fn_name = raw_name if isinstance(raw_name, str) else ""
                         raw_args = fc.get("args")
                         args_json = json.dumps(raw_args if isinstance(raw_args, dict) else {}, ensure_ascii=False)
+                        raw_fc_sig = part.get("thoughtSignature")
+                        fc_sig = raw_fc_sig if isinstance(raw_fc_sig, str) else ""
                         cidx = len(blocks)
-                        blocks.append(ToolCall(id=call_id, name=fn_name, arguments=""))
+                        blocks.append(ToolCall(id=call_id, name=fn_name, arguments="", thought_signature=fc_sig))
                         yield ToolCallStart(
                             content_index=cidx,
                             call_id=call_id,
                             name=fn_name,
                             partial=snapshot(),
                         )
-                        final_tc = ToolCall(id=call_id, name=fn_name, arguments=args_json)
+                        final_tc = ToolCall(
+                            id=call_id,
+                            name=fn_name,
+                            arguments=args_json,
+                            thought_signature=fc_sig,
+                        )
                         blocks[cidx] = final_tc
                         yield ToolCallDelta(content_index=cidx, delta=args_json, partial=snapshot())
                         yield ToolCallEnd(content_index=cidx, tool_call=final_tc, partial=snapshot())
                         continue
 
                     raw_text = part.get("text")
+                    raw_part_sig = part.get("thoughtSignature")
+                    part_sig = raw_part_sig if isinstance(raw_part_sig, str) else ""
                     if isinstance(raw_text, str) and raw_text:
                         if ttft_ms is None:
                             ttft_ms = round((time.perf_counter() - t0) * 1000, 3)
@@ -402,6 +421,24 @@ class GoogleGenAIProvider:
                         assert text_idx is not None
                         blocks[text_idx] = TextBlock(text="".join(text_buf))
                         yield TextDelta(content_index=text_idx, text=raw_text, partial=snapshot())
+                    if part_sig:
+                        # Gemini 可能在无 thought=true 的非空文本或末尾空文本分片上附带 thoughtSignature，保真为仅签名 ThinkingBlock
+                        closed_text = close_text()
+                        if closed_text is not None:
+                            yield closed_text
+                        thinking_sig = part_sig
+                        if not thinking_open:
+                            thinking_idx = len(blocks)
+                            thinking_buf = []
+                            blocks.append(ThinkingBlock(text="", signature=thinking_sig))
+                            thinking_open = True
+                            yield ThinkingStart(content_index=thinking_idx, partial=snapshot())
+                        else:
+                            assert thinking_idx is not None
+                            blocks[thinking_idx] = ThinkingBlock(
+                                text="".join(thinking_buf),
+                                signature=thinking_sig,
+                            )
 
             closed_thinking = close_thinking()
             if closed_thinking is not None:
