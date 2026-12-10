@@ -1022,6 +1022,7 @@
     }
     .upload-status.err { color: var(--ak-err); }
     .ak-composer {
+      position: relative;
       background: var(--ak-editing);
       border: 1px solid var(--ak-rule-strong);
       border-radius: 18px;
@@ -1096,6 +1097,172 @@
     .model-pill-btn.unconfigured {
       color: var(--ak-warn);
       background: var(--ak-warn-soft);
+    }
+    .model-quick-wrap {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      min-width: 0;
+    }
+    .model-quick-popover {
+      position: absolute;
+      left: 0;
+      bottom: calc(100% + 8px);
+      z-index: 46;
+      min-width: 276px;
+      max-width: min(344px, calc(100vw - 32px));
+      border-radius: 14px;
+      background: var(--ak-editing);
+      border: 1px solid var(--ak-rule-strong);
+      box-shadow: var(--ak-shadow);
+      padding: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      font-size: 12px;
+    }
+    .model-quick-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 2px 4px;
+    }
+    .model-quick-title {
+      font-weight: 600;
+      color: var(--ak-ink);
+    }
+    .model-quick-hint {
+      font-size: 11px;
+      color: var(--ak-ink-muted);
+    }
+    .model-quick-msg {
+      padding: 5px 8px;
+      border-radius: 8px;
+      font-size: 11.5px;
+      line-height: 1.4;
+      background: var(--ak-sheet);
+      color: var(--ak-ink-2);
+    }
+    .model-quick-msg.err {
+      background: var(--ak-err-soft);
+      color: var(--ak-err);
+    }
+    .model-quick-msg.ok {
+      background: var(--ak-ok-soft);
+      color: var(--ak-ok);
+    }
+    .model-quick-list {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      max-height: 248px;
+      overflow-y: auto;
+    }
+    .model-quick-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      width: 100%;
+      padding: 8px 10px;
+      border-radius: 10px;
+      border: 1px solid transparent;
+      background: var(--ak-sheet);
+      color: var(--ak-ink);
+      text-align: left;
+      cursor: pointer;
+      transition: border-color 0.14s ease, background-color 0.14s ease;
+    }
+    .model-quick-item:hover:not(:disabled) {
+      border-color: var(--ak-rule-strong);
+      background: var(--ak-raised);
+    }
+    .model-quick-item.active {
+      border-color: var(--ak-primary);
+      background: var(--ak-primary-soft);
+    }
+    .model-quick-item:disabled {
+      opacity: 0.62;
+      cursor: wait;
+    }
+    .model-quick-item-main {
+      min-width: 0;
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .model-quick-item-top {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      flex-wrap: wrap;
+    }
+    .model-quick-alias {
+      font-weight: 600;
+      color: var(--ak-ink);
+      word-break: break-all;
+    }
+    .model-quick-role-badge {
+      font-size: 10px;
+      padding: 1px 5px;
+      border-radius: 999px;
+      background: var(--ak-raised);
+      color: var(--ak-ink-2);
+      border: 1px solid var(--ak-rule);
+    }
+    .model-quick-sub {
+      font-size: 11px;
+      color: var(--ak-ink-muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .model-quick-check {
+      flex-shrink: 0;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--ak-primary);
+    }
+    .model-quick-empty {
+      padding: 10px 8px;
+      text-align: center;
+      color: var(--ak-ink-muted);
+      line-height: 1.5;
+    }
+    .model-quick-foot {
+      border-top: 1px solid var(--ak-rule);
+      padding-top: 6px;
+    }
+    .model-quick-config-btn {
+      width: 100%;
+      padding: 7px 10px;
+      border-radius: 9px;
+      background: transparent;
+      border: 1px solid var(--ak-rule);
+      color: var(--ak-ink-2);
+      font-size: 12px;
+      text-align: center;
+      cursor: pointer;
+      transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+    }
+    .model-quick-config-btn:hover {
+      background: var(--ak-sheet);
+      color: var(--ak-ink);
+      border-color: var(--ak-rule-strong);
+    }
+    @media (max-width: 639px) {
+      .model-quick-wrap {
+        position: static;
+      }
+      .model-quick-popover {
+        left: 8px;
+        right: 8px;
+        min-width: 0;
+        max-width: none;
+        width: auto;
+      }
     }
     .composer-actions {
       display: flex;
@@ -2248,10 +2415,23 @@
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
                 <span class="hide-sm">文件 / 图片</span>
               </button>
-              <button id="btnModelQuick" type="button" class="ak-icon-btn text-btn model-pill-btn" title="点击配置或切换模型">
-                <span id="modelPillLabel" class="truncate">模型配置</span>
-                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 9l6 6 6-6"/></svg>
-              </button>
+              <div id="modelQuickWrap" class="model-quick-wrap">
+                <button id="btnModelQuick" type="button" class="ak-icon-btn text-btn model-pill-btn" title="点击快捷切换或配置模型" aria-haspopup="menu" aria-expanded="false" aria-controls="modelQuickPopover">
+                  <span id="modelPillLabel" class="truncate">模型配置</span>
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 9l6 6 6-6"/></svg>
+                </button>
+                <div id="modelQuickPopover" class="model-quick-popover hidden" role="menu" aria-label="快捷切换模型">
+                  <div class="model-quick-head">
+                    <span class="model-quick-title">快捷切换模型</span>
+                    <span id="modelQuickHint" class="model-quick-hint"></span>
+                  </div>
+                  <div id="modelQuickMsg" class="model-quick-msg hidden" role="status"></div>
+                  <div id="modelQuickList" class="model-quick-list"></div>
+                  <div class="model-quick-foot">
+                    <button id="btnModelQuickConfig" type="button" class="model-quick-config-btn" role="menuitem">配置模型与密钥…</button>
+                  </div>
+                </div>
+              </div>
             </div>
             <div class="composer-actions">
               <button id="btnStop" type="button" class="stop-pill-btn hidden">停止</button>
@@ -2507,8 +2687,14 @@
     const statusDot = document.getElementById("statusDot");
     const convHeadingEl = document.getElementById("convHeading");
     const convSubEl = document.getElementById("convSub");
+    const modelQuickWrapEl = document.getElementById("modelQuickWrap");
     const modelPillBtn = document.getElementById("btnModelQuick");
     const modelPillLabel = document.getElementById("modelPillLabel");
+    const modelQuickPopoverEl = document.getElementById("modelQuickPopover");
+    const modelQuickListEl = document.getElementById("modelQuickList");
+    const modelQuickHintEl = document.getElementById("modelQuickHint");
+    const modelQuickMsgEl = document.getElementById("modelQuickMsg");
+    const btnModelQuickConfig = document.getElementById("btnModelQuickConfig");
     const sessionListEl = document.getElementById("sessionList");
     const leftRailEl = document.getElementById("leftRail");
     const mobileMaskEl = document.getElementById("mobileMask");
@@ -2583,6 +2769,11 @@
     let pendingAttachments = [];
     let knownSessions = [];
     let currentModelLabel = "";
+    let currentModelAlias = "";
+    let modelQuickOpen = false;
+    let modelQuickSwitching = false;
+    let modelQuickRequestSeq = 0;
+    let cachedModelsOverview = null;
     let watchInstructionsDirty = false;
     let watchNotesDirty = false;
     let watchSelectedDate = "";
@@ -3814,35 +4005,47 @@
         const res = await auth_fetch("/api/status");
         if (!res.ok) return null;
         const data = await res.json();
-        const configured = Boolean(data.llm_configured);
-        statusDot.className = `status-dot${configured ? " ok" : ""}`;
-        statusDot.title = configured ? "模型已就绪" : "尚未配置模型";
-
-        const activeModel = data.active_model && (data.active_model.model || data.active_model.alias);
-        currentModelLabel = configured ? String(activeModel || "已配置模型") : "";
-        modelPillLabel.textContent = configured ? currentModelLabel : "未配置模型";
-        modelPillBtn.classList.toggle("unconfigured", !configured);
-
-        const c = data.cache || {};
-        const subParts = [];
-        if (Array.isArray(data.tools)) subParts.push(`${data.tools.length} 工具`);
-        if (c.prompt_tokens > 0 && c.server_cache_hit_rate != null) {
-          subParts.push(`缓存 ${(c.server_cache_hit_rate * 100).toFixed(0)}%`);
-        }
-        convSubEl.textContent = subParts.join(" · ");
-        convSubEl.title = (data.tools || []).join(", ");
-
-        const jobCount = Number(data.scheduled_jobs || 0);
-        const inboxCount = Number(data.pending_inbox || 0);
-        watchDotEl.classList.toggle("visible", jobCount > 0 || inboxCount > 0);
-        const watchBtn = document.getElementById("btnWorkbenchWatch");
-        if (watchBtn) {
-          watchBtn.title = `值班与提醒（${jobCount} 条生效定时任务，${inboxCount} 条待看）`;
-        }
-        return data;
+        return applyStatusSnapshot(data);
       } catch (_) {
         return null;
       }
+    }
+
+    function applyStatusSnapshot(data) {
+      if (!data || typeof data !== "object") return null;
+      const configured = Boolean(data.llm_configured);
+      statusDot.className = `status-dot${configured ? " ok" : ""}`;
+      statusDot.title = configured ? "模型已就绪" : "尚未配置模型";
+
+      const activeModel = data.active_model && (data.active_model.model || data.active_model.alias);
+      currentModelAlias = configured && data.active_model && data.active_model.alias
+        ? String(data.active_model.alias)
+        : "";
+      currentModelLabel = configured ? String(activeModel || "已配置模型") : "";
+      modelPillLabel.textContent = configured ? currentModelLabel : "未配置模型";
+      modelPillBtn.classList.toggle("unconfigured", !configured);
+
+      const c = data.cache || {};
+      const subParts = [];
+      if (Array.isArray(data.tools)) subParts.push(`${data.tools.length} 工具`);
+      if (c.prompt_tokens > 0 && c.server_cache_hit_rate != null) {
+        subParts.push(`缓存 ${(c.server_cache_hit_rate * 100).toFixed(0)}%`);
+      }
+      convSubEl.textContent = subParts.join(" · ");
+      convSubEl.title = (data.tools || []).join(", ");
+
+      const jobCount = Number(data.scheduled_jobs || 0);
+      const inboxCount = Number(data.pending_inbox || 0);
+      watchDotEl.classList.toggle("visible", jobCount > 0 || inboxCount > 0);
+      const watchBtn = document.getElementById("btnWorkbenchWatch");
+      if (watchBtn) {
+        const wm = data.watchman && typeof data.watchman === "object" ? data.watchman : null;
+        const wmHint = wm
+          ? (wm.running ? `，巡检运行中（每 ${wm.watch_interval}s）` : "，巡检已关闭")
+          : "";
+        watchBtn.title = `值班与提醒（${jobCount} 条生效定时任务，${inboxCount} 条待看${wmHint}）`;
+      }
+      return data;
     }
 
     /* ============ 主题、阅读字体、侧栏与工作台布局控制 ============ */
@@ -4654,7 +4857,11 @@
         evType === "model_changed" ||
         (evType === "state_changed" && scope === "models")
       ) {
+        cachedModelsOverview = null;
         scheduleDebouncedTask("status", () => refreshStatus());
+        if (modelQuickOpen && !modelQuickSwitching) {
+          scheduleDebouncedTask("modelQuick", () => loadModelQuickMenu());
+        }
         return;
       }
 
@@ -5796,6 +6003,30 @@
         }
 
         metaEl.textContent = "";
+        const wm = watchData.watchman && typeof watchData.watchman === "object" ? watchData.watchman : null;
+        if (wm) {
+          const runPill = document.createElement("span");
+          runPill.id = "watchRuntimeStatusPill";
+          runPill.className = wm.running ? "ak-pill ok" : "ak-pill";
+          runPill.textContent = wm.running
+            ? `巡检运行中 · 每 ${wm.watch_interval}s`
+            : "巡检已关闭";
+          metaEl.appendChild(runPill);
+
+          const reviewPill = document.createElement("span");
+          reviewPill.id = "watchReviewPolicyPill";
+          reviewPill.className = "ak-pill";
+          reviewPill.textContent = `复盘 ${wm.daily_review_time || "关闭"} · 上限 ${wm.watch_max_wakes ?? 5}/日`;
+          metaEl.appendChild(reviewPill);
+
+          if (wm.enable_watch_probes) {
+            const probePill = document.createElement("span");
+            probePill.id = "watchProbesPolicyPill";
+            probePill.className = "ak-pill warn";
+            probePill.textContent = "脚本探针 已开启";
+            metaEl.appendChild(probePill);
+          }
+        }
         for (const pillText of [
           `日期 ${todayStr || "-"}`,
           `今日唤醒 ${summary.today_wakes ?? 0}`,
@@ -6310,6 +6541,226 @@
       }
     }
 
+    /* ============ 模型胶囊轻量快捷切换菜单（纯 DOM API，零 innerHTML） ============ */
+    function renderModelQuickMenuItems(listEl, overview, { activeAlias = "", switching = false, onSelect = null } = {}) {
+      listEl.textContent = "";
+      const configured = overview && overview.configured && typeof overview.configured === "object"
+        ? overview.configured
+        : null;
+      const modelsMap = configured && configured.models && typeof configured.models === "object"
+        ? configured.models
+        : {};
+      const rolesMap = configured && configured.roles && typeof configured.roles === "object"
+        ? configured.roles
+        : {};
+      const aliases = Object.keys(modelsMap);
+      const effectiveActive = String(
+        activeAlias ||
+        (overview && overview.active_model && overview.active_model.alias) ||
+        (configured && configured.default) ||
+        ""
+      );
+
+      if (aliases.length === 0) {
+        const emptyEl = document.createElement("div");
+        emptyEl.className = "model-quick-empty";
+        emptyEl.textContent = "尚未配置模型，请点击下方「配置模型与密钥…」完成引导。";
+        listEl.appendChild(emptyEl);
+        return 0;
+      }
+
+      for (const alias of aliases) {
+        const entry = modelsMap[alias] && typeof modelsMap[alias] === "object" ? modelsMap[alias] : {};
+        const isActive = alias === effectiveActive;
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = isActive ? "model-quick-item active" : "model-quick-item";
+        btn.setAttribute("role", "menuitemradio");
+        btn.setAttribute("aria-checked", isActive ? "true" : "false");
+        btn.setAttribute("data-model-alias", alias);
+        btn.disabled = Boolean(switching);
+
+        const main = document.createElement("div");
+        main.className = "model-quick-item-main";
+
+        const top = document.createElement("div");
+        top.className = "model-quick-item-top";
+
+        const aliasSpan = document.createElement("span");
+        aliasSpan.className = "model-quick-alias";
+        aliasSpan.textContent = alias;
+        top.appendChild(aliasSpan);
+
+        if (rolesMap.consolidator === alias) {
+          const b = document.createElement("span");
+          b.className = "model-quick-role-badge";
+          b.textContent = "沉淀";
+          top.appendChild(b);
+        }
+        if (rolesMap.watch === alias) {
+          const b = document.createElement("span");
+          b.className = "model-quick-role-badge";
+          b.textContent = "值班";
+          top.appendChild(b);
+        }
+        if (entry.api_key_configured === false) {
+          const b = document.createElement("span");
+          b.className = "model-quick-role-badge";
+          b.textContent = "缺密钥";
+          top.appendChild(b);
+        }
+
+        const sub = document.createElement("div");
+        sub.className = "model-quick-sub";
+        const modelText = String(entry.model || "").trim();
+        const apiText = String(entry.api || "").trim();
+        sub.textContent = apiText ? `${modelText || alias} · ${apiText}` : (modelText || alias);
+        sub.title = sub.textContent;
+
+        main.appendChild(top);
+        main.appendChild(sub);
+        btn.appendChild(main);
+
+        if (isActive) {
+          const chk = document.createElement("span");
+          chk.className = "model-quick-check";
+          chk.textContent = "✓ 当前";
+          btn.appendChild(chk);
+        }
+
+        if (typeof onSelect === "function") {
+          btn.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            onSelect(alias);
+          });
+        }
+        listEl.appendChild(btn);
+      }
+      return aliases.length;
+    }
+
+    function setModelQuickMessage(text, kind = "") {
+      if (!modelQuickMsgEl) return;
+      const clean = String(text || "").trim();
+      modelQuickMsgEl.textContent = clean;
+      modelQuickMsgEl.className = clean
+        ? `model-quick-msg${kind ? ` ${kind}` : ""}`
+        : "model-quick-msg hidden";
+    }
+
+    function closeModelQuickPopover() {
+      modelQuickOpen = false;
+      if (modelQuickPopoverEl) modelQuickPopoverEl.classList.add("hidden");
+      if (modelPillBtn) modelPillBtn.setAttribute("aria-expanded", "false");
+      if (!modelQuickSwitching) setModelQuickMessage("");
+    }
+
+    function renderModelQuickFromCache() {
+      if (!modelQuickListEl) return;
+      const count = renderModelQuickMenuItems(modelQuickListEl, cachedModelsOverview, {
+        activeAlias: currentModelAlias,
+        switching: modelQuickSwitching,
+        onSelect: handleQuickModelSwitch,
+      });
+      if (modelQuickHintEl) {
+        modelQuickHintEl.textContent = count > 0 ? `共 ${count} 个已配置` : "未配置";
+      }
+    }
+
+    async function loadModelQuickMenu() {
+      const reqSeq = ++modelQuickRequestSeq;
+      if (!cachedModelsOverview && modelQuickListEl) {
+        modelQuickListEl.textContent = "";
+        const loadingEl = document.createElement("div");
+        loadingEl.className = "model-quick-empty";
+        loadingEl.textContent = "加载已配置模型中…";
+        modelQuickListEl.appendChild(loadingEl);
+      }
+      try {
+        const res = await auth_fetch("/api/models");
+        const data = await res.json().catch(() => ({}));
+        if (reqSeq !== modelQuickRequestSeq) return;
+        if (!res.ok) {
+          setModelQuickMessage(data.error || `读取模型列表失败（HTTP ${res.status}）`, "err");
+          return;
+        }
+        cachedModelsOverview = data;
+        if (data.active_model && data.active_model.alias) {
+          currentModelAlias = String(data.active_model.alias);
+        }
+        if (modelQuickOpen) {
+          renderModelQuickFromCache();
+        }
+      } catch (err) {
+        if (reqSeq !== modelQuickRequestSeq) return;
+        setModelQuickMessage(`读取模型列表异常：${err}`, "err");
+      }
+    }
+
+    async function openModelQuickPopover() {
+      if (!modelQuickPopoverEl) return;
+      themePopoverEl.classList.add("hidden");
+      modelQuickOpen = true;
+      modelQuickPopoverEl.classList.remove("hidden");
+      modelPillBtn.setAttribute("aria-expanded", "true");
+      setModelQuickMessage("");
+      if (cachedModelsOverview) {
+        renderModelQuickFromCache();
+      }
+      await loadModelQuickMenu();
+    }
+
+    async function handleQuickModelSwitch(targetAlias) {
+      if (modelQuickSwitching) return;
+      const cleanTarget = String(targetAlias || "").trim();
+      if (!cleanTarget) return;
+      const savedDefault = cachedModelsOverview && cachedModelsOverview.configured
+        ? String(cachedModelsOverview.configured.default || "")
+        : "";
+      if (cleanTarget === currentModelAlias && cleanTarget === savedDefault) {
+        closeModelQuickPopover();
+        return;
+      }
+      modelQuickSwitching = true;
+      setModelQuickMessage(`正在热切换至 ${cleanTarget}…`);
+      renderModelQuickFromCache();
+      try {
+        const resp = await auth_fetch("/api/models/switch", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ model: cleanTarget }),
+        });
+        const out = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          setModelQuickMessage(out.error || `切换模型失败（HTTP ${resp.status}）`, "err");
+          return;
+        }
+        if (out.status && typeof out.status === "object") {
+          applyStatusSnapshot(out.status);
+        } else {
+          await refreshStatus();
+        }
+        if (out.configured && typeof out.configured === "object") {
+          cachedModelsOverview = {
+            ...(cachedModelsOverview || {}),
+            configured: out.configured,
+            active_model: (out.status && out.status.active_model) || { alias: out.default || cleanTarget },
+            llm_configured: true,
+          };
+          currentModelAlias = String(out.default || out.configured.default || cleanTarget);
+        }
+        closeModelQuickPopover();
+        showLiveToast("模型已切换", `当前默认模型：${currentModelLabel || currentModelAlias}`);
+      } catch (err) {
+        setModelQuickMessage(`切换模型请求异常：${err}`, "err");
+      } finally {
+        modelQuickSwitching = false;
+        if (modelQuickOpen) {
+          renderModelQuickFromCache();
+        }
+      }
+    }
+
     /* ============ 设置浮窗：模型配置防误填校验与负载组装 ============ */
     function checkApiKeyInputWarning(rawKey) {
       const text = String(rawKey || "");
@@ -6353,10 +6804,19 @@
           return;
         }
         const presets = Array.isArray(data.presets) ? data.presets : [];
-        const consRole = data.configured && data.configured.roles && data.configured.roles.consolidator;
-        const configuredText = data.configured
-          ? `当前已生效默认模型：${data.configured.default}${consRole ? `（后台沉淀：${consRole}）` : ""}`
-          : "尚未配置模型：选择厂商并粘贴 API Key，点「保存并立即生效」即可直接开始对话。";
+        const formatConfiguredHint = (cfgObj) => {
+          if (!cfgObj) {
+            return "尚未配置模型：选择厂商并粘贴 API Key，点「保存并立即生效」即可直接开始对话。";
+          }
+          const roles = cfgObj.roles && typeof cfgObj.roles === "object" ? cfgObj.roles : {};
+          const roleNotes = [];
+          if (roles.consolidator) roleNotes.push(`后台沉淀：${roles.consolidator}`);
+          if (roles.watch) roleNotes.push(`值班：${roles.watch}`);
+          const count = cfgObj.models && typeof cfgObj.models === "object" ? Object.keys(cfgObj.models).length : 0;
+          const extra = roleNotes.length ? `（${roleNotes.join("，")}）` : "";
+          return `当前已生效默认模型：${cfgObj.default}${extra}${count > 1 ? ` · 共保留 ${count} 个已配置模型` : ""}`;
+        };
+        const configuredText = formatConfiguredHint(data.configured);
 
         modalBody.innerHTML = `
           <form id="modelSetupForm" class="setup-form">
@@ -6448,8 +6908,18 @@
           if (isCustom) advancedOptions.open = true;
           const savedEntry = configuredModels[presetSel.value];
           apiKeyInput.placeholder = savedEntry && savedEntry.api_key_configured
-            ? "已保存（留空可直接点「测试连通」，或粘贴新 Key 覆盖）"
+            ? "已保存（留空直接复用已存密钥，或粘贴新 Key 覆盖）"
             : "例如 sk-...";
+          if (isCustom && savedEntry) {
+            const baseInput = document.getElementById("baseUrlInput");
+            const modelInput = document.getElementById("modelNameInput");
+            if (baseInput && !baseInput.value.trim() && savedEntry.base_url) {
+              baseInput.value = String(savedEntry.base_url);
+            }
+            if (modelInput && !modelInput.value.trim() && savedEntry.model) {
+              modelInput.value = String(savedEntry.model);
+            }
+          }
           syncApiKeyWarning();
         };
         presetSel.addEventListener("change", syncVisibility);
@@ -6518,12 +6988,25 @@
             }
             if (out.configured && out.configured.models) {
               configuredModels = out.configured.models;
+              cachedModelsOverview = {
+                ...(cachedModelsOverview || {}),
+                presets,
+                configured: out.configured,
+                active_model: out.status && out.status.active_model,
+                llm_configured: true,
+              };
+              const hintEl = document.getElementById("configuredModelHint");
+              if (hintEl) hintEl.textContent = formatConfiguredHint(out.configured);
             }
             setupMsg.className = "setup-msg ok";
-            setupMsg.textContent = `已自动生成配置并热生效（默认模型：${out.configured.default}），现在可以直接对话！`;
+            setupMsg.textContent = `已保存配置并热生效（默认模型：${out.configured.default}），其余已配置模型与角色槽位已无损保留！`;
             apiKeyInput.value = "";
             syncVisibility();
-            await refreshStatus();
+            if (out.status && typeof out.status === "object") {
+              applyStatusSnapshot(out.status);
+            } else {
+              await refreshStatus();
+            }
           } catch (err) {
             setupMsg.className = "setup-msg err";
             setupMsg.textContent = `请求异常：${err}`;
@@ -6577,11 +7060,13 @@
         const enabledChecked = cfg.enabled !== undefined ? Boolean(cfg.enabled) : true;
         const watchInterval = cfg.watch_interval !== undefined ? cfg.watch_interval : (tg.watch_interval ?? 600);
         const dailyReview = cfg.daily_review_time !== undefined ? cfg.daily_review_time : (tg.daily_review_time ?? "21:30");
+        const watchMaxWakes = cfg.watch_max_wakes !== undefined ? cfg.watch_max_wakes : 5;
+        const enableWatchProbes = Boolean(cfg.enable_watch_probes);
 
         modalBody.innerHTML = `
           <form id="telegramSetupForm" class="setup-form">
             <div class="btn-row">
-              <span class="setup-hint">单人白名单 Telegram 主动值班与双向通道（0600 落盘，全链路脱敏）。</span>
+              <span class="setup-hint">单人白名单 Telegram 主动值班与双向通道（0600 落盘，全链路脱敏，保存后即时热生效）。</span>
               <span id="tgStatusBadge"></span>
             </div>
             <label>
@@ -6605,11 +7090,21 @@
             <div class="form-grid">
               <label>
                 值班巡检间隔（秒，0 为关闭）
-                <input id="tgWatchIntervalInput" type="number" min="0" step="10" class="ak-input" />
+                <input id="tgWatchIntervalInput" type="number" min="0" step="any" class="ak-input" />
               </label>
               <label>
                 每日晚间复盘时间（北京时间 HH:MM，留空关闭）
                 <input id="tgDailyReviewInput" type="text" class="ak-input" placeholder="21:30" />
+              </label>
+            </div>
+            <div class="form-grid">
+              <label>
+                每日主动唤醒上限（次）
+                <input id="tgWatchMaxWakesInput" type="number" min="0" step="1" class="ak-input" />
+              </label>
+              <label class="inline-check" style="align-self:end;padding-bottom:8px;">
+                <input id="tgEnableProbesInput" type="checkbox" />
+                <span>启用自定义脚本探针</span>
               </label>
             </div>
             <label class="inline-check">
@@ -6633,6 +7128,8 @@
         const tgProxyInput = document.getElementById("tgProxyInput");
         const tgWatchIntervalInput = document.getElementById("tgWatchIntervalInput");
         const tgDailyReviewInput = document.getElementById("tgDailyReviewInput");
+        const tgWatchMaxWakesInput = document.getElementById("tgWatchMaxWakesInput");
+        const tgEnableProbesInput = document.getElementById("tgEnableProbesInput");
         const tgEnabledInput = document.getElementById("tgEnabledInput");
         const detectChatIdBtn = document.getElementById("btnTgDetectChatId");
         const tgTestBtn = document.getElementById("btnTgTest");
@@ -6644,6 +7141,8 @@
         tgProxyInput.value = String(cfg.proxy_url || "");
         tgWatchIntervalInput.value = String(watchInterval);
         tgDailyReviewInput.value = String(dailyReview);
+        tgWatchMaxWakesInput.value = String(watchMaxWakes);
+        tgEnableProbesInput.checked = enableWatchProbes;
         tgEnabledInput.checked = enabledChecked;
 
         if (!tg.available) {
@@ -6747,6 +7246,13 @@
             tgMsg.textContent = "值班巡检间隔必须是非负数字。";
             return;
           }
+          const rawMaxWakes = tgWatchMaxWakesInput.value.trim();
+          const maxWakesVal = Number(rawMaxWakes);
+          if (!rawMaxWakes || !Number.isInteger(maxWakesVal) || maxWakesVal < 0) {
+            tgMsg.className = "setup-msg err";
+            tgMsg.textContent = "每日主动唤醒上限必须是非负整数。";
+            return;
+          }
           tgMsg.className = "setup-msg";
           tgMsg.textContent = "正在保存并热应用配置…";
           const setupPayload = {
@@ -6755,6 +7261,8 @@
             enabled: tgEnabledInput.checked,
             watch_interval: watchVal,
             daily_review_time: tgDailyReviewInput.value.trim(),
+            watch_max_wakes: maxWakesVal,
+            enable_watch_probes: Boolean(tgEnableProbesInput.checked),
           };
           if (proxyDirty || !proxyConfigured) {
             setupPayload.proxy_url = tgProxyInput.value.trim();
@@ -6780,18 +7288,28 @@
             updateTelegramRailStatus(nextTg);
             tgTokenInput.value = "";
             tgTokenInput.placeholder = "已保存（留空保持原 Bot Token 不变）";
+            const wm = out.watchman && typeof out.watchman === "object" ? out.watchman : null;
+            const wmSummary = wm
+              ? (wm.running
+                  ? `值班巡检已热生效（每 ${wm.watch_interval}s，复盘 ${wm.daily_review_time || "关闭"}）`
+                  : `值班巡检已热停止（复盘 ${wm.daily_review_time || "关闭"}）`)
+              : "";
             if (nextTg.state === "error") {
               tgMsg.className = "setup-msg err";
-              tgMsg.textContent = `配置已保存，但启动失败：${nextTg.last_error || "未知错误"}`;
+              tgMsg.textContent = `配置已保存，但启动失败：${nextTg.last_error || "未知错误"}${wmSummary ? `；${wmSummary}` : ""}`;
             } else if (nextTg.state === "running") {
               tgMsg.className = "setup-msg ok";
-              tgMsg.textContent = `配置已保存并热启动成功（@${nextTg.bot_username || "bot"}）！`;
+              tgMsg.textContent = `配置已保存并热启动成功（@${nextTg.bot_username || "bot"}）${wmSummary ? `，${wmSummary}` : ""}！`;
             } else if (nextTg.state === "starting") {
               tgMsg.className = "setup-msg ok";
-              tgMsg.textContent = "配置已保存，正在后台连接 Telegram…";
+              tgMsg.textContent = `配置已保存，正在后台连接 Telegram${wmSummary ? `；${wmSummary}` : ""}…`;
             } else {
               tgMsg.className = "setup-msg ok";
-              tgMsg.textContent = "配置已保存，主动值班守护已停用。";
+              tgMsg.textContent = `配置已保存，Telegram 已停用${wmSummary ? `；${wmSummary}` : ""}。`;
+            }
+            await refreshStatus();
+            if (wbOpen && wbActiveTab === "watch") {
+              await loadWorkbenchWatch();
             }
           } catch (err) {
             tgMsg.className = "setup-msg err";
@@ -6845,11 +7363,15 @@
 
     document.getElementById("btnOpenThemePopover").addEventListener("click", (ev) => {
       ev.stopPropagation();
+      closeModelQuickPopover();
       themePopoverEl.classList.toggle("hidden");
     });
     document.addEventListener("click", (ev) => {
       if (!themePopoverEl.classList.contains("hidden") && !themePopoverEl.contains(ev.target)) {
         themePopoverEl.classList.add("hidden");
+      }
+      if (modelQuickOpen && modelQuickWrapEl && !modelQuickWrapEl.contains(ev.target)) {
+        closeModelQuickPopover();
       }
     });
 
@@ -7307,12 +7829,33 @@
     });
 
     document.getElementById("btnNewSession").addEventListener("click", startNewSession);
-    document.getElementById("btnSettings").addEventListener("click", () => openSettingsModal("models", { onboarding: false }));
-    modelPillBtn.addEventListener("click", () => openSettingsModal("models", { onboarding: false }));
-    btnTgStatus.addEventListener("click", () => openSettingsModal("telegram", { onboarding: false }));
+    document.getElementById("btnSettings").addEventListener("click", () => {
+      closeModelQuickPopover();
+      openSettingsModal("models", { onboarding: false });
+    });
+    modelPillBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      if (modelQuickOpen) {
+        closeModelQuickPopover();
+      } else {
+        openModelQuickPopover();
+      }
+    });
+    if (btnModelQuickConfig) {
+      btnModelQuickConfig.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        closeModelQuickPopover();
+        openSettingsModal("models", { onboarding: false });
+      });
+    }
+    btnTgStatus.addEventListener("click", () => {
+      closeModelQuickPopover();
+      openSettingsModal("telegram", { onboarding: false });
+    });
 
     logoutBtn.addEventListener("click", async () => {
       stopLiveEvents();
+      closeModelQuickPopover();
       try {
         await fetch("/api/auth/logout", {
           method: "POST",
@@ -7341,6 +7884,7 @@
       }
       if (ev.key === "Escape") {
         themePopoverEl.classList.add("hidden");
+        closeModelQuickPopover();
         modal.classList.remove("open");
         if (window.innerWidth < 768 && mobileLeftOpen) {
           mobileLeftOpen = false;

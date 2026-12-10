@@ -12,6 +12,7 @@ import tempfile
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from personal_assistant.agent.plugins import (
     ObserverProtocol,
@@ -28,6 +29,7 @@ from personal_assistant.agent.tools import (
 from personal_assistant.ai import (
     ApiProviderRegistry,
     ModelInvoker,
+    ModelProfile,
     ModelsConfig,
     default_registry,
     from_env,
@@ -357,6 +359,80 @@ def _parse_command_spec(raw: object, project_root: Path) -> tuple[CommandSpec, b
     return spec, enabled
 
 
+# 严格比对两个模型接口地址是否指向同一协议、主机、有效端口、认证信息与规范化路径（防跨上游密钥外泄）
+def _is_same_upstream_url(saved_url: str, candidate_url: str) -> bool:
+    s_raw = saved_url.strip()
+    c_raw = candidate_url.strip()
+    if not s_raw or not c_raw:
+        return False
+    try:
+        s = urlsplit(s_raw)
+        c = urlsplit(c_raw)
+    except ValueError:
+        return False
+    s_scheme = s.scheme.lower()
+    c_scheme = c.scheme.lower()
+    if s_scheme not in {"http", "https"} or s_scheme != c_scheme:
+        return False
+    if not s.hostname or not c.hostname or s.hostname.lower() != c.hostname.lower():
+        return False
+    try:
+        s_raw_port = s.port
+        c_raw_port = c.port
+    except ValueError:
+        return False
+    if s_raw_port == 0 or c_raw_port == 0:
+        return False
+    s_port = s_raw_port if s_raw_port is not None else (443 if s_scheme == "https" else 80)
+    c_port = c_raw_port if c_raw_port is not None else (443 if c_scheme == "https" else 80)
+    if s_port != c_port:
+        return False
+    if (s.username or "") != (c.username or "") or (s.password or "") != (c.password or ""):
+        return False
+    if s.path.rstrip("/") != c.path.rstrip("/"):
+        return False
+    if s.query != c.query or s.fragment != c.fragment:
+        return False
+    return True
+
+
+# 将单个 ModelProfile 还原为可落盘 models.json 与 DSL 往返渲染的标准字段字典
+def _profile_to_compiled_dict(profile: ModelProfile) -> dict[str, object]:
+    entry: dict[str, object] = {
+        "api": profile.api,
+        "base_url": profile.base_url,
+        "model": profile.model,
+        "temperature": profile.temperature,
+    }
+    if profile.api_key.strip():
+        entry["api_key"] = profile.api_key.strip()
+    if profile.key_env.strip():
+        entry["key_env"] = profile.key_env.strip()
+    if profile.max_tokens is not None:
+        entry["max_tokens"] = profile.max_tokens
+    if profile.context_window is not None:
+        entry["context_window"] = profile.context_window
+    if profile.reasoning != "off":
+        entry["reasoning"] = profile.reasoning
+    if profile.cache_retention != "short":
+        entry["cache_retention"] = profile.cache_retention
+    return entry
+
+
+# 将完整 ModelsConfig 还原为标准编译字典（保留全部模型顺序与命名角色槽位）
+def _models_config_to_compiled_dict(cfg: ModelsConfig) -> dict[str, object]:
+    compiled: dict[str, object] = {
+        "default": cfg.default,
+        "models": {
+            alias: _profile_to_compiled_dict(profile)
+            for alias, profile in cfg.models.items()
+        },
+    }
+    if cfg.roles:
+        compiled["roles"] = dict(cfg.roles)
+    return compiled
+
+
 # 以 0600 仅属主可读权限原子落盘私密 JSON 配置（如编译后的 config/models.json）
 def _atomic_write_private_json(target: Path, data: dict[str, object]) -> None:
     atomic_write_text(target, json.dumps(data, ensure_ascii=False, indent=2) + "\n", mode=0o600)
@@ -543,6 +619,7 @@ class ToolsConfig:
         model: str = "",
         base_url: str = "",
         name: str = "",
+        api: str = "",
         temperature: float = 0.2,
     ) -> tuple[str, dict[str, object], ModelsConfig]:
         compiler = self.plugin_manager.compilers.get("models_dsl")
@@ -555,13 +632,58 @@ class ToolsConfig:
             model=model,
             base_url=base_url,
             name=name,
+            api=api,
             temperature=temperature,
         )
         compiled = compiler.compile(dsl_text, "models.dsl")
         models_cfg = ModelsConfig.from_dict(compiled)
         return dsl_text, compiled, models_cfg
 
-    # 在留空 api_key 时按同模型别名且同 base_url 安全解析已存密钥（避免把旧密钥发往新地址）
+    # 校验目标槽位是否与已保存配置满足「同别名 + 同协议 api + 同规范化上游地址」，仅在完全同源时返回可复用档案
+    def _resolve_saved_profile_for_reuse(
+        self,
+        config_dir: Path | None,
+        *,
+        preset: str,
+        base_url: str = "",
+        name: str = "",
+        api: str = "",
+        saved_cfg: ModelsConfig | None = None,
+    ) -> ModelProfile | None:
+        cfg = saved_cfg
+        if cfg is None:
+            if config_dir is None:
+                return None
+            try:
+                cfg = self.load_models_config(config_dir)
+            except ValueError:
+                return None
+        if cfg is None:
+            return None
+        matched = self._match_preset(preset)
+        preset_id = str(matched.get("id") or "").strip().lower() if matched is not None else ""
+        raw_name = name.strip(" \t")
+        saved_profile = cfg.models.get(raw_name) if raw_name else None
+        if saved_profile is None:
+            target_name = raw_name.lower() or preset_id or "custom"
+            saved_profile = cfg.models.get(target_name)
+        if saved_profile is None:
+            return None
+        candidate_url = (
+            base_url.strip() or (str(matched.get("base_url") or "").strip() if matched is not None else "")
+        )
+        if not _is_same_upstream_url(saved_profile.base_url, candidate_url):
+            return None
+        candidate_api = (
+            api.strip().lower()
+            or (str(matched.get("api") or "").strip().lower() if matched is not None else "")
+            or "openai-completions"
+        )
+        if saved_profile.api.strip().lower() != candidate_api:
+            return None
+        return saved_profile
+
+    # 在留空 api_key 时按同模型别名、同协议 api 且同规范化上游地址安全解析已存密钥（严禁跨 provider / 跨主机复用）
     def resolve_saved_api_key(
         self,
         config_dir: Path | None,
@@ -569,29 +691,62 @@ class ToolsConfig:
         preset: str,
         base_url: str = "",
         name: str = "",
+        api: str = "",
     ) -> str:
-        if config_dir is None:
-            return ""
-        try:
-            saved_cfg = self.load_models_config(config_dir)
-        except ValueError:
-            return ""
-        if saved_cfg is None:
-            return ""
-        matched = self._match_preset(preset)
-        preset_id = str(matched.get("id") or "").strip().lower() if matched is not None else ""
-        target_name = name.strip(" \t").lower() or preset_id or "custom"
-        saved_profile = saved_cfg.models.get(target_name)
+        saved_profile = self._resolve_saved_profile_for_reuse(
+            config_dir,
+            preset=preset,
+            base_url=base_url,
+            name=name,
+            api=api,
+        )
         if saved_profile is None:
-            return ""
-        candidate_url = (
-            base_url.strip() or (str(matched.get("base_url") or "").strip() if matched is not None else "")
-        ).rstrip("/")
-        if not candidate_url or saved_profile.base_url.rstrip("/") != candidate_url:
             return ""
         return saved_profile.resolve_api_key()
 
-    # 自动生成极简 config/models.dsl 并编译落盘为 0600 权限的 config/models.json（零手写代码）
+    # 将已验证的完整模型配置字典同步无损写入 0600 权限的 models.dsl（如已加载编译器）与 models.json
+    def _write_models_config_atomic(
+        self,
+        config_dir: Path,
+        compiled_dict: dict[str, object],
+        *,
+        pre_rendered_dsl: str | None = None,
+    ) -> ModelsConfig:
+        cfg_dir_norm = normalize_unfollowed_path(config_dir)
+        reject_symlink(cfg_dir_norm, "用户配置目录")
+        dsl_path = cfg_dir_norm / "models.dsl"
+        json_path = cfg_dir_norm / "models.json"
+        reject_symlink(dsl_path, "模型配置文件 models.dsl")
+        reject_symlink(json_path, "模型配置文件 models.json")
+
+        compiler = self.plugin_manager.compilers.get("models_dsl")
+        final_dsl: str | None = None
+        final_compiled: dict[str, object]
+        if compiler is not None:
+            final_dsl = (
+                pre_rendered_dsl
+                if pre_rendered_dsl is not None
+                else compiler.render_config(compiled_dict)
+            )
+            final_compiled = compiler.compile(final_dsl, "models.dsl")
+            models_cfg = ModelsConfig.from_dict(final_compiled)
+        elif dsl_path.is_file():
+            raise ValueError("发现 models.dsl 但未加载 models_dsl 配置插件，无法安全写入。")
+        else:
+            models_cfg = ModelsConfig.from_dict(compiled_dict)
+            final_compiled = _models_config_to_compiled_dict(models_cfg)
+
+        cfg_dir = ensure_private_dir(cfg_dir_norm, label="用户配置目录")
+        dsl_path = cfg_dir / "models.dsl"
+        json_path = cfg_dir / "models.json"
+        reject_symlink(dsl_path, "模型配置文件 models.dsl")
+        reject_symlink(json_path, "模型配置文件 models.json")
+        if final_dsl is not None:
+            atomic_write_text(dsl_path, final_dsl, mode=0o600)
+        _atomic_write_private_json(json_path, final_compiled)
+        return models_cfg
+
+    # 非破坏性更新或新增单个模型配置并原子落盘为 0600 权限的 models.dsl 与 models.json（保留既有模型、别名与角色槽位）
     def save_model_setup(
         self,
         config_dir: Path,
@@ -601,24 +756,193 @@ class ToolsConfig:
         model: str = "",
         base_url: str = "",
         name: str = "",
-        temperature: float = 0.2,
+        api: str = "",
+        temperature: float | None = None,
     ) -> ModelsConfig:
-        dsl_text, compiled, models_cfg = self.compile_model_setup(
+        compiler = self.plugin_manager.compilers.get("models_dsl")
+        if compiler is None:
+            raise ValueError("未加载 models_dsl 配置插件，无法自动生成模型配置。")
+
+        cfg_dir_norm = normalize_unfollowed_path(config_dir)
+        reject_symlink(cfg_dir_norm, "用户配置目录")
+        reject_symlink(cfg_dir_norm / "models.dsl", "模型配置文件 models.dsl")
+        reject_symlink(cfg_dir_norm / "models.json", "模型配置文件 models.json")
+        existing_cfg = self.load_models_config(cfg_dir_norm)
+
+        clean_key = validate_model_api_key(api_key)
+        reusable_profile = self._resolve_saved_profile_for_reuse(
+            cfg_dir_norm,
             preset=preset,
-            api_key=api_key,
-            model=model,
             base_url=base_url,
             name=name,
-            temperature=temperature,
+            api=api,
+            saved_cfg=existing_cfg,
         )
-        cfg_dir = ensure_private_dir(config_dir, label="用户配置目录")
-        dsl_path = cfg_dir / "models.dsl"
-        json_path = cfg_dir / "models.json"
-        reject_symlink(dsl_path, "模型配置文件 models.dsl")
-        reject_symlink(json_path, "模型配置文件 models.json")
-        atomic_write_text(dsl_path, dsl_text, mode=0o600)
-        _atomic_write_private_json(json_path, compiled)
-        return models_cfg
+        preserved_key_env = ""
+        effective_key = clean_key
+        if not effective_key:
+            if (
+                reusable_profile is not None
+                and not reusable_profile.api_key.strip()
+                and reusable_profile.key_env.strip()
+            ):
+                if not reusable_profile.resolve_api_key():
+                    raise ValueError(
+                        f"模型 {reusable_profile.name!r} 依赖的环境变量 {reusable_profile.key_env!r} 未设置，"
+                        "无法留空复用密钥，请先设置环境变量或填写新的 API Key。"
+                    )
+                preserved_key_env = reusable_profile.key_env.strip()
+            else:
+                effective_key = self.resolve_saved_api_key(
+                    cfg_dir_norm,
+                    preset=preset,
+                    base_url=base_url,
+                    name=name,
+                    api=api,
+                )
+
+        effective_temp = (
+            temperature
+            if temperature is not None
+            else (reusable_profile.temperature if reusable_profile is not None else 0.2)
+        )
+        matched = self._match_preset(preset)
+        effective_name = (
+            reusable_profile.name
+            if reusable_profile is not None and name.strip(" \t")
+            else name
+        )
+
+        if preserved_key_env and reusable_profile is not None:
+            resolved_model = (
+                model.strip()
+                or (str(matched.get("default_model") or "").strip() if matched is not None else "")
+                or reusable_profile.model
+            )
+            resolved_url = base_url.strip() or reusable_profile.base_url
+            candidate_cw: int | None = None
+            if matched is not None and resolved_model == str(matched.get("default_model") or "").strip():
+                raw_cw = matched.get("context_window")
+                if isinstance(raw_cw, int) and not isinstance(raw_cw, bool):
+                    candidate_cw = raw_cw
+            elif resolved_model == reusable_profile.model:
+                candidate_cw = reusable_profile.context_window
+            candidate_raw: dict[str, object] = {
+                "api": reusable_profile.api,
+                "base_url": resolved_url,
+                "model": resolved_model,
+                "key_env": preserved_key_env,
+                "temperature": effective_temp,
+                "max_tokens": reusable_profile.max_tokens,
+                "context_window": candidate_cw,
+                "reasoning": reusable_profile.reasoning,
+                "cache_retention": reusable_profile.cache_retention,
+            }
+            target_alias = reusable_profile.name
+            target_profile = ModelProfile.from_dict(target_alias, candidate_raw)
+            candidate_dsl: str | None = None
+        else:
+            candidate_dsl, _, candidate_cfg = self.compile_model_setup(
+                preset=preset,
+                api_key=effective_key,
+                model=model,
+                base_url=base_url,
+                name=effective_name,
+                api=api,
+                temperature=effective_temp,
+            )
+            target_alias = candidate_cfg.default
+            target_profile = candidate_cfg.get_profile(target_alias)
+            if not target_profile.api_key.strip() and not target_profile.key_env.strip():
+                raise ValueError(
+                    "缺少 API Key：首次配置、更换模型厂商或修改接口地址时必须填写 API Key，不能复用旧配置密钥。"
+                )
+            if reusable_profile is not None:
+                preserved_cw = (
+                    target_profile.context_window
+                    if target_profile.context_window is not None
+                    else (
+                        reusable_profile.context_window
+                        if target_profile.model == reusable_profile.model
+                        else None
+                    )
+                )
+                target_profile = replace(
+                    target_profile,
+                    max_tokens=reusable_profile.max_tokens,
+                    context_window=preserved_cw,
+                    reasoning=reusable_profile.reasoning,
+                    cache_retention=reusable_profile.cache_retention,
+                )
+
+        if existing_cfg is None:
+            merged_models: dict[str, dict[str, object]] = {
+                target_alias: _profile_to_compiled_dict(target_profile)
+            }
+            merged_dict: dict[str, object] = {
+                "default": target_alias,
+                "models": merged_models,
+            }
+            return self._write_models_config_atomic(
+                cfg_dir_norm,
+                merged_dict,
+                pre_rendered_dsl=candidate_dsl if reusable_profile is None else None,
+            )
+
+        merged_models = {
+            alias: _profile_to_compiled_dict(profile)
+            for alias, profile in existing_cfg.models.items()
+        }
+        merged_models[target_alias] = _profile_to_compiled_dict(target_profile)
+        merged_dict = {
+            "default": target_alias,
+            "models": merged_models,
+        }
+        if existing_cfg.roles:
+            merged_dict["roles"] = dict(existing_cfg.roles)
+        return self._write_models_config_atomic(cfg_dir_norm, merged_dict)
+
+    # 无损切换已配置模型中的默认模型并原子持久化（保留全部模型配置、别名及 consolidator/watch 角色槽位）
+    def switch_default_model(
+        self,
+        config_dir: Path,
+        model_name: str,
+        *,
+        env: Mapping[str, str] | None = None,
+        registry: ApiProviderRegistry | None = None,
+    ) -> ModelsConfig:
+        clean_name = model_name.strip() if isinstance(model_name, str) else ""
+        if not clean_name:
+            raise ValueError("目标模型名称不能为空。")
+
+        cfg_dir_norm = normalize_unfollowed_path(config_dir)
+        reject_symlink(cfg_dir_norm, "用户配置目录")
+        reject_symlink(cfg_dir_norm / "models.dsl", "模型配置文件 models.dsl")
+        reject_symlink(cfg_dir_norm / "models.json", "模型配置文件 models.json")
+
+        existing_cfg = self.load_models_config(cfg_dir_norm)
+        if existing_cfg is None:
+            raise LookupError("当前尚未配置任何模型，请先完成模型配置。")
+
+        target_alias = clean_name
+        if target_alias not in existing_cfg.models:
+            matched = self._match_preset(clean_name)
+            preset_id = str(matched.get("id") or "").strip() if matched is not None else ""
+            if preset_id and preset_id in existing_cfg.models:
+                target_alias = preset_id
+            else:
+                available = "、".join(sorted(existing_cfg.models))
+                raise LookupError(f"未找到已配置模型 {clean_name!r}（当前可用：{available}）。")
+
+        target_profile = existing_cfg.get_profile(target_alias)
+        if not target_profile.resolve_api_key(env):
+            raise ValueError(f"模型 {target_alias!r} 未配置可用 API Key，无法切换。")
+        if registry is not None:
+            registry.resolve(target_profile.api)
+
+        compiled_dict = _models_config_to_compiled_dict(existing_cfg)
+        compiled_dict["default"] = target_alias
+        return self._write_models_config_atomic(cfg_dir_norm, compiled_dict)
 
     # 按预设 ID、别名或默认模型名查找已加载编译插件暴露的厂商预设
     def _match_preset(self, raw_name: str) -> dict[str, object] | None:

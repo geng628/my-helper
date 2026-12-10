@@ -229,14 +229,35 @@ class _MockTelegramServer:
             deadline = time.monotonic() + wait_sec
             while True:
                 matched = [u for u in self.updates if int(str(u["update_id"])) >= offset]
-                if matched or self._closed or wait_sec <= 0.0:
+                if matched or self._closed or wait_sec <= 0.0 or await request.is_disconnected():
                     break
                 remaining = deadline - time.monotonic()
                 if remaining <= 0.0:
                     break
                 self._notify.clear()
-                with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(self._notify.wait(), timeout=remaining)
+                notify_task = asyncio.create_task(self._notify.wait())
+                disconnect_task = asyncio.create_task(request.receive())
+                try:
+                    done, pending = await asyncio.wait(
+                        {notify_task, disconnect_task},
+                        timeout=remaining,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    for task in pending:
+                        task.cancel()
+                    if pending:
+                        await asyncio.gather(*pending, return_exceptions=True)
+                    if disconnect_task in done:
+                        with contextlib.suppress(BaseException):
+                            msg = disconnect_task.result()
+                            if isinstance(msg, dict) and msg.get("type") == "http.disconnect":
+                                break
+                finally:
+                    for task in (notify_task, disconnect_task):
+                        if not task.done():
+                            task.cancel()
+                            with contextlib.suppress(BaseException):
+                                await task
             return JSONResponse({"ok": True, "result": matched})
 
         if method == "sendMessage":

@@ -1828,6 +1828,7 @@ class WebChannel:
             Route("/api/memory", self._handle_memory, methods=["GET"]),
             Route("/api/models", self._handle_models, methods=["GET"]),
             Route("/api/models/setup", self._handle_models_setup, methods=["POST"]),
+            Route("/api/models/switch", self._handle_models_switch, methods=["POST"]),
             Route("/api/models/test", self._handle_models_test, methods=["POST"]),
             Route("/api/sessions", self._handle_sessions, methods=["GET"]),
             Route("/api/history", self._handle_history, methods=["GET"]),
@@ -2028,23 +2029,39 @@ class WebChannel:
             item["last_error"] = _EXTERNAL_JOB_ERROR_MASK if raw_err.strip() else ""
         return item
 
+    # 组装并净化统一的运行态状态快照（合并 AssistantApp 状态、运行时周期服务与值班策略实时态）
+    async def _build_status_payload(self) -> dict[str, object]:
+        raw_status = await self._app.status()
+        watchman_snap = self._runtime.watchman_status_snapshot()
+        raw_status["runtime"] = {
+            "running": self._runtime.is_running,
+            "scheduler_running": self._runtime.scheduler_service.is_running,
+            "watchman_running": bool(watchman_snap["running"]),
+            "idle_consolidator_running": bool(
+                self._runtime.idle_consolidator_loop and self._runtime.idle_consolidator_loop.is_running
+            ),
+            "channels_count": len(self._runtime.channels.list_channels()),
+        }
+        raw_status["watchman"] = watchman_snap
+        return self._sanitize_status_payload(raw_status)
+
     # 返回系统异步运行态脱敏状态摘要（严防外部会话 ID 与凭据泄漏）
     async def _handle_status(self, request: Request) -> Response:
         del request
-        raw_status = await self._app.status()
-        return self._json_response(200, self._sanitize_status_payload(raw_status))
+        return self._json_response(200, await self._build_status_payload())
 
     # 返回长期记忆索引、规则与最近事实概览
     async def _handle_memory(self, request: Request) -> Response:
         del request
         return self._json_response(200, {"overview": self._app.memory_overview()})
 
-    # 返回内置模型厂商预设与脱敏配置视图
+    # 返回内置模型厂商预设与脱敏配置视图（叠加总线 SecretRedactor 纵深兜底防明文密钥外泄）
     async def _handle_models(self, request: Request) -> Response:
         del request
-        return self._json_response(200, self._app.models_overview())
+        redacted = self._runtime.bus.redactor.redact_value(self._app.models_overview())
+        return self._json_response(200, redacted if isinstance(redacted, Mapping) else {})
 
-    # 零代码生成并热加载模型配置，同时广播 models 失效事件供其他标签页同步
+    # 零代码生成或无损更新并热加载模型配置，同时广播 models 失效事件供其他标签页同步
     async def _handle_models_setup(self, request: Request) -> Response:
         try:
             body = await self._read_json_body(request)
@@ -2077,9 +2094,52 @@ class WebChannel:
             await self._runtime.bus.publish(
                 StateChanged(scope="models", detail=str(configured.get("default") or "setup"))
             )
+        safe_configured = self._runtime.bus.redactor.redact_value(configured)
         return self._json_response(
             200,
-            {"ok": True, "configured": configured, "status": await self._app.status()},
+            {
+                "ok": True,
+                "configured": safe_configured if isinstance(safe_configured, Mapping) else configured,
+                "status": await self._build_status_payload(),
+            },
+        )
+
+    # POST /api/models/switch：受鉴权保护的一键热切换已配置默认模型，无损持久化全部模型与角色槽位并广播 models 刷新
+    async def _handle_models_switch(self, request: Request) -> Response:
+        try:
+            body = await self._read_json_body(request)
+        except _UnsupportedMediaTypeError as exc:
+            return self._json_response(415, {"error": str(exc)})
+        except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return self._json_response(400, {"error": str(exc)})
+
+        redactor = self._runtime.bus.redactor.redact_text
+        raw_model = body.get("model")
+        if not isinstance(raw_model, str) or not raw_model.strip():
+            return self._json_response(400, {"error": "model 必须是非空字符串。"})
+        target_model = raw_model.strip()
+
+        try:
+            configured = self._app.switch_model(target_model)
+        except LookupError as exc:
+            return self._json_response(404, {"error": redactor(str(exc))})
+        except ValueError as exc:
+            return self._json_response(400, {"error": redactor(str(exc))})
+
+        active_default = str(configured.get("default") or target_model)
+        if not self._runtime.bus.closed:
+            await self._runtime.bus.publish(
+                StateChanged(scope="models", detail=f"switch:{active_default}")
+            )
+        safe_configured = self._runtime.bus.redactor.redact_value(configured)
+        return self._json_response(
+            200,
+            {
+                "ok": True,
+                "default": active_default,
+                "configured": safe_configured if isinstance(safe_configured, Mapping) else configured,
+                "status": await self._build_status_payload(),
+            },
         )
 
     # 纯异步非侵入测试模型连通性（零写盘、全链路脱敏）
@@ -3113,6 +3173,12 @@ class WebChannel:
                 if callable(wait_probe):
                     await wait_probe(timeout=5.0)
                     tg_status = controller.status_snapshot()
+            watchman_status = await self._runtime.reconfigure_watchman(
+                watch_interval=cfg.watch_interval,
+                daily_review_time=cfg.daily_review_time,
+                watch_max_wakes=cfg.watch_max_wakes,
+                enable_watch_probes=cfg.enable_watch_probes,
+            )
         except ValueError as exc:
             return self._json_response(
                 400,
@@ -3161,7 +3227,14 @@ class WebChannel:
             extra_redactor=self._runtime.bus.redactor.redact_text,
         )
         status_dict = safe_status if isinstance(safe_status, dict) else {}
-        return self._json_response(200, {"ok": True, "telegram": {"available": True, **status_dict}})
+        return self._json_response(
+            200,
+            {
+                "ok": True,
+                "telegram": {"available": True, **status_dict},
+                "watchman": watchman_status,
+            },
+        )
 
     # 读取并脱敏状态摘要（防止事件损坏错误信息暴露敏感路径令牌）
     def _serialize_watch_summary(self) -> dict[str, object]:
@@ -3283,6 +3356,7 @@ class WebChannel:
             "day_events": day_events,
             "log_entries": log_entries,
             "summary": self._serialize_watch_summary(),
+            "watchman": self._runtime.watchman_status_snapshot(),
         }
         if log_error:
             payload["log_error"] = log_error

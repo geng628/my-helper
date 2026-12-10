@@ -305,6 +305,11 @@ class AsyncPeriodicLoop:
     def is_running(self) -> bool:
         return self._task is not None and not self._task.done()
 
+    # 返回当前巡检周期秒数（只读属性，供运行时热重载比对与观测）
+    @property
+    def poll_interval(self) -> float:
+        return self._poll_interval
+
     # 执行单轮巡检逻辑（支持传入 tick_fn 或由子类覆写本方法）
     async def _run_iteration(self) -> None:
         if self._tick_fn is not None:

@@ -823,12 +823,13 @@ class WatchmanEngine:
     # 执行单次纯异步值班评判与分发：忙时零调用让位、失败不前进游标、静默/超限降级 inbox、原子提交待看与游标
     async def tick(self, *, now: datetime | None = None) -> WatchTickOutcome:
         async with self._tick_lock:
+            policy = self.policy
             ref_now = to_shanghai_datetime(now if now is not None else self._now_fn())
             ref_day = ref_now.date()
             pending_fail = self._flush_pending_wake_commit(ref_now=ref_now)
             if pending_fail is not None:
                 return pending_fail
-            batch = self.store.read_unconsumed_events(limit=self.policy.max_events_per_tick)
+            batch = self.store.read_unconsumed_events(limit=policy.max_events_per_tick)
             if not batch:
                 return WatchTickOutcome(status="empty", detail="无未消费观察事件")
             target_chat = self.target_chat_id
@@ -860,11 +861,11 @@ class WatchmanEngine:
             # 确定性门禁：静默时段或已达今日唤醒上限时，将全部 wake 降级为 inbox（PRO-006，绝不丢弃事件）
             quiet = is_quiet_hour(
                 ref_now,
-                quiet_start_hour=self.policy.quiet_start_hour,
-                quiet_end_hour=self.policy.quiet_end_hour,
+                quiet_start_hour=policy.quiet_start_hour,
+                quiet_end_hour=policy.quiet_end_hour,
             )
             today_wakes = self.store.get_daily_wake_count(ref_day)
-            cap_reached = today_wakes >= self.policy.max_wakes_per_day
+            cap_reached = today_wakes >= policy.max_wakes_per_day
 
             by_id = {ev.id: ev for ev in batch}
             final_pairs: list[tuple[WatchEvent, WatchDecision]] = []
@@ -886,7 +887,7 @@ class WatchmanEngine:
                         eff_dec = WatchDecision(
                             event_id=dec.event_id,
                             action="inbox",
-                            reason=f"{dec.reason}（已达今日唤醒上限 {self.policy.max_wakes_per_day} 次，自动转待看）",
+                            reason=f"{dec.reason}（已达今日唤醒上限 {policy.max_wakes_per_day} 次，自动转待看）",
                         )
                 final_pairs.append((ev, eff_dec))
                 if eff_dec.action == "wake":
@@ -1053,11 +1054,11 @@ class WatchmanEngine:
 
     # 检查并在每日约定晚间时刻（默认 21:30，避开静默时段与主会话忙碌）执行一次隔离晚间复盘
     async def maybe_run_daily_review(self, *, now: datetime | None = None) -> DailyReviewOutcome:
-        parsed_time = _parse_hhmm_or_empty(self.policy.daily_review_time)
-        if parsed_time is None:
-            return DailyReviewOutcome(status="disabled", detail="已关闭每日复盘")
-
         async with self._tick_lock:
+            policy = self.policy
+            parsed_time = _parse_hhmm_or_empty(policy.daily_review_time)
+            if parsed_time is None:
+                return DailyReviewOutcome(status="disabled", detail="已关闭每日复盘")
             ref_now = to_shanghai_datetime(now if now is not None else self._now_fn())
             ref_day = ref_now.date()
             review_hour, review_min, _ = parsed_time
@@ -1082,8 +1083,8 @@ class WatchmanEngine:
                 return DailyReviewOutcome(status="not_due", detail="今日已完成每日复盘")
             if is_quiet_hour(
                 ref_now,
-                quiet_start_hour=self.policy.quiet_start_hour,
-                quiet_end_hour=self.policy.quiet_end_hour,
+                quiet_start_hour=policy.quiet_start_hour,
+                quiet_end_hour=policy.quiet_end_hour,
             ):
                 return DailyReviewOutcome(status="quiet_hours", detail="已进入静默时段，跳过晚间复盘推送")
             target_chat = self.target_chat_id
@@ -1218,6 +1219,11 @@ class WatchmanService(AsyncPeriodicLoop):
             log_prefix="watch",
             log_stream=log_stream,
         )
+
+    # 返回当前值班服务是否开启自定义脚本探针（只读属性，供运行时热重载比对与观测）
+    @property
+    def enable_probes(self) -> bool:
+        return self._enable_probes
 
     # 执行单轮纯异步「采集观察源 -> 记录采集故障 -> 值班员评判 -> 每日晚间复盘」流水线
     async def run_once(self, *, now: datetime | None = None) -> tuple[WatchTickOutcome, DailyReviewOutcome]:

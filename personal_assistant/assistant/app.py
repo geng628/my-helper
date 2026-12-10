@@ -859,12 +859,14 @@ class AssistantApp:
     def model_presets(self) -> list[dict[str, object]]:
         return self.tools_config.model_presets()
 
-    # 返回当前模型预设与已配置模型的脱敏视图（绝不包含明文 api_key）
+    # 返回当前模型预设、激活模型摘要与已配置模型的脱敏视图（绝不包含明文 api_key）
     def models_overview(self) -> dict[str, object]:
         cfg = self.tools_config.load_models_config(self.user_config_dir)
+        active_profile = _resolve_model_profile(self.llm)
         return {
             "presets": self.model_presets(),
             "configured": cfg.redacted_dict() if cfg is not None else None,
+            "active_model": _redacted_profile_summary(active_profile),
             "llm_configured": not isinstance(self.llm, NoopModelClient),
         }
 
@@ -1068,7 +1070,7 @@ class AssistantApp:
                 with contextlib.suppress(Exception):
                     await invoker.aclose()
 
-    # 零代码自动生成 models.dsl 与 models.json（0700 目录 + 0600 文件）并立即热生效，返回脱敏摘要
+    # 非破坏性生成或更新模型配置（留空 Key 同上游安全复用，保留既有模型与角色槽位，0700/0600 原子写盘）并立即热生效
     def configure_model(
         self,
         *,
@@ -1077,15 +1079,24 @@ class AssistantApp:
         model: str = "",
         base_url: str = "",
         name: str = "",
-        temperature: float = 0.2,
+        temperature: float | None = None,
     ) -> dict[str, object]:
         if self.user_config_dir is None:
             raise ValueError("当前实例未配置用户凭据目录或 config/tools.json，无法写入模型配置。")
+        resolved_saved_key = ""
         try:
+            clean_key = validate_model_api_key(api_key)
+            if not clean_key:
+                resolved_saved_key = self.tools_config.resolve_saved_api_key(
+                    self.user_config_dir,
+                    preset=preset,
+                    base_url=base_url,
+                    name=name,
+                )
             models_cfg = self.tools_config.save_model_setup(
                 self.user_config_dir,
                 preset=preset,
-                api_key=api_key,
+                api_key=clean_key,
                 model=model,
                 base_url=base_url,
                 name=name,
@@ -1098,7 +1109,28 @@ class AssistantApp:
                 models_cfg=models_cfg,
             )
         except ValueError as exc:
-            raise ValueError(_redact_model_secret(str(exc), api_key)) from None
+            redacted_msg = _redact_model_secret(str(exc), api_key)
+            if resolved_saved_key:
+                redacted_msg = _redact_model_secret(redacted_msg, resolved_saved_key)
+            raise ValueError(redacted_msg) from None
+        return models_cfg.redacted_dict()
+
+    # 无损热切换已配置默认模型并持久化至 models.dsl / models.json（保留其余模型与 consolidator/watch 角色槽位）
+    def switch_model(self, model_name: str) -> dict[str, object]:
+        if self.user_config_dir is None:
+            raise ValueError("当前实例未配置用户凭据目录或 config/tools.json，无法切换模型配置。")
+        if not isinstance(model_name, str) or not model_name.strip():
+            raise ValueError("目标模型名称必须是非空字符串。")
+        registry = self.tools_config.build_provider_registry(http_client=self._provider_http_client)
+        models_cfg = self.tools_config.switch_default_model(
+            self.user_config_dir,
+            model_name,
+            registry=registry,
+        )
+        self.reload_llm(
+            model_name=models_cfg.default,
+            models_cfg=models_cfg,
+        )
         return models_cfg.redacted_dict()
 
     # 等待所有在途后台沉淀协程完成（供退出收尾或测试调用）
