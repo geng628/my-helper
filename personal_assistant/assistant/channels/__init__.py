@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import inspect
 import sys
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Protocol, TextIO, runtime_checkable
 
@@ -27,6 +27,8 @@ __all__ = [
     "DuplicateChannelError",
     "FallbackSink",
     "UnauthorizedChatError",
+    "matches_chat_namespace",
+    "split_chat_namespace",
 ]
 
 
@@ -99,6 +101,32 @@ class ChannelAdapter(Protocol):
 
 
 _NAMESPACE_DELIMITERS: tuple[str, ...] = (":", "-", "/")
+
+
+# 将通道声明的 chat_prefixes 按命名空间分隔符拆分为精确会话与前缀集合，供 owns() 与 SQL 白名单单源复用
+def split_chat_namespace(chat_prefixes: Sequence[str]) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    exact: list[str] = []
+    prefixes: list[str] = []
+    for raw in chat_prefixes:
+        item = str(raw or "")
+        if not item:
+            continue
+        if item.endswith(_NAMESPACE_DELIMITERS):
+            if item not in prefixes:
+                prefixes.append(item)
+        elif item not in exact:
+            exact.append(item)
+    return tuple(exact), tuple(prefixes)
+
+
+# 基于单源通道命名空间声明校验 chat_id 归属（精确匹配或带分隔符前缀且含非空后缀，拒绝首尾空白）
+def matches_chat_namespace(chat_id: str, chat_prefixes: Sequence[str]) -> bool:
+    if not isinstance(chat_id, str) or not chat_id or chat_id != chat_id.strip():
+        return False
+    exact, prefixes = split_chat_namespace(chat_prefixes)
+    if chat_id in exact:
+        return True
+    return any(chat_id.startswith(prefix) and len(chat_id) > len(prefix) for prefix in prefixes)
 
 
 # 判断两个非空会话前缀是否存在精确相等或带命名空间分隔符（:/-/斜杠）的包含关系，避免误伤无分隔词根

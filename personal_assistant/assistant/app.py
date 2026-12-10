@@ -9,7 +9,7 @@ import math
 import os
 import time
 import uuid
-from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -83,7 +83,11 @@ from personal_assistant.assistant.context import (
     DEFAULT_PROMPT_CACHE_TTL_SECONDS,
     ContextAssembler,
 )
-from personal_assistant.assistant.db import StateStore
+from personal_assistant.assistant.db import (
+    _MAX_PERSISTED_OUTBOUND_FILES,
+    StateStore,
+    _validate_safe_rel_path,
+)
 from personal_assistant.assistant.events import (
     BackgroundTaskCompleted,
     EventBus,
@@ -221,12 +225,13 @@ def _safe_non_neg_int(value: object) -> int:
     return value
 
 
-# 将本轮 ReAct 工具轨迹、Token/缓存统计与分阶段耗时整理为可安全落盘的有界字典
+# 将本轮 ReAct 工具轨迹、出站文件元数据、Token/缓存统计与分阶段耗时整理为可安全落盘的有界字典
 def _build_persisted_turn_trace(
     *,
     model: str,
     cache_summary: Mapping[str, object],
     traces: list[dict[str, object]],
+    outbound_files: Sequence[OutboundFile] = (),
     total_ms: float,
     ttft_ms: float | None,
     llm_ms: float,
@@ -266,6 +271,32 @@ def _build_persisted_turn_trace(
                 "is_error": is_err,
             }
         )
+    sanitized_files: list[dict[str, object]] = []
+    for item in outbound_files[:_MAX_PERSISTED_OUTBOUND_FILES]:
+        redacted_rel = redactor.redact_text(str(item.rel_path or "")).strip()
+        try:
+            safe_rel = _validate_safe_rel_path(redacted_rel)
+        except ValueError:
+            continue
+        safe_name = _redact_and_clip(
+            str(item.filename or ""), redactor=redactor.redact_text, limit=256
+        ).strip()
+        safe_mime = _redact_and_clip(
+            str(item.media_type or ""), redactor=redactor.redact_text, limit=128
+        ).strip()
+        safe_caption = _redact_and_clip(
+            str(item.caption or ""), redactor=redactor.redact_text, limit=512
+        ).strip()
+        sanitized_files.append(
+            {
+                "rel_path": safe_rel,
+                "filename": safe_name or safe_rel.rsplit("/", 1)[-1],
+                "kind": "image" if item.kind == "image" else "file",
+                "media_type": safe_mime or "application/octet-stream",
+                "size_bytes": _safe_non_neg_int(item.size_bytes),
+                "caption": safe_caption,
+            }
+        )
     raw_prefix = cache_summary.get("mean_prefix_reuse_rate")
     prefix_rate: float | None = None
     if isinstance(raw_prefix, (int, float)) and not isinstance(raw_prefix, bool):
@@ -286,6 +317,7 @@ def _build_persisted_turn_trace(
         "tool_calls_count": len(traces),
         "tool_errors_count": tool_errors_count,
         "tool_calls": sanitized_steps,
+        "files": sanitized_files,
     }
 
 
@@ -1773,6 +1805,7 @@ class AssistantApp:
                 model=turn_model,
                 cache_summary=turn_cache,
                 traces=traces,
+                outbound_files=outbound_files,
                 total_ms=total_ms,
                 ttft_ms=ttft_ms,
                 llm_ms=llm_ms,

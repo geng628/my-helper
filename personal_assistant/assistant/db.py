@@ -15,11 +15,20 @@ from pathlib import Path
 import aiosqlite
 
 VALID_MESSAGE_SOURCES = frozenset({"chat", "proactive"})
+_MAX_PERSISTED_OUTBOUND_FILES = 16
+_SQLITE_MAX_INT64 = (1 << 63) - 1
+_URI_OR_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
+# 与 Python str.strip() 全部 29 个 Unicode 空白码位严格等价（纯 ASCII 转义，确保 SQLite TRIM 与 owns() 零语义漂移）
+_PYTHON_WHITESPACE_CHARS = (
+    "\t\n\x0b\x0c\r\x1c\x1d\x1e\x1f \x85\xa0\u1680"
+    "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+    "\u2028\u2029\u202f\u205f\u3000"
+)
 _TURN_TRACE_COLUMNS = (
     "message_id, chat_id, created_at, model, "
     "llm_calls, prompt_tokens, cached_tokens, completion_tokens, "
     "prefix_reuse_rate, total_ms, ttft_ms, llm_ms, tool_ms, "
-    "tool_calls_count, tool_errors_count, tool_calls_json"
+    "tool_calls_count, tool_errors_count, tool_calls_json, outbound_files_json"
 )
 _DATE_ENVELOPE_PREFIX_RE = re.compile(r"^\[当前日期：[^\]]+\]\s*")
 _ATTACHMENT_FILENAME_RE = re.compile(r"（文件名：([^，）]+)")
@@ -81,15 +90,16 @@ async def connect_aiosqlite(path: Path | str, timeout: float = 5.0) -> aiosqlite
     return conn
 
 
-# 从首条用户消息（回退首条任意消息）提炼简洁会话标题：剥离日期信封与附件提示头并按上限截断
+# 从压缩/新对话后的首条用户消息（回退最早用户消息与任意消息）提炼简洁会话标题：剥离日期信封与附件提示头并按上限截断
 def _format_session_title(
     first_user_content: str | None,
     first_any_content: str | None,
     chat_id: str,
     *,
+    post_compaction_user_content: str | None = None,
     max_chars: int = 40,
 ) -> str:
-    for candidate in (first_user_content, first_any_content):
+    for candidate in (post_compaction_user_content, first_user_content, first_any_content):
         if not candidate:
             continue
         text = _DATE_ENVELOPE_PREFIX_RE.sub("", candidate.strip())
@@ -162,6 +172,54 @@ def _calc_rate(numerator: int, denominator: int) -> float | None:
     return round(numerator / denominator, 4) if denominator > 0 else None
 
 
+# 严格校验持久化出站文件的相对路径（拒绝绝对路径、反斜杠、盘符、控制符与 ./.. 越界段）
+def _validate_safe_rel_path(raw: object) -> str:
+    if not isinstance(raw, str):
+        raise ValueError("outbound file rel_path 必须是非空相对路径字符串。")
+    path = raw.strip()
+    if not path or len(path) > 512:
+        raise ValueError(f"非法的出站文件相对路径：{raw!r}")
+    if "\\" in path or any(ord(ch) < 32 or ord(ch) == 127 for ch in path):
+        raise ValueError(f"出站文件相对路径包含非法字符：{raw!r}")
+    if path.startswith("/") or path.endswith("/") or _URI_OR_DRIVE_PREFIX_RE.match(path):
+        raise ValueError(f"出站文件相对路径不能为绝对路径或协议头：{raw!r}")
+    parts = path.split("/")
+    if any(seg in {"", ".", ".."} for seg in parts):
+        raise ValueError(f"出站文件相对路径包含越界或空路径段：{raw!r}")
+    return path
+
+
+# 规整并校验单条出站文件元数据字典（写入 strict=True 严检抛错；读取 strict=False 容错跳过脏项）
+def _normalize_outbound_file_entry(item: object, *, strict: bool) -> dict[str, object] | None:
+    if not isinstance(item, Mapping):
+        if strict:
+            raise ValueError("files 中的每项都必须是映射对象。")
+        return None
+    try:
+        rel_path = _validate_safe_rel_path(item.get("rel_path"))
+        raw_size = item.get("size_bytes", 0)
+        size_bytes = _require_non_neg_int(raw_size, "size_bytes")
+    except ValueError:
+        if strict:
+            raise
+        return None
+    raw_name = str(item.get("filename") or "").strip()
+    filename = (raw_name or rel_path.rsplit("/", 1)[-1])[:256]
+    raw_kind = str(item.get("kind") or "").strip()
+    kind = "image" if raw_kind == "image" else "file"
+    raw_mime = str(item.get("media_type") or item.get("mime_type") or "").strip()
+    media_type = raw_mime[:128] or "application/octet-stream"
+    caption = str(item.get("caption") or "").strip()[:512]
+    return {
+        "rel_path": rel_path,
+        "filename": filename,
+        "kind": kind,
+        "media_type": media_type,
+        "size_bytes": size_bytes,
+        "caption": caption,
+    }
+
+
 # 规整并校验待入库的回合轨迹字典，返回可直接写入 SQLite 的标准字段集合
 def _normalize_turn_trace(trace: Mapping[str, object]) -> dict[str, object]:
     if not isinstance(trace, Mapping):
@@ -174,6 +232,14 @@ def _normalize_turn_trace(trace: Mapping[str, object]) -> dict[str, object]:
         if not isinstance(item, Mapping):
             raise ValueError("tool_calls 中的每项都必须是映射对象。")
         steps.append(dict(item))
+    raw_files = trace.get("files", ())
+    if isinstance(raw_files, (str, bytes)) or not isinstance(raw_files, Sequence):
+        raise ValueError("files 必须是字典列表或元组。")
+    files: list[dict[str, object]] = []
+    for item in raw_files[:_MAX_PERSISTED_OUTBOUND_FILES]:
+        normalized_file = _normalize_outbound_file_entry(item, strict=True)
+        if normalized_file is not None:
+            files.append(normalized_file)
     model = str(trace.get("model") or "").strip()[:128]
     llm_calls = _require_non_neg_int(trace.get("llm_calls", 0), "llm_calls")
     prompt_tokens = _require_non_neg_int(trace.get("prompt_tokens", 0), "prompt_tokens")
@@ -196,6 +262,9 @@ def _normalize_turn_trace(trace: Mapping[str, object]) -> dict[str, object]:
         else sum(1 for step in steps if bool(step.get("is_error")))
     )
     tool_calls_json = json.dumps(steps, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    outbound_files_json = json.dumps(
+        files, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+    )
     return {
         "model": model,
         "llm_calls": llm_calls,
@@ -210,10 +279,11 @@ def _normalize_turn_trace(trace: Mapping[str, object]) -> dict[str, object]:
         "tool_calls_count": tool_calls_count,
         "tool_errors_count": tool_errors_count,
         "tool_calls_json": tool_calls_json,
+        "outbound_files_json": outbound_files_json,
     }
 
 
-# 将 turn_traces 表查询行转换为标准只读字典（损坏 JSON fail-open 回退空列表）
+# 将 turn_traces 表查询行转换为标准只读字典（损坏 JSON 与非法出站文件条目均 fail-open 回退安全空列表）
 def _row_to_turn_trace(row: sqlite3.Row) -> dict[str, object]:
     raw_json = str(row["tool_calls_json"] or "[]")
     try:
@@ -225,6 +295,17 @@ def _row_to_turn_trace(row: sqlite3.Row) -> dict[str, object]:
         if isinstance(decoded, list)
         else []
     )
+    raw_files_json = str(row["outbound_files_json"] or "[]")
+    try:
+        decoded_files = json.loads(raw_files_json)
+    except (ValueError, TypeError):
+        decoded_files = []
+    files: list[dict[str, object]] = []
+    if isinstance(decoded_files, list):
+        for entry in decoded_files[:_MAX_PERSISTED_OUTBOUND_FILES]:
+            normalized_file = _normalize_outbound_file_entry(entry, strict=False)
+            if normalized_file is not None:
+                files.append(normalized_file)
     prompt_tokens = int(row["prompt_tokens"])
     cached_tokens = int(row["cached_tokens"])
     completion_tokens = int(row["completion_tokens"])
@@ -249,6 +330,7 @@ def _row_to_turn_trace(row: sqlite3.Row) -> dict[str, object]:
         "tool_calls_count": int(row["tool_calls_count"]),
         "tool_errors_count": int(row["tool_errors_count"]),
         "tool_calls": tool_calls,
+        "files": files,
     }
 
 
@@ -361,11 +443,18 @@ async def init_schema(conn: aiosqlite.Connection) -> None:
                 tool_ms REAL NOT NULL DEFAULT 0.0,
                 tool_calls_count INTEGER NOT NULL DEFAULT 0,
                 tool_errors_count INTEGER NOT NULL DEFAULT 0,
-                tool_calls_json TEXT NOT NULL DEFAULT '[]'
+                tool_calls_json TEXT NOT NULL DEFAULT '[]',
+                outbound_files_json TEXT NOT NULL DEFAULT '[]'
             )
             """
         ):
             pass
+        trace_cols = await _table_columns(conn, "turn_traces")
+        if "outbound_files_json" not in trace_cols:
+            async with conn.execute(
+                "ALTER TABLE turn_traces ADD COLUMN outbound_files_json TEXT NOT NULL DEFAULT '[]'"
+            ):
+                pass
         async with conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_turn_traces_chat_msg ON turn_traces (chat_id, message_id)"
         ):
@@ -571,7 +660,7 @@ class StateStore:
         async with self.conn.execute(
             f"""
             INSERT INTO turn_traces ({_TURN_TRACE_COLUMNS})
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 int(message_id),
@@ -590,6 +679,7 @@ class StateStore:
                 norm["tool_calls_count"],
                 norm["tool_errors_count"],
                 norm["tool_calls_json"],
+                norm["outbound_files_json"],
             ),
         ):
             pass
@@ -922,6 +1012,83 @@ class StateStore:
             result.append(item)
         return result
 
+    # 在已持有锁的临界区内按 before_id 倒序翻页读取完整会话消息（穿越压缩游标）并以 LIMIT+1 精确判定 has_more
+    async def _list_messages_page_locked(
+        self,
+        chat_id: str,
+        *,
+        before_id: int | None = None,
+        limit: int = 40,
+    ) -> tuple[list[dict[str, object]], bool]:
+        if before_id is not None and (
+            isinstance(before_id, bool)
+            or not isinstance(before_id, int)
+            or before_id <= 0
+            or before_id > _SQLITE_MAX_INT64
+        ):
+            raise ValueError(f"before_id 必须是有效的 64 位正整数，收到：{before_id!r}")
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+            return [], False
+        fetch_limit = limit + 1
+        if before_id is not None:
+            async with self.conn.execute(
+                """
+                SELECT id, chat_id, role, content, created_at, source
+                FROM messages
+                WHERE chat_id = ? AND id < ?
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (chat_id, before_id, fetch_limit),
+            ) as cursor:
+                rows = list(await cursor.fetchall())
+        else:
+            async with self.conn.execute(
+                """
+                SELECT id, chat_id, role, content, created_at, source
+                FROM messages
+                WHERE chat_id = ?
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (chat_id, fetch_limit),
+            ) as cursor:
+                rows = list(await cursor.fetchall())
+        has_more = len(rows) > limit
+        page_rows = rows[:limit]
+        page_rows.reverse()
+        return [self._row_to_message(row) for row in page_rows], has_more
+
+    # 按时间正序分页读取指定会话的历史消息切片与 has_more 标志（不受 compacted_until_id 截断）
+    async def list_messages_page(
+        self,
+        chat_id: str,
+        *,
+        before_id: int | None = None,
+        limit: int = 40,
+    ) -> tuple[list[dict[str, object]], bool]:
+        async with self._tx_lock:
+            self._ensure_open_locked()
+            return await self._list_messages_page_locked(
+                chat_id, before_id=before_id, limit=limit
+            )
+
+    # 在单个协程锁临界区内原子读取会话压缩状态与分页历史切片（供 Web /api/history 单次快照复用）
+    async def get_history_page(
+        self,
+        chat_id: str,
+        *,
+        before_id: int | None = None,
+        limit: int = 40,
+    ) -> tuple[dict[str, object], list[dict[str, object]], bool]:
+        async with self._tx_lock:
+            self._ensure_open_locked()
+            compaction = await self._get_compaction_locked(chat_id)
+            messages, has_more = await self._list_messages_page_locked(
+                chat_id, before_id=before_id, limit=limit
+            )
+            return compaction, messages, has_more
+
     # 在单个协程锁临界区内原子读取会话压缩状态与活跃消息列表，避免跨 await 与 save_compaction 竞态撕裂
     async def get_context_snapshot(
         self,
@@ -1017,17 +1184,34 @@ class StateStore:
             "degraded": bool(comp["degraded"]),
         }
 
-    # 按最新活跃时间倒序返回只读会话摘要列表（支持按前缀排除通道会话并限制返回条数）
+    # 按最新活跃时间倒序返回只读会话摘要列表（支持 SQL 级精确/前缀白名单与前缀排除，且压缩/新对话后优先取新话题首条用户消息作标题）
     async def list_sessions(
         self,
         *,
         limit: int = 50,
         exclude_prefixes: Sequence[str] = (),
+        include_exact: Sequence[str] = (),
+        include_prefixes: Sequence[str] = (),
     ) -> list[dict[str, object]]:
         if limit <= 0:
             return []
         clauses: list[str] = []
         params: list[object] = []
+        clean_exact = list(dict.fromkeys(item for item in include_exact if item))
+        clean_prefixes = list(dict.fromkeys(prefix for prefix in include_prefixes if prefix))
+        if clean_exact or clean_prefixes:
+            inc_parts: list[str] = []
+            if clean_exact:
+                placeholders = ",".join("?" for _ in clean_exact)
+                inc_parts.append(f"m.chat_id IN ({placeholders})")
+                params.extend(clean_exact)
+            for prefix in clean_prefixes:
+                # 命名空间前缀白名单要求前缀之后至少包含一个非空白后缀字符，并用全量 Unicode 空白集与 str.strip() 严格对齐
+                inc_parts.append(
+                    "(SUBSTR(m.chat_id, 1, ?) = ? AND LENGTH(m.chat_id) > ? AND TRIM(m.chat_id, ?) = m.chat_id)"
+                )
+                params.extend((len(prefix), prefix, len(prefix), _PYTHON_WHITESPACE_CHARS))
+            clauses.append(f"({' OR '.join(inc_parts)})")
         for prefix in exclude_prefixes:
             if prefix:
                 clauses.append("SUBSTR(m.chat_id, 1, ?) != ?")
@@ -1048,6 +1232,17 @@ class StateStore:
                         ORDER BY COALESCE(julianday(lm.created_at), 0) DESC, lm.id DESC
                         LIMIT 1
                     ) AS updated_at,
+                    (
+                        SELECT u_post.content
+                        FROM messages u_post
+                        JOIN session_compactions sc ON sc.chat_id = u_post.chat_id
+                        WHERE u_post.chat_id = m.chat_id
+                          AND u_post.role = 'user'
+                          AND sc.compacted_until_id > 0
+                          AND u_post.id > sc.compacted_until_id
+                        ORDER BY u_post.id ASC
+                        LIMIT 1
+                    ) AS post_compaction_user_content,
                     (
                         SELECT u.content
                         FROM messages u
@@ -1074,6 +1269,11 @@ class StateStore:
         sessions: list[dict[str, object]] = []
         for row in rows:
             cid = str(row["chat_id"])
+            post_user = (
+                str(row["post_compaction_user_content"])
+                if row["post_compaction_user_content"] is not None
+                else None
+            )
             first_user = (
                 str(row["first_user_content"]) if row["first_user_content"] is not None else None
             )
@@ -1083,7 +1283,12 @@ class StateStore:
             sessions.append(
                 {
                     "chat_id": cid,
-                    "title": _format_session_title(first_user, first_any, cid),
+                    "title": _format_session_title(
+                        first_user,
+                        first_any,
+                        cid,
+                        post_compaction_user_content=post_user,
+                    ),
                     "updated_at": str(row["updated_at"] or ""),
                     "message_count": int(row["message_count"]),
                 }
