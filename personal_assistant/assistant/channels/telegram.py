@@ -563,9 +563,9 @@ class TelegramChannel:
             supports_streaming=False,
         )
 
-    # 仅唯一授权配置中的 telegram:<allowed_chat_id>，其余任何 telegram:<other> 均返回 False
+    # 仅唯一授权配置中的非空 telegram:<allowed_chat_id>，未配凭据或其余任何会话均返回 False
     def owns(self, chat_id: str) -> bool:
-        return self._config is not None and chat_id == self._config.chat_id
+        return self._config is not None and bool(self._config.chat_id) and chat_id == self._config.chat_id
 
     # 显式识别未授权外部 Telegram 会话（任意 telegram:<other> != 允许会话），用于故障关闭拦截
     def is_foreign_chat(self, chat_id: str) -> bool:
@@ -703,7 +703,7 @@ class TelegramChannel:
             return
 
         if not cfg.enabled:
-            self._state = "disabled"
+            self._state = "not_configured" if (not cfg.bot_token and not cfg.allowed_chat_id) else "disabled"
             self._bot_username = ""
             self._last_error = ""
             self._initial_probe_event.set()
@@ -915,7 +915,7 @@ class TelegramChannel:
             if self._bus is not None and self._registry is not None:
                 await self._start_locked(self._bus, self._registry)
             else:
-                if cfg is None:
+                if cfg is None or (not cfg.enabled and not cfg.bot_token and not cfg.allowed_chat_id):
                     self._state = "not_configured"
                 elif not cfg.enabled:
                     self._state = "disabled"

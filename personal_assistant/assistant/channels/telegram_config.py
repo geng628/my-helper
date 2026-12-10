@@ -184,7 +184,7 @@ def resolve_telegram_connection_params(
     api_changed = bool(saved is not None and raw_api and raw_api != saved_api)
     proxy_changed = bool(saved is not None and explicit_proxy is not None and explicit_proxy != saved_proxy)
 
-    if not raw_token and saved is not None:
+    if not raw_token and saved is not None and saved.bot_token:
         if api_changed:
             raise ValueError("修改 api_base 时必须重新填写 bot_token，禁止将已保存的令牌转发至新地址。")
         if proxy_changed:
@@ -232,10 +232,15 @@ class TelegramStoredConfig:
             raise ValueError("daily_review_time 必须是字符串。")
 
         clean_token = self.bot_token.strip()
-        if not clean_token:
-            raise ValueError("缺少 TELEGRAM_BOT_TOKEN，无法配置 Telegram 通道。")
         clean_allowed = self.allowed_chat_id.strip()
-        if not clean_allowed or not _CHAT_ID_RE.fullmatch(clean_allowed):
+        if self.enabled:
+            if not clean_token:
+                raise ValueError("缺少 TELEGRAM_BOT_TOKEN，无法配置 Telegram 通道。")
+            if not clean_allowed or not _CHAT_ID_RE.fullmatch(clean_allowed):
+                raise ValueError(
+                    f"TELEGRAM_ALLOWED_CHAT_ID 必须是有效的 Telegram 数字会话 ID：{self.allowed_chat_id!r}"
+                )
+        elif clean_allowed and not _CHAT_ID_RE.fullmatch(clean_allowed):
             raise ValueError(
                 f"TELEGRAM_ALLOWED_CHAT_ID 必须是有效的 Telegram 数字会话 ID：{self.allowed_chat_id!r}"
             )
@@ -261,14 +266,14 @@ class TelegramStoredConfig:
         object.__setattr__(self, "watch_interval", watch_interval)
         object.__setattr__(self, "daily_review_time", watch_policy.daily_review_time)
 
-    # 返回本配置对应的规范化内部会话标识（telegram:<allowed_chat_id>）
+    # 返回本配置对应的规范化内部会话标识（未配置 allowed_chat_id 时返回空串，避免拼出裸 telegram: 前缀）
     @property
     def chat_id(self) -> str:
-        return f"telegram:{self.allowed_chat_id}"
+        return f"telegram:{self.allowed_chat_id}" if self.allowed_chat_id else ""
 
-    # 提取当前配置包含的所有敏感凭据字符串，供 EventBus.SecretRedactor 动态注册脱敏
+    # 提取当前配置包含的所有非空敏感凭据字符串，供 EventBus.SecretRedactor 动态注册脱敏
     def secret_values(self) -> tuple[str, ...]:
-        secrets_out: list[str] = [self.bot_token]
+        secrets_out: list[str] = [self.bot_token] if self.bot_token else []
         for extra in _extract_url_secrets(self.proxy_url, self.api_base):
             if extra not in secrets_out:
                 secrets_out.append(extra)

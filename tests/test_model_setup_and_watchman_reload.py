@@ -1074,3 +1074,161 @@ console.log("MODEL_QUICK_MENU_DOM_OK");
 """
     proc = subprocess.run(["node", "-e", node_script], capture_output=True, text=True, check=False)
     assert proc.returncode == 0 and "MODEL_QUICK_MENU_DOM_OK" in proc.stdout, proc.stderr
+
+
+# 验证纯网页用户（无 Telegram Bot Token / chat_id 且 enabled=False）可修改并热重载值班参数、0600 落盘重启持久，同时启用 Telegram 或测试连接缺凭据仍必返 400
+async def test_web_only_watchman_setup_without_telegram_token_persists_across_restart(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import stat
+
+    from personal_assistant.assistant.channels.telegram import TelegramChannel
+    from personal_assistant.assistant.channels.telegram_config import load_telegram_config
+
+    monkeypatch.delenv("LLM_MODE", raising=False)
+    monkeypatch.delenv("LLM_API_KEY", raising=False)
+    monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
+    monkeypatch.delenv("TELEGRAM_ALLOWED_CHAT_ID", raising=False)
+
+    cfg_dir = tmp_path / "config"
+    _write_tools_json(cfg_dir)
+    data_root = tmp_path / "data"
+    user_cfg_dir = data_root / "config"
+
+    app1 = await build_app(
+        data_root=data_root,
+        config_root=cfg_dir,
+        user_config_dir=user_cfg_dir,
+        project_root=REPO_ROOT,
+        auto_consolidate=False,
+        auto_compact=False,
+    )
+    tg1 = TelegramChannel.from_app(app1)
+    assert tg1.config is None
+    runtime1 = AssistantRuntime(
+        app1,
+        watch_interval=0.0,
+        start_scheduler=False,
+        start_watchman=False,
+        start_idle_consolidator=False,
+    )
+    web1 = WebChannel(runtime1, host="127.0.0.1", port=0, proactive_enabled=True, serve_http=False)
+    runtime1.register_channel(web1)
+    runtime1.register_channel(tg1)
+    await runtime1.start()
+    try:
+        transport = httpx.ASGITransport(app=web1.asgi_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8765") as client:
+            # 1) 纯网页用户未配 Telegram（enabled=False）修改值班参数 -> 200 并立即热启动值班巡检
+            r_save = await client.post(
+                "/api/telegram/setup",
+                json={
+                    "bot_token": "",
+                    "allowed_chat_id": "",
+                    "enabled": False,
+                    "watch_interval": 90,
+                    "daily_review_time": "22:15",
+                    "watch_max_wakes": 7,
+                    "enable_watch_probes": True,
+                },
+            )
+            assert r_save.status_code == 200, f"纯网页修改值班参数失败：{r_save.status_code} {r_save.text}"
+            body = r_save.json()
+            assert body["ok"] is True
+            assert body["telegram"]["state"] == "not_configured"
+            assert body["telegram"]["config_redacted"]["token_configured"] is False
+            assert body["telegram"]["config_redacted"]["watch_interval"] == 90.0
+            assert body["watchman"]["running"] is True
+            assert body["watchman"]["watch_interval"] == 90.0
+            assert body["watchman"]["daily_review_time"] == "22:15"
+            assert body["watchman"]["watch_max_wakes"] == 7
+            assert body["watchman"]["enable_watch_probes"] is True
+            assert len(_active_watchman_tasks()) == 1
+
+            tg_file = user_cfg_dir / "telegram.json"
+            assert tg_file.is_file()
+            assert stat.S_IMODE(tg_file.stat().st_mode) == 0o600
+
+            # GET /api/telegram、/api/status 与 /api/watch 全部同步
+            r_tg = await client.get("/api/telegram")
+            assert r_tg.status_code == 200
+            assert r_tg.json()["state"] == "not_configured"
+            assert r_tg.json()["watch_interval"] == 90.0
+            assert r_tg.json()["daily_review_time"] == "22:15"
+            assert r_tg.json()["config_redacted"]["watch_max_wakes"] == 7
+            assert r_tg.json()["config_redacted"]["enable_watch_probes"] is True
+
+            r_watch = await client.get("/api/watch")
+            assert r_watch.status_code == 200
+            assert r_watch.json()["watchman"]["running"] is True
+            assert r_watch.json()["watchman"]["watch_interval"] == 90.0
+
+            # 2) 安全回归：试图启用 Telegram (enabled=True) 或测试连接却缺凭据必须依然返回 400
+            r_enable_no_tok = await client.post(
+                "/api/telegram/setup",
+                json={"bot_token": "", "allowed_chat_id": "", "enabled": True, "watch_interval": 60},
+            )
+            assert r_enable_no_tok.status_code == 400
+            assert "TELEGRAM_BOT_TOKEN" in r_enable_no_tok.text
+
+            r_bad_chat = await client.post(
+                "/api/telegram/setup",
+                json={"bot_token": "", "allowed_chat_id": "not_num", "enabled": False, "watch_interval": 60},
+            )
+            assert r_bad_chat.status_code == 400
+
+            r_test_no_tok = await client.post("/api/telegram/test", json={"bot_token": ""})
+            assert r_test_no_tok.status_code == 400
+
+            r_detect_no_tok = await client.post("/api/telegram/detect-chat-id", json={"bot_token": ""})
+            assert r_detect_no_tok.status_code == 400
+
+            # 校验安全拒绝未破坏已生效的值班策略
+            assert runtime1.watchman_service is not None and runtime1.watchman_service.poll_interval == 90.0
+    finally:
+        await runtime1.aclose(timeout=3.0)
+    assert len(_active_watchman_tasks()) == 0
+
+    # 3) 模拟重启：TelegramChannel.from_app 与 load_telegram_config 准确读回值班策略，且绝不误认空 telegram: 会话
+    app2 = await build_app(
+        data_root=data_root,
+        config_root=cfg_dir,
+        user_config_dir=user_cfg_dir,
+        project_root=REPO_ROOT,
+        auto_consolidate=False,
+        auto_compact=False,
+    )
+    tg2 = TelegramChannel.from_app(app2)
+    loaded = load_telegram_config(user_cfg_dir / "telegram.json")
+    assert loaded is not None and tg2.config == loaded
+    assert loaded.enabled is False and loaded.bot_token == "" and loaded.allowed_chat_id == ""
+    assert loaded.chat_id == "" and loaded.secret_values() == ()
+    assert loaded.watch_interval == 90.0
+    assert loaded.daily_review_time == "22:15"
+    assert loaded.watch_max_wakes == 7
+    assert loaded.enable_watch_probes is True
+    assert tg2.primary_chat_id == ""
+    assert tg2.owns("") is False and tg2.owns("telegram:") is False
+
+    runtime2 = AssistantRuntime(
+        app2,
+        watch_interval=loaded.watch_interval,
+        watch_policy=loaded.to_watch_policy(),
+        enable_watch_probes=loaded.enable_watch_probes,
+        start_scheduler=False,
+        start_watchman=loaded.watch_interval > 0.0,
+        start_idle_consolidator=False,
+    )
+    runtime2.register_channel(tg2)
+    await runtime2.start()
+    try:
+        assert tg2.is_ready() is False
+        assert tg2.status_snapshot()["state"] == "not_configured"
+        assert runtime2.watchman_service is not None and runtime2.watchman_service.is_running is True
+        assert runtime2.watchman_service.poll_interval == 90.0
+        assert runtime2.watchman_service.enable_probes is True
+        assert runtime2.watchman_engine.policy.daily_review_time == "22:15"
+        assert runtime2.watchman_engine.policy.max_wakes_per_day == 7
+    finally:
+        await runtime2.aclose(timeout=3.0)
