@@ -1090,6 +1090,14 @@ class AssistantApp:
             timeout=timeout,
         )
 
+    # 非阻塞扫描并调度所有空闲时长达到 idle_seconds 的会话进入后台记忆沉淀队列（关闭或禁用自动沉淀时跳过）
+    async def schedule_idle_consolidations(self) -> list[str]:
+        if self._closed or not self.auto_consolidate:
+            return []
+        return await self.background_consolidator.schedule_idle(
+            on_complete=self._on_consolidation_complete,
+        )
+
     # 扫描并调度所有空闲时长达到 idle_seconds 的会话执行记忆沉淀并等待完成
     async def flush_idle_consolidations(self, *, timeout: float = 15.0) -> list[str]:
         triggered = await self.background_consolidator.schedule_idle(
@@ -1134,8 +1142,11 @@ class AssistantApp:
             target_correlation_id=target_correlation_id,
         )
 
-    # 幂等优雅停机：先停邮箱与双后台协程、再清理插件与模型连接、注销脱敏供应器与总线，最后关闭 aiosqlite
-    async def aclose(self) -> None:
+    # 幂等优雅停机：先停邮箱，再限时等待在途后台沉淀自然落盘并有界回收双后台协程，最后清理插件、模型连接、总线与 aiosqlite
+    async def aclose(self, *, consolidation_timeout: float = 5.0) -> None:
+        valid_cons_timeout = require_non_negative_float(
+            consolidation_timeout, "consolidation_timeout"
+        )
         if self._closed:
             return
         self._closed = True
@@ -1146,7 +1157,10 @@ class AssistantApp:
                 await self.mailbox_manager.aclose(reason="服务正在关闭")
             else:
                 self.mailbox_manager.abort_all(reason="服务正在关闭")
-            await self.background_consolidator.aclose(timeout=5.0)
+            await self.background_consolidator.aclose(
+                timeout=valid_cons_timeout,
+                grace_timeout=valid_cons_timeout,
+            )
             await self.background_compactor.aclose(timeout=5.0)
             if self._owns_tools_config:
                 await self.tools_config.plugin_manager.terminate_all()

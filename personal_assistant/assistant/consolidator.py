@@ -21,7 +21,13 @@ from personal_assistant.assistant.common import (
 )
 from personal_assistant.assistant.db import StateStore
 from personal_assistant.assistant.memory import MemoryStore
-from personal_assistant.shared.primitives import format_date_with_weekday, today_shanghai
+from personal_assistant.shared.primitives import (
+    format_date_with_weekday,
+    require_positive_int,
+    today_shanghai,
+)
+
+MAX_TRACKED_SESSIONS = 256
 
 CONSOLIDATION_SYSTEM_PROMPT = (
     "你是个人助手的后台记忆整理器。你会收到当前日期、已有主题记忆内容、MEMORY.md 索引，以及一段待沉淀的原始历史对话。\n"
@@ -288,7 +294,7 @@ class MemoryConsolidator:
 
 # 进程内纯异步后台记忆沉淀调度器：基于 AsyncBackgroundRunner 执行阈值/空闲/强刷沉淀
 class BackgroundConsolidator:
-    # 初始化共享纯异步后台调度器、会话活跃时间追踪表与单次调度触发模式映射（零线程锁）
+    # 初始化共享纯异步后台调度器、有界会话活跃时间追踪表与单次调度触发模式映射（零线程锁）
     def __init__(
         self,
         consolidator: MemoryConsolidator,
@@ -297,9 +303,15 @@ class BackgroundConsolidator:
         clock: Callable[[], float] = time.monotonic,
         base_backoff_seconds: float = 2.0,
         max_failures_tracked: int = 256,
+        max_tracked_sessions: int | None = None,
     ) -> None:
         self.consolidator = consolidator
         self._clock = clock
+        self._max_tracked_sessions = (
+            require_positive_int(max_tracked_sessions, "max_tracked_sessions")
+            if max_tracked_sessions is not None
+            else None
+        )
         self._last_activity: dict[str, float] = {}
         self._pending_modes: dict[str, tuple[bool, bool]] = {}
 
@@ -331,8 +343,16 @@ class BackgroundConsolidator:
         force, is_idle = self._pending_modes.pop(chat_id, (False, False))
         return await self.consolidator.consolidate_once(chat_id, force=force, is_idle=is_idle)
 
-    # 记录指定会话最近一次对话活跃时间，供空闲沉淀扫表使用
+    # 记录指定会话最近一次对话活跃时间并按 LRU 维持有界容量，供空闲沉淀扫表使用
     def touch_session(self, chat_id: str) -> None:
+        limit = (
+            self._max_tracked_sessions
+            if self._max_tracked_sessions is not None
+            else max(1, MAX_TRACKED_SESSIONS)
+        )
+        self._last_activity.pop(chat_id, None)
+        while len(self._last_activity) >= limit:
+            self._last_activity.pop(next(iter(self._last_activity)))
         self._last_activity[chat_id] = self._clock()
 
     # 异步检查模型就绪状态、待沉淀批次与冷却期后按需拉起后台沉淀协程
@@ -378,6 +398,10 @@ class BackgroundConsolidator:
         ]
         triggered: list[str] = []
         for cid in candidates:
+            # 跨越 await 前复核该会话仍处于空闲态，防止扫描中途恢复对话的会话被误当成空闲沉淀
+            last_ts = self._last_activity.get(cid)
+            if last_ts is None or (self._clock() - last_ts) < idle_seconds:
+                continue
             if await self.maybe_schedule(cid, on_complete=on_complete, is_idle=True):
                 triggered.append(cid)
         return triggered
@@ -404,9 +428,10 @@ class BackgroundConsolidator:
     async def wait(self, timeout: float = 15.0) -> None:
         await self._runner.wait(timeout=timeout)
 
-    # 有界取消并关闭全部在途后台沉淀协程
-    async def aclose(self, *, timeout: float = 5.0) -> None:
-        await self._runner.aclose(timeout=timeout)
+    # 有界关闭全部在途后台沉淀协程（支持在强制取消前限时等待已派发任务自然完成）
+    async def aclose(self, *, timeout: float = 5.0, grace_timeout: float = 0.0) -> None:
+        await self._runner.aclose(timeout=timeout, grace_timeout=grace_timeout)
+        self._pending_modes.clear()
 
     # 返回当前后台沉淀运行状态、冷却中会话数与最近一次结果/错误信息
     def status(self) -> dict[str, object]:

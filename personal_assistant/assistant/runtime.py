@@ -10,6 +10,7 @@ from collections.abc import Callable, Mapping
 from typing import TextIO
 
 from personal_assistant.assistant.app import AssistantApp
+from personal_assistant.assistant.async_bg_runner import AsyncPeriodicLoop
 from personal_assistant.assistant.channels import (
     ChannelAdapter,
     ChannelRegistry,
@@ -44,12 +45,14 @@ from personal_assistant.shared.net_http import AsyncSafeHttpClient
 from personal_assistant.shared.primitives import require_non_negative_float
 
 DEFAULT_SCHEDULER_INTERVAL_SECONDS = 5.0
+DEFAULT_IDLE_CONSOLIDATE_INTERVAL_SECONDS = 60.0
 DEFAULT_STARTUP_DEFER_GRACE_SECONDS = 5.0
 _MAX_BG_TASK_CMD_PREVIEW = 120
 _MAX_BG_TASK_TAIL_PREVIEW = 1200
 
 __all__ = [
     "AssistantRuntime",
+    "DEFAULT_IDLE_CONSOLIDATE_INTERVAL_SECONDS",
     "DEFAULT_SCHEDULER_INTERVAL_SECONDS",
     "DEFAULT_STARTUP_DEFER_GRACE_SECONDS",
 ]
@@ -57,19 +60,21 @@ __all__ = [
 
 # 单线程 100% 事件驱动微内核运行时：托管通道注册表、Pipe B 入站鉴权、邮箱排程、定时与值班服务及原生信号优雅停机
 class AssistantRuntime:
-    # 绑定纯异步 AssistantApp 与可选周期调度/值班参数，完成总线事件订阅、Pipe B 守卫与通道无感知主动路由装配
+    # 绑定纯异步 AssistantApp 与可选周期调度/值班/空闲沉淀参数，完成总线事件订阅、Pipe B 守卫与通道无感知主动路由装配
     def __init__(
         self,
         app: AssistantApp,
         *,
         scheduler_interval: float = DEFAULT_SCHEDULER_INTERVAL_SECONDS,
         watch_interval: float = DEFAULT_WATCH_INTERVAL_SECONDS,
+        idle_consolidate_interval: float = DEFAULT_IDLE_CONSOLIDATE_INTERVAL_SECONDS,
         watch_policy: WatchmanPolicy | None = None,
         enable_watch_probes: bool = False,
         watch_fetch_fn: FeedFetchFn | None = None,
         watch_http_client: AsyncSafeHttpClient | None = None,
         start_scheduler: bool = True,
         start_watchman: bool = True,
+        start_idle_consolidator: bool = True,
         startup_defer_grace_seconds: float = DEFAULT_STARTUP_DEFER_GRACE_SECONDS,
         clock: Callable[[], float] | None = None,
         log_stream: TextIO | None = None,
@@ -78,6 +83,10 @@ class AssistantRuntime:
         if sched_iv <= 0.0:
             raise ValueError("scheduler_interval 必须大于 0。")
         watch_iv = require_non_negative_float(watch_interval, "watch_interval")
+        idle_iv = require_non_negative_float(
+            idle_consolidate_interval,
+            "idle_consolidate_interval",
+        )
         grace_sec = require_non_negative_float(
             startup_defer_grace_seconds,
             "startup_defer_grace_seconds",
@@ -90,8 +99,10 @@ class AssistantRuntime:
         self._log_stream = log_stream if log_stream is not None else sys.stderr
         self._start_scheduler = bool(start_scheduler)
         self._start_watchman = bool(start_watchman)
+        self._start_idle_consolidator = bool(start_idle_consolidator)
         self._scheduler_interval = sched_iv
         self._watch_interval = watch_iv
+        self._idle_consolidate_interval = idle_iv
         self._startup_defer_grace_seconds = grace_sec
         self._clock: Callable[[], float] = clock or time.monotonic
         self._enable_watch_probes = enable_watch_probes
@@ -135,10 +146,29 @@ class AssistantRuntime:
             if watch_iv > 0.0
             else None
         )
+        self.idle_consolidator_loop: AsyncPeriodicLoop | None = (
+            self._build_idle_consolidator_loop() if idle_iv > 0.0 else None
+        )
 
         # 接入 Pipe B 故障关闭入站鉴权守卫、全部核心总线事件处理器与定时任务变更唤醒钩子
         self._wire_bus_handlers()
         self.app.set_schedule_change_hook(self._on_schedule_changed)
+
+    # 构造后台空闲记忆沉淀周期巡检循环（复用 AsyncPeriodicLoop 统一异常脱敏隔离与零延迟停机）
+    def _build_idle_consolidator_loop(self) -> AsyncPeriodicLoop:
+        return AsyncPeriodicLoop(
+            poll_interval=self._idle_consolidate_interval,
+            task_name="runtime-idle-consolidator",
+            log_prefix="consolidator",
+            tick_fn=self._run_idle_consolidation_tick,
+            log_stream=self._log_stream,
+        )
+
+    # 执行单轮空闲记忆沉淀扫描（停机或关闭自动沉淀时直接跳过，异常交由 AsyncPeriodicLoop 脱敏隔离）
+    async def _run_idle_consolidation_tick(self) -> None:
+        if self._closed or not self.app.auto_consolidate:
+            return
+        await self.app.schedule_idle_consolidations()
 
     # 返回运行时是否已完成启动且尚未关闭
     @property
@@ -539,6 +569,11 @@ class AssistantRuntime:
         if self.watchman_service is not None:
             self.watchman_service.wake()
 
+    # 立即唤醒空闲记忆沉淀巡检循环
+    def wake_idle_consolidator(self) -> None:
+        if self.idle_consolidator_loop is not None:
+            self.idle_consolidator_loop.wake()
+
     # 返回运行时脱敏聚合状态快照（复用 app.runtime_status_snapshot 并补充周期服务运行态）
     async def status_snapshot(self) -> dict[str, object]:
         base = await self.app.runtime_status_snapshot()
@@ -546,6 +581,9 @@ class AssistantRuntime:
             "running": self.is_running,
             "scheduler_running": self.scheduler_service.is_running,
             "watchman_running": bool(self.watchman_service and self.watchman_service.is_running),
+            "idle_consolidator_running": bool(
+                self.idle_consolidator_loop and self.idle_consolidator_loop.is_running
+            ),
             "channels_count": len(self.channels.list_channels()),
         }
         return base
@@ -558,6 +596,7 @@ class AssistantRuntime:
             return
         started_scheduler = False
         started_watchman = False
+        started_idle_consolidator = False
         await self.channels.start_all(self.bus)
         try:
             if self._start_scheduler:
@@ -566,10 +605,16 @@ class AssistantRuntime:
             if self._start_watchman and self.watchman_service is not None:
                 self.watchman_service.start()
                 started_watchman = True
+            if self._start_idle_consolidator and self.idle_consolidator_loop is not None:
+                self.idle_consolidator_loop.start()
+                started_idle_consolidator = True
             if install_signals:
                 self.install_signal_handlers()
         except BaseException:
             self.remove_signal_handlers()
+            if started_idle_consolidator and self.idle_consolidator_loop is not None:
+                await self.idle_consolidator_loop.aclose(timeout=2.0)
+                self.idle_consolidator_loop = self._build_idle_consolidator_loop()
             if started_watchman and self.watchman_service is not None:
                 await self.watchman_service.aclose(timeout=2.0)
                 self.watchman_service = WatchmanService(
@@ -613,6 +658,8 @@ class AssistantRuntime:
         self._grace_wake_handles.clear()
         self._channel_starting_since.clear()
         self.remove_signal_handlers()
+        if self.idle_consolidator_loop is not None:
+            self.idle_consolidator_loop.request_stop()
         if self.watchman_service is not None:
             self.watchman_service.request_stop()
         self.scheduler_service.request_stop()
@@ -628,6 +675,8 @@ class AssistantRuntime:
                     task.result()
             self._shutdown_tasks.clear()
 
+        if self.idle_consolidator_loop is not None:
+            await self.idle_consolidator_loop.aclose(timeout=valid_timeout)
         if self.watchman_service is not None:
             await self.watchman_service.aclose(timeout=valid_timeout)
         await self.scheduler_service.aclose(timeout=valid_timeout)
@@ -641,7 +690,7 @@ class AssistantRuntime:
         self._unsubscribers.clear()
 
         if close_app:
-            await self.app.aclose()
+            await self.app.aclose(consolidation_timeout=valid_timeout)
 
     # 兼容 close() 别名，直接委托至幂等 aclose()
     async def close(self, *, timeout: float = 5.0, close_app: bool = True) -> None:
