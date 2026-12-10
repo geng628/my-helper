@@ -698,3 +698,79 @@ async def test_inbox_md_redaction_and_resolve_query_collision_safety(tmp_path: P
             assert remaining == ["- [2026-12-09 10:00] - test"]
     finally:
         await runtime.aclose(timeout=3.0)
+
+
+# 测试值班日志分类器：否定与零计数正常巡检不得误判 error，真实报错与混合异常句必须精准判为 error
+async def test_classify_watch_log_line_negation_context_and_mixed_errors(tmp_path: Path) -> None:
+    from personal_assistant.assistant.channels.web import _classify_watch_log_line
+
+    normal_lines = [
+        "全链路心跳正常，无异常",
+        "连续稳定 14 天 · 0 异常",
+        "延迟 380 ms · 0 项异常",
+        "本次巡检零异常，无报错",
+        "订阅源巡检完成：未见异常",
+        "本轮巡检未见失败，零错误",
+        "本轮巡检没有异常，没有报错",
+        "规则自检完成：0 错误，未失败",
+        "巡检汇总：异常: 0，失败数 0",
+        "巡检汇总：异常：无，错误：无",
+        "状态报告：异常：未见，报错：零",
+        "全天巡检未发生错误，状态稳定",
+        "巡检汇总：0 errors, no failures, 0 failed",
+    ]
+    for line in normal_lines:
+        assert _classify_watch_log_line(line) == "info", f"正常巡检日志被误判：{line!r}"
+
+    error_lines = [
+        "观察源采集失败（1 项）",
+        "ValueError: invalid feed xml",
+        "ValueError: 禁止访问",
+        "请求异常：upstream reset",
+        "0 错误但发生异常",
+        "0 异常但超时错误",
+        "前两步无异常，第三步抓取失败",
+        "本地无异常，但观察源采集失败",
+        "异常：无，但观察源采集失败",
+        "汇总：10 异常待排查",
+        "汇总：异常: 01 待确认",
+        "异常: 0.5%",
+        "非 0 异常：需人工介入",
+        "非0异常",
+        "不为 0 错误",
+        "0 errors, 1 failure",
+        "0 failed, 2 errors",
+        "巡检: Error: upstream timeout",
+        "[rss] ERROR: connection refused",
+        "0 异常，但 error: upstream reset",
+        "feed fetch failed (500)",
+        "Traceback (most recent call last):",
+        "无网络导致失败",
+        "Error: upstream timeout",
+    ]
+    for line in error_lines:
+        assert _classify_watch_log_line(line) == "error", f"真实异常日志漏判：{line!r}"
+
+    # 端到端通过 GET /api/watch 验证结构化 log_entries 分类准确
+    now_today = datetime(2026, 12, 9, 14, 20, tzinfo=SHANGHAI_TZ)
+    runtime, web = await _create_watch_web_runtime(tmp_path / "watch_cls", now_dt=now_today)
+    try:
+        store = runtime.app.watch_store
+        store.ensure_workspace()
+        store.append_log(
+            "\n".join(
+                [
+                    "- [14:20] 延迟 380 ms · 0 项异常，无报错",
+                    "- [14:25] 0 错误但发生异常：rss 超时",
+                ]
+            ),
+            now=now_today,
+        )
+        transport = httpx.ASGITransport(app=web.asgi_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8765") as client:
+            resp = await client.get("/api/watch")
+            assert resp.status_code == 200
+            entries = resp.json()["log_entries"]
+            assert [e["kind"] for e in entries] == ["info", "error"]
+    finally:
+        await runtime.aclose(timeout=3.0)

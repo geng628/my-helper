@@ -96,6 +96,7 @@ class _AsyncCDPClient:
         self._reader_task: asyncio.Task[None] | None = None
         self.runtime_exceptions: list[dict[str, object]] = []
         self.console_errors: list[dict[str, object]] = []
+        self.network_requests: list[str] = []
         self._load_event = asyncio.Event()
         self._closed = False
 
@@ -225,6 +226,10 @@ class _AsyncCDPClient:
                         self.console_errors.append(entry)
                 elif method == "Page.loadEventFired":
                     self._load_event.set()
+                elif method == "Network.requestWillBeSent":
+                    req = params.get("request")
+                    if isinstance(req, dict) and isinstance(req.get("url"), str):
+                        self.network_requests.append(req["url"])
         except (asyncio.IncompleteReadError, ConnectionError, OSError, asyncio.CancelledError):
             pass
         finally:
@@ -2641,8 +2646,8 @@ async def test_real_headless_chromium_model_quick_switch_and_watchman_hot_reload
                         await_promise=False,
                     )
                     for theme_id, fname, expected_bg in (
-                        ("paper-light", "issue203-model-quick-watchman-light.png", "rgb(245, 242, 235)"),
-                        ("paper-dark", "issue203-model-quick-watchman-dark.png", "rgb(24, 23, 20)"),
+                        ("paper-light", "issue203-model-quick-watchman-light.png", "rgb(250, 247, 242)"),
+                        ("paper-dark", "issue203-model-quick-watchman-dark.png", "rgb(22, 20, 18)"),
                     ):
                         await cdp.eval_js(
                             f"applyTheme({theme_id!r}, {{persist: false}}); true;",
@@ -2685,6 +2690,713 @@ async def test_real_headless_chromium_model_quick_switch_and_watchman_hot_reload
             await runtime.aclose(timeout=5.0)
 
     assert [t for t in asyncio.all_tasks() if t.get_name() == "my-helper-watchman-service" and not t.done()] == []
+    assert chrome_pid is not None
+    deadline = time.monotonic() + 3.0
+    alive = True
+    while time.monotonic() < deadline:
+        try:
+            os.kill(chrome_pid, 0)
+        except (ProcessLookupError, PermissionError):
+            alive = False
+            break
+        await asyncio.sleep(0.05)
+    assert not alive, f"无头 Chrome 进程 PID={chrome_pid} 泄漏存活"
+
+
+# 真实无头 Chromium 验证现代复古档案风、rAF 流式合批、长会话虚拟化翻页、零遮挡布局、纯网页值班保存与个人藏书票全链路
+@pytest.mark.asyncio
+async def test_real_headless_chromium_archive_ui_smoothness_and_zero_overlap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from personal_assistant.assistant.watchman import WatchmanPolicy
+
+    chrome_bin = _require_or_skip_chrome()
+    for env_key in (
+        "LLM_MODE",
+        "LLM_API_KEY",
+        "TELEGRAM_BOT_TOKEN",
+        "TELEGRAM_ALLOWED_CHAT_ID",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ):
+        monkeypatch.delenv(env_key, raising=False)
+
+    api_key = "sk-archive-ui-e2e-secret"
+    scroll_hold_gate = asyncio.Event()
+    scroll_stream_entered = asyncio.Event()
+
+    # 构造高频 65 段流式 SSE + send_file 工具 + 受控长流式（验证 rAF 合批与上滚不劫持）
+    async def _mock_openai_archive(request: Request) -> Response:
+        if request.headers.get("authorization", "") != f"Bearer {api_key}":
+            return JSONResponse({"error": {"message": "Unauthorized"}}, status_code=401)
+        body = json.loads((await request.body()).decode("utf-8") or "{}")
+        msgs = body.get("messages") or []
+        last_user_idx = max(i for i, m in enumerate(msgs) if m.get("role") == "user")
+        last_user = str(msgs[last_user_idx].get("content") or "")
+        turn_tools = [m for m in msgs[last_user_idx + 1 :] if m.get("role") == "tool"]
+
+        if "高频流式与文件验证" in last_user:
+            if not turn_tools:
+                return Response(
+                    content=_sse_tool_call(
+                        "call_archive_send_file",
+                        "send_file",
+                        {"path": "reports/atelier_summary.md", "caption": "档案实验汇总报告"},
+                    ),
+                    media_type="text/event-stream",
+                )
+
+            # 连续高密度推送思考流 + 65 段正文分片，验证前端 rAF 单帧合批与内容零丢失
+            async def _rapid_stream() -> AsyncIterator[bytes]:
+                t_chunk = {
+                    "id": "chatcmpl-archive-t",
+                    "object": "chat.completion.chunk",
+                    "choices": [{"index": 0, "delta": {"reasoning_content": "先核验附件已成功发送，再按条汇总。"}, "finish_reason": None}],
+                }
+                yield f"data: {json.dumps(t_chunk, ensure_ascii=False)}\n\n".encode("utf-8")
+                for idx in range(1, 66):
+                    chunk = {
+                        "id": f"chatcmpl-archive-{idx}",
+                        "object": "chat.completion.chunk",
+                        "choices": [{"index": 0, "delta": {"content": f"[片段{idx:02d}]"}, "finish_reason": None}],
+                    }
+                    yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode("utf-8")
+                    if idx % 10 == 0:
+                        await asyncio.sleep(0.002)
+                done_chunk = {
+                    "id": "chatcmpl-archive-done",
+                    "object": "chat.completion.chunk",
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                }
+                yield f"data: {json.dumps(done_chunk, ensure_ascii=False)}\n\n".encode("utf-8")
+                yield b"data: [DONE]\n\n"
+
+            return StreamingResponse(_rapid_stream(), media_type="text/event-stream")
+
+        if "纯正文无思考流验证" in last_user:
+            # 模拟常规非推理模型（零 reasoning_content）高频推送 70 段 text_delta，验证 rAF 合批不被穿透
+            async def _rapid_plain_stream() -> AsyncIterator[bytes]:
+                for idx in range(1, 71):
+                    chunk = {
+                        "id": f"chatcmpl-plain-{idx}",
+                        "object": "chat.completion.chunk",
+                        "choices": [{"index": 0, "delta": {"content": f"[纯正文{idx:02d}]"}, "finish_reason": None}],
+                    }
+                    yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode("utf-8")
+                    if idx % 14 == 0:
+                        await asyncio.sleep(0.002)
+                done_chunk = {
+                    "id": "chatcmpl-plain-done",
+                    "object": "chat.completion.chunk",
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                }
+                yield f"data: {json.dumps(done_chunk, ensure_ascii=False)}\n\n".encode("utf-8")
+                yield b"data: [DONE]\n\n"
+
+            return StreamingResponse(_rapid_plain_stream(), media_type="text/event-stream")
+
+        if "上滚不劫持验证" in last_user:
+            # 持续推送多段长文，等待浏览器主动上滚后再继续输出尾部，确认绝不强拉滚动条
+            async def _long_hold_stream() -> AsyncIterator[bytes]:
+                first = {
+                    "id": "chatcmpl-scroll-0",
+                    "object": "chat.completion.chunk",
+                    "choices": [{"index": 0, "delta": {"content": "开始长文流式输出：\n\n"}, "finish_reason": None}],
+                }
+                yield f"data: {json.dumps(first, ensure_ascii=False)}\n\n".encode("utf-8")
+                scroll_stream_entered.set()
+                await asyncio.wait_for(scroll_hold_gate.wait(), timeout=8.0)
+                for idx in range(1, 16):
+                    chunk = {
+                        "id": f"chatcmpl-scroll-{idx}",
+                        "object": "chat.completion.chunk",
+                        "choices": [{"index": 0, "delta": {"content": f"- 追写段落 {idx}：保持当前阅读位置不被劫持。\n"}, "finish_reason": None}],
+                    }
+                    yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode("utf-8")
+                    await asyncio.sleep(0.005)
+                done_chunk = {
+                    "id": "chatcmpl-scroll-done",
+                    "object": "chat.completion.chunk",
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                }
+                yield f"data: {json.dumps(done_chunk, ensure_ascii=False)}\n\n".encode("utf-8")
+                yield b"data: [DONE]\n\n"
+
+            return StreamingResponse(_long_hold_stream(), media_type="text/event-stream")
+
+        return Response(content=_sse_text("收到。"), media_type="text/event-stream")
+
+    openai_asgi = Starlette(routes=[Route("/v1/chat/completions", _mock_openai_archive, methods=["POST"])])
+
+    chrome_pid: int | None = None
+    async with _run_loopback_asgi(openai_asgi, name="archive-ui-openai") as openai_origin:
+        data_root = tmp_path / "data"
+        ws_reports = data_root / "workspace" / "reports"
+        ws_reports.mkdir(parents=True, exist_ok=True)
+        (ws_reports / "atelier_summary.md").write_text("# 档案实验汇总\n- 全部指标已归档\n", encoding="utf-8")
+
+        user_cfg_dir = data_root / "config"
+        user_cfg_dir.mkdir(parents=True, exist_ok=True)
+        (user_cfg_dir / "models.dsl").write_text(
+            f'model archive_main {{\n'
+            f'  api       openai-reasoning\n'
+            f'  base_url  "{openai_origin}/v1"\n'
+            f'  model     "archive-e2e-v1"\n'
+            f'  api_key   "{api_key}"\n'
+            f'  reasoning medium\n'
+            f'}}\n\n'
+            f'model archive_alt {{\n'
+            f'  api       openai\n'
+            f'  base_url  "{openai_origin}/v1"\n'
+            f'  model     "archive-e2e-v2"\n'
+            f'  api_key   "{api_key}"\n'
+            f'}}\n'
+            f'default archive_main\n',
+            encoding="utf-8",
+        )
+
+        app = await build_app(
+            data_root=data_root,
+            config_root=REPO_ROOT / "config",
+            user_config_dir=user_cfg_dir,
+            project_root=REPO_ROOT,
+            auto_consolidate=False,
+            auto_compact=False,
+        )
+        # 预置结构化记忆与值班数据（故意不配任何 Telegram Token，测试纯网页值班保存与正常/错误日志分类）
+        app.memory.memory_file.parent.mkdir(parents=True, exist_ok=True)
+        app.memory.memory_file.write_text(
+            "# 记忆索引 (MEMORY.md)\n\n## 硬性规则\n- 保持中文回复\n- 严禁覆盖用户草稿\n\n## 偏好\n- 偏爱现代复古档案风\n",
+            encoding="utf-8",
+        )
+        store = app.watch_store
+        store.ensure_workspace()
+        store.add_feed(
+            "超长订阅源名称测试",
+            "https://example.com/very/long/path/to/archive/atelier/feed/items/index.xml?token=demo&format=atom",
+        )
+        now_today = store.now()
+        store.append_log(
+            "\n".join(
+                [
+                    "- [09:10] 延迟 380 ms · 0 项异常，无报错",
+                    "- [09:20] 0 异常但超时错误：rss 源响应超时",
+                ]
+            ),
+            now=now_today,
+        )
+
+        auth_store = WebAuthStore(app.data_root)
+        runtime = AssistantRuntime(
+            app,
+            watch_interval=0.0,
+            watch_policy=WatchmanPolicy(max_wakes_per_day=5, daily_review_time="21:30"),
+            enable_watch_probes=False,
+            start_scheduler=False,
+            start_watchman=False,
+            start_idle_consolidator=False,
+        )
+        web = WebChannel(
+            runtime,
+            host="127.0.0.1",
+            port=0,
+            auth_store=auth_store,
+            proactive_enabled=True,
+        )
+        runtime.register_channel(web)
+
+        # 预置 34 轮（68 条）历史消息与压缩线，同时覆盖长会话 >50 条虚拟化翻页保滚动与上滚不劫持
+        compacted_msg_id = 0
+        for idx in range(1, 35):
+            _u_id, a_id = await app.state.append_turn(
+                "web",
+                f"卷宗历史问题 #{idx}",
+                f"卷宗历史回复 #{idx}：\n" + ("这是一段用于撑开垂直滚动高度的典藏正文内容。" * 6),
+                created_at=f"2026-12-10T08:{idx:02d}:00+08:00",
+            )
+            if idx == 10:
+                compacted_msg_id = a_id
+        await app.state.save_compaction("web", "前 10 轮卷宗摘要：用于验证穿越压缩线加载更早消息不跳动。", compacted_msg_id)
+
+        await runtime.start(install_signals=False)
+        try:
+            origin = f"http://127.0.0.1:{web.bound_port}"
+            login_url = auth_store.build_login_url(origin, ttl_seconds=120)
+            async with _launch_headless_chrome(chrome_bin, tmp_path / "chrome_profile") as (cdp, proc):
+                chrome_pid = proc.pid
+                await cdp.send("Network.enable")
+                await cdp.send(
+                    "Emulation.setDeviceMetricsOverride",
+                    {"width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": False},
+                )
+                await cdp.send("Page.navigate", {"url": login_url})
+                await cdp.wait_for_js(
+                    "Boolean(document.getElementById('loginOverlay')) && "
+                    "!document.getElementById('loginOverlay').classList.contains('open') && "
+                    "document.querySelectorAll('#chat .msg').length >= 40 && "
+                    "Boolean(document.getElementById('btnLoadMoreHistory'))",
+                    timeout=12.0,
+                    desc="登录并渲染预置长历史会话与分页按钮",
+                )
+
+                # 0) 长会话 >50 条穿越压缩线翻页保滚动与虚拟化零塌缩验证
+                before_page = await cdp.eval_js(
+                    "(() => {"
+                    "  const c = document.getElementById('chat');"
+                    "  c.scrollTop = 0;"
+                    "  const anchor = c.querySelector('.msg[data-msg-id]');"
+                    "  return { id: anchor ? anchor.getAttribute('data-msg-id') : '', top: anchor ? anchor.getBoundingClientRect().top : -1 };"
+                    "})()",
+                    await_promise=False,
+                )
+                assert isinstance(before_page, dict) and before_page["id"]
+                await cdp.eval_js("document.getElementById('btnLoadMoreHistory').click(); true;", await_promise=False)
+                after_page = await cdp.wait_for_js(
+                    f"(() => {{"
+                    f"  const msgs = Array.from(document.querySelectorAll('#chat .msg'));"
+                    f"  const virts = Array.from(document.querySelectorAll('#chat .msg.msg-virtualized'));"
+                    f"  const anchor = document.querySelector('#chat .msg[data-msg-id=\"{before_page['id']}\"]');"
+                    f"  const divider = document.querySelector('#chat details.history-summary-divider');"
+                    f"  if (msgs.length < 68 || virts.length === 0 || !anchor || !divider) return null;"
+                    f"  const minVirtH = Math.min(...virts.map(el => el.getBoundingClientRect().height));"
+                    f"  return {{ total: msgs.length, virtCount: virts.length, minVirtH, afterTop: anchor.getBoundingClientRect().top }};"
+                    f"}})()",
+                    timeout=10.0,
+                    desc="加载更早历史突破 50 条触发虚拟化并穿越压缩线",
+                )
+                assert isinstance(after_page, dict)
+                assert int(after_page["virtCount"]) > 0
+                assert float(after_page["minVirtH"]) >= 40.0, f"虚拟化旧消息被 Flex 压扁：{after_page}"
+                assert abs(float(after_page["afterTop"]) - float(before_page["top"])) <= 4.0, (
+                    f"长会话翻页锚点跳动超限：before={before_page} after={after_page}"
+                )
+                await cdp.eval_js(
+                    "(() => { const c = document.getElementById('chat'); c.scrollTop = c.scrollHeight; "
+                    "c.dispatchEvent(new Event('scroll')); return true; })()",
+                    await_promise=False,
+                )
+
+                # 1) 默认阅读字体必须为清晰无衬线 sans，且 6 套现代复古档案主题可无报错切换
+                default_reading = await cdp.eval_js(
+                    "document.documentElement.getAttribute('data-reading')",
+                    await_promise=False,
+                )
+                assert default_reading == "sans"
+                for theme_id in ("paper-light", "paper-dark", "ochre-light", "ochre-dark", "moss-light", "moss-dark"):
+                    await cdp.eval_js(f"applyTheme({theme_id!r}, {{persist: false}}); true;", await_promise=False)
+                    cur_theme = await cdp.eval_js("document.documentElement.getAttribute('data-theme')", await_promise=False)
+                    assert cur_theme == theme_id
+                await cdp.eval_js("applyTheme('paper-light', {persist: false}); true;", await_promise=False)
+
+                # 2) 高频 65 段 SSE 流式 + send_file：验证 rAF 单帧合批、完整内容、线性 SVG 附件卡、无杂牌 Emoji
+                await cdp.eval_js(
+                    "(() => { const inp = document.getElementById('input'); inp.value = '高频流式与文件验证'; "
+                    "document.getElementById('btnSend').click(); return true; })()",
+                    await_promise=False,
+                )
+                stream_res = await cdp.wait_for_js(
+                    "(() => {"
+                    "  const rows = document.querySelectorAll('#chat .msg.assistant');"
+                    "  const last = rows[rows.length - 1];"
+                    "  if (!last) return null;"
+                    "  const txt = last.textContent || '';"
+                    "  const doneBtn = !document.getElementById('btnSend').disabled;"
+                    "  if (!doneBtn || !txt.includes('[片段65]') || !last.querySelector('.file-card')) return null;"
+                    "  const card = last.querySelector('.file-card');"
+                    "  const iconEl = card.querySelector('.file-card-icon');"
+                    "  return {"
+                    "    stats: window.__streamRenderStats || null,"
+                    "    hasFirst: txt.includes('[片段01]'),"
+                    "    hasLast: txt.includes('[片段65]'),"
+                    "    hasSvgIcon: Boolean(iconEl && iconEl.querySelector('svg')),"
+                    "    iconText: iconEl ? iconEl.textContent.trim() : '',"
+                    "    hasTrashEmoji: txt.includes('💭') || txt.includes('🔧')"
+                    "  };"
+                    "})()",
+                    timeout=15.0,
+                    desc="高频 65 段流式回复与线性 SVG 文件卡片落定",
+                )
+                assert isinstance(stream_res, dict)
+                assert stream_res["hasFirst"] is True and stream_res["hasLast"] is True
+                assert stream_res["hasSvgIcon"] is True
+                assert stream_res["iconText"] == ""
+                assert stream_res["hasTrashEmoji"] is False
+                stats = stream_res["stats"]
+                assert isinstance(stats, dict)
+                assert int(stats["chunks"]) >= 65
+                assert int(stats["renders"]) < int(stats["chunks"]), f"rAF 合批未生效：{stats}"
+
+                # 2b) 常规非推理模型（无 thinking_delta）高频 70 段纯正文流：验证 rAF 合批同样严格生效（renders < chunks * 0.5）
+                await cdp.eval_js(
+                    "(() => {"
+                    "  window.__streamRenderStats = { chunks: 0, renders: 0 };"
+                    "  const inp = document.getElementById('input');"
+                    "  inp.value = '纯正文无思考流验证';"
+                    "  document.getElementById('btnSend').click();"
+                    "  return true;"
+                    "})()",
+                    await_promise=False,
+                )
+                plain_res = await cdp.wait_for_js(
+                    "(() => {"
+                    "  const rows = document.querySelectorAll('#chat .msg.assistant');"
+                    "  const last = rows[rows.length - 1];"
+                    "  if (!last) return null;"
+                    "  const txt = last.textContent || '';"
+                    "  const doneBtn = !document.getElementById('btnSend').disabled;"
+                    "  if (!doneBtn || !txt.includes('[纯正文70]')) return null;"
+                    "  return { stats: window.__streamRenderStats || null, hasFirst: txt.includes('[纯正文01]'), hasLast: txt.includes('[纯正文70]') };"
+                    "})()",
+                    timeout=15.0,
+                    desc="无思考流 70 段纯正文流式输出完成",
+                )
+                assert isinstance(plain_res, dict)
+                assert plain_res["hasFirst"] is True and plain_res["hasLast"] is True
+                plain_stats = plain_res["stats"]
+                assert isinstance(plain_stats, dict)
+                assert int(plain_stats["chunks"]) >= 70
+                assert int(plain_stats["renders"]) < int(plain_stats["chunks"]) * 0.5, (
+                    f"非思考模型下 rAF 合批被穿透：{plain_stats}"
+                )
+
+                # 3) 流式期间手动上滚绝不劫持滚动位置，且平滑浮现「回到底部」胶囊
+                await cdp.eval_js(
+                    "(() => { const inp = document.getElementById('input'); inp.value = '上滚不劫持验证'; "
+                    "document.getElementById('btnSend').click(); return true; })()",
+                    await_promise=False,
+                )
+                await asyncio.wait_for(scroll_stream_entered.wait(), timeout=8.0)
+                await cdp.eval_js(
+                    "(() => { const c = document.getElementById('chat'); c.scrollTop = 12; "
+                    "c.dispatchEvent(new Event('scroll')); return c.scrollTop; })()",
+                    await_promise=False,
+                )
+                scroll_hold_gate.set()
+                scroll_check = await cdp.wait_for_js(
+                    "(() => {"
+                    "  const c = document.getElementById('chat');"
+                    "  const btn = document.getElementById('btnScrollBottom');"
+                    "  const doneBtn = !document.getElementById('btnSend').disabled;"
+                    "  if (!doneBtn || !c.textContent.includes('追写段落 15')) return null;"
+                    "  return { scrollTop: c.scrollTop, scrollHeight: c.scrollHeight, btnHidden: btn.classList.contains('hidden') };"
+                    "})()",
+                    timeout=15.0,
+                    desc="流式追写完毕且保持上滚阅读位",
+                )
+                assert isinstance(scroll_check, dict)
+                assert float(scroll_check["scrollTop"]) < 120.0, f"流式输出劫持了上滚位置：{scroll_check}"
+                assert scroll_check["btnHidden"] is False
+                await cdp.eval_js("document.getElementById('btnScrollBottom').click(); true;", await_promise=False)
+
+                # 4) 1440×900 桌面几何零遮挡：主题浮层不越出左栏、模型浮层不压输入舱、Toast 不压顶栏与正文、底部渐隐存在
+                await cdp.eval_js("document.getElementById('btnOpenThemePopover').click(); true;", await_promise=False)
+                theme_geom = await cdp.eval_js(
+                    "(() => {"
+                    "  const pop = document.getElementById('themePopover').getBoundingClientRect();"
+                    "  const rail = document.getElementById('leftRail').getBoundingClientRect();"
+                    "  return { popRight: pop.right, railRight: rail.right, popLeft: pop.left };"
+                    "})()",
+                    await_promise=False,
+                )
+                assert isinstance(theme_geom, dict)
+                assert float(theme_geom["popLeft"]) >= 0.0
+                assert float(theme_geom["popRight"]) <= float(theme_geom["railRight"]) + 1.0, f"主题浮层越界遮挡中栏：{theme_geom}"
+
+                await cdp.eval_js("document.getElementById('btnModelQuick').click(); true;", await_promise=False)
+                await cdp.wait_for_js(
+                    "!document.getElementById('modelQuickPopover').classList.contains('hidden')",
+                    timeout=5.0,
+                    desc="展开模型热切浮层",
+                )
+                model_geom = await cdp.eval_js(
+                    "(() => {"
+                    "  const pop = document.getElementById('modelQuickPopover').getBoundingClientRect();"
+                    "  const box = document.getElementById('composerBox').getBoundingClientRect();"
+                    "  const fadeH = parseFloat(getComputedStyle(document.querySelector('.composer-dock'), '::before').height || '0');"
+                    "  return { popBottom: pop.bottom, boxTop: box.top, fadeH };"
+                    "})()",
+                    await_promise=False,
+                )
+                assert isinstance(model_geom, dict)
+                assert float(model_geom["popBottom"]) <= float(model_geom["boxTop"]) - 4.0, f"模型菜单压住输入舱：{model_geom}"
+                assert float(model_geom["fadeH"]) >= 16.0, f"底部渐隐层缺失：{model_geom}"
+                await cdp.eval_js("document.getElementById('btnModelQuick').click(); true;", await_promise=False)
+
+                # Toast 安全槽零遮挡顶栏与聊天正文
+                toast_geom = await cdp.eval_js(
+                    "(() => {"
+                    "  showLiveToast('安全槽测试通知', '验证零遮挡顶栏与正文', { ttlMs: 0 });"
+                    "  const t = document.getElementById('toastStack').getBoundingClientRect();"
+                    "  const bar = document.querySelector('.top-bar').getBoundingClientRect();"
+                    "  const chat = document.getElementById('chat').getBoundingClientRect();"
+                    "  return { toastTop: t.top, toastBottom: t.bottom, barBottom: bar.bottom, chatTop: chat.top };"
+                    "})()",
+                    await_promise=False,
+                )
+                assert isinstance(toast_geom, dict)
+                assert float(toast_geom["toastTop"]) >= float(toast_geom["barBottom"]) - 1.0, f"Toast 遮挡顶栏：{toast_geom}"
+                assert float(toast_geom["toastBottom"]) <= float(toast_geom["chatTop"]) + 1.0, f"Toast 遮挡正文：{toast_geom}"
+                await cdp.eval_js("document.getElementById('toastStack').textContent = ''; true;", await_promise=False)
+
+                # 5) 右侧工作台三 Tab 零裁字 + 滑动指示底托平移 + 值班日志颜色 + RSS 省略 + 记忆结构化卡片
+                await cdp.eval_js("document.getElementById('btnWorkbenchWatch').click(); true;", await_promise=False)
+                wb_watch = await cdp.wait_for_js(
+                    "(() => {"
+                    "  const tabs = Array.from(document.querySelectorAll('.wb-tabs .wb-tab-btn'));"
+                    "  const logs = Array.from(document.querySelectorAll('#watchLogEntries .watch-log-item'));"
+                    "  const rssUrl = document.querySelector('#watchFeedsList .watch-feed-url');"
+                    "  if (tabs.length !== 3 || logs.length < 2 || !rssUrl) return null;"
+                    "  const ind0 = document.getElementById('wbTabIndicator').getBoundingClientRect().left;"
+                    "  return {"
+                    "    tabsOverflow: tabs.map(t => ({ text: t.textContent.trim(), sw: t.scrollWidth, cw: t.clientWidth })),"
+                    "    logKinds: logs.map(l => ({ cls: l.className, text: l.textContent.trim() })),"
+                    "    rssStyle: { ws: getComputedStyle(rssUrl).whiteSpace, to: getComputedStyle(rssUrl).textOverflow, title: rssUrl.getAttribute('title') || '' },"
+                    "    ind0"
+                    "  };"
+                    "})()",
+                    timeout=10.0,
+                    desc="右侧值班工作台渲染三 Tab、日志分类与 RSS URL 省略",
+                )
+                assert isinstance(wb_watch, dict)
+                for tab_info in wb_watch["tabsOverflow"]:
+                    assert float(tab_info["sw"]) <= float(tab_info["cw"]) + 1.0, f"工作台 Tab 裁字：{tab_info}"
+                log_kinds = wb_watch["logKinds"]
+                normal_entry = next(item for item in log_kinds if "0 项异常" in item["text"])
+                error_entry = next(item for item in log_kinds if "超时错误" in item["text"])
+                assert "kind-error" not in normal_entry["cls"], f"正常巡检被误红：{normal_entry}"
+                assert "kind-error" in error_entry["cls"], f"真实混合异常未标红：{error_entry}"
+                assert wb_watch["rssStyle"]["ws"] == "nowrap"
+                assert wb_watch["rssStyle"]["to"] == "ellipsis"
+                assert "index.xml" in wb_watch["rssStyle"]["title"]
+
+                await cdp.eval_js("document.querySelector('.wb-tabs .wb-tab-btn[data-wb-tab=\"memory\"]').click(); true;", await_promise=False)
+                wb_mem = await cdp.wait_for_js(
+                    "(() => {"
+                    "  const cards = document.querySelectorAll('#wb-memory .mem-card-head').length;"
+                    "  const kvs = document.querySelectorAll('#wb-memory .runtime-kv').length;"
+                    "  const animsDone = document.getAnimations().every(a => a.playState !== 'running');"
+                    "  if (cards < 1 || kvs < 1 || !animsDone) return null;"
+                    "  return { cards, kvs, ind1: document.getElementById('wbTabIndicator').getBoundingClientRect().left };"
+                    "})()",
+                    timeout=8.0,
+                    desc="切换记忆 Tab 渲染结构化卡片且滑动底托移动",
+                )
+                assert isinstance(wb_mem, dict)
+                await cdp.eval_js("document.querySelector('.wb-tabs .wb-tab-btn[data-wb-tab=\"usage\"]').click(); true;", await_promise=False)
+                wb_usage = await cdp.wait_for_js(
+                    "(() => {"
+                    "  const t = document.getElementById('wbTabIndicator').style.transform || '';"
+                    "  const animsDone = document.getAnimations().every(a => a.playState !== 'running');"
+                    "  const table = document.querySelector('#wb-usage .usage-table');"
+                    "  const card = document.querySelector('#wb-usage .usage-table-card');"
+                    "  if (!t.includes('200%') || !animsDone || !table || !card) return null;"
+                    "  const ths = Array.from(table.querySelectorAll('th')).map(th => ({ text: th.textContent.trim(), sw: th.scrollWidth, cw: th.clientWidth }));"
+                    "  return {"
+                    "    ind2: document.getElementById('wbTabIndicator').getBoundingClientRect().left,"
+                    "    tableSw: table.scrollWidth,"
+                    "    cardCw: card.clientWidth,"
+                    "    ths"
+                    "  };"
+                    "})()",
+                    timeout=8.0,
+                    desc="切换用量 Tab 滑动底托移动且模型分布表 4 列零腰斩",
+                )
+                assert isinstance(wb_usage, dict)
+                assert float(wb_watch["ind0"]) < float(wb_mem["ind1"]) < float(wb_usage["ind2"])
+                assert float(wb_usage["tableSw"]) <= float(wb_usage["cardCw"]) + 1.0, f"用量表格横向溢出：{wb_usage}"
+                assert len(wb_usage["ths"]) == 4
+                for th_info in wb_usage["ths"]:
+                    assert float(th_info["sw"]) <= float(th_info["cw"]) + 1.0, f"用量表头裁字：{th_info}"
+
+                # 6) 纯网页用户（无 Telegram Token）通过设置弹窗修改值班参数并热重载生效
+                await cdp.eval_js("document.getElementById('btnTgStatus').click(); true;", await_promise=False)
+                await cdp.wait_for_js("Boolean(document.getElementById('telegramSetupForm'))", timeout=8.0, desc="打开设置表单")
+                await cdp.eval_js(
+                    "(() => {"
+                    "  document.getElementById('tgEnabledInput').checked = false;"
+                    "  document.getElementById('tgWatchIntervalInput').value = '45';"
+                    "  document.getElementById('tgDailyReviewInput').value = '22:15';"
+                    "  document.getElementById('tgWatchMaxWakesInput').value = '7';"
+                    "  document.getElementById('tgEnableProbesInput').checked = true;"
+                    "  document.getElementById('btnTgSave').click();"
+                    "  return true;"
+                    "})()",
+                    await_promise=False,
+                )
+                await cdp.wait_for_js(
+                    "document.getElementById('tgMsg') && document.getElementById('tgMsg').classList.contains('ok')",
+                    timeout=10.0,
+                    desc="纯网页无 Token 保存值班参数成功",
+                )
+                assert runtime.watchman_service is not None and runtime.watchman_service.is_running is True
+                assert runtime.watchman_service.poll_interval == 45.0
+                assert runtime.watchman_service.enable_probes is True
+                assert runtime.watchman_engine.policy.daily_review_time == "22:15"
+                assert runtime.watchman_engine.policy.max_wakes_per_day == 7
+                saved_tg_json = json.loads((user_cfg_dir / "telegram.json").read_text(encoding="utf-8"))
+                assert saved_tg_json["bot_token"] == "" and saved_tg_json["allowed_chat_id"] == ""
+                await cdp.eval_js("document.getElementById('btnCloseModal').click(); true;", await_promise=False)
+
+                # 7) 个人藏书票：切预设、本地合法 PNG 上传持久化、非法 SVG/超大文件拦截、一键恢复默认
+                await cdp.eval_js("document.getElementById('btnOpenExLibris').click(); true;", await_promise=False)
+                await cdp.wait_for_js(
+                    "document.getElementById('exLibrisModal').classList.contains('open')",
+                    timeout=5.0,
+                    desc="打开个人藏书票弹窗",
+                )
+                await cdp.eval_js(
+                    "document.querySelector('#sealGrid .seal-option[data-seal-preset=\"hourglass\"]').click(); true;",
+                    await_promise=False,
+                )
+                saved_preset = await cdp.eval_js("localStorage.getItem('my_helper_exlibris_preset')", await_promise=False)
+                assert saved_preset == "hourglass"
+                await cdp.eval_js("document.getElementById('btnOpenExLibris').click(); true;", await_promise=False)
+                await cdp.wait_for_js(
+                    "document.getElementById('exLibrisModal').classList.contains('open')",
+                    timeout=5.0,
+                    desc="重新打开藏书票弹窗以验证文件上传校验",
+                )
+
+                # 测试非法 SVG 拦截与超大文件拦截
+                svg_rejected = await cdp.eval_js(
+                    "(() => {"
+                    "  const inp = document.getElementById('exLibrisFileInput');"
+                    "  const dt = new DataTransfer();"
+                    "  dt.items.add(new File(['<svg><script>alert(1)</script></svg>'], 'xss.svg', { type: 'image/svg+xml' }));"
+                    "  inp.files = dt.files;"
+                    "  inp.dispatchEvent(new Event('change'));"
+                    "  const msg = document.getElementById('exLibrisMsg');"
+                    "  return { isErr: msg.classList.contains('err'), text: msg.textContent.trim() };"
+                    "})()",
+                    await_promise=False,
+                )
+                assert isinstance(svg_rejected, dict) and svg_rejected["isErr"] is True
+
+                big_rejected = await cdp.eval_js(
+                    "(() => {"
+                    "  const inp = document.getElementById('exLibrisFileInput');"
+                    "  const dt = new DataTransfer();"
+                    "  dt.items.add(new File([new Uint8Array(600 * 1024)], 'huge.png', { type: 'image/png' }));"
+                    "  inp.files = dt.files;"
+                    "  inp.dispatchEvent(new Event('change'));"
+                    "  const msg = document.getElementById('exLibrisMsg');"
+                    "  return { isErr: msg.classList.contains('err'), text: msg.textContent.trim() };"
+                    "})()",
+                    await_promise=False,
+                )
+                assert isinstance(big_rejected, dict) and big_rejected["isErr"] is True
+
+                # 伪装 .png 损坏文件必须被离屏解码校验拦截，绝不落盘破图或关闭弹窗
+                await cdp.eval_js(
+                    "(() => {"
+                    "  const inp = document.getElementById('exLibrisFileInput');"
+                    "  const dt = new DataTransfer();"
+                    "  dt.items.add(new File(['NOT_A_REAL_PNG_BINARY_GARBAGE'], 'fake_corrupt.png', { type: 'image/png' }));"
+                    "  inp.files = dt.files;"
+                    "  inp.dispatchEvent(new Event('change'));"
+                    "  return true;"
+                    "})()",
+                    await_promise=False,
+                )
+                corrupt_rejected = await cdp.wait_for_js(
+                    "(() => {"
+                    "  const msg = document.getElementById('exLibrisMsg');"
+                    "  if (!msg || !msg.classList.contains('err') || !msg.textContent.includes('损坏')) return null;"
+                    "  return {"
+                    "    modalOpen: document.getElementById('exLibrisModal').classList.contains('open'),"
+                    "    stored: localStorage.getItem('my_helper_exlibris_image') || ''"
+                    "  };"
+                    "})()",
+                    timeout=5.0,
+                    desc="伪装损坏 PNG 被离屏 Image 解码校验拦截",
+                )
+                assert isinstance(corrupt_rejected, dict)
+                assert corrupt_rejected["modalOpen"] is True
+                assert corrupt_rejected["stored"] == ""
+
+                # 合法 1x1 PNG 上传并持久化（校验 naturalWidth > 0），随后一键恢复默认
+                png_1x1_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+                await cdp.eval_js(
+                    f"(() => {{"
+                    f"  const raw = atob({png_1x1_b64!r});"
+                    f"  const bytes = new Uint8Array(raw.length);"
+                    f"  for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);"
+                    f"  const inp = document.getElementById('exLibrisFileInput');"
+                    f"  const dt = new DataTransfer();"
+                    f"  dt.items.add(new File([bytes], 'avatar.png', {{ type: 'image/png' }}));"
+                    f"  inp.files = dt.files;"
+                    f"  inp.dispatchEvent(new Event('change'));"
+                    f"  return true;"
+                    f"}})()",
+                    await_promise=False,
+                )
+                await cdp.wait_for_js(
+                    "(() => {"
+                    "  const img = document.querySelector('#sidebarExLibrisPreview img');"
+                    "  return Boolean(img && img.complete && img.naturalWidth === 1 && img.naturalHeight === 1 && "
+                    "    (localStorage.getItem('my_helper_exlibris_image') || '').includes('data:image/png'));"
+                    "})()",
+                    timeout=5.0,
+                    desc="合法 PNG 自定义藏书票真解码生效并写入 localStorage",
+                )
+                await cdp.eval_js("document.getElementById('btnOpenExLibris').click(); true;", await_promise=False)
+                await cdp.eval_js("document.getElementById('btnResetExLibris').click(); true;", await_promise=False)
+                await cdp.wait_for_js(
+                    "Boolean(document.querySelector('#sidebarExLibrisPreview svg')) && "
+                    "!document.querySelector('#sidebarExLibrisPreview img')",
+                    timeout=5.0,
+                    desc="一键恢复默认星盘藏书票",
+                )
+                await cdp.eval_js("document.getElementById('btnCloseExLibrisModal').click(); true;", await_promise=False)
+
+                # 8) 390×844 移动端窄屏零横向溢出 + 展开左抽屉时遮罩层级必须高于 Toast 且低于抽屉
+                await cdp.eval_js("document.getElementById('btnCloseWorkbench').click(); true;", await_promise=False)
+                await cdp.send(
+                    "Emulation.setDeviceMetricsOverride",
+                    {"width": 390, "height": 844, "deviceScaleFactor": 1, "mobile": True},
+                )
+                mobile_state = await cdp.eval_js(
+                    "(() => {"
+                    "  showLiveToast('移动端层级检查', '遮罩应盖住本通知', { ttlMs: 0 });"
+                    "  document.getElementById('btnExpandLeft').click();"
+                    "  const zMask = parseInt(getComputedStyle(document.getElementById('mobileMask')).zIndex || '0', 10);"
+                    "  const zToast = parseInt(getComputedStyle(document.getElementById('toastStack')).zIndex || '0', 10);"
+                    "  const zRail = parseInt(getComputedStyle(document.getElementById('leftRail')).zIndex || '0', 10);"
+                    "  const res = { sw: document.documentElement.scrollWidth, iw: window.innerWidth, zMask, zToast, zRail };"
+                    "  document.getElementById('mobileMask').click();"
+                    "  document.getElementById('toastStack').textContent = '';"
+                    "  return res;"
+                    "})()",
+                    await_promise=False,
+                )
+                assert isinstance(mobile_state, dict)
+                assert int(mobile_state["sw"]) <= int(mobile_state["iw"]), f"移动端存在横向溢出：{mobile_state}"
+                assert int(mobile_state["zToast"]) < int(mobile_state["zMask"]) < int(mobile_state["zRail"]), (
+                    f"移动端抽屉遮罩 z-index 层级错误：{mobile_state}"
+                )
+                await cdp.send("Emulation.clearDeviceMetricsOverride")
+
+                # 9) 零外链请求、零未捕获异常、零非预期 console.error
+                bad_urls = [
+                    u for u in cdp.network_requests
+                    if not (
+                        u.startswith(origin)
+                        or u.startswith("data:")
+                        or u.startswith("blob:")
+                        or u.startswith("about:")
+                    )
+                ]
+                assert bad_urls == [], f"检测到非预期外部网络请求：{bad_urls}"
+                assert cdp.runtime_exceptions == [], f"浏览器出现未捕获异常：{cdp.runtime_exceptions}"
+                assert cdp.console_errors == [], f"浏览器出现 console.error：{cdp.console_errors}"
+        finally:
+            await runtime.aclose(timeout=5.0)
+
     assert chrome_pid is not None
     deadline = time.monotonic() + 3.0
     alive = True

@@ -262,14 +262,46 @@ def _parse_inbox_item_line(
     }
 
 
-# 按既有值班流水语义对单条日志正文分类为 audit / wake / review / error / info
+_WATCH_NEGATED_ERROR_RE = re.compile(
+    r"(?:(?:(?<!\d)0(?![\d.])|零)\s*(?:项|条|个|次|处)?\s*(?:异常|失败|错误|报错))"
+    r"|(?:(?:异常|失败|错误|报错)(?:数|数量|次数|项|记录)?\s*[:：=为]?\s*(?:0(?![\d.])|零|无|没有|未见|未发现))"
+    r"|(?:(?:无|未见|未发现|未发生|未出现|没有|并无|未)\s*(?:任何|明显|新的|采集|运行)?\s*(?:异常|失败|错误|报错))"
+    r"|(?:(?i:\b(?:no|zero|0(?![\d.]))\s+(?:errors?|failures?|exceptions?|failed)\b))"
+)
+_WATCH_NEGATION_INVERTER_RE = re.compile(
+    r"(?:非|不为|不等于|大于|超过|>|≥|\b(?:non-?|not|gt)\b)\s*$",
+    re.IGNORECASE,
+)
+_WATCH_ERROR_SIGNAL_RE = re.compile(
+    r"(?:失败|异常|错误|报错|\b[A-Z][A-Za-z0-9]*(?:Error|Exception)\b"
+    r"|(?i:\b(?:errors?|failures?|failed|exceptions?|traceback)\b))"
+)
+
+
+# 剥离日志中肯定表示“零异常/无错误”的短语，但保留“非 0 异常 / non-zero errors”等反相告警前缀
+def _strip_watch_negated_errors(text: str) -> str:
+    # 若命中短语前紧贴反相前缀（如“非 ”、“不为 ”、“non-”），保留原文防止漏判真实告警
+    def _replace(match: re.Match[str]) -> str:
+        prefix = text[: match.start()]
+        if _WATCH_NEGATION_INVERTER_RE.search(prefix) is not None:
+            return match.group(0)
+        return " "
+
+    return _WATCH_NEGATED_ERROR_RE.sub(_replace, text)
+
+
+# 按既有值班流水语义对单条日志正文分类为 audit / wake / review / error / info（先剥离否定与零计数修饰防正常巡检误红）
 def _classify_watch_log_line(clean_text: str) -> str:
     if "后台变更留痕" in clean_text:
         return "audit"
     decision_m = _WATCH_LEDGER_DECISION_RE.match(clean_text)
     if decision_m is not None:
         return "wake" if decision_m.group(1) == "wake" else "info"
-    if any(tok in clean_text for tok in ("失败", "异常", "错误")) or clean_text.lower().startswith("error"):
+    stripped_negations = _strip_watch_negated_errors(clean_text)
+    if (
+        _WATCH_ERROR_SIGNAL_RE.search(stripped_negations) is not None
+        or stripped_negations.strip().lower().startswith("error")
+    ):
         return "error"
     if any(tok in clean_text for tok in ("每日晚间复盘", "每日复盘", "晚间复盘")):
         return "review"
@@ -1020,7 +1052,7 @@ class _BuiltinTelegramConfigController:
 
         self._config = saved
         if not saved.enabled:
-            self._state = "disabled"
+            self._state = "not_configured" if (not saved.bot_token and not saved.allowed_chat_id) else "disabled"
             self._last_error = ""
             await self._publish_status()
             return
@@ -1073,7 +1105,7 @@ class _BuiltinTelegramConfigController:
             save_telegram_config(self.config_path, cfg)
             self._config = cfg
             if not cfg.enabled:
-                self._state = "disabled"
+                self._state = "not_configured" if (not cfg.bot_token and not cfg.allowed_chat_id) else "disabled"
                 self._last_error = ""
                 await self._publish_status()
                 return self.status_snapshot()
@@ -2998,10 +3030,14 @@ class WebChannel:
                 proxy_url=proxy_opt,
                 api_base=raw_api,
             )
+            if not effective_bot_token:
+                raise ValueError("缺少 TELEGRAM_BOT_TOKEN，请先填写 Bot Token。")
             chat_id = (_opt_str(body, "allowed_chat_id") or "").strip() or (
                 saved.allowed_chat_id if saved is not None else ""
             )
             send_msg = _opt_bool(body, "send_test_message")
+            if bool(send_msg) and (not chat_id or not _NUMERIC_CHAT_ID_RE.fullmatch(chat_id)):
+                raise ValueError("发送测试消息时必须填写纯数字 allowed_chat_id。")
             probe_fn = getattr(controller, "test_connection", None)
             if callable(probe_fn):
                 result = await probe_fn(
@@ -3086,6 +3122,8 @@ class WebChannel:
                 proxy_url=proxy_opt,
                 api_base=raw_api,
             )
+            if not effective_bot_token:
+                raise ValueError("缺少 TELEGRAM_BOT_TOKEN，请先填写 Bot Token。")
             detect_fn = getattr(controller, "detect_chat_id", None)
             if callable(detect_fn):
                 result = await detect_fn(

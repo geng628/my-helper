@@ -2018,9 +2018,9 @@ assert(!ctx.thinkingState.body.innerHTML.toLowerCase().includes("<img"));
 assert(ctx.thinkingState.body.innerHTML.includes("&lt;img src=x onerror=alert(1)&gt;"));
 
 applyStreamEvent(ctx, {{ type: "tool_start", tool: "web_search", arguments: '{{"q":"algo"}}', call_id: "c1" }});
-assert.equal(ctx.toolState.summary.textContent, "🔧 正在调用 web_search…");
+assert.equal(ctx.toolState.summary.textContent, "正在调用 web_search…");
 applyStreamEvent(ctx, {{ type: "tool_step", tool: "web_search", arguments: '{{"q":"algo"}}', observation: "命中结果", duration_ms: 12.3, call_id: "c1" }});
-assert.equal(ctx.toolState.summary.textContent, "🔧 工具调用轨迹（1 步）");
+assert.equal(ctx.toolState.summary.textContent, "工具调用轨迹（1 步）");
 
 applyStreamEvent(ctx, {{ type: "text_delta", text: "最终**回答**" }});
 assert.equal(ctx.thinkingState.details.open, false);
@@ -2140,7 +2140,10 @@ function makeElement(tag) {{
     addEventListener(ev, fn) {{ this.listeners[ev] = fn; }},
   }};
 }}
-const document = {{ createElement: makeElement }};
+const document = {{
+  createElement: makeElement,
+  createElementNS: (_ns, tag) => makeElement(tag),
+}};
 const chatEl = {{ scrollTop: 0, scrollHeight: 0, clientHeight: 0, appendChild() {{}} }};
 const emptyEl = null;
 const sessionStorage = {{ getItem() {{ return ""; }} }};
@@ -2158,11 +2161,14 @@ renderOutboundFiles(wrap, [{{
 }}]);
 const listEl = wrap.children[0];
 assert.equal(listEl.className, "file-cards");
+let svgCount = 0;
 function walkNoInnerHtml(node) {{
   assert.equal(node.innerHTML, "", "file card must never use innerHTML");
+  if (node.tagName === "SVG") svgCount += 1;
   for (const ch of node.children) walkNoInnerHtml(ch);
 }}
 walkNoInnerHtml(listEl);
+assert(svgCount >= 2, "expected linear SVG icons created via createElementNS");
 console.log("WEB_UI_FILES_XSS_OK");
 """
     proc = subprocess.run(["node", "-e", node_script], capture_output=True, text=True, check=False)
