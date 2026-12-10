@@ -113,7 +113,15 @@ def _serialize_messages(
             content_blocks: list[dict[str, object]] = []
             for item in msg.blocks:
                 if isinstance(item, ThinkingBlock):
-                    if item.signature:
+                    if item.redacted:
+                        if item.signature:
+                            content_blocks.append(
+                                {
+                                    "type": "redacted_thinking",
+                                    "data": item.signature,
+                                }
+                            )
+                    elif item.signature:
                         content_blocks.append(
                             {
                                 "type": "thinking",
@@ -344,6 +352,10 @@ class AnthropicMessagesProvider:
                 sig = "".join(signature_bufs.get(cidx, ()))
                 blocks[cidx] = ThinkingBlock(text=full, signature=sig)
                 return ThinkingEnd(content_index=cidx, text=full, partial=snapshot())
+            if cb_type == "redacted_thinking":
+                redacted_data = "".join(signature_bufs.get(cidx, ()))
+                blocks[cidx] = ThinkingBlock(text="", signature=redacted_data, redacted=True)
+                return ThinkingEnd(content_index=cidx, text="", partial=snapshot())
             if cb_type == "tool_use":
                 acc = tool_accs[cidx]
                 final_call = ToolCall(
@@ -415,6 +427,14 @@ class AnthropicMessagesProvider:
                             if ttft_ms is None:
                                 ttft_ms = round((time.perf_counter() - t0) * 1000, 3)
                             yield ThinkingDelta(content_index=cidx, text=init_think, partial=snapshot())
+                    elif cb_type == "redacted_thinking":
+                        # Anthropic 加密思考块必须原样回传，但绝不发 ThinkingDelta 防密文泄入可见展示层
+                        init_data = raw_d if isinstance((raw_d := cb.get("data")), str) else ""
+                        blocks.append(ThinkingBlock(text="", signature=init_data, redacted=True))
+                        signature_bufs[cidx] = [init_data] if init_data else []
+                        block_map[anth_idx] = (cidx, "redacted_thinking")
+                        open_indices.add(anth_idx)
+                        yield ThinkingStart(content_index=cidx, partial=snapshot())
                     elif cb_type == "tool_use":
                         if ttft_ms is None:
                             ttft_ms = round((time.perf_counter() - t0) * 1000, 3)

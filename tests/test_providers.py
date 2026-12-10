@@ -574,10 +574,10 @@ async def test_google_genai_provider_request_sse_and_errors() -> None:
     assert isinstance(contents, list)
     assert [c["role"] for c in contents] == ["user", "model", "user"]
     assert contents[1]["parts"][0] == {"thought": True, "text": "旧思考"}
-    assert contents[1]["parts"][1] == {"functionCall": {"name": "get_weather", "args": {"city": "上海"}}}
+    assert contents[1]["parts"][1] == {"functionCall": {"id": "g1", "name": "get_weather", "args": {"city": "上海"}}}
     assert contents[2]["parts"] == [
-        {"functionResponse": {"name": "get_weather", "response": {"result": "上海多云"}}},
-        {"functionResponse": {"name": "get_weather", "response": {"error": "错误：限流"}}},
+        {"functionResponse": {"id": "g1", "name": "get_weather", "response": {"result": "上海多云"}}},
+        {"functionResponse": {"id": "g2", "name": "get_weather", "response": {"error": "错误：限流"}}},
     ]
 
     # 2. 验证 12 种规范事件流、存在 functionCall 时 reason=="toolUse" 与 usageMetadata 映射
@@ -1085,14 +1085,17 @@ async def test_mid_conversation_cross_protocol_hot_swap_end_to_end(tmp_path: Pat
         "text": "先记下用户的偏好",
         "thoughtSignature": "sig_anth_r1",
     }
-    assert gem_contents[5]["parts"][1] == {"functionCall": {"name": "add_numbers", "args": {"a": "6", "b": "7"}}}
+    assert gem_contents[5]["parts"][1] == {
+        "functionCall": {"id": "oa_tc_1", "name": "add_numbers", "args": {"a": "6", "b": "7"}}
+    }
     assert gem_contents[6]["parts"][0] == {
-        "functionResponse": {"name": "add_numbers", "response": {"result": "13"}}
+        "functionResponse": {"id": "oa_tc_1", "name": "add_numbers", "response": {"result": "13"}}
     }
     # Step 2 收到真实 search_markdown 命中的 facts.md 内容
     gem_step2_contents = gem_payloads[1]["contents"]
     assert isinstance(gem_step2_contents, list)
     gem_fr = gem_step2_contents[-1]["parts"][0]["functionResponse"]
+    assert gem_fr["id"] == "gem_tc_1"
     assert gem_fr["name"] == "search_markdown"
     assert "偏好深色主题" in str(gem_fr["response"]["result"])
     r3_last = observer.snapshot(session_key=session_key)["last_turn"]
