@@ -217,21 +217,51 @@ class AsyncBackgroundRunner(Generic[TResult]):
             return
         await asyncio.wait(tasks, timeout=valid_timeout)
 
-    # 有界优雅停机：拒绝新派发、取消全部在途任务并限时回收，绝不悬挂事件循环
-    async def aclose(self, *, timeout: float = 5.0) -> None:
+    # 有界优雅停机：拒绝新派发；按需先限时等待已派发任务自然完成，超时或停机自身被取消时立即强制取消并限时回收，绝不悬挂事件循环
+    async def aclose(
+        self,
+        *,
+        timeout: float = 5.0,
+        grace_timeout: float = 0.0,
+    ) -> None:
         valid_timeout = require_non_negative_float(timeout, "timeout")
+        valid_grace = require_non_negative_float(grace_timeout, "grace_timeout")
         self._closed = True
         tasks = list(self._tasks.values())
-        for task in tasks:
-            if not task.done():
-                task.cancel()
-        if tasks:
-            done, _ = await asyncio.wait(tasks, timeout=valid_timeout)
-            for task in done:
-                with contextlib.suppress(BaseException):
-                    task.result()
-        self._in_flight.clear()
-        self._tasks.clear()
+        try:
+            if tasks:
+                # 超时预算始终采用真实单调时钟，避免单元测试注入冻结逻辑时钟导致预算失效
+                deadline = time.monotonic() + valid_timeout
+                done: set[asyncio.Task[None]] = {t for t in tasks if t.done()}
+                pending: set[asyncio.Task[None]] = {t for t in tasks if not t.done()}
+
+                if pending and valid_grace > 0.0 and valid_timeout > 0.0:
+                    # 当宽限期紧贴总超时上限时预留一小段取消清理窗口，确保超时强杀后协程能完整跑完 finally 释放底层流
+                    cancel_reserve = min(0.5, valid_timeout * 0.2)
+                    grace_budget = min(valid_grace, max(0.0, valid_timeout - cancel_reserve))
+                    if grace_budget > 0.0:
+                        grace_done, pending = await asyncio.wait(pending, timeout=grace_budget)
+                        done.update(grace_done)
+
+                if pending:
+                    for task in pending:
+                        if not task.done():
+                            task.cancel()
+                    remaining = max(0.0, deadline - time.monotonic())
+                    cancel_done, _ = await asyncio.wait(pending, timeout=remaining)
+                    done.update(cancel_done)
+
+                for task in done:
+                    with contextlib.suppress(BaseException):
+                        task.result()
+        except BaseException:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            raise
+        finally:
+            self._in_flight.clear()
+            self._tasks.clear()
 
     # 返回当前在途会话列表、有效冷却中会话数与最近一次执行结果/错误信息
     def status(self) -> dict[str, object]:

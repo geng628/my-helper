@@ -4,9 +4,10 @@ from __future__ import annotations
 import argparse
 import asyncio
 import getpass
+import inspect
 import json
 import os
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import TextIO
 
@@ -46,12 +47,22 @@ async def run_repl(
     *,
     llm: ModelInvoker | None = None,
     chat_id: str = "cli",
-    input_fn: Callable[[str], str] | None = None,
+    input_fn: Callable[[str], str | Awaitable[str]] | None = None,
     output_stream: TextIO | None = None,
+    flush_on_exit: bool = True,
 ) -> None:
     owned = app is None
     active_app = app if app is not None else await build_app(llm=llm)
-    read_line = input_fn if input_fn is not None else input
+
+    # 读取单行终端用户输入：默认 stdin 经 asyncio.to_thread 卸载避免冻结事件循环，同时兼容同步与异步测试 input_fn
+    async def _read_user_line(prompt: str) -> str:
+        if input_fn is None:
+            return await asyncio.to_thread(input, prompt)
+        raw = input_fn(prompt)
+        if inspect.isawaitable(raw):
+            return str(await raw)
+        return str(raw)
+
     existing = active_app.channels.get("cli")
     if isinstance(existing, CLIChannel):
         channel = existing
@@ -64,10 +75,12 @@ async def run_repl(
         start_scheduler=False,
         start_watchman=False,
     )
+    repl_entered = False
     try:
         if registered_here:
             runtime.register_channel(channel)
         await runtime.start(install_signals=False)
+        repl_entered = True
         tool_names = ", ".join(active_app.tools.names)
         banner = f"My Helper REPL（可用工具：{tool_names}；命令：/status /memory /search /new /refresh；exit 退出）"
         if output_stream is not None:
@@ -77,8 +90,8 @@ async def run_repl(
 
         while True:
             try:
-                user_text = read_line("\n你> ").strip()
-            except (EOFError, KeyboardInterrupt):
+                user_text = (await _read_user_line("\n你> ")).strip()
+            except (EOFError, KeyboardInterrupt, asyncio.CancelledError):
                 if output_stream is not None:
                     print(file=output_stream, flush=True)
                 else:
@@ -110,15 +123,18 @@ async def run_repl(
                 else:
                     print(err_line, flush=True)
     finally:
-        await runtime.aclose(close_app=False)
-        if registered_here:
-            active_app.channels.unregister(channel.channel_id)
-        if owned:
+        try:
+            await runtime.aclose(close_app=False)
+        finally:
+            if registered_here:
+                active_app.channels.unregister(channel.channel_id)
             try:
-                if active_app.auto_consolidate:
+                # 无论 app 由外层 _run_chat_command 传入还是由本函数构建，REPL 正常退场均按配置冲刷短会话记忆沉淀
+                if repl_entered and flush_on_exit and active_app.auto_consolidate:
                     await active_app.flush_consolidation(chat_id, timeout=5.0)
             finally:
-                await active_app.aclose()
+                if owned:
+                    await active_app.aclose()
 
 
 # 零代码终端交互配置向导：只需选厂商编号并粘贴 API Key，自动生成 0600 权限的 models.dsl 与 models.json
