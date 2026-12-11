@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import stat
@@ -419,6 +420,9 @@ async def test_default_fetch_feed_real_loopback_redirect_size_cap_and_abort(
     from personal_assistant.assistant.watch_collectors import _default_fetch_feed
     from personal_assistant.shared import net_http as net_http_mod
 
+    slow_entered = asyncio.Event()
+    shutdown_event = asyncio.Event()
+
     # 纯异步回环 HTTP 服务处理器：覆盖 200 / 302 / SSRF 302 / 慢响应 / 超大包 / 502 路径
     async def _handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
@@ -445,7 +449,9 @@ async def test_default_fetch_feed_real_loopback_redirect_size_cap_and_abort(
                     b"Content-Length: 100\r\nConnection: close\r\n\r\n"
                 )
                 await writer.drain()
-                await asyncio.sleep(5.0)
+                slow_entered.set()
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(shutdown_event.wait(), timeout=5.0)
             elif path == "/ok":
                 body = b"<rss><channel><item><title>Loopback OK</title></item></channel></rss>"
                 writer.write(
@@ -508,12 +514,13 @@ async def test_default_fetch_feed_real_loopback_redirect_size_cap_and_abort(
         # 慢响应中途原生取消必须毫秒级中断并抛出 CancelledError
         t0 = time.monotonic()
         fetch_task = asyncio.create_task(_default_fetch_feed(f"http://public.example:{port}/slow", 5.0, 4096))
-        await asyncio.sleep(0.08)
+        await asyncio.wait_for(slow_entered.wait(), timeout=2.0)
         fetch_task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await fetch_task
-        assert time.monotonic() - t0 < 1.5
+        assert time.monotonic() - t0 < 0.5
     finally:
+        shutdown_event.set()
         server.close()
         await server.wait_closed()
 

@@ -10,34 +10,17 @@ import socket
 import sys
 import time
 import tracemalloc
-from collections.abc import AsyncIterator
 from datetime import date, datetime
 from pathlib import Path
 
 import httpx
 import pytest
-import uvicorn
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
-from personal_assistant.ai import (
-    AssistantMessage,
-    AssistantMessageEvent,
-    Context,
-    StreamDone,
-    StreamOptions,
-    StreamStart,
-    TextBlock,
-    TextDelta,
-    TextEnd,
-    TextStart,
-    TokenUsage,
-    ToolCall,
-    ToolCallEnd,
-    ToolCallStart,
-)
+from personal_assistant.ai import TokenUsage, ToolCall
 from personal_assistant.ai.providers import http as http_mod
 from personal_assistant.assistant.app import AssistantApp
 from personal_assistant.assistant.background_turn import BLOCKED_BACKGROUND_TOOLS
@@ -46,96 +29,24 @@ from personal_assistant.assistant.channels.telegram_config import (
     TelegramStoredConfig,
     save_telegram_config,
 )
-from personal_assistant.assistant.channels.web import WebChannel, _EmbeddedUvicornServer
+from personal_assistant.assistant.channels.web import WebChannel
 from personal_assistant.assistant.events import OutboundMessage
 from personal_assistant.assistant.runtime import AssistantRuntime
 from personal_assistant.assistant.telegram_client import TelegramAPIError, TelegramClient
 from personal_assistant.assistant.watch_store import WatchEventDraft, WatchStore
 from personal_assistant.assistant.watchman import WatchmanEngine
 from personal_assistant.shared.primitives import SHANGHAI_TZ
+from tests._fakes import ScriptedModelClient
+from tests._harness import run_loopback_asgi as _run_loopback_asgi
 
 
-# 确定性脚本化纯异步假模型：按轮次返回预置文本或工具调用并记录收到的 Context
-class _ScriptedLLM:
-    # 初始化待回放轮次列表与 Context 观测记录
-    def __init__(self, turns: list[tuple[str, list[ToolCall]]]) -> None:
-        self._turns = list(turns)
-        self.contexts: list[Context] = []
-        self.last_usage: TokenUsage | None = None
-
-    # 产出标准异步流式事件序列
-    async def stream(
-        self,
-        context: Context,
-        options: StreamOptions | None = None,
-    ) -> AsyncIterator[AssistantMessageEvent]:
-        del options
-        self.contexts.append(context)
-        text, calls = self._turns.pop(0) if self._turns else ("完成", [])
-        yield StreamStart()
-        if text:
-            yield TextStart(content_index=0)
-            yield TextDelta(content_index=0, text=text)
-            yield TextEnd(content_index=0, text=text)
-        for idx, call in enumerate(calls):
-            yield ToolCallStart(content_index=idx, call_id=call.id, name=call.name)
-            yield ToolCallEnd(content_index=idx, tool_call=call)
-        blocks = ([TextBlock(text=text)] if text else []) + list(calls)
-        msg = AssistantMessage(blocks=tuple(blocks))
-        yield StreamDone(
-            message=msg,
-            reason="toolUse" if calls else "stop",
-            usage=TokenUsage(prompt_tokens=64, completion_tokens=16),
-        )
-
-    # 异步单轮补全占位
-    async def complete(
-        self,
-        context: Context,
-        options: StreamOptions | None = None,
-    ) -> AssistantMessage:
-        del context, options
-        return AssistantMessage.from_text("ok")
-
-    # 异步关闭占位
-    async def aclose(self) -> None:
-        return None
-
-
-# 在同一单线程 asyncio 循环上按需启动并确定性回收回环 ASGI 服务
-@contextlib.asynccontextmanager
-async def _run_loopback_asgi(asgi_app: Starlette) -> AsyncIterator[str]:
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    sock.bind(("127.0.0.1", 0))
-    sock.listen(128)
-    sock.setblocking(False)
-    port = int(sock.getsockname()[1])
-    config = uvicorn.Config(
-        app=asgi_app,
-        host="127.0.0.1",
-        port=port,
-        lifespan="off",
-        log_config=None,
-        access_log=False,
-        timeout_graceful_shutdown=1.0,
+# 构造红队测试默认脚本化模型（含默认用量与兜底完成回复）
+def _ScriptedLLM(turns: list[tuple[str, list[ToolCall]]]) -> ScriptedModelClient:
+    return ScriptedModelClient(
+        turns,
+        default_reply="完成",
+        default_usage=TokenUsage(prompt_tokens=64, completion_tokens=16),
     )
-    server = _EmbeddedUvicornServer(config)
-    task = asyncio.create_task(server.serve(sockets=[sock]), name=f"redteam-asgi-{port}")
-    try:
-        await asyncio.wait_for(server.started_event.wait(), timeout=5.0)
-        yield f"http://127.0.0.1:{port}"
-    finally:
-        server.should_exit = True
-        try:
-            await asyncio.wait_for(task, timeout=3.0)
-        except TimeoutError:
-            server.force_exit = True
-            task.cancel()
-            with contextlib.suppress(BaseException):
-                await task
-        with contextlib.suppress(OSError):
-            sock.close()
 
 
 # 发送本地回环异步 POST JSON 请求并返回 (状态码, 响应文本)

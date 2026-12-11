@@ -117,7 +117,6 @@ async def test_state_store_persistence_and_isolation(tmp_path: Path) -> None:
             await store.append_message("chat-a", role, f"msg-{idx}")
         await store.append_message("chat-b", "user", "hello-b")
 
-        assert not hasattr(store, "recent_messages")
         recent_a = await store.active_messages("chat-a", limit=12)
         assert [m["content"] for m in recent_a] == [f"msg-{i}" for i in range(3, 15)]
         assert await store.count_messages("chat-a") == 15
@@ -779,8 +778,6 @@ async def test_assistant_app_reuses_single_tool_registry_with_turn_context_and_o
     try:
         initial_reg = app._tool_registry
         assert app.tools is initial_reg
-        assert not hasattr(app, "build_tools")
-        assert not hasattr(initial_reg, "definitions")
 
         # 验证导出给大模型的纯中立 ToolSchema 已将默认参数精简为非必填
         schema_required = {s.name: list(s.required_names) for s in initial_reg.schemas()}

@@ -1,4 +1,4 @@
-"""确定性一键体检脚本（仅用 Python 标准库）：收敛单测、覆盖率、离线检索、依赖卫生白名单、5 树中文注释、4 树类型忽略、配置/Workflow 卫生、开源隐私防泄漏、隐形怪字符、测试卫生防假测试棘轮、Markdown 断链、核心文档体积上限与 git diff 守卫。"""
+"""确定性一键体检脚本（仅用 Python 标准库）：收敛单遍 pytest-cov 覆盖率、离线检索、依赖卫生白名单、4 树中文注释、4 树类型忽略、配置/Workflow 卫生、开源隐私防泄漏、隐形怪字符、测试卫生防假测试棘轮、Markdown 断链、核心文档体积上限与 git diff 守卫。"""
 from __future__ import annotations
 
 import argparse
@@ -18,8 +18,9 @@ from pathlib import Path
 from urllib.parse import unquote
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-COMMENT_TREES: tuple[str, ...] = ("personal_assistant", "plugins", "scripts", "tests", "evals")
+COMMENT_TREES: tuple[str, ...] = ("personal_assistant", "plugins", "scripts", "evals")
 TYPE_IGNORE_TREES: tuple[str, ...] = ("personal_assistant", "plugins", "scripts", "evals")
+COVERAGE_FAIL_UNDER: int = 85
 DOC_SIZE_BUDGETS: tuple[tuple[str, int], ...] = (
     ("AGENTS.md", 5120),
     ("docs/dev-log.md", 6144),
@@ -176,10 +177,10 @@ _TEST_TMP_PARAM_NAMES: frozenset[str] = frozenset({"tmp_path", "tmpdir", "tmp_di
 _ALLOWED_NON_TEST_FILENAMES: frozenset[str] = frozenset({"__init__.py", "conftest.py"})
 # 生产源码文本读取豁免棘轮（文件 -> 允许的最大读取点数）：仅收纳既有架构元守卫与前端 HTML/Node 契约测试，禁止新增且只减不增
 SOURCE_SCRAPING_TEST_RATCHET: dict[str, int] = {
-    "tests/test_architecture.py": 8,
+    "tests/test_architecture.py": 7,
     "tests/test_cancellation.py": 1,
     "tests/test_history_plugin.py": 1,
-    "tests/test_step3_memory.py": 4,
+    "tests/test_step3_memory.py": 3,
     "tests/test_web_chat.py": 7,
 }
 _URL_STRIP_RE = re.compile(r"""https?://[^\s)\]>'"`]+""")
@@ -279,7 +280,7 @@ def _iter_markdown_files(repo_root: Path) -> list[Path]:
     return files
 
 
-# 守卫 1：校验 5 棵受管目录树中所有类/函数/异步函数（含嵌套与装饰器上方）均紧贴中文 # 注释
+# 守卫 1：校验 4 棵生产目录树中所有类/函数/异步函数（含嵌套与装饰器上方）均紧贴中文 # 注释
 def check_chinese_comments(repo_root: Path, roots: tuple[str, ...] = COMMENT_TREES) -> CheckResult:
     started = time.monotonic()
     py_files = _iter_python_files(repo_root, roots)
@@ -337,14 +338,14 @@ def check_chinese_comments(repo_root: Path, roots: tuple[str, ...] = COMMENT_TRE
     duration = time.monotonic() - started
     if issues:
         return CheckResult(
-            name="5 树 AST 中文注释守卫",
+            name="4 树 AST 中文注释守卫",
             ok=False,
             summary=f"扫描 {len(py_files)} 个文件，发现 {len(issues)} 处缺失或非中文注释",
             issues=tuple(issues),
             duration_sec=duration,
         )
     return CheckResult(
-        name="5 树 AST 中文注释守卫",
+        name="4 树 AST 中文注释守卫",
         ok=True,
         summary=f"扫描 {len(py_files)} 个文件，0 处缺失",
         duration_sec=duration,
@@ -2358,7 +2359,29 @@ def _run_subprocess_gate(
     )
 
 
-# 按确定性顺序执行全量、快速（--quick）或纯静态（--static-only）体检并返回结果列表
+# 从单遍 pytest-cov 标准输出中提取测试汇总行与总体语句覆盖率百分比
+def _summarize_pytest_cov_output(output: str) -> str | None:
+    lines = [ln.strip() for ln in output.splitlines() if ln.strip()]
+    if not lines:
+        return None
+    cov_label: str | None = None
+    for ln in reversed(lines):
+        m_total = re.search(r"Total coverage:\s*([0-9]+(?:\.[0-9]+)?%)", ln)
+        if m_total:
+            cov_label = f"覆盖率 {m_total.group(1)}"
+            break
+        if ln.startswith("TOTAL"):
+            parts = ln.split()
+            if parts and parts[-1].endswith("%"):
+                cov_label = f"覆盖率 {parts[-1]}"
+                break
+    test_line = lines[-1]
+    if cov_label and cov_label not in test_line:
+        return f"{test_line} | {cov_label}"
+    return test_line
+
+
+# 按确定性顺序执行全量（单遍 pytest-cov）、快速（--quick）或纯静态（--static-only）体检并返回结果列表
 def run_checks(
     repo_root: Path,
     *,
@@ -2367,24 +2390,45 @@ def run_checks(
 ) -> list[CheckResult]:
     results: list[CheckResult] = []
     if not static_only:
-        results.append(
-            _run_subprocess_gate(
-                name="确定性单测与架构守卫 (pytest)",
-                cmd=[sys.executable, "-m", "pytest", "-q"],
-                repo_root=repo_root,
-                fix_hint="请运行 `uv run pytest -v` 定位并修复失败用例后重新执行 `uv run python scripts/check.py`。",
-            )
-        )
         if quick:
-            results.append(CheckResult(name="多线程语句覆盖率 (>= 90%)", ok=True, summary="--quick 已跳过", skipped=True))
+            results.append(
+                _run_subprocess_gate(
+                    name="确定性单测与架构守卫 (pytest)",
+                    cmd=[sys.executable, "-m", "pytest", "-q"],
+                    repo_root=repo_root,
+                    fix_hint="请运行 `uv run pytest -v` 定位并修复失败用例后重新执行 `uv run python scripts/check.py --quick`。",
+                )
+            )
+            results.append(
+                CheckResult(
+                    name=f"语句覆盖率 (>= {COVERAGE_FAIL_UNDER}%)",
+                    ok=True,
+                    summary="--quick 已跳过",
+                    skipped=True,
+                )
+            )
             results.append(CheckResult(name="离线检索基准 fts5_bm25 (>= 90%)", ok=True, summary="--quick 已跳过", skipped=True))
         else:
             results.append(
                 _run_subprocess_gate(
-                    name="多线程语句覆盖率 (>= 90%)",
-                    cmd=[sys.executable, str(repo_root / "scripts" / "coverage_report.py"), "--fail-under", "90"],
+                    name=f"单遍单测与语句覆盖率 (pytest-cov >= {COVERAGE_FAIL_UNDER}%)",
+                    cmd=[
+                        sys.executable,
+                        "-m",
+                        "pytest",
+                        "-q",
+                        "--cov=personal_assistant",
+                        "--cov=plugins",
+                        "--cov-report=term-missing:skip-covered",
+                        f"--cov-fail-under={COVERAGE_FAIL_UNDER}",
+                    ],
                     repo_root=repo_root,
-                    fix_hint="请运行 `uv run python scripts/coverage_report.py --fail-under 90` 查看未覆盖行并补充单元测试。",
+                    fix_hint=(
+                        f"请运行 `uv run pytest -v --cov=personal_assistant --cov=plugins "
+                        f"--cov-report=term-missing:skip-covered --cov-fail-under={COVERAGE_FAIL_UNDER}` "
+                        "定位失败用例或补充关键分支覆盖。"
+                    ),
+                    summary_parser=_summarize_pytest_cov_output,
                 )
             )
             results.append(

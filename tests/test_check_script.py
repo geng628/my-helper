@@ -8,9 +8,11 @@ from pathlib import Path
 import pytest
 
 
-# 验证 5 棵受管目录树的 AST 中文注释守卫能捕获缺失注释、纯英文注释、装饰器下方错位注释与嵌套异步函数
+# 验证 4 棵生产目录树的 AST 中文注释守卫能捕获缺失/纯英文/装饰器错位/嵌套缺失，同时豁免 tests/ 与 evals/public/
 def test_check_chinese_comments_detects_missing_english_and_decorator_gaps(tmp_path: Path) -> None:
-    from scripts.check import check_chinese_comments
+    from scripts.check import COMMENT_TREES, check_chinese_comments
+
+    assert COMMENT_TREES == ("personal_assistant", "plugins", "scripts", "evals")
 
     good = tmp_path / "personal_assistant" / "ok.py"
     good.parent.mkdir(parents=True)
@@ -28,7 +30,7 @@ def test_check_chinese_comments_detects_missing_english_and_decorator_gaps(tmp_p
         encoding="utf-8",
     )
 
-    bad = tmp_path / "tests" / "bad_comments.py"
+    bad = tmp_path / "plugins" / "bad_comments.py"
     bad.parent.mkdir(parents=True)
     bad.write_text(
         "def missing_top() -> None:\n"
@@ -45,18 +47,24 @@ def test_check_chinese_comments_detects_missing_english_and_decorator_gaps(tmp_p
         encoding="utf-8",
     )
 
-    # evals/public 应被跳过，不触发报错
+    # tests/ 与 evals/public/ 均应豁免，不触发报错
+    exempt_test = tmp_path / "tests" / "test_uncommented.py"
+    exempt_test.parent.mkdir(parents=True)
+    exempt_test.write_text("def test_concise() -> None:\n    assert True\n", encoding="utf-8")
+
     ignored_public = tmp_path / "evals" / "public" / "external.py"
     ignored_public.parent.mkdir(parents=True)
     ignored_public.write_text("def third_party():\n    pass\n", encoding="utf-8")
 
     result = check_chinese_comments(tmp_path)
     assert result.ok is False
+    assert "4 树" in result.name
     locations = {issue.location for issue in result.issues}
-    assert "tests/bad_comments.py:1" in locations
-    assert "tests/bad_comments.py:5" in locations
-    assert "tests/bad_comments.py:6" in locations
-    assert "tests/bad_comments.py:9" in locations
+    assert "plugins/bad_comments.py:1" in locations
+    assert "plugins/bad_comments.py:5" in locations
+    assert "plugins/bad_comments.py:6" in locations
+    assert "plugins/bad_comments.py:9" in locations
+    assert all("tests/" not in issue.location for issue in result.issues)
     assert all("evals/public" not in issue.location for issue in result.issues)
     assert all("personal_assistant/ok.py" not in issue.location for issue in result.issues)
     assert all("修复" in issue.fix_hint or "添加" in issue.fix_hint or "中文" in issue.fix_hint for issue in result.issues)
@@ -956,6 +964,55 @@ def test_check_dependency_hygiene_enforces_adr0003_allowlist_banlist_and_lock_in
     assert no_root_res.ok is False
     assert any("缺少当前虚拟根项目条目" in issue.detail for issue in no_root_res.issues)
     assert main(["--static-only", "--repo-root", str(tmp_path)]) == 1
+
+
+def test_run_checks_single_pass_pytest_cov_85_and_quick_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import scripts.check as check_mod
+    from scripts.coverage_report import DEFAULT_FAIL_UNDER, build_pytest_cov_cmd
+
+    assert check_mod.COVERAGE_FAIL_UNDER == 85
+    assert DEFAULT_FAIL_UNDER == 85.0
+    cov_cmd = build_pytest_cov_cmd(fail_under=85, pytest_args=["--", "-k", "demo"])
+    assert "--cov=personal_assistant" in cov_cmd and "--cov=plugins" in cov_cmd
+    assert "--cov-fail-under=85" in cov_cmd and cov_cmd[-2:] == ["-k", "demo"]
+
+    summary = check_mod._summarize_pytest_cov_output(
+        "TOTAL   1000   80   92%\nRequired test coverage of 85% reached. Total coverage: 92.00%\n500 passed in 20.0s\n"
+    )
+    assert summary == "500 passed in 20.0s | 覆盖率 92.00%"
+
+    (tmp_path / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
+    (tmp_path / "docs").mkdir(parents=True)
+    (tmp_path / "docs" / "dev-log.md").write_text("# DevLog\n", encoding="utf-8")
+    (tmp_path / "docs" / "architecture.md").write_text("# Arch\n", encoding="utf-8")
+
+    recorded: list[list[str]] = []
+
+    def _fake_gate(**kwargs: object) -> check_mod.CheckResult:
+        cmd = list(kwargs["cmd"])  # type: ignore[arg-type]
+        recorded.append(cmd)
+        return check_mod.CheckResult(name=str(kwargs["name"]), ok=True, summary="ok")
+
+    monkeypatch.setattr(check_mod, "_run_subprocess_gate", _fake_gate)
+
+    # Full mode: pytest runs ONCE with --cov and --cov-fail-under=85 (plus evals)
+    check_mod.run_checks(tmp_path, quick=False, static_only=False)
+    pytest_cmds = [c for c in recorded if "pytest" in c]
+    assert len(pytest_cmds) == 1
+    assert "--cov=personal_assistant" in pytest_cmds[0]
+    assert "--cov=plugins" in pytest_cmds[0]
+    assert "--cov-fail-under=85" in pytest_cmds[0]
+    assert not any("coverage_report.py" in part for c in recorded for part in c)
+
+    # Quick mode: pytest runs without --cov and skips coverage + evals
+    recorded.clear()
+    quick_res = check_mod.run_checks(tmp_path, quick=True, static_only=False)
+    assert len(recorded) == 1 and "-m" in recorded[0] and "pytest" in recorded[0]
+    assert not any(arg.startswith("--cov") for arg in recorded[0])
+    assert any(r.skipped and "85%" in r.name for r in quick_res)
 
 
 # 验证一键体检脚本 --static-only 在当前仓库实际运行全项通过

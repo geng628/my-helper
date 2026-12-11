@@ -228,7 +228,6 @@ async def test_fetch_webpage_parses_html_enforces_limits_and_blocks_binary(tmp_p
 
 # 测试 fetch_webpage 的 TOAST 卸载分页续读、2MB 下载上限与 SafeHttpResponse.truncated 显式提醒、以及 JSON 自动美化
 async def test_fetch_webpage_toast_offload_download_cap_notice_and_json_pretty(tmp_path: Path) -> None:
-    assert not hasattr(WebPolicy, "from_config")
     assert "config_path" not in inspect.signature(web_search).parameters
     assert "config_path" not in inspect.signature(fetch_webpage).parameters
     assert "abort_signal" not in inspect.signature(web_search).parameters

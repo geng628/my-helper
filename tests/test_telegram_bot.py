@@ -63,322 +63,8 @@ from personal_assistant.assistant.telegram_client import (
 from personal_assistant.assistant.watch_store import WatchEventDraft
 from personal_assistant.assistant.watchman import WatchmanPolicy
 from personal_assistant.shared.primitives import SHANGHAI_TZ
-
-
-# 异步轮询等待条件满足（避免测试中使用盲目长 sleep）
-async def _wait_until(predicate: Callable[[], bool], *, timeout: float = 4.0) -> bool:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if predicate():
-            return True
-        await asyncio.sleep(0.01)
-    return bool(predicate())
-
-
-# 纯 asyncio 本地回环假 Telegram Bot API 服务器：支持常规调用、429、截断连接、3xx 重定向与长轮询/发信阻塞
-class _AsyncMockTelegramServer:
-    # 初始化状态队列与故障注入开关（需经 start() 启动监听）
-    def __init__(self, expected_token: str) -> None:
-        self.expected_token = expected_token
-        self.updates: list[dict[str, object]] = []
-        self.sent_messages: list[dict[str, object]] = []
-        self.rejected_messages: list[dict[str, object]] = []
-        self.chat_actions: list[dict[str, object]] = []
-        self.get_me_sequence: list[tuple[int, dict[str, object]]] = []
-        self.get_me_calls = 0
-        self.get_updates_calls = 0
-        self.fail_next_send_400_html = False
-        self.fail_send_400_on_call: int | None = None
-        self.send_call_count = 0
-        self.enforce_utf16_limit = False
-        self.fail_next_send_status: int | None = None
-        self.fail_next_send_429: float | None = None
-        self.fail_next_500 = False
-        self.fail_next_truncated = False
-        self.redirect_location: str | None = None
-        self.block_get_updates_event: asyncio.Event | None = None
-        self.block_send_message_event: asyncio.Event | None = None
-        self.get_updates_entered = asyncio.Event()
-        self.send_message_entered = asyncio.Event()
-        self._server: asyncio.AbstractServer | None = None
-        self.base_url = ""
-
-    # 启动本地回环纯异步 TCP/HTTP 服务
-    async def start(self) -> None:
-        self._server = await asyncio.start_server(self._handle_client, "127.0.0.1", 0)
-        sock = self._server.sockets[0]
-        port = sock.getsockname()[1]
-        self.base_url = f"http://127.0.0.1:{port}"
-
-    # 优雅关闭本地回环服务器并释放阻塞协程
-    async def aclose(self) -> None:
-        if self.block_get_updates_event is not None:
-            self.block_get_updates_event.set()
-        if self.block_send_message_event is not None:
-            self.block_send_message_event.set()
-        if self._server is not None:
-            self._server.close()
-            await self._server.wait_closed()
-            self._server = None
-
-    # 发送标准 JSON HTTP/1.1 响应（显式 Connection: close 便于确定性回收）
-    async def _write_json(
-        self,
-        writer: asyncio.StreamWriter,
-        status: int,
-        body: dict[str, object],
-        *,
-        extra_headers: dict[str, str] | None = None,
-    ) -> None:
-        encoded = json.dumps(body, ensure_ascii=False).encode("utf-8")
-        reason = {200: "OK", 302: "Found", 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found", 429: "Too Many Requests", 500: "Internal Server Error", 503: "Service Unavailable"}.get(status, "Error")
-        lines = [
-            f"HTTP/1.1 {status} {reason}",
-            "Content-Type: application/json",
-            f"Content-Length: {len(encoded)}",
-            "Connection: close",
-        ]
-        for k, v in (extra_headers or {}).items():
-            lines.append(f"{k}: {v}")
-        raw = ("\r\n".join(lines) + "\r\n\r\n").encode("ascii") + encoded
-        writer.write(raw)
-        await writer.drain()
-
-    # 处理单个回环 HTTP 请求连接
-    async def _handle_client(
-        self,
-        reader: asyncio.StreamReader,
-        writer: asyncio.StreamWriter,
-    ) -> None:
-        try:
-            head = await reader.readuntil(b"\r\n\r\n")
-        except (asyncio.IncompleteReadError, ConnectionError, OSError):
-            writer.close()
-            return
-        try:
-            header_lines = head.decode("latin-1").split("\r\n")
-            req_line = header_lines[0].split(" ")
-            path = req_line[1] if len(req_line) >= 2 else "/"
-            headers: dict[str, str] = {}
-            for line in header_lines[1:]:
-                if ":" in line:
-                    k, v = line.split(":", 1)
-                    headers[k.strip().lower()] = v.strip()
-            length = int(headers.get("content-length") or "0")
-            raw_body = await reader.readexactly(length) if length > 0 else b"{}"
-            payload = json.loads(raw_body.decode("utf-8")) if raw_body else {}
-
-            if self.redirect_location is not None:
-                loc = self.redirect_location
-                await self._write_json(
-                    writer,
-                    302,
-                    {"ok": False, "description": "redirect"},
-                    extra_headers={"Location": loc},
-                )
-                return
-
-            prefix = f"/bot{self.expected_token}/"
-            if not path.startswith(prefix):
-                await self._write_json(writer, 401, {"ok": False, "description": "Unauthorized"})
-                return
-            method = path[len(prefix) :]
-
-            if self.fail_next_truncated:
-                self.fail_next_truncated = False
-                writer.write(
-                    b"HTTP/1.1 200 OK\r\n"
-                    b"Content-Type: application/json\r\n"
-                    b"Content-Length: 200\r\n"
-                    b"Connection: close\r\n\r\n"
-                    b'{"ok":true'
-                )
-                await writer.drain()
-                return
-
-            if self.fail_next_500:
-                self.fail_next_500 = False
-                await self._write_json(
-                    writer,
-                    500,
-                    {"ok": False, "description": f"boom with {self.expected_token} and sk-leak123"},
-                )
-                return
-
-            if method == "getMe":
-                self.get_me_calls += 1
-                if self.get_me_sequence:
-                    status, resp_body = self.get_me_sequence.pop(0)
-                    await self._write_json(writer, status, resp_body)
-                    return
-                await self._write_json(
-                    writer,
-                    200,
-                    {"ok": True, "result": {"id": 999, "username": "my_helper_bot", "first_name": "Helper"}},
-                )
-                return
-
-            if method == "getUpdates":
-                self.get_updates_calls += 1
-                self.get_updates_entered.set()
-                if self.block_get_updates_event is not None:
-                    try:
-                        await asyncio.wait_for(self.block_get_updates_event.wait(), timeout=15.0)
-                    except TimeoutError:
-                        pass
-                    await self._write_json(writer, 200, {"ok": True, "result": []})
-                    return
-                offset = int(payload.get("offset") or 0)
-                due = [u for u in self.updates if int(u["update_id"]) >= offset]
-                await self._write_json(writer, 200, {"ok": True, "result": due})
-                return
-
-            if method == "sendMessage":
-                self.send_call_count += 1
-                self.send_message_entered.set()
-                if self.block_send_message_event is not None:
-                    try:
-                        await asyncio.wait_for(self.block_send_message_event.wait(), timeout=15.0)
-                    except TimeoutError:
-                        pass
-                if self.fail_next_send_status is not None:
-                    code = self.fail_next_send_status
-                    self.fail_next_send_status = None
-                    await self._write_json(writer, code, {"ok": False, "description": f"HTTP {code} error"})
-                    return
-                if self.enforce_utf16_limit:
-                    raw_txt = str(payload.get("text") or "")
-                    u16 = len(raw_txt.encode("utf-16-le")) // 2
-                    if not raw_txt.strip() or u16 > TELEGRAM_MAX_MESSAGE_LEN:
-                        self.rejected_messages.append(payload)
-                        await self._write_json(
-                            writer,
-                            400,
-                            {"ok": False, "description": f"Bad Request: message invalid utf16={u16}"},
-                        )
-                        return
-                if (
-                    self.fail_send_400_on_call is not None
-                    and self.send_call_count == self.fail_send_400_on_call
-                    and payload.get("parse_mode") == "HTML"
-                ):
-                    self.fail_send_400_on_call = None
-                    self.rejected_messages.append(payload)
-                    await self._write_json(
-                        writer,
-                        400,
-                        {"ok": False, "description": "Bad Request: can't parse entities on chunk"},
-                    )
-                    return
-                if self.fail_next_send_400_html and payload.get("parse_mode") == "HTML":
-                    self.fail_next_send_400_html = False
-                    self.rejected_messages.append(payload)
-                    await self._write_json(
-                        writer,
-                        400,
-                        {"ok": False, "description": "Bad Request: can't parse entities"},
-                    )
-                    return
-                if self.fail_next_send_429 is not None:
-                    retry_after = self.fail_next_send_429
-                    self.fail_next_send_429 = None
-                    await self._write_json(
-                        writer,
-                        429,
-                        {
-                            "ok": False,
-                            "description": "Too Many Requests",
-                            "parameters": {"retry_after": retry_after},
-                        },
-                    )
-                    return
-                self.sent_messages.append(payload)
-                await self._write_json(
-                    writer,
-                    200,
-                    {
-                        "ok": True,
-                        "result": {
-                            "message_id": len(self.sent_messages),
-                            "text": payload.get("text", ""),
-                        },
-                    },
-                )
-                return
-
-            if method == "sendChatAction":
-                self.chat_actions.append(payload)
-                await self._write_json(writer, 200, {"ok": True, "result": True})
-                return
-
-            await self._write_json(writer, 404, {"ok": False, "description": f"Unknown method: {method}"})
-        except (ConnectionError, OSError, asyncio.CancelledError):
-            pass
-        finally:
-            writer.close()
-
-
-# 纯异步脚本化模型：支持常规回复、缓存命中率上报、工具调用及挂起等待原生 CancelledError
-class _FakeAsyncTelegramLLM:
-    # 初始化待回放回复、可选阻塞模式与预设 Token/缓存统计
-    def __init__(
-        self,
-        replies: list[tuple[str, list[ToolCall]]] | None = None,
-        *,
-        block_until_cancelled: bool = False,
-        prompt_tokens: int = 100,
-        completion_tokens: int = 20,
-        cached_tokens: int = 50,
-    ) -> None:
-        self._replies = list(replies or [("收到，这是一条测试回复。", [])])
-        self.block_until_cancelled = block_until_cancelled
-        self.prompt_tokens = prompt_tokens
-        self.completion_tokens = completion_tokens
-        self.cached_tokens = cached_tokens
-        self.started_event = asyncio.Event()
-        self.calls: int = 0
-        self.contexts: list[Context] = []
-        self.last_usage: TokenUsage | None = None
-
-    # 异步流式产出测试回复，或在阻塞模式下等待被协程取消
-    async def stream(
-        self,
-        context: Context,
-        options: StreamOptions | None = None,
-    ) -> AsyncIterator[AssistantMessageEvent]:
-        del options
-        self.contexts.append(context)
-        self.calls += 1
-        self.started_event.set()
-        if self.block_until_cancelled:
-            await asyncio.sleep(30.0)
-            yield StreamError(reason="aborted", message=AssistantMessage(), error_message="timeout")
-            return
-
-        text, calls = self._replies.pop(0) if self._replies else ("默认回复", [])
-        yield StreamStart()
-        if text:
-            yield TextStart(content_index=0)
-            yield TextDelta(content_index=0, text=text)
-            yield TextEnd(content_index=0, text=text)
-        for idx, call in enumerate(calls):
-            yield ToolCallStart(content_index=idx, call_id=call.id, name=call.name)
-            yield ToolCallEnd(content_index=idx, tool_call=call)
-        blocks = ([TextBlock(text=text)] if text else []) + list(calls)
-        msg = AssistantMessage(blocks=tuple(blocks))
-        yield StreamDone(
-            reason="toolUse" if calls else "stop",
-            message=msg,
-            usage=TokenUsage(
-                prompt_tokens=self.prompt_tokens,
-                completion_tokens=self.completion_tokens,
-                cached_tokens=self.cached_tokens,
-            ),
-        )
-
-    # 兼容异步资源释放协议
-    async def aclose(self) -> None:
-        return None
+from tests._fakes import AsyncMockTelegramServer as _AsyncMockTelegramServer, ScriptedModelClient
+from tests._harness import wait_until as _wait_until
 
 
 # 最小本地模拟通道适配器（用于验证主动提醒跨通道镜像到就绪 TelegramChannel）
@@ -766,7 +452,11 @@ async def test_telegram_channel_allowlist_foreign_reject_commands_live_stop_and_
             api_base=mock.base_url,
             poll_timeout=0,
         )
-        llm = _FakeAsyncTelegramLLM([("你好，这是 Telegram 助手回复。", [])], cached_tokens=50)
+        llm = ScriptedModelClient(
+            [("你好，这是 Telegram 助手回复。", [])],
+            default_reply="默认回复",
+            default_usage=TokenUsage(prompt_tokens=100, completion_tokens=20, cached_tokens=50),
+        )
         app = await AssistantApp.create(
             data_root=tmp_path / "data",
             config_path=cfg_dir / "tools.json",
@@ -880,7 +570,7 @@ async def test_telegram_channel_allowlist_foreign_reject_commands_live_stop_and_
             assert all(str(m["chat_id"]) == "777" for m in mock.sent_messages)
 
             # 4) 验证 /stop 发射 TurnAbortRequested、立即中止在途回合、清空排队消息且 SQLite 零脏写
-            blocking_llm = _FakeAsyncTelegramLLM(block_until_cancelled=True)
+            blocking_llm = ScriptedModelClient(block_until_cancelled=True)
             app.llm = blocking_llm
             msg_count_before = await app.state.count_messages(cfg.chat_id)
             mock.updates.extend(
@@ -930,15 +620,17 @@ async def test_telegram_channel_reconfigure_probes_jobs_watch_and_mirror(tmp_pat
             api_base=mock.base_url,
             poll_timeout=0,
         )
-        main_llm = _FakeAsyncTelegramLLM(
+        main_llm = ScriptedModelClient(
             [
                 ("", [ToolCall(id="bg-push", name="push_message", arguments=json.dumps({"text": "定时巡检汇总完毕"}))]),
                 ("巡检结束", []),
                 ("", [ToolCall(id="wake-1", name="push_message", arguments=json.dumps({"text": "【值班唤醒】论文截稿就在明天！"}))]),
                 ("已告知用户", []),
-            ]
+            ],
+            default_reply="默认回复",
+            default_usage=TokenUsage(prompt_tokens=100, completion_tokens=20, cached_tokens=50),
         )
-        watch_llm = _FakeAsyncTelegramLLM(
+        watch_llm = ScriptedModelClient(
             [
                 (
                     json.dumps(
@@ -1595,7 +1287,7 @@ async def test_telegram_slash_new_vs_refresh_context_isolation(tmp_path: Path) -
             api_base=mock.base_url,
             poll_timeout=0,
         )
-        llm = _FakeAsyncTelegramLLM(
+        llm = ScriptedModelClient(
             [
                 ("收到，记住暗号 OrionStar99。", []),
                 ("继续讨论中。", []),
@@ -2084,11 +1776,10 @@ async def test_telegram_rich_html_usage_footer_proactive_and_sqlite_purity(tmp_p
             "print(1 < 2)\n"
             "```"
         )
-        llm = _FakeAsyncTelegramLLM(
+        llm = ScriptedModelClient(
             [(rich_reply, [])],
-            prompt_tokens=2480,
-            completion_tokens=146,
-            cached_tokens=2113,
+            default_reply="默认回复",
+            default_usage=TokenUsage(prompt_tokens=2480, completion_tokens=146, cached_tokens=2113),
         )
         app = await AssistantApp.create(
             data_root=tmp_path / "data",

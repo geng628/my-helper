@@ -6,6 +6,7 @@ import shutil
 import socket
 import stat
 import subprocess
+import time
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -19,6 +20,20 @@ def _write_executable(path: Path, content: str) -> Path:
     path.write_text(content, encoding="utf-8")
     path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     return path
+
+
+# 有界轮询等待后台 xdg-open 子进程将预期 URL 写入 stub 日志（消除 Linux CI 竞态）
+def _wait_for_log_contains(log_path: Path, expected: str, *, timeout: float = 2.0) -> str:
+    deadline = time.monotonic() + timeout
+    last_text = ""
+    while True:
+        if log_path.is_file():
+            last_text = log_path.read_text(encoding="utf-8")
+            if expected in last_text:
+                return last_text
+        if time.monotonic() >= deadline:
+            return last_text
+        time.sleep(0.02)
 
 
 # 申请一个本机空闲临时端口用于显式端口参数测试
@@ -229,7 +244,7 @@ def test_install_sh_first_run_auto_port_and_browser_open(tmp_path: Path) -> None
 
     expected_url = f"http://127.0.0.1:{chosen_port}/#t=TestOneTimeTicket123"
     assert expected_url in res.stdout
-    assert expected_url in open_log.read_text(encoding="utf-8")
+    assert expected_url in _wait_for_log_contains(open_log, expected_url)
 
 
 # 验证真实 curl | sh 管道 stdin 模式与相对路径目录（含 CDPATH 干扰）不产生双倍路径崩溃

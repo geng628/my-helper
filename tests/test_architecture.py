@@ -121,9 +121,6 @@ def test_dependency_funnel_has_no_upward_or_cyclic_imports() -> None:
     assert (PKG_ROOT / "ai").is_dir(), "缺少 Layer 1 包 personal_assistant/ai/"
     assert (PKG_ROOT / "agent").is_dir(), "缺少 Layer 2 包 personal_assistant/agent/"
     assert (PKG_ROOT / "assistant").is_dir(), "缺少 Layer 3 包 personal_assistant/assistant/"
-    assert not (PKG_ROOT / "eval").exists(), "评测引擎应迁移至顶层 evals/，personal_assistant/ 不得保留 eval/"
-    assert not (PKG_ROOT / "ai" / "types.py").exists(), "旧版 ai/types.py 应已彻底删除"
-    assert not (PKG_ROOT / "ai" / "client.py").exists(), "旧版 ai/client.py 应已彻底删除"
     subpackages = {p.name for p in PKG_ROOT.iterdir() if p.is_dir() and p.name != "__pycache__"}
     assert subpackages == {"shared", "ai", "agent", "assistant"}, (
         f"personal_assistant/ 仅允许保留共享底座与纯净三层产品包，发现多余目录：{sorted(subpackages - {'shared', 'ai', 'agent', 'assistant'})}"
@@ -311,7 +308,6 @@ def test_progressive_type_extension_tool_schema_to_tool() -> None:
 
     tc = ToolCall(id="c1", name="ping", arguments='{"host": "localhost"}')
     assert not hasattr(tc, "to_openai_dict")
-    assert not hasattr(tc, "from_raw")
 
     assert issubclass(Tool, ToolSchema)
     exec_tool = Tool(
@@ -325,7 +321,6 @@ def test_progressive_type_extension_tool_schema_to_tool() -> None:
     assert exec_tool.display_label == "探测"
     for layer3_attr in ("render_call", "render_result", "prompt_snippet"):
         assert not hasattr(exec_tool, layer3_attr)
-    assert not hasattr(ToolRegistry, "definitions")
 
     # Layer 3 ToolDefinition 经 wrap_tool_definition 适配为纯净 Layer 2 Tool，零泄漏 ToolExtensionContext 与 UI 渲染器
     defn = ToolDefinition(
@@ -357,15 +352,11 @@ def test_progressive_type_extension_tool_schema_to_tool() -> None:
     assert isinstance(cmd_tool, Tool)
     assert isinstance(cmd_tool, ToolSchema)
 
-    # 硬守卫：agent/ 与 assistant/ 彻底零残留旧 OpenAI 方言方法名、旧双轨兼容壳及 react.py 错误前缀启发式
+    # 硬守卫：agent/ 与 assistant/ 彻底零残留 OpenAI 方言方法名及 react.py 错误前缀启发式
     forbidden_openai_syms = (
         "to_openai_schema",
         "to_openai_dict",
         "extract_tool_calls",
-        "run_result",
-        "execute_result",
-        "_uses_legacy_execute_override",
-        "_prepare_duck_call",
     )
     for sub in ("agent", "assistant"):
         for py_file in sorted((PKG_ROOT / sub).rglob("*.py")):
@@ -640,30 +631,10 @@ def test_lower_layers_contain_zero_business_literals_or_monkeypatching() -> None
                 )
 
 
-# 方法 5：全仓四棵受管目录树零 type: ignore，无冗余包壳，PluginContext 零业务字段泄漏，且 ai 不导出内部 helper
-def test_zero_type_ignore_in_package_and_purified_plugin_context() -> None:
+# 方法 5：PluginContext 零业务字段泄漏与按需延迟导入隔离守卫（type: ignore 守卫由 scripts/check.py 统一负责）
+def test_purified_plugin_context_and_lazy_imports() -> None:
     from dataclasses import fields
-    from personal_assistant import ai as ai_pkg
     from personal_assistant.agent.plugins import PluginContext
-
-    assert not (REPO_ROOT / "plugins" / "tools" / "__init__.py").exists(), (
-        "plugins/tools/__init__.py 冗余包壳已删除，不应重新引入"
-    )
-    assert not hasattr(ai_pkg, "common_prefix_len"), "ai/__init__.py 不应再导出内部 common_prefix_len"
-
-    guarded_trees: dict[str, list[Path]] = {
-        "personal_assistant": sorted(p for p in PKG_ROOT.rglob("*.py") if "__pycache__" not in p.parts),
-        "plugins": _iter_plugin_python_files(),
-        "scripts": sorted(p for p in (REPO_ROOT / "scripts").rglob("*.py") if "__pycache__" not in p.parts),
-        "evals": _iter_evals_python_files(),
-    }
-    for tree_name, py_files in guarded_trees.items():
-        assert py_files, f"受守卫目录 {tree_name}/ 未找到任何 Python 文件"
-        for py_file in py_files:
-            for lineno, line in enumerate(py_file.read_text(encoding="utf-8").splitlines(), start=1):
-                assert "type: ignore" not in line, (
-                    f"{py_file.relative_to(REPO_ROOT)}:{lineno} 禁止出现 # type: ignore：{line.strip()!r}"
-                )
 
     plugins_py = PKG_ROOT / "agent" / "plugins.py"
     plugins_src = plugins_py.read_text(encoding="utf-8")

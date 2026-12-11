@@ -23,7 +23,6 @@ from urllib.parse import urlparse
 
 import httpx
 import pytest
-import uvicorn
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
@@ -31,7 +30,7 @@ from starlette.routing import Route
 
 from personal_assistant.assistant.app import build_app
 from personal_assistant.assistant.channels import ChannelCapabilities, ChannelRegistry
-from personal_assistant.assistant.channels.web import WebChannel, _EmbeddedUvicornServer
+from personal_assistant.assistant.channels.web import WebChannel
 from personal_assistant.assistant.events import (
     BackgroundTaskCompleted,
     ChannelState,
@@ -43,6 +42,7 @@ from personal_assistant.assistant.runtime import AssistantRuntime
 from personal_assistant.assistant.watch_store import WatchEventDraft
 from personal_assistant.assistant.web_auth import WebAuthStore
 from personal_assistant.shared.primitives import REPO_ROOT, SHANGHAI_TZ
+from tests._harness import openai_text_sse as _sse_text, run_loopback_asgi as _run_loopback_asgi
 
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 _DEVTOOLS_WS_RE = re.compile(r"DevTools listening on (ws://[^\s]+)")
@@ -455,54 +455,6 @@ async def _launch_headless_chrome(
                 stderr_drain_task.cancel()
             with contextlib.suppress(BaseException):
                 await asyncio.wait_for(stderr_drain_task, timeout=2.0)
-
-
-# 启动单线程回环 ASGI 模拟服务（用于托管本地回环 OpenAI SSE 服务）
-@contextlib.asynccontextmanager
-async def _run_loopback_asgi(asgi_app: Starlette, *, name: str) -> AsyncIterator[str]:
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    sock.bind(("127.0.0.1", 0))
-    sock.listen(128)
-    sock.setblocking(False)
-    port = int(sock.getsockname()[1])
-    config = uvicorn.Config(
-        app=asgi_app,
-        host="127.0.0.1",
-        port=port,
-        lifespan="off",
-        log_config=None,
-        access_log=False,
-        timeout_graceful_shutdown=1.0,
-    )
-    server = _EmbeddedUvicornServer(config)
-    task = asyncio.create_task(server.serve(sockets=[sock]), name=f"browser-e2e-{name}")
-    try:
-        await asyncio.wait_for(server.started_event.wait(), timeout=5.0)
-        yield f"http://127.0.0.1:{port}"
-    finally:
-        server.should_exit = True
-        try:
-            await asyncio.wait_for(task, timeout=3.0)
-        except TimeoutError:
-            server.force_exit = True
-            task.cancel()
-            with contextlib.suppress(BaseException):
-                await task
-        with contextlib.suppress(OSError):
-            sock.close()
-
-
-# 构造 OpenAI 兼容 SSE 文本帧载荷
-def _sse_text(text: str) -> bytes:
-    frames = [
-        {"choices": [{"index": 0, "delta": {"role": "assistant", "content": text}, "finish_reason": None}]},
-        {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
-        {"choices": [], "usage": {"prompt_tokens": 32, "completion_tokens": 16}},
-    ]
-    return ("".join(f"data: {json.dumps(f, ensure_ascii=False)}\n\n" for f in frames) + "data: [DONE]\n\n").encode(
-        "utf-8"
-    )
 
 
 # 构造 OpenAI 兼容 SSE 工具调用帧载荷

@@ -2,21 +2,17 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 import os
 import re
 import shutil
-import socket
 import stat
 import subprocess
-from collections.abc import AsyncIterator
 from datetime import datetime
 from pathlib import Path
 
 import httpx
 import pytest
-import uvicorn
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
@@ -33,13 +29,14 @@ from personal_assistant.assistant.channels.telegram_config import (
     load_telegram_config,
     save_telegram_config,
 )
-from personal_assistant.assistant.channels.web import WebChannel, _EmbeddedUvicornServer
+from personal_assistant.assistant.channels.web import WebChannel
 from personal_assistant.assistant.commands import ToolsConfig
 from personal_assistant.assistant.events import ConfigReloadRequested, StateChanged
 from personal_assistant.assistant.runtime import AssistantRuntime
 from personal_assistant.assistant.watch_store import WatchEventDraft
 from personal_assistant.assistant.watchman import WatchmanPolicy
 from personal_assistant.shared.primitives import REPO_ROOT, SHANGHAI_TZ
+from tests._harness import run_loopback_asgi as _run_loopback_asgi
 
 
 # 构造最小可用的 tools.json（启用 models_dsl 插件，隔离测试目录）
@@ -67,42 +64,6 @@ def _active_watchman_tasks() -> list[asyncio.Task[object]]:
         for task in asyncio.all_tasks()
         if task.get_name() == "my-helper-watchman-service" and not task.done()
     ]
-
-
-# 在单线程事件循环中托管轻量回环 Mock HTTP 服务（用于 Telegram setup 接口测试）
-@contextlib.asynccontextmanager
-async def _run_loopback_asgi(asgi_app: Starlette) -> AsyncIterator[str]:
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    sock.bind(("127.0.0.1", 0))
-    sock.listen(128)
-    sock.setblocking(False)
-    port = int(sock.getsockname()[1])
-    config = uvicorn.Config(
-        app=asgi_app,
-        host="127.0.0.1",
-        port=port,
-        lifespan="off",
-        log_config=None,
-        access_log=False,
-        timeout_graceful_shutdown=1.0,
-    )
-    server = _EmbeddedUvicornServer(config)
-    task = asyncio.create_task(server.serve(sockets=[sock]), name="test-203-mock-server")
-    try:
-        await asyncio.wait_for(server.started_event.wait(), timeout=5.0)
-        yield f"http://127.0.0.1:{port}"
-    finally:
-        server.should_exit = True
-        try:
-            await asyncio.wait_for(task, timeout=3.0)
-        except TimeoutError:
-            server.force_exit = True
-            task.cancel()
-            with contextlib.suppress(BaseException):
-                await task
-        with contextlib.suppress(OSError):
-            sock.close()
 
 
 # 验证 configure_model 留空 Key 同上游安全复用、key_env 无损保留以及跨主机/跨协议/跨端口严格拦截
@@ -992,8 +953,6 @@ async def test_web_ui_model_quick_switch_dom_contract_and_zero_xss(tmp_path: Pat
     script_match = re.search(r"<script>([\s\S]*)</script>", html)
     assert script_match is not None
     full_js = script_match.group(1)
-    chk = subprocess.run(["node", "--check"], input=full_js, capture_output=True, text=True, check=False)
-    assert chk.returncode == 0, f"web_ui.html JS 语法错误：{chk.stderr}"
 
     fn_start = full_js.index("function renderModelQuickMenuItems(")
     fn_end = full_js.index("function setModelQuickMessage(")

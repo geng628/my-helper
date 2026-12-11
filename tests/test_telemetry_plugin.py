@@ -75,8 +75,6 @@ async def test_telemetry_plugin_discovery_and_config_toggle(tmp_path: Path) -> N
 # 测试分阶段耗时拆解（ttft/llm/tool/overhead）、ToolUpdate 忽略、会话与前后台隔离、StreamError 清理及有界 MRU 游标
 def test_telemetry_stage_latency_session_isolation_and_bounded_window() -> None:
     obs = TelemetryObserver(TelemetryConfig(max_sessions=4))
-    assert not hasattr(obs, "recent_turns")
-    assert not hasattr(obs, "recent_tasks")
     assert not hasattr(obs, "_lock")
 
     # 1. 多步 ReAct 事件（含 ToolUpdate）：验证 ttft 取首轮、llm_ms/tool_ms 累加及 overhead 差值

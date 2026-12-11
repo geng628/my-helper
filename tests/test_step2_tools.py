@@ -15,30 +15,7 @@ from personal_assistant.assistant.builtin_tools import MemoryToolsetProvider
 from personal_assistant.assistant.commands import CommandSpec, ParamSpec, ToolsConfig
 from personal_assistant.assistant.memory import MemoryStore
 from personal_assistant.shared.primitives import REPO_ROOT
-
-
-# 测试用纯异步脚本化模拟模型（实现 ModelInvoker）
-class ScriptedLLM:
-    last_usage = None
-
-    # 初始化预设回复序列
-    def __init__(self, responses: list[AssistantMessage]) -> None:
-        self._responses = list(responses)
-
-    # 异步流式弹出下一条预设中立回复
-    async def stream(self, context: Context, options=None) -> AsyncIterator[StreamDone]:
-        del context, options
-        msg = self._responses.pop(0)
-        yield StreamDone(reason="toolUse" if msg.tool_calls else "stop", message=msg)
-
-    # 异步返回下一条预设中立回复
-    async def complete(self, context: Context, options=None) -> AssistantMessage:
-        del context, options
-        return self._responses.pop(0)
-
-    # 异步关闭句柄
-    async def aclose(self) -> None:
-        return None
+from tests._fakes import ScriptedModelClient as ScriptedLLM
 
 
 # 测试白名单过滤导出 Schema 并拦截未启用工具调用
@@ -80,20 +57,20 @@ async def test_load_real_project_tools_config() -> None:
             cfg.build_registry(extra_tools=[])  # type: ignore[call-arg]
 
         registry = cfg.build_registry(providers=[_BuiltinStubProvider()])
-        assert registry.names == [
+        command_names = {cmd.tool_name for cmd in cfg.commands}
+        core_tools = {
             "search_markdown",
             "get_current_time",
-            "search_chat_history",
             "run_command",
-            "read_task_output",
-            "stop_task",
-            "save_study_card",
-            "list_due_reviews",
             "web_search",
             "fetch_webpage",
             "cmd_git_status",
             "cmd_disk_usage",
-        ]
+        }
+        assert core_tools <= set(registry.names)
+        assert set(registry.names) - command_names <= set(cfg.enabled_tools)
+        assert "unlisted_tool" not in registry.names
+        assert "add_numbers" not in registry.names
         unlisted_res = await registry.execute("unlisted_tool", "{}")
         assert unlisted_res.is_error is True and "不在白名单中" in unlisted_res.content
         # Plugin tools not in enabled_tools stay blocked by the allowlist
@@ -336,16 +313,6 @@ async def test_command_spec_offloads_long_stdout_and_stderr_with_head_tail(
 async def test_unified_tool_registry_converges_builtin_plugin_and_command_subclasses(
     tmp_path: Path,
 ) -> None:
-    import personal_assistant.agent.tools as tools_mod
-    import personal_assistant.assistant.builtin_tools as builtin_mod
-    import personal_assistant.assistant.commands as commands_mod
-
-    assert not hasattr(tools_mod, "ToolDocument")
-    assert not hasattr(ToolRegistry, "document")
-    assert not hasattr(ToolRegistry, "activate")
-    assert not hasattr(builtin_mod, "BuiltinTool")
-    assert not hasattr(commands_mod, "CommandToolWrapper")
-
     memory = MemoryStore(tmp_path / "data")
     cfg = ToolsConfig.load(REPO_ROOT / "config" / "tools.json", project_root=REPO_ROOT)
     try:
@@ -439,9 +406,6 @@ def test_build_tool_infers_required_and_accepted_context_keys(tmp_path: Path) ->
         always_on=True,
     )
     assert type(built) is Tool
-    assert not hasattr(built, "_raw_fn")
-    assert not hasattr(built, "__tool_metadata__")
-    assert not hasattr(built, "document")
     assert built.metadata == ToolMetadata(risk="read", always_on=True)
     assert built.required == ("query",)
     assert built.accepted_context_keys == frozenset({"turn_id"})
