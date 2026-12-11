@@ -1,0 +1,250 @@
+/* ============ 右栏可拖拽分隔线 + 档案工作台（值班 / 记忆 / 用量 + 滑动底托） ============ */
+.wb-splitter {
+  width: 5px;
+  cursor: col-resize;
+  position: relative;
+  flex-shrink: 0;
+  background: transparent;
+}
+.wb-splitter::after {
+  content: "";
+  position: absolute;
+  inset-block: 0;
+  left: 2px;
+  width: 1px;
+  background: var(--ak-rule);
+  transition: background-color 150ms ease, width 150ms ease;
+}
+.wb-splitter:hover::after,
+.wb-splitter.dragging::after {
+  background: var(--ak-primary);
+  width: 2px;
+}
+
+.workbench {
+  width: 344px;
+  flex-shrink: 0;
+  background: var(--ak-quiet);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  max-width: 100vw;
+  z-index: 30;
+  animation: paneEnter 180ms var(--ease-expo);
+}
+.wb-head {
+  height: 50px;
+  padding: 0 10px;
+  border-bottom: 1px solid var(--ak-rule);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.wb-tabs {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  align-items: center;
+  background: var(--ak-canvas);
+  border: 1px solid var(--ak-rule);
+  border-radius: 9px;
+  padding: 2px;
+  gap: 2px;
+}
+.wb-tab-indicator {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  bottom: 2px;
+  width: calc((100% - 4px) / 3);
+  border-radius: 7px;
+  background: var(--ak-elevated);
+  border: 1px solid var(--ak-rule);
+  box-shadow: var(--ak-shadow-card);
+  pointer-events: none;
+  will-change: transform;
+  transition: transform 220ms var(--ease-expo), width 220ms var(--ease-expo);
+}
+.wb-tab-btn {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 5px 4px;
+  border-radius: 7px;
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  color: var(--ak-ink-2);
+}
+.wb-tab-btn:hover { color: var(--ak-ink); }
+.wb-tab-btn.active {
+  color: var(--ak-ink);
+  font-weight: 600;
+}
+.wb-tab-btn.active svg {
+  color: var(--ak-primary);
+}
+
+.wb-pane {
+  flex: 1;
+  overflow-y: auto;
+  padding: 15px 14px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 15px;
+  font-size: 12.5px;
+  animation: paneEnter 140ms var(--ease-expo);
+}
+.wb-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.wb-section + .wb-section {
+  padding-top: 14px;
+  border-top: 1px solid var(--ak-rule);
+}
+.wb-sec-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.wb-sec-title {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  color: var(--ak-ink-2);
+  min-width: 0;
+}
+.wb-link-btn {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ak-primary);
+  padding: 2px 5px;
+  border-radius: 5px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.wb-link-btn:hover { background: var(--ak-primary-soft); }
+
+.wb-meta-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.ak-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: var(--ak-editing);
+  border: 1px solid var(--ak-rule);
+  color: var(--ak-ink-2);
+  font-size: 11.5px;
+}
+.ak-pill.ok {
+  background: var(--ak-ok-soft);
+  border-color: var(--ak-ok-border);
+  color: var(--ak-ok);
+  font-weight: 500;
+}
+.ak-pill.warn {
+  background: var(--ak-warn-soft);
+  border-color: transparent;
+  color: var(--ak-warn);
+}
+.ak-pill.err {
+  background: var(--ak-err-soft);
+  border-color: transparent;
+  color: var(--ak-err);
+}
+
+.ak-input {
+  width: 100%;
+  background: var(--ak-canvas);
+  border: 1px solid var(--ak-rule-strong);
+  border-radius: 8px;
+  padding: 8px 11px;
+  color: var(--ak-ink);
+  font-family: inherit;
+  font-size: 13px;
+  outline: none;
+  transition: border-color 150ms ease, box-shadow 150ms ease;
+}
+.ak-input:focus {
+  border-color: var(--ak-primary);
+  box-shadow: 0 0 0 2.5px var(--ak-primary-ring);
+}
+textarea.ak-input {
+  resize: vertical;
+  line-height: 1.6;
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.wb-card {
+  padding: 12px 13px;
+  border-radius: 10px;
+  background: var(--ak-editing);
+  border: 1px solid var(--ak-rule);
+  box-shadow: var(--ak-shadow-card);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.job-row {
+  padding: 10px 11px;
+  border-radius: 9px;
+  background: var(--ak-editing);
+  border: 1px solid var(--ak-rule);
+  box-shadow: var(--ak-shadow-card);
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+.job-info {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.job-title {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ak-ink);
+  word-break: break-word;
+}
+.job-meta {
+  font-size: 11.5px;
+  color: var(--ak-ink-muted);
+  line-height: 1.45;
+  word-break: break-word;
+}
+.job-error {
+  font-size: 11.5px;
+  color: var(--ak-err);
+  background: var(--ak-err-soft);
+  border-radius: 6px;
+  padding: 5px 8px;
+  line-height: 1.45;
+  word-break: break-word;
+}
+.btn-cancel-job {
+  flex-shrink: 0;
+  padding: 3px 8px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  color: var(--ak-err);
+  background: var(--ak-err-soft);
+}
+.btn-cancel-job:hover:not(:disabled) { background: var(--ak-editing); }

@@ -57,11 +57,13 @@ from personal_assistant.assistant.runtime import AssistantRuntime
 from personal_assistant.assistant.web_auth import WebAuthStore
 from personal_assistant.shared.primitives import require_non_negative_float
 
-DEFAULT_UI_HTML_PATH = Path(__file__).resolve().parents[3] / "scripts" / "web_ui.html"
+DEFAULT_UI_DIR = Path(__file__).resolve().parents[3] / "scripts" / "web_ui"
+DEFAULT_UI_HTML_PATH = DEFAULT_UI_DIR / "index.html"
 
 __all__ = [
     "ALLOWED_SEC_FETCH_SITES",
     "DEFAULT_SSE_HEARTBEAT_SECONDS",
+    "DEFAULT_UI_DIR",
     "DEFAULT_UI_HTML_PATH",
     "LOOPBACK_HOSTS",
     "MAX_REQUEST_BYTES",
@@ -130,6 +132,7 @@ class WebChannel:
         telegram_probe: TelegramProbeProtocol | None = None,
         telegram_config_path: Path | None = None,
         ui_html_path: Path | None = None,
+        ui_static_dir: Path | None = None,
         sse_heartbeat_seconds: float = DEFAULT_SSE_HEARTBEAT_SECONDS,
         serve_http: bool = True,
         log_stream: TextIO | None = None,
@@ -156,6 +159,11 @@ class WebChannel:
         self._privacy = WebPrivacySanitizer(runtime, self._security)
 
         self._ui_html_path = Path(ui_html_path) if ui_html_path is not None else DEFAULT_UI_HTML_PATH
+        self._ui_static_dir = (
+            Path(ui_static_dir)
+            if ui_static_dir is not None
+            else (self._ui_html_path.parent if ui_html_path is not None else DEFAULT_UI_DIR)
+        )
         self._ui_html: str = self._ui_html_path.read_text(encoding="utf-8")
         heartbeat = require_non_negative_float(sse_heartbeat_seconds, "sse_heartbeat_seconds")
         if heartbeat <= 0.0:
@@ -190,6 +198,7 @@ class WebChannel:
             boundary=self._security,
             privacy=self._privacy,
             ui_html=self._ui_html,
+            ui_static_dir=self._ui_static_dir,
         )
         self._files_routes = WebFilesRoutes(self._app)
         self._chat_routes = WebChatRoutes(
@@ -424,6 +433,7 @@ class WebChannel:
         routes = [
             Route("/", self._admin_routes.handle_index, methods=["GET"]),
             Route("/index.html", self._admin_routes.handle_index, methods=["GET"]),
+            Route("/static/{asset_path:path}", self._admin_routes.handle_static, methods=["GET"]),
             Route("/api/health", self._admin_routes.handle_health, methods=["GET"]),
             Route("/api/auth/status", self._admin_routes.handle_auth_status, methods=["GET"]),
             Route("/api/auth/ticket", self._admin_routes.handle_auth_ticket, methods=["POST"]),

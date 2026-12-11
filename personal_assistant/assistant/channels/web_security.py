@@ -4,6 +4,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import os
+import posixpath
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from typing import TextIO
@@ -20,6 +21,8 @@ MAX_REQUEST_BYTES = 256 * 1024
 WEB_CHAT_PREFIXES: tuple[str, ...] = ("web", "web-", "default")
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "[::1]")
 ALLOWED_SEC_FETCH_SITES = frozenset({"same-origin", "none"})
+_STATIC_ALLOWED_EXTS: Mapping[str, str] = {"css": ".css", "js": ".js"}
+_STATIC_FORBIDDEN_TOKENS: tuple[str, ...] = ("..", "%2e", "\\", "%5c", "%00", "\x00", "%2f")
 
 __all__ = [
     "ALLOWED_SEC_FETCH_SITES",
@@ -398,6 +401,27 @@ class WebSecurityBoundary:
         return None
 
 
+# 严格校验 GET /static/* 是否为允许免鉴权的 css/*.css 或 js/*.js 静态路径（同步拒绝 raw_path 与解码路径中的穿越、%2e、反斜杠与 NUL）
+def _is_safe_static_asset_path(scope: Scope, path: str) -> bool:
+    if not path.startswith("/static/"):
+        return False
+    if any(tok in path.lower() for tok in _STATIC_FORBIDDEN_TOKENS):
+        return False
+    raw_path = scope.get("raw_path")
+    if isinstance(raw_path, (bytes, bytearray)) and raw_path:
+        raw_lower = raw_path.decode("latin-1").lower()
+        if not raw_lower.startswith("/static/") or any(tok in raw_lower for tok in _STATIC_FORBIDDEN_TOKENS):
+            return False
+    if posixpath.normpath(path) != path:
+        return False
+    parts = path[len("/static/") :].split("/")
+    if len(parts) != 2:
+        return False
+    subdir, filename = parts
+    ext = _STATIC_ALLOWED_EXTS.get(subdir)
+    return bool(ext and filename and not filename.startswith(".") and len(filename) > len(ext) and filename.endswith(ext))
+
+
 # 纯 ASGI 安全边界与响应头中间件：全路径零缓冲执行 Host/Origin/Sec-Fetch-Site/Auth 故障关闭门禁并附加防劫持响应头
 class _SecurityBoundaryASGI:
     # 绑定底层 Starlette ASGI 应用与统一安全边界策略对象
@@ -414,7 +438,9 @@ class _SecurityBoundaryASGI:
         request = Request(scope, receive=receive)
         path = request.url.path
         method = request.method.upper()
-        is_static_shell = method == "GET" and path in {"/", "/index.html"}
+        is_static_shell = method == "GET" and (
+            path in {"/", "/index.html"} or _is_safe_static_asset_path(scope, path)
+        )
         is_unauth_get = method == "GET" and path in {"/api/auth/status", "/api/health"}
         is_unauth_post = method == "POST" and path in {"/api/auth/ticket", "/api/auth/logout"}
         is_api = path == "/api" or path.startswith("/api/")

@@ -1,0 +1,466 @@
+/* 现代复古档案工坊设计体系：6 套羊皮纸/胡桃暗室/琥珀手稿/松石档案色系，零构建、零外部 CDN、零控制件渐变 */
+:root,
+:root[data-theme="paper-light"] {
+  color-scheme: light;
+  --font-sans: "PingFang SC", "Hiragino Sans GB", -apple-system, BlinkMacSystemFont, "Helvetica Neue", "Microsoft YaHei", sans-serif;
+  --font-serif-body: "Source Han Serif SC", "Noto Serif SC", "Songti SC", "STSong", Georgia, serif;
+  --font-stamp: "Georgia", "Baskerville", "Times New Roman", "PingFang SC", "Hiragino Sans GB", sans-serif;
+  --font-mono: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  --ease-expo: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+
+  /* 羊皮纸暖昼（默认） */
+  --ak-canvas: #FAF7F2;
+  --ak-canvas-fade-0: rgba(250, 247, 242, 0);
+  --ak-canvas-fade-85: rgba(250, 247, 242, 0.92);
+  --ak-quiet: #F1ECE3;
+  --ak-quiet-fade-0: rgba(241, 236, 227, 0);
+  --ak-sheet: #EAE3D7;
+  --ak-user-slip: #F1ECE3;
+  --ak-editing: #FFFDF9;
+  --ak-elevated: #FFFFFF;
+  --ak-raised: #E5DDD0;
+  --ak-hover: rgba(58, 44, 30, 0.048);
+
+  --ak-ink: #231E19;
+  --ak-ink-2: #5A5147;
+  --ak-ink-muted: #8C8175;
+
+  --ak-rule: rgba(58, 44, 30, 0.11);
+  --ak-rule-subtle: rgba(58, 44, 30, 0.07);
+  --ak-rule-strong: rgba(58, 44, 30, 0.19);
+
+  --ak-primary: #B85D3B;
+  --ak-primary-hover: #9F4D2F;
+  --ak-on-primary: #FFFDF9;
+  --ak-primary-soft: rgba(184, 93, 59, 0.09);
+  --ak-primary-ring: rgba(184, 93, 59, 0.18);
+
+  --ak-ok: #2E6F62;
+  --ak-ok-soft: rgba(46, 111, 98, 0.10);
+  --ak-ok-border: rgba(46, 111, 98, 0.24);
+
+  --ak-bronze: #B58D4C;
+  --ak-bronze-soft: rgba(181, 141, 76, 0.12);
+  --ak-bronze-line: rgba(181, 141, 76, 0.62);
+
+  --ak-warn: #9A6B26;
+  --ak-warn-soft: rgba(154, 107, 38, 0.13);
+  --ak-err: #A83E35;
+  --ak-err-soft: rgba(168, 62, 53, 0.11);
+
+  --ak-code-bg: #241F1A;
+  --ak-code-ink: #F2ECE3;
+  --ak-code-rule: rgba(242, 236, 227, 0.12);
+
+  --ak-shadow-card: 0 1px 2px rgba(42, 31, 19, 0.04);
+  --ak-shadow-island: 0 8px 28px rgba(42, 31, 19, 0.065), 0 1px 3px rgba(42, 31, 19, 0.04);
+  --ak-shadow: 0 14px 36px rgba(35, 26, 16, 0.12), 0 2px 6px rgba(35, 26, 16, 0.05);
+  --ak-backdrop: rgba(24, 19, 14, 0.38);
+}
+
+:root[data-theme="paper-dark"] {
+  color-scheme: dark;
+  /* 深胡桃暗室 */
+  --ak-canvas: #161412;
+  --ak-canvas-fade-0: rgba(22, 20, 18, 0);
+  --ak-canvas-fade-85: rgba(22, 20, 18, 0.92);
+  --ak-quiet: #1E1B18;
+  --ak-quiet-fade-0: rgba(30, 27, 24, 0);
+  --ak-sheet: #29241F;
+  --ak-user-slip: #221E1A;
+  --ak-editing: #25211D;
+  --ak-elevated: #2E2924;
+  --ak-raised: #3A332C;
+  --ak-hover: rgba(237, 224, 204, 0.058);
+
+  --ak-ink: #EDE6DC;
+  --ak-ink-2: #B4A99B;
+  --ak-ink-muted: #84796D;
+
+  --ak-rule: rgba(237, 224, 204, 0.10);
+  --ak-rule-subtle: rgba(237, 224, 204, 0.06);
+  --ak-rule-strong: rgba(237, 224, 204, 0.18);
+
+  --ak-primary: #D47A57;
+  --ak-primary-hover: #E08A68;
+  --ak-on-primary: #181411;
+  --ak-primary-soft: rgba(212, 122, 87, 0.14);
+  --ak-primary-ring: rgba(212, 122, 87, 0.24);
+
+  --ak-ok: #4CA692;
+  --ak-ok-soft: rgba(76, 166, 146, 0.14);
+  --ak-ok-border: rgba(76, 166, 146, 0.30);
+
+  --ak-bronze: #C8A364;
+  --ak-bronze-soft: rgba(200, 163, 100, 0.14);
+  --ak-bronze-line: rgba(200, 163, 100, 0.52);
+
+  --ak-warn: #D7B472;
+  --ak-warn-soft: rgba(215, 180, 114, 0.15);
+  --ak-err: #E07D73;
+  --ak-err-soft: rgba(224, 125, 115, 0.14);
+
+  --ak-code-bg: #110F0D;
+  --ak-code-ink: #EAE3D8;
+  --ak-code-rule: rgba(234, 227, 216, 0.12);
+
+  --ak-shadow-card: 0 1px 2px rgba(0, 0, 0, 0.24);
+  --ak-shadow-island: 0 12px 32px rgba(0, 0, 0, 0.36), 0 1px 3px rgba(0, 0, 0, 0.28);
+  --ak-shadow: 0 16px 40px rgba(0, 0, 0, 0.50), 0 2px 8px rgba(0, 0, 0, 0.32);
+  --ak-backdrop: rgba(0, 0, 0, 0.56);
+}
+
+:root[data-theme="ochre-light"] {
+  color-scheme: light;
+  /* 琥珀手稿昼 */
+  --ak-canvas: #F8F1E5;
+  --ak-canvas-fade-0: rgba(248, 241, 229, 0);
+  --ak-canvas-fade-85: rgba(248, 241, 229, 0.92);
+  --ak-quiet: #EFE5D5;
+  --ak-quiet-fade-0: rgba(239, 229, 213, 0);
+  --ak-sheet: #E7DAC6;
+  --ak-user-slip: #EFE5D5;
+  --ak-editing: #FFFBF4;
+  --ak-elevated: #FFFDF9;
+  --ak-raised: #E1D2BC;
+  --ak-hover: rgba(66, 44, 24, 0.05);
+
+  --ak-ink: #2A2018;
+  --ak-ink-2: #5D4E41;
+  --ak-ink-muted: #8B7A6B;
+
+  --ak-rule: rgba(66, 44, 24, 0.11);
+  --ak-rule-subtle: rgba(66, 44, 24, 0.07);
+  --ak-rule-strong: rgba(66, 44, 24, 0.20);
+
+  --ak-primary: #9F5328;
+  --ak-primary-hover: #87441E;
+  --ak-on-primary: #FFFBF4;
+  --ak-primary-soft: rgba(159, 83, 40, 0.10);
+  --ak-primary-ring: rgba(159, 83, 40, 0.20);
+
+  --ak-ok: #2D6B5E;
+  --ak-ok-soft: rgba(45, 107, 94, 0.10);
+  --ak-ok-border: rgba(45, 107, 94, 0.24);
+
+  --ak-bronze: #B3833A;
+  --ak-bronze-soft: rgba(179, 131, 58, 0.13);
+  --ak-bronze-line: rgba(179, 131, 58, 0.62);
+
+  --ak-warn: #94631F;
+  --ak-warn-soft: rgba(148, 99, 31, 0.13);
+  --ak-err: #A23C34;
+  --ak-err-soft: rgba(162, 60, 52, 0.12);
+
+  --ak-code-bg: #261E18;
+  --ak-code-ink: #F4EDE2;
+  --ak-code-rule: rgba(244, 237, 226, 0.12);
+
+  --ak-shadow-card: 0 1px 2px rgba(48, 32, 16, 0.05);
+  --ak-shadow-island: 0 8px 28px rgba(48, 32, 16, 0.07), 0 1px 3px rgba(48, 32, 16, 0.04);
+  --ak-shadow: 0 14px 36px rgba(42, 28, 14, 0.13), 0 2px 6px rgba(42, 28, 14, 0.05);
+  --ak-backdrop: rgba(30, 20, 12, 0.38);
+}
+
+:root[data-theme="ochre-dark"] {
+  color-scheme: dark;
+  /* 琥珀手稿夜 */
+  --ak-canvas: #1B1612;
+  --ak-canvas-fade-0: rgba(27, 22, 18, 0);
+  --ak-canvas-fade-85: rgba(27, 22, 18, 0.92);
+  --ak-quiet: #231C17;
+  --ak-quiet-fade-0: rgba(35, 28, 23, 0);
+  --ak-sheet: #2F261F;
+  --ak-user-slip: #27201A;
+  --ak-editing: #2A221C;
+  --ak-elevated: #332922;
+  --ak-raised: #3E332A;
+  --ak-hover: rgba(242, 224, 198, 0.06);
+
+  --ak-ink: #EFE6D9;
+  --ak-ink-2: #BAA995;
+  --ak-ink-muted: #8B7C6C;
+
+  --ak-rule: rgba(242, 224, 198, 0.10);
+  --ak-rule-subtle: rgba(242, 224, 198, 0.06);
+  --ak-rule-strong: rgba(242, 224, 198, 0.19);
+
+  --ak-primary: #DF9A6A;
+  --ak-primary-hover: #EAA87A;
+  --ak-on-primary: #241307;
+  --ak-primary-soft: rgba(223, 154, 106, 0.14);
+  --ak-primary-ring: rgba(223, 154, 106, 0.25);
+
+  --ak-ok: #54AD99;
+  --ak-ok-soft: rgba(84, 173, 153, 0.14);
+  --ak-ok-border: rgba(84, 173, 153, 0.30);
+
+  --ak-bronze: #CFA55E;
+  --ak-bronze-soft: rgba(207, 165, 94, 0.14);
+  --ak-bronze-line: rgba(207, 165, 94, 0.54);
+
+  --ak-warn: #DDB878;
+  --ak-warn-soft: rgba(221, 184, 120, 0.15);
+  --ak-err: #E6857B;
+  --ak-err-soft: rgba(230, 133, 123, 0.14);
+
+  --ak-code-bg: #130F0C;
+  --ak-code-ink: #EDE4D8;
+  --ak-code-rule: rgba(237, 228, 216, 0.12);
+
+  --ak-shadow-card: 0 1px 2px rgba(0, 0, 0, 0.26);
+  --ak-shadow-island: 0 12px 32px rgba(0, 0, 0, 0.38), 0 1px 3px rgba(0, 0, 0, 0.28);
+  --ak-shadow: 0 16px 40px rgba(0, 0, 0, 0.52), 0 2px 8px rgba(0, 0, 0, 0.32);
+  --ak-backdrop: rgba(0, 0, 0, 0.58);
+}
+
+:root[data-theme="moss-light"] {
+  color-scheme: light;
+  /* 松石档案馆昼 */
+  --ak-canvas: #F2F5F0;
+  --ak-canvas-fade-0: rgba(242, 245, 240, 0);
+  --ak-canvas-fade-85: rgba(242, 245, 240, 0.92);
+  --ak-quiet: #E8EEE6;
+  --ak-quiet-fade-0: rgba(232, 238, 230, 0);
+  --ak-sheet: #DFE7DC;
+  --ak-user-slip: #E8EEE6;
+  --ak-editing: #FAFDF9;
+  --ak-elevated: #FFFFFF;
+  --ak-raised: #D7E1D4;
+  --ak-hover: rgba(31, 51, 44, 0.048);
+
+  --ak-ink: #1F2925;
+  --ak-ink-2: #4A5A53;
+  --ak-ink-muted: #72827B;
+
+  --ak-rule: rgba(31, 51, 44, 0.11);
+  --ak-rule-subtle: rgba(31, 51, 44, 0.07);
+  --ak-rule-strong: rgba(31, 51, 44, 0.19);
+
+  --ak-primary: #256456;
+  --ak-primary-hover: #1D5246;
+  --ak-on-primary: #FAFDF9;
+  --ak-primary-soft: rgba(37, 100, 86, 0.10);
+  --ak-primary-ring: rgba(37, 100, 86, 0.20);
+
+  --ak-ok: #256456;
+  --ak-ok-soft: rgba(37, 100, 86, 0.11);
+  --ak-ok-border: rgba(37, 100, 86, 0.26);
+
+  --ak-bronze: #A87C3E;
+  --ak-bronze-soft: rgba(168, 124, 62, 0.12);
+  --ak-bronze-line: rgba(168, 124, 62, 0.58);
+
+  --ak-warn: #8B6123;
+  --ak-warn-soft: rgba(139, 97, 35, 0.13);
+  --ak-err: #A13E36;
+  --ak-err-soft: rgba(161, 62, 54, 0.11);
+
+  --ak-code-bg: #1B2420;
+  --ak-code-ink: #EBF1EA;
+  --ak-code-rule: rgba(235, 241, 234, 0.12);
+
+  --ak-shadow-card: 0 1px 2px rgba(20, 36, 30, 0.04);
+  --ak-shadow-island: 0 8px 28px rgba(20, 36, 30, 0.065), 0 1px 3px rgba(20, 36, 30, 0.04);
+  --ak-shadow: 0 14px 36px rgba(18, 32, 27, 0.12), 0 2px 6px rgba(18, 32, 27, 0.05);
+  --ak-backdrop: rgba(16, 26, 22, 0.38);
+}
+
+:root[data-theme="moss-dark"] {
+  color-scheme: dark;
+  /* 松石档案馆夜 */
+  --ak-canvas: #121816;
+  --ak-canvas-fade-0: rgba(18, 24, 22, 0);
+  --ak-canvas-fade-85: rgba(18, 24, 22, 0.92);
+  --ak-quiet: #19211E;
+  --ak-quiet-fade-0: rgba(25, 33, 30, 0);
+  --ak-sheet: #232D29;
+  --ak-user-slip: #1D2622;
+  --ak-editing: #202926;
+  --ak-elevated: #28332F;
+  --ak-raised: #303D38;
+  --ak-hover: rgba(214, 232, 224, 0.058);
+
+  --ak-ink: #E3ECE8;
+  --ak-ink-2: #A6B8B0;
+  --ak-ink-muted: #798B83;
+
+  --ak-rule: rgba(214, 232, 224, 0.10);
+  --ak-rule-subtle: rgba(214, 232, 224, 0.06);
+  --ak-rule-strong: rgba(214, 232, 224, 0.19);
+
+  --ak-primary: #6ABCA8;
+  --ak-primary-hover: #7CC8B5;
+  --ak-on-primary: #07201A;
+  --ak-primary-soft: rgba(106, 188, 168, 0.14);
+  --ak-primary-ring: rgba(106, 188, 168, 0.25);
+
+  --ak-ok: #6ABCA8;
+  --ak-ok-soft: rgba(106, 188, 168, 0.14);
+  --ak-ok-border: rgba(106, 188, 168, 0.30);
+
+  --ak-bronze: #C7A15E;
+  --ak-bronze-soft: rgba(199, 161, 94, 0.14);
+  --ak-bronze-line: rgba(199, 161, 94, 0.52);
+
+  --ak-warn: #D7B472;
+  --ak-warn-soft: rgba(215, 180, 114, 0.15);
+  --ak-err: #E28076;
+  --ak-err-soft: rgba(226, 128, 118, 0.14);
+
+  --ak-code-bg: #0C110F;
+  --ak-code-ink: #E1EAE5;
+  --ak-code-rule: rgba(225, 234, 229, 0.12);
+
+  --ak-shadow-card: 0 1px 2px rgba(0, 0, 0, 0.26);
+  --ak-shadow-island: 0 12px 32px rgba(0, 0, 0, 0.38), 0 1px 3px rgba(0, 0, 0, 0.28);
+  --ak-shadow: 0 16px 40px rgba(0, 0, 0, 0.52), 0 2px 8px rgba(0, 0, 0, 0.32);
+  --ak-backdrop: rgba(0, 0, 0, 0.58);
+}
+
+*, *::before, *::after {
+  box-sizing: border-box;
+  scrollbar-width: thin;
+  scrollbar-color: var(--ak-rule-strong) transparent;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(140, 129, 117, 0.22);
+  border-radius: 99px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(140, 129, 117, 0.38);
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  width: 100%;
+  overflow: hidden;
+  background: var(--ak-canvas);
+  color: var(--ak-ink);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.6;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+  transition: background-color 180ms var(--ease-expo), color 180ms var(--ease-expo);
+}
+
+code, pre {
+  font-family: var(--font-mono);
+  font-variant-ligatures: none;
+}
+
+/* 默认现代无衬线锐利阅读体；用户主动选「衬线书卷」时切衬线 */
+:root[data-reading="sans"] .ak-reading {
+  font-family: var(--font-sans);
+  letter-spacing: 0.012em;
+}
+:root[data-reading="serif"] .ak-reading {
+  font-family: var(--font-serif-body);
+  letter-spacing: 0.015em;
+}
+
+button {
+  font-family: inherit;
+  color: inherit;
+  background: transparent;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+  transition: transform 120ms var(--ease-spring), background-color 150ms ease, color 150ms ease, border-color 150ms ease, opacity 150ms ease;
+}
+button:not(:disabled):active {
+  transform: scale(0.97);
+}
+button:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.hidden { display: none !important; }
+.truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* ============ 标志性古铜双细线角饰（仅用于前情摘要、欢迎主卡、登录主卡） ============ */
+.archival-framed {
+  position: relative;
+}
+.archival-corner {
+  position: absolute;
+  width: 14px;
+  height: 14px;
+  pointer-events: none;
+}
+.archival-corner::before,
+.archival-corner::after {
+  content: "";
+  position: absolute;
+  border-color: var(--ak-bronze-line);
+  border-style: solid;
+  border-width: 0;
+}
+.archival-corner.tl { top: -1px; left: -1px; }
+.archival-corner.tl::before { top: 0; left: 0; width: 13px; height: 13px; border-top-width: 1px; border-left-width: 1px; }
+.archival-corner.tl::after  { top: 3px; left: 3px; width: 8px; height: 8px; border-top-width: 1px; border-left-width: 1px; }
+.archival-corner.tr { top: -1px; right: -1px; }
+.archival-corner.tr::before { top: 0; right: 0; width: 13px; height: 13px; border-top-width: 1px; border-right-width: 1px; }
+.archival-corner.tr::after  { top: 3px; right: 3px; width: 8px; height: 8px; border-top-width: 1px; border-right-width: 1px; }
+.archival-corner.bl { bottom: -1px; left: -1px; }
+.archival-corner.bl::before { bottom: 0; left: 0; width: 13px; height: 13px; border-bottom-width: 1px; border-left-width: 1px; }
+.archival-corner.bl::after  { bottom: 3px; left: 3px; width: 8px; height: 8px; border-bottom-width: 1px; border-left-width: 1px; }
+.archival-corner.br { bottom: -1px; right: -1px; }
+.archival-corner.br::before { bottom: 0; right: 0; width: 13px; height: 13px; border-bottom-width: 1px; border-right-width: 1px; }
+.archival-corner.br::after  { bottom: 3px; right: 3px; width: 8px; height: 8px; border-bottom-width: 1px; border-right-width: 1px; }
+
+@keyframes fadeSlideUp {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+@keyframes paneEnter {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+@keyframes foldReveal {
+  from {
+    opacity: 0;
+    transform: translateY(-3px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+@keyframes toastDropIn {
+  from {
+    opacity: 0;
+    transform: translateY(-8px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}

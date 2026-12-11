@@ -1,0 +1,325 @@
+/* 精致实验记录折叠卡：思考过程 & 工具轨迹（零 Emoji，精致旋转箭头） */
+details.thinking,
+details.tools {
+  background: var(--ak-editing);
+  border: 1px solid var(--ak-rule);
+  border-left: 2.5px solid var(--ak-bronze);
+  border-radius: 7px;
+  font-size: 12px;
+  color: var(--ak-ink-2);
+  line-height: 1.6;
+  overflow: hidden;
+  box-shadow: var(--ak-shadow-card);
+}
+details.tools {
+  border-left-color: var(--ak-ok);
+}
+details.thinking summary,
+details.tools summary {
+  cursor: pointer;
+  user-select: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--ak-ink-2);
+  font-weight: 500;
+  padding: 8px 12px;
+  list-style: none;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+details.thinking summary::-webkit-details-marker,
+details.tools summary::-webkit-details-marker {
+  display: none;
+}
+details.thinking summary::before,
+details.tools summary::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-right: 1.5px solid var(--ak-bronze);
+  border-bottom: 1.5px solid var(--ak-bronze);
+  transform: rotate(-45deg);
+  transition: transform 180ms var(--ease-expo);
+  flex-shrink: 0;
+}
+details.tools summary::before {
+  border-color: var(--ak-ok);
+}
+details.thinking[open] summary::before,
+details.tools[open] summary::before {
+  transform: rotate(45deg);
+}
+details.thinking summary:hover,
+details.tools summary:hover {
+  background: var(--ak-hover);
+  color: var(--ak-ink);
+}
+.thinking-body {
+  padding: 9px 13px 11px;
+  border-top: 1px solid var(--ak-rule-subtle);
+  background: var(--ak-canvas);
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--ak-ink-2);
+  font-size: 12.5px;
+  line-height: 1.66;
+  animation: foldReveal 150ms var(--ease-expo);
+}
+.tool-item {
+  padding: 8px 13px 9px;
+  border-top: 1px solid var(--ak-rule-subtle);
+  background: var(--ak-canvas);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--ak-ink-2);
+  animation: foldReveal 150ms var(--ease-expo);
+}
+.tool-item.pending { color: var(--ak-warn); }
+.tool-item.err { background: var(--ak-err-soft); }
+.tool-name { color: var(--ak-ok); font-weight: 600; }
+.tool-item.pending .tool-name { color: var(--ak-warn); }
+.tool-item.err .tool-name { color: var(--ak-err); }
+.tool-live-out {
+  margin: 6px 0 2px;
+  padding: 7px 9px;
+  border-radius: 6px;
+  background: var(--ak-editing);
+  border: 1px solid var(--ak-rule);
+  color: var(--ak-ink-2);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.5;
+  max-height: 180px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* 平滑浮现回到底部胶囊（兼容 .hidden 断言） */
+.scroll-bottom-btn {
+  position: absolute;
+  right: 24px;
+  bottom: 138px;
+  z-index: 22;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 13px;
+  border-radius: 999px;
+  background: var(--ak-elevated);
+  border: 1px solid var(--ak-rule-strong);
+  box-shadow: var(--ak-shadow-island);
+  color: var(--ak-ink);
+  font-size: 12px;
+  font-weight: 500;
+  opacity: 1;
+  transform: translateY(0) scale(1);
+  visibility: visible;
+  pointer-events: auto;
+  transition: opacity 180ms var(--ease-expo), transform 200ms var(--ease-expo), visibility 180ms, border-color 140ms ease, background-color 140ms ease;
+}
+.scroll-bottom-btn.hidden {
+  display: inline-flex !important;
+  opacity: 0;
+  transform: translateY(8px) scale(0.96);
+  visibility: hidden;
+  pointer-events: none;
+}
+.scroll-bottom-btn:hover {
+  border-color: var(--ak-primary);
+  color: var(--ak-primary);
+}
+
+/* 顶栏下方无遮挡安全槽通知带（空态零占位，出现时绝不遮挡顶栏按钮、聊天正文、输入舱或右侧工作台） */
+.toast-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+  max-width: 788px;
+  margin: 0 auto;
+  padding: 8px 24px 0;
+  flex-shrink: 0;
+  z-index: 20;
+  pointer-events: none;
+}
+.toast-stack:empty {
+  display: none;
+  padding: 0;
+}
+.toast-card {
+  pointer-events: auto;
+  padding: 9px 12px;
+  border-radius: 8px;
+  background: var(--ak-elevated);
+  border: 1px solid var(--ak-rule-strong);
+  border-left: 2.5px solid var(--ak-ok);
+  box-shadow: var(--ak-shadow);
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--ak-ink);
+  animation: toastDropIn 180ms var(--ease-expo);
+}
+.toast-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.toast-title {
+  font-weight: 600;
+  color: var(--ak-ink);
+  word-break: break-word;
+}
+.toast-detail {
+  color: var(--ak-ink-2);
+  line-height: 1.45;
+  word-break: break-word;
+}
+.toast-close {
+  color: var(--ak-ink-muted);
+  font-size: 14px;
+  line-height: 1;
+  padding: 0 3px;
+  flex-shrink: 0;
+}
+.toast-close:hover { color: var(--ak-ink); }
+
+/* 出站典藏档案附件卡片（古铜左竖标 + 纯 createElementNS 线性 SVG） */
+.file-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  align-items: stretch;
+  margin-top: 4px;
+}
+.file-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 13px;
+  padding: 11px 14px 11px 15px;
+  border-radius: 10px;
+  background: var(--ak-editing);
+  border: 1px solid var(--ak-rule);
+  border-left: 3px solid var(--ak-bronze);
+  box-shadow: var(--ak-shadow-card);
+  max-width: 100%;
+  transition: border-color 150ms ease, background-color 150ms ease;
+}
+.file-card:hover {
+  border-color: var(--ak-rule-strong);
+  border-left-color: var(--ak-primary);
+}
+.file-card-icon {
+  width: 38px;
+  height: 38px;
+  border-radius: 8px;
+  background: var(--ak-quiet);
+  border: 1px solid var(--ak-rule);
+  color: var(--ak-primary);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.file-card-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+.file-card-name {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ak-ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.file-card-meta {
+  font-size: 11.5px;
+  color: var(--ak-ink-muted);
+}
+.file-card-caption {
+  font-size: 12px;
+  color: var(--ak-ink-2);
+  word-break: break-word;
+}
+.file-card-dl {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 11px;
+  border-radius: 7px;
+  background: var(--ak-primary-soft);
+  border: 1px solid var(--ak-primary-ring);
+  color: var(--ak-primary);
+  text-decoration: none;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: border-color 150ms ease, background-color 150ms ease;
+}
+.file-card-dl:hover {
+  border-color: var(--ak-primary);
+  background: var(--ak-elevated);
+}
+
+/* 回复微操作行与轻遥测 */
+.msg-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  font-size: 11.5px;
+  color: var(--ak-ink-muted);
+}
+.msg-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  opacity: 0;
+  transition: opacity 150ms var(--ease-expo);
+}
+.msg.assistant:hover .msg-actions,
+.msg.assistant:focus-within .msg-actions {
+  opacity: 1;
+}
+.copy-reply-btn {
+  font-size: 11.5px;
+  color: var(--ak-ink-muted);
+  padding: 3px 7px;
+  border-radius: 6px;
+}
+.copy-reply-btn:hover { background: var(--ak-hover); color: var(--ak-ink); }
+.submeta {
+  font-size: 11.5px;
+  color: var(--ak-ink-muted);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.meta-model-tag {
+  padding: 1px 7px;
+  border-radius: 4px;
+  background: var(--ak-quiet);
+  border: 1px solid var(--ak-rule-subtle);
+  color: var(--ak-ink-2);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+.badge-mem { color: var(--ak-ok); }
+.aborted-note {
+  font-size: 12px;
+  color: var(--ak-ink-muted);
+}

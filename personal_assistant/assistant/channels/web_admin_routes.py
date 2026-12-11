@@ -1,7 +1,10 @@
 """WebChannel 首页、健康探针、登录鉴权、运行态状态、记忆概览、模型配置与会话刷新路由模块。"""
 from __future__ import annotations
 
+import os
+import stat
 from collections.abc import Mapping
+from pathlib import Path
 
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, Response
@@ -27,10 +30,16 @@ from personal_assistant.assistant.web_auth import (
 
 __all__ = ["WebAdminRoutes"]
 
+_STATIC_ASSET_SPECS: Mapping[str, tuple[str, str]] = {
+    "css": (".css", "text/css; charset=utf-8"),
+    "js": (".js", "text/javascript; charset=utf-8"),
+}
+_STATIC_FORBIDDEN_RAW_TOKENS: tuple[str, ...] = ("..", "%2e", "\\", "%5c", "%00", "\x00", "%2f")
 
-# 首页、鉴权、运行态状态、长期记忆与模型管理 HTTP 路由处理器集合
+
+# 首页、静态资源、鉴权、运行态状态、长期记忆与模型管理 HTTP 路由处理器集合
 class WebAdminRoutes:
-    # 绑定运行时、安全边界、跨通道隐私净化器与单文件前端 HTML 文本
+    # 绑定运行时、安全边界、跨通道隐私净化器、前端 HTML 壳文本与受限静态资源根目录
     def __init__(
         self,
         *,
@@ -38,17 +47,83 @@ class WebAdminRoutes:
         boundary: WebSecurityBoundary,
         privacy: WebPrivacySanitizer,
         ui_html: str,
+        ui_static_dir: Path | None = None,
     ) -> None:
         self._runtime = runtime
         self._app = runtime.app
         self._boundary = boundary
         self._privacy = privacy
         self._ui_html = ui_html
+        self._ui_static_dir = ui_static_dir
 
-    # 返回单文件离线纸面书房前端 HTML 壳
+    # 返回零构建原生静态目录前端 HTML 壳（禁止长期缓存以防与新版 CSS/JS 错位）
     async def handle_index(self, request: Request) -> Response:
         del request
-        return HTMLResponse(content=self._ui_html, status_code=200)
+        return HTMLResponse(content=self._ui_html, status_code=200, headers={"Cache-Control": "no-cache"})
+
+    # 提供只读免鉴权静态资源（仅放行 scripts/web_ui 下 css/*.css 与 js/*.js，防穿越/软链逃逸/MIME 嗅探）
+    async def handle_static(self, request: Request) -> Response:
+        if self._ui_static_dir is None:
+            return json_response(404, {"error": "静态资源不存在。"})
+        raw_path = request.scope.get("raw_path")
+        if isinstance(raw_path, (bytes, bytearray)) and raw_path:
+            raw_lower = raw_path.decode("latin-1").lower()
+            if not raw_lower.startswith("/static/") or any(tok in raw_lower for tok in _STATIC_FORBIDDEN_RAW_TOKENS):
+                return json_response(404, {"error": "静态资源不存在。"})
+        asset_path = str(request.path_params.get("asset_path") or "")
+        if any(tok in asset_path.lower() for tok in _STATIC_FORBIDDEN_RAW_TOKENS):
+            return json_response(404, {"error": "静态资源不存在。"})
+        parts = asset_path.split("/")
+        if len(parts) != 2:
+            return json_response(404, {"error": "静态资源不存在。"})
+        subdir, filename = parts
+        spec = _STATIC_ASSET_SPECS.get(subdir)
+        if spec is None:
+            return json_response(404, {"error": "静态资源不存在。"})
+        ext, content_type = spec
+        if not filename or filename.startswith(".") or len(filename) <= len(ext) or not filename.endswith(ext):
+            return json_response(404, {"error": "静态资源不存在。"})
+        try:
+            root = self._ui_static_dir.resolve(strict=True)
+        except OSError:
+            return json_response(404, {"error": "静态资源不存在。"})
+        subdir_path = root / subdir
+        candidate = subdir_path / filename
+        if subdir_path.is_symlink() or candidate.is_symlink():
+            return json_response(404, {"error": "静态资源不存在。"})
+        try:
+            resolved = candidate.resolve(strict=True)
+        except OSError:
+            return json_response(404, {"error": "静态资源不存在。"})
+        if not resolved.is_relative_to(root):
+            return json_response(404, {"error": "静态资源不存在。"})
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(resolved, flags)
+        except OSError:
+            return json_response(404, {"error": "静态资源不存在。"})
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                return json_response(404, {"error": "静态资源不存在。"})
+            with os.fdopen(fd, "rb") as fp:
+                fd = -1
+                payload = fp.read()
+        except OSError:
+            return json_response(404, {"error": "静态资源不存在。"})
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        return Response(
+            content=payload,
+            status_code=200,
+            media_type=None,
+            headers={
+                "Content-Type": content_type,
+                "X-Content-Type-Options": "nosniff",
+                "Cache-Control": "no-cache",
+            },
+        )
 
     # 免认证健康检查接口（供容器 HEALTHCHECK 与本地探针使用，不暴露任何用户数据）
     async def handle_health(self, request: Request) -> Response:
