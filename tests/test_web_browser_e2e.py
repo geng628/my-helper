@@ -444,7 +444,13 @@ async def test_playwright_long_history_pagination_virtualization_and_mobile_draw
             await expect(mobile.locator("#mobileMask")).to_have_class("mobile-mask open")
             assert await mobile.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth + 1")
 
-            await mobile.locator("#mobileMask").click(position={"x": 360, "y": 420})
+            await mobile.click("#btnCollapseLeft")
+            await expect(mobile.locator("#leftRail")).not_to_have_class("left-rail mobile-open")
+            await expect(mobile.locator("#mobileMask")).not_to_have_class("mobile-mask open")
+
+            await mobile.click("#btnExpandLeft")
+            await expect(mobile.locator("#leftRail")).to_have_class("left-rail mobile-open")
+            await mobile.keyboard.press("Escape")
             await expect(mobile.locator("#leftRail")).not_to_have_class("left-rail mobile-open")
             await expect(mobile.locator("#mobileMask")).not_to_have_class("mobile-mask open")
             m_audit.assert_clean()

@@ -23,7 +23,7 @@
 
 1. **零构建原生模块化 Web UI 与 Playwright / Node ESM 测试重构（[ADR 0005](decisions/0005-zero-build-modular-web-ui.md)）**：
    - 将 9,679 行 `scripts/web_ui.html` 拆为 [scripts/web_ui/](../scripts/web_ui/)（1 HTML + 9 CSS + 18 无环 ES Modules，全量 `<= 466` 行、0 循环、0 外链 CDN）并删旧单体；后端新增受限只读 `/static/*`（仅放行 `css/*.css`、`js/*.js`，双层拒穿越与 `O_NOFOLLOW` 拒软链）。
-   - dev 组引入 `playwright`（运行期 4 依赖与 Docker `--no-dev` 不变），以 453 行 Playwright 4 大旅程替换 3,362 行手写 CDP E2E，以 Node 原生 ESM（[test_web_ui_modules.py](../tests/test_web_ui_modules.py)）替换 536 行 `vm` 假 DOM 与前端正则抓取，前端源码抓取棘轮归零（`19 → 11`），测试提速至 `59.95s`。
+   - dev 组引入 `playwright`（运行期 4 依赖与 Docker `--no-dev` 不变），以 459 行 Playwright 4 大旅程替换 3,362 行手写 CDP E2E，以 Node 原生 ESM（[test_web_ui_modules.py](../tests/test_web_ui_modules.py)）替换 536 行 `vm` 假 DOM 与前端正则抓取，前端源码抓取棘轮归零（`19 → 11`），测试提速至 `59.95s`。
 2. **测试套件瘦身、共享底座与单遍 `pytest-cov` 提速（净减 >1,200 行，`172.4s → 73.6s`）**：
    - 切单遍 `pytest-cov`（`>= 85%`），沉淀共享 [tests/_fakes.py](../tests/_fakes.py) 与 [tests/_harness.py](../tests/_harness.py)，清理历史冗余与竞态阻塞。
 3. **`WebChannel` 零行为变更模块化拆分（11 个职责内聚模块，均 `<= 473` 行）**：

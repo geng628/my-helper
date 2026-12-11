@@ -1,3 +1,6 @@
+import { formatTraceTime } from "./format.js";
+import { state } from "./state.js";
+
 export function isSafeWatchHref(rawUrl) {
   const url = String(rawUrl || "").trim();
   if (!url || url.length > 2048) return false;

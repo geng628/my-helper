@@ -360,6 +360,18 @@ assert.deepEqual(
   { preset: "ollama", api_key: "", model: "qwen2.5:7b", base_url: "" }
 );
 
+// 3b) watch_render.js：默认参数 state.watchInstructionsDirty 与 formatWatchEventTime 回退 formatTraceTime
+const wr = await imp("watch_render.js"), { state: appState } = await imp("state.js");
+appState.watchInstructionsDirty = false;
+assert.equal(wr.shouldOverwriteWatchInput({}), true);
+appState.watchInstructionsDirty = true;
+assert.equal(wr.shouldOverwriteWatchInput({}), false);
+appState.watchInstructionsDirty = false;
+assert.equal(wr.formatWatchEventTime("2026-12-11T09:15:00Z"), "12-11 09:15");
+assert.equal(wr.formatWatchEventTime("12:34:56"), fmt.formatTraceTime("12:34:56"));
+assert.equal(wr.shiftIsoDate("2026-12-11", -1), "2026-12-10");
+assert(wr.isSafeWatchHref("https://example.com/feed.xml") && !wr.isSafeWatchHref("javascript:alert(1)"));
+
 // 4) 极简 DOM stub 验证 message_parts.js、stream_messages.js 与 model_quick.js 零 innerHTML 安全渲染
 function makeEl(tag) {
   return {
