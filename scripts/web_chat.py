@@ -16,8 +16,8 @@ if str(REPO_ROOT) not in sys.path:
 from personal_assistant.assistant.app import AssistantApp, build_app
 from personal_assistant.assistant.channels.telegram import TelegramChannel
 from personal_assistant.assistant.channels.telegram_config import load_telegram_config
-from personal_assistant.assistant.channels.web import (
-    WebChannel,
+from personal_assistant.assistant.channels.web import WebChannel
+from personal_assistant.assistant.channels.web_security import (
     _parse_bind_host,
     _resolve_public_port,
     _warn_if_non_loopback,
