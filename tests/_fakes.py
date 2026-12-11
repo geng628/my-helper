@@ -8,21 +8,8 @@ import time
 from collections.abc import AsyncIterator, Callable, Sequence
 
 from personal_assistant.ai import (
-    AssistantMessage,
-    AssistantMessageEvent,
-    Context,
-    StreamDone,
-    StreamError,
-    StreamOptions,
-    StreamStart,
-    TextBlock,
-    TextDelta,
-    TextEnd,
-    TextStart,
-    TokenUsage,
-    ToolCall,
-    ToolCallEnd,
-    ToolCallStart,
+    AssistantMessage, AssistantMessageEvent, Context, StreamDone, StreamError, StreamOptions, StreamStart,
+    TextBlock, TextDelta, TextEnd, TextStart, TokenUsage, ToolCall, ToolCallEnd, ToolCallStart,
 )
 from personal_assistant.assistant.telegram_client import TELEGRAM_MAX_MESSAGE_LEN
 from tests._harness import parse_multipart_body
@@ -36,15 +23,8 @@ ScriptedItem = (
 )
 
 _HTTP_REASONS: dict[int, str] = {
-    200: "OK",
-    302: "Found",
-    400: "Bad Request",
-    401: "Unauthorized",
-    403: "Forbidden",
-    404: "Not Found",
-    429: "Too Many Requests",
-    500: "Internal Server Error",
-    503: "Service Unavailable",
+    200: "OK", 302: "Found", 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden",
+    404: "Not Found", 429: "Too Many Requests", 500: "Internal Server Error", 503: "Service Unavailable",
 }
 
 
@@ -70,11 +50,7 @@ class ScriptedModelClient:
         self.contexts: list[Context] = []
         self.last_usage: TokenUsage | None = None
 
-    def _next_reply(
-        self,
-        context: Context,
-        options: StreamOptions | None,
-    ) -> tuple[AssistantMessage, TokenUsage | None]:
+    def _next_reply(self, context: Context, options: StreamOptions | None) -> tuple[AssistantMessage, TokenUsage | None]:
         if self._responses:
             item = self._responses.pop(0)
         elif self._default_reply is not None:
@@ -95,16 +71,11 @@ class ScriptedModelClient:
         first, second = item
         if isinstance(first, AssistantMessage):
             return first, (second if isinstance(second, TokenUsage) else self._default_usage)
-        text = str(first)
-        calls = list(second) if second else []
+        text, calls = str(first), list(second) if second else []
         blocks = ([TextBlock(text=text)] if text else []) + calls
         return AssistantMessage(blocks=tuple(blocks), stop_reason="toolUse" if calls else "stop"), self._default_usage
 
-    async def stream(
-        self,
-        context: Context,
-        options: StreamOptions | None = None,
-    ) -> AsyncIterator[AssistantMessageEvent]:
+    async def stream(self, context: Context, options: StreamOptions | None = None) -> AsyncIterator[AssistantMessageEvent]:
         self.contexts.append(context)
         self.calls += 1
         self.started_event.set()
@@ -129,11 +100,7 @@ class ScriptedModelClient:
                 yield ToolCallEnd(content_index=idx, tool_call=call)
         yield StreamDone(reason="toolUse" if reply.tool_calls else "stop", message=reply, usage=usage)
 
-    async def complete(
-        self,
-        context: Context,
-        options: StreamOptions | None = None,
-    ) -> AssistantMessage:
+    async def complete(self, context: Context, options: StreamOptions | None = None) -> AssistantMessage:
         self.contexts.append(context)
         self.calls += 1
         self.started_event.set()
@@ -336,12 +303,35 @@ class AsyncMockTelegramServer:
             writer, 200, {"ok": True, "result": {"message_id": len(self.sent_messages), "text": payload.get("text", "")}}
         )
 
-    async def _handle_get_updates(self, payload: dict[str, object], writer: asyncio.StreamWriter) -> None:
+    async def _wait_event_or_eof(self, reader: asyncio.StreamReader, event: asyncio.Event, timeout: float) -> bool:
+        if reader.at_eof():
+            return True
+        ev_task, eof_task = asyncio.create_task(event.wait()), asyncio.create_task(reader.read(1))
+        try:
+            done, pending = await asyncio.wait({ev_task, eof_task}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+            for t in pending:
+                t.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            if eof_task in done:
+                try:
+                    return eof_task.result() == b""
+                except BaseException:
+                    return True
+            return False
+        finally:
+            for t in (ev_task, eof_task):
+                if not t.done():
+                    t.cancel()
+                    with contextlib.suppress(BaseException):
+                        await t
+
+    async def _handle_get_updates(self, payload: dict[str, object], reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         self.get_updates_calls += 1
         self.get_updates_entered.set()
         if self.block_get_updates_event is not None:
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(self.block_get_updates_event.wait(), timeout=15.0)
+            if await self._wait_event_or_eof(reader, self.block_get_updates_event, 15.0):
+                return
             return await self._write_json(writer, 200, {"ok": True, "result": []})
         offset = int(str(payload.get("offset") or 0))
         raw_timeout = payload.get("timeout")
@@ -359,8 +349,10 @@ class AsyncMockTelegramServer:
             if remaining <= 0.0:
                 break
             self._notify_event.clear()
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(self._notify_event.wait(), timeout=remaining)
+            if await self._wait_event_or_eof(reader, self._notify_event, remaining):
+                return
+        if reader.at_eof():
+            return
         await self._write_json(writer, 200, {"ok": True, "result": due})
 
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -418,7 +410,7 @@ class AsyncMockTelegramServer:
                     {"ok": True, "result": {"id": self.bot_id, "is_bot": True, "username": self.username, "first_name": self.first_name}},
                 )
             if method == "getUpdates":
-                return await self._handle_get_updates(payload, writer)
+                return await self._handle_get_updates(payload, reader, writer)
             if method == "getFile":
                 self.get_file_calls += 1
                 fid = str(payload.get("file_id") or "")
