@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -25,98 +25,17 @@ from personal_assistant.ai import (
     StreamDone,
     StreamError,
     StreamOptions,
-    StreamStart,
     TextBlock,
     TextDelta,
-    TextEnd,
-    TextStart,
     ThinkingBlock,
     ThinkingDelta,
-    ThinkingEnd,
-    ThinkingStart,
     TokenUsage,
     ToolCall,
-    ToolCallEnd,
-    ToolCallStart,
     ToolSchema,
     UserMessage,
 )
-
-
-# 将预设 SSE 行列表包装为异步行迭代器，供流式翻译器单测复用
-async def _aiter_lines(lines: list[str]) -> AsyncIterator[str]:
-    for line in lines:
-        yield line
-
-
-# 通用脚本化纯异步测试模型（实现 ModelInvoker）：支持逐轮事件列表、静态 AssistantMessage 与动态回调
-class ScriptedStreamLLM:
-    # 保存逐轮剧本或动态生成回调
-    def __init__(
-        self,
-        turns: list[list[AssistantMessageEvent] | AssistantMessage]
-        | Callable[["ScriptedStreamLLM", Context], AssistantMessage],
-    ) -> None:
-        self._turns = turns if callable(turns) else list(turns)
-        self.last_usage: TokenUsage | None = None
-
-    # 将静态 AssistantMessage 异步展开为规范流式事件序列
-    async def _emit_message(self, msg: AssistantMessage) -> AsyncIterator[AssistantMessageEvent]:
-        self.last_usage = msg.usage if msg.usage is not None else self.last_usage
-        yield StreamStart(partial=AssistantMessage())
-        for idx, block in enumerate(msg.blocks):
-            if isinstance(block, TextBlock):
-                yield TextStart(content_index=idx, partial=AssistantMessage())
-                yield TextDelta(content_index=idx, text=block.text, partial=msg)
-                yield TextEnd(content_index=idx, text=block.text, partial=msg)
-            elif isinstance(block, ToolCall):
-                yield ToolCallStart(content_index=idx, call_id=block.id, name=block.name, partial=msg)
-                yield ToolCallEnd(content_index=idx, tool_call=block, partial=msg)
-        reason = "toolUse" if msg.tool_calls else "stop"
-        yield StreamDone(
-            reason=reason,
-            message=msg,
-            usage=msg.usage if msg.usage is not None else self.last_usage,
-        )
-
-    # 异步回放逐轮流式事件序列；静态 AssistantMessage 或回调自动包装为事件流
-    async def stream(
-        self,
-        context: Context,
-        options: StreamOptions | None = None,
-    ) -> AsyncIterator[AssistantMessageEvent]:
-        del options
-        if callable(self._turns):
-            msg = self._turns(self, context)
-            async for ev in self._emit_message(msg):
-                yield ev
-            return
-        item = self._turns.pop(0)
-        if isinstance(item, list):
-            for ev in item:
-                if isinstance(ev, StreamDone):
-                    self.last_usage = ev.usage
-                yield ev
-            return
-        async for ev in self._emit_message(item):
-            yield ev
-
-    # 异步消费一轮调用并返回 AssistantMessage
-    async def complete(
-        self,
-        context: Context,
-        options: StreamOptions | None = None,
-    ) -> AssistantMessage:
-        async for ev in self.stream(context, options):
-            if isinstance(ev, StreamError):
-                raise RuntimeError(ev.error_message)
-            if isinstance(ev, StreamDone):
-                return ev.message
-        raise AssertionError("ScriptedStreamLLM did not emit StreamDone")
-
-    # 异步关闭空实现
-    async def aclose(self) -> None:
-        return None
+from tests._fakes import ScriptedModelClient as ScriptedStreamLLM, aiter_lines as _aiter_lines
+from tests._harness import open_web_runtime
 
 
 # 测试 OpenAICompletionsProvider.stream 异步解析多帧 SSE 文本、计算 ttft/latency 并由 TrackingModelClient 单次记账
@@ -226,51 +145,15 @@ async def test_openai_sse_tool_calls_400_fallback_and_midstream_error() -> None:
 async def test_iter_react_emits_slim_typed_events() -> None:
     from personal_assistant.agent import Tool, ToolRegistry, ToolStart, ToolStep, TurnEnd, iter_react
 
-    # 纯异步脚本化模型桩：逐轮异步弹出预设事件流
-    class _AsyncEventLLM:
-        last_usage: TokenUsage | None = None
-
-        # 初始化逐轮事件序列
-        def __init__(self, turns: list[list[AssistantMessageEvent]]) -> None:
-            self._turns = list(turns)
-
-        # 异步逐条吐出当前轮事件
-        async def stream(
-            self,
-            context: Context,
-            options: StreamOptions | None = None,
-        ) -> AsyncIterator[AssistantMessageEvent]:
-            del context, options
-            for ev in self._turns.pop(0):
-                if isinstance(ev, StreamDone):
-                    self.last_usage = ev.usage
-                yield ev
-
-        # 异步完成占位
-        async def complete(
-            self,
-            context: Context,
-            options: StreamOptions | None = None,
-        ) -> AssistantMessage:
-            raise NotImplementedError
-
-        # 异步关闭句柄
-        async def aclose(self) -> None:
-            return None
-
     observed_before_exec: list[object] = []
     streamed_events: list[object] = []
 
-    # 在工具执行瞬间快照已产出事件，验证 ToolStart 必先于工具执行、ToolStep 必在之后
     def double_handler(n: str) -> str:
         observed_before_exec.extend(streamed_events)
         return str(int(n) * 2)
 
     step1_msg = AssistantMessage(
-        blocks=(
-            ThinkingBlock(text="先调用翻倍工具"),
-            ToolCall(id="t1", name="double", arguments='{"n": "21"}'),
-        ),
+        blocks=(ThinkingBlock(text="先调用翻倍工具"), ToolCall(id="t1", name="double", arguments='{"n": "21"}')),
         stop_reason="toolUse",
         usage=TokenUsage(prompt_tokens=50, cached_tokens=20, completion_tokens=10),
     )
@@ -279,7 +162,7 @@ async def test_iter_react_emits_slim_typed_events() -> None:
         stop_reason="stop",
         usage=TokenUsage(prompt_tokens=80, cached_tokens=50, completion_tokens=6),
     )
-    llm = _AsyncEventLLM(
+    llm = ScriptedStreamLLM(
         [
             [
                 ThinkingDelta(content_index=0, text="先调用翻倍工具"),
@@ -426,19 +309,18 @@ async def test_assistant_app_stream_chat_and_observer_fault_isolation(tmp_path: 
         def snapshot(self, *, session_key: str | None = None) -> dict[str, object]:
             raise RuntimeError("snapshot crashed")
 
-    # 区分主对话与后台沉淀调用返回预设中立回复
-    def dynamic_reply(self: ScriptedStreamLLM, ctx: Context) -> AssistantMessage:
+    def dynamic_reply(ctx: Context, _opts: StreamOptions | None) -> AssistantMessage:
         if "后台记忆整理器" in ctx.system_prompt:
-            usage = TokenUsage(prompt_tokens=90, cached_tokens=30, completion_tokens=20)
-            self.last_usage = usage
             return AssistantMessage.from_text(
                 json.dumps({"memories": []}, ensure_ascii=False),
                 stop_reason="stop",
-                usage=usage,
+                usage=TokenUsage(prompt_tokens=90, cached_tokens=30, completion_tokens=20),
             )
-        usage = TokenUsage(prompt_tokens=40, cached_tokens=0, completion_tokens=5)
-        self.last_usage = usage
-        return AssistantMessage.from_text("收到啦！", stop_reason="stop", usage=usage)
+        return AssistantMessage.from_text(
+            "收到啦！",
+            stop_reason="stop",
+            usage=TokenUsage(prompt_tokens=40, cached_tokens=0, completion_tokens=5),
+        )
 
     rec, broken = RecordingObserver(), BrokenObserver()
     assert isinstance(rec, ObserverProtocol) and isinstance(broken, ObserverProtocol)
@@ -486,24 +368,12 @@ async def test_web_chat_sse_stream_endpoint_end_to_end(tmp_path: Path) -> None:
     for idx, (test_llm, body, expected_status) in enumerate(
         [(llm, b'{"message": "   "}', 400), (NoopModelClient(), b'{"message": "hi"}', 503)]
     ):
-        err_app = await AssistantApp.create(data_root=tmp_path / f"err_{idx}", llm=test_llm)
-        err_rt = AssistantRuntime(err_app, start_scheduler=False, start_watchman=False)
-        err_web = WebChannel(err_rt, host="127.0.0.1", port=0)
-        err_rt.register_channel(err_web)
-        async with err_rt:
+        async with open_web_runtime(tmp_path / f"err_{idx}", llm=test_llm, port=0, serve_http=True) as (_, err_web):
             async with httpx.AsyncClient(base_url=err_web.base_url, trust_env=False, timeout=5.0) as client:
-                resp = await client.post(
-                    "/api/chat/stream",
-                    content=body,
-                    headers={"Content-Type": "application/json"},
-                )
+                resp = await client.post("/api/chat/stream", content=body, headers={"Content-Type": "application/json"})
                 assert resp.status_code == expected_status
 
-    app = await AssistantApp.create(data_root=tmp_path / "web_data", llm=llm)
-    runtime = AssistantRuntime(app, start_scheduler=False, start_watchman=False)
-    web = WebChannel(runtime, host="127.0.0.1", port=0)
-    runtime.register_channel(web)
-    async with runtime:
+    async with open_web_runtime(tmp_path / "web_data", llm=llm, port=0, serve_http=True) as (_, web):
         async with httpx.AsyncClient(base_url=web.base_url, trust_env=False, timeout=10.0) as client:
             async with client.stream(
                 "POST",
@@ -956,47 +826,18 @@ def test_cli_main_closes_app_and_handles_repl_error(
 
     closed_cli: list[bool] = []
 
-    flaky_contexts: list[Context] = []
+    flaky_llm = ScriptedStreamLLM([RuntimeError("network timeout simulated")], default_reply="恢复正常答复")
 
-    # 首次调用抛错、后续调用正常返回文本并记录输入 Context 的纯异步测试模型
-    class _FlakyCliLLM:
-        last_usage = None
-
-        # 初始化调用计数
-        def __init__(self) -> None:
-            self.calls = 0
-
-        # 首次模拟网络超时异常，后续流式产出正常回复
-        async def stream(
-            self,
-            context: Context,
-            options: StreamOptions | None = None,
-        ) -> AsyncIterator[AssistantMessageEvent]:
-            del options
-            flaky_contexts.append(context)
-            self.calls += 1
-            if self.calls == 1:
-                raise RuntimeError("network timeout simulated")
-            msg = AssistantMessage.from_text("恢复正常答复", stop_reason="stop")
-            yield TextDelta(content_index=0, text="恢复正常答复", partial=msg)
-            yield StreamDone(reason="stop", message=msg)
-
-        # 兼容异步资源释放协议
-        async def aclose(self) -> None:
-            return None
-
-    # 构造注入故障模型并追踪 aclose() 调用的真实异步 AssistantApp
     async def _fake_build_app(**_kw: object) -> AssistantApp:
         app = await AssistantApp.create(
             data_root=tmp_path / "cli_main_data",
             project_root=tmp_path,
-            llm=_FlakyCliLLM(),
+            llm=flaky_llm,
             auto_consolidate=False,
             auto_compact=False,
         )
         orig_aclose = app.aclose
 
-        # 追踪关闭动作并透传原始异步释放
         async def _tracked_aclose() -> None:
             closed_cli.append(True)
             await orig_aclose()
@@ -1015,10 +856,10 @@ def test_cli_main_closes_app_and_handles_repl_error(
     assert "已开启全新空白对话（历史聊天记录已保留，不会再带入当前上下文）。" in captured
     assert "本轮请求出错：network timeout simulated" in captured
     assert "助手> 恢复正常答复" in captured
-    assert len(flaky_contexts) == 3
-    assert len(flaky_contexts[-1].messages) == 1
-    assert "开启全新话题" in str(getattr(flaky_contexts[-1].messages[0], "content", ""))
-    assert "再来一次" not in str(getattr(flaky_contexts[-1].messages[0], "content", ""))
+    assert len(flaky_llm.contexts) == 3
+    assert len(flaky_llm.contexts[-1].messages) == 1
+    assert "开启全新话题" in str(getattr(flaky_llm.contexts[-1].messages[0], "content", ""))
+    assert "再来一次" not in str(getattr(flaky_llm.contexts[-1].messages[0], "content", ""))
 
 
 # 验证 CLIChannel 协议归属、主动提醒投递与未授权会话故障关闭拒收、NoopModelClient 提示及停机回收

@@ -13,26 +13,17 @@ import pytest
 
 from personal_assistant.ai import (
     AssistantMessage,
-    AssistantMessageEvent,
     CacheMonitor,
     Context,
     NoopModelClient,
-    StreamDone,
     StreamError,
     StreamOptions,
-    StreamStart,
-    TextBlock,
-    TextDelta,
-    TextEnd,
-    TextStart,
     TokenUsage,
     ToolCall,
-    ToolCallEnd,
-    ToolCallStart,
 )
 from personal_assistant.assistant.app import AssistantApp
 from personal_assistant.assistant.background_turn import BackgroundTurnResult, PushedMessage
-from personal_assistant.assistant.events import EventBus, StateChanged, WatchSignal
+from personal_assistant.assistant.events import StateChanged, WatchSignal
 from personal_assistant.assistant.watch_store import WatchEventDraft, WatchStore
 from personal_assistant.assistant.watchman import (
     WatchmanEngine,
@@ -41,77 +32,14 @@ from personal_assistant.assistant.watchman import (
     is_quiet_hour,
     parse_watchman_decisions,
 )
-from personal_assistant.shared.primitives import SHANGHAI_TZ
+from tests._fakes import ScriptedModelClient
+from tests._harness import shanghai_dt as _sh
+
+_WATCH_USAGE = TokenUsage(prompt_tokens=50, completion_tokens=20)
 
 
-# 构造北京时间固定测试时刻辅助函数
-def _sh(year: int, month: int, day: int, hour: int, minute: int, second: int = 0) -> datetime:
-    return datetime(year, month, day, hour, minute, second, tzinfo=SHANGHAI_TZ)
-
-
-# 确定性脚本化异步假模型：按序返回文本/工具调用或模拟流式错误，并录制全部入参 Context
-class _ScriptedWatchLLM:
-    last_usage: TokenUsage | None = None
-
-    # 初始化待回放结果列表（支持纯文本、工具调用或异常/流错误）
-    def __init__(self, responses: list[object]) -> None:
-        self._responses = list(responses)
-        self.contexts: list[Context] = []
-
-    # 异步流式产出预设事件并校验入参
-    async def stream(
-        self,
-        context: Context,
-        options: StreamOptions | None = None,
-    ) -> AsyncIterator[AssistantMessageEvent]:
-        del options
-        self.contexts.append(context)
-        item = self._responses.pop(0) if self._responses else "[]"
-        if isinstance(item, Exception):
-            raise item
-        if isinstance(item, StreamError):
-            yield item
-            return
-        if isinstance(item, tuple):
-            text, calls = item
-            yield StreamStart()
-            if text:
-                yield TextStart(content_index=0)
-                yield TextDelta(content_index=0, text=text)
-                yield TextEnd(content_index=0, text=text)
-            for idx, call in enumerate(calls):
-                yield ToolCallStart(content_index=idx, call_id=call.id, name=call.name)
-                yield ToolCallEnd(content_index=idx, tool_call=call)
-            blocks = ([TextBlock(text=text)] if text else []) + list(calls)
-            yield StreamDone(
-                message=AssistantMessage(blocks=tuple(blocks)),
-                reason="toolUse" if calls else "stop",
-                usage=TokenUsage(prompt_tokens=60, completion_tokens=15),
-            )
-            return
-        text_val = str(item)
-        yield StreamStart()
-        yield TextStart(content_index=0)
-        yield TextDelta(content_index=0, text=text_val)
-        yield TextEnd(content_index=0, text=text_val)
-        yield StreamDone(
-            message=AssistantMessage.from_text(text_val),
-            reason="stop",
-            usage=TokenUsage(prompt_tokens=50, completion_tokens=20),
-        )
-
-    # 异步完整回复占位
-    async def complete(
-        self,
-        context: Context,
-        options: StreamOptions | None = None,
-    ) -> AssistantMessage:
-        del context, options
-        return AssistantMessage.from_text("[]", stop_reason="stop")
-
-    # 异步关闭假模型（无资源可释放）
-    async def aclose(self) -> None:
-        return None
+def _watch_llm(responses: list[object]) -> ScriptedModelClient:
+    return ScriptedModelClient(responses, default_reply="[]", default_usage=_WATCH_USAGE)
 
 
 # 验证静默时段边界、策略校验与严格 JSON 决策解析（支持 ```json 围栏，拒绝缺项/重复/未知 ID/非法 action）
@@ -166,7 +94,7 @@ async def test_watchman_readonly_fail_cursor_quiet_hours_wake_cap_and_busy_defer
     clock = {"now": _sh(2026, 12, 5, 10, 0)}
     delivered: list[str] = []
 
-    main_llm = _ScriptedWatchLLM(
+    main_llm = _watch_llm(
         [
             # 第 1 次唤醒主助手：显式调用 push_message 送达用户
             ("", [ToolCall(id="p1", name="push_message", arguments=json.dumps({"text": "你的论文提醒到了！"}))]),
@@ -176,7 +104,7 @@ async def test_watchman_readonly_fail_cursor_quiet_hours_wake_cap_and_busy_defer
             ("复盘结束", []),
         ]
     )
-    watch_llm = _ScriptedWatchLLM(
+    watch_llm = _watch_llm(
         [
             # 第 1 轮：返回非法 JSON -> 必须记日志且游标绝不前进（PRO-005）
             "胡言乱语非 JSON",
@@ -205,7 +133,7 @@ async def test_watchman_readonly_fail_cursor_quiet_hours_wake_cap_and_busy_defer
         watch_llm=watch_llm,
         auto_consolidate=False,
         auto_compact=False,
-        today_fn=lambda: clock["now"].date(),
+        now_fn=lambda: clock["now"],
     )
     try:
         app.watch_store.ensure_workspace()
@@ -229,19 +157,12 @@ async def test_watchman_readonly_fail_cursor_quiet_hours_wake_cap_and_busy_defer
         app.bus.subscribe(WatchSignal, lambda ev: bus_signals.append(ev))
         app.bus.subscribe(StateChanged, lambda ev: bus_states.append(ev))
 
-        engine = WatchmanEngine(
-            store=app.watch_store,
-            watch_llm=lambda: app.watch_llm,
-            memory=app.memory,
-            state=app.state,
-            cache_monitor=app.cache_monitor,
+        engine = WatchmanEngine.for_app(
+            app,
             target_chat_id=lambda: "telegram:777",
             is_busy=lambda cid: busy_override["on"] or app.is_session_busy(cid),
             deliver=lambda _cid, text: delivered.append(text),
-            run_background_turn=app.run_background_turn,
             policy=WatchmanPolicy(max_wakes_per_day=1, quiet_start_hour=23, quiet_end_hour=8, daily_review_time="21:30"),
-            now_fn=lambda: clock["now"],
-            bus=app.bus,
         )
 
         # 0) 主会话忙碌时零 LLM 调用直接让位
@@ -322,7 +243,7 @@ async def test_watchman_readonly_fail_cursor_quiet_hours_wake_cap_and_busy_defer
         assert noop_out.status == "failed" and app.watch_store.event_cursor == 5
 
         # 原生 CancelledError 穿透值班流且绝不前进游标，以及关闭每日复盘（daily_review_time=""）语义校验
-        app.watch_llm = _ScriptedWatchLLM(
+        app.watch_llm = _watch_llm(
             [
                 StreamError(
                     reason="aborted",
@@ -339,7 +260,7 @@ async def test_watchman_readonly_fail_cursor_quiet_hours_wake_cap_and_busy_defer
 
         # 提交状态盘失败时，WatchStore 单锁原子回滚刚写入的 inbox.md，防止重试重复追加同一待看项
         inbox_before = app.watch_store.read_inbox()
-        app.watch_llm = _ScriptedWatchLLM(
+        app.watch_llm = _watch_llm(
             [json.dumps([{"id": "evt-000006", "action": "inbox", "reason": "提交将失败"}], ensure_ascii=False)]
         )
         # 模拟状态落盘阶段磁盘满故障（直接检验 WatchStore.commit_watch_batch 锁内回滚）
@@ -356,7 +277,7 @@ async def test_watchman_readonly_fail_cursor_quiet_hours_wake_cap_and_busy_defer
         # 验证静默唤醒（pushed=0）、已推后末步流异常不重推、以及唤醒前 inbox 软链接预检零刷屏
         clock["now"] = _sh(2026, 12, 7, 10, 0)
         engine.policy = WatchmanPolicy(max_wakes_per_day=5, quiet_start_hour=23, quiet_end_hour=8, daily_review_time="21:30")
-        app.watch_llm = _ScriptedWatchLLM(
+        app.watch_llm = _watch_llm(
             [
                 json.dumps([{"id": "evt-000006", "action": "wake", "reason": "静默评估"}], ensure_ascii=False),
                 json.dumps([{"id": "evt-000007", "action": "wake", "reason": "推后异常防重推"}], ensure_ascii=False),
@@ -370,7 +291,7 @@ async def test_watchman_readonly_fail_cursor_quiet_hours_wake_cap_and_busy_defer
             ]
         )
         # a) 静默唤醒：pushed == 0 仍消耗 1 次唤醒配额并推进游标
-        silent_main = _ScriptedWatchLLM([("经核对无需打扰用户", [])])
+        silent_main = _watch_llm([("经核对无需打扰用户", [])])
         app.llm = silent_main
         silent_out = await engine.tick()
         assert silent_out.status == "ok" and silent_out.waked == 1 and silent_out.pushed == 0
@@ -380,7 +301,7 @@ async def test_watchman_readonly_fail_cursor_quiet_hours_wake_cap_and_busy_defer
         # b) 第 1 步已成功 push_message，第 2 步上游断流抛异常：必须仍提交游标与唤醒配额防止无限重推刷屏
         app.watch_store.emit(WatchEventDraft(source="rss:hn", title="半程断流事件"), now=clock["now"])
         delivered_before = len(delivered)
-        app.llm = _ScriptedWatchLLM(
+        app.llm = _watch_llm(
             [
                 ("", [ToolCall(id="p-mid", name="push_message", arguments=json.dumps({"text": "半程已送达提醒"}))]),
                 RuntimeError("step 2 upstream 502"),
@@ -417,17 +338,17 @@ async def test_watchman_readonly_fail_cursor_quiet_hours_wake_cap_and_busy_defer
 async def test_watch_daemon_run_once_collector_failure_log_and_graceful_stop(tmp_path: Path) -> None:
     now = _sh(2026, 12, 5, 14, 0)
     delivered: list[str] = []
-    watch_llm = _ScriptedWatchLLM(
+    watch_llm = _watch_llm(
         [json.dumps([{"id": "evt-000001", "action": "inbox", "reason": "记入待看"}], ensure_ascii=False)]
     )
     app = await AssistantApp.create(
         data_root=tmp_path / "data",
         project_root=tmp_path,
-        llm=_ScriptedWatchLLM([]),
+        llm=_watch_llm([]),
         watch_llm=watch_llm,
         auto_consolidate=False,
         auto_compact=False,
-        today_fn=lambda: now.date(),
+        now_fn=lambda: now,
     )
     try:
         app.watch_store.ensure_workspace()
@@ -438,18 +359,7 @@ async def test_watch_daemon_run_once_collector_failure_log_and_graceful_stop(tmp
         # 放一个坏 feeds.json 验证采集失败也会落盘到今日值班日志（PRO-001/PRO-005）
         (app.watch_store.sources_dir / "feeds.json").write_text("{corrupt", encoding="utf-8")
 
-        engine = WatchmanEngine(
-            store=app.watch_store,
-            watch_llm=lambda: app.watch_llm,
-            memory=app.memory,
-            state=app.state,
-            cache_monitor=app.cache_monitor,
-            target_chat_id="telegram:777",
-            is_busy=app.is_session_busy,
-            deliver=lambda _cid, text: delivered.append(text),
-            run_background_turn=app.run_background_turn,
-            now_fn=lambda: now,
-        )
+        engine = WatchmanEngine.for_app(app, target_chat_id="telegram:777", deliver=lambda _cid, text: delivered.append(text))
         service = WatchmanService(engine, poll_interval=0.03, log_stream=io.StringIO())
         tick_res, rev_res = await service.run_once(now=now)
         assert tick_res.status == "ok" and tick_res.inboxed == 1
@@ -477,10 +387,10 @@ async def test_watchman_320_step_shadow_oracle_difftest(tmp_path: Path) -> None:
     app = await AssistantApp.create(
         data_root=tmp_path / "data",
         project_root=tmp_path,
-        llm=_ScriptedWatchLLM([]),
+        llm=_watch_llm([]),
         auto_consolidate=False,
         auto_compact=False,
-        today_fn=lambda: clock["now"].date(),
+        now_fn=lambda: clock["now"],
     )
     policy = WatchmanPolicy(max_wakes_per_day=3, quiet_start_hour=23, quiet_end_hour=8, daily_review_time="21:30")
 
@@ -490,37 +400,14 @@ async def test_watchman_320_step_shadow_oracle_difftest(tmp_path: Path) -> None:
     planned_actions: dict[str, str] = {}
     bg_wake_calls = 0
 
-    # 动态值班异步假模型：严格按照 planned_actions 输出决策 JSON（或按开关模拟故障）
-    class _OracleDrivenWatchLLM:
-        last_usage = None
-
-        # 异步流式返回当前批次决策或模拟错误
-        async def stream(self, context: Context, options: StreamOptions | None = None) -> AsyncIterator[AssistantMessageEvent]:
-            del options
-            assert context.tools == ()
-            if flaky_watch["fail"]:
-                yield StreamError(reason="error", error_message="watch llm 503")
-                return
-            blob = context.messages[0].content
-            # 从输入事件段抽取待评判的 evt-NNNNNN 编号列表
-            ids = [
-                ln.split("id:", 1)[1].strip()
-                for ln in blob.splitlines()
-                if ln.strip().startswith("- id:")
-            ]
-            items = [{"id": eid, "action": planned_actions[eid], "reason": f"oracle-{planned_actions[eid]}"} for eid in ids]
-            text = json.dumps({"decisions": items}, ensure_ascii=False)
-            yield StreamStart()
-            yield StreamDone(message=AssistantMessage.from_text(text), reason="stop")
-
-        # 异步完整回复占位
-        async def complete(self, context: Context, options: StreamOptions | None = None) -> AssistantMessage:
-            del context, options
-            return AssistantMessage.from_text("[]", stop_reason="stop")
-
-        # 异步关闭假模型（无资源可释放）
-        async def aclose(self) -> None:
-            return None
+    def _oracle_responder(context: Context, _options: StreamOptions | None) -> object:
+        assert context.tools == ()
+        if flaky_watch["fail"]:
+            return StreamError(reason="error", error_message="watch llm 503")
+        blob = context.messages[0].content
+        ids = [ln.split("id:", 1)[1].strip() for ln in blob.splitlines() if ln.strip().startswith("- id:")]
+        items = [{"id": eid, "action": planned_actions[eid], "reason": f"oracle-{planned_actions[eid]}"} for eid in ids]
+        return json.dumps({"decisions": items}, ensure_ascii=False)
 
     # 模拟隔离后台唤醒与复盘回合
     def _fake_bg(prompt: str, **kwargs: object) -> BackgroundTurnResult:
@@ -545,20 +432,16 @@ async def test_watchman_320_step_shadow_oracle_difftest(tmp_path: Path) -> None:
             pushed_messages=(PushedMessage(text="ok", message_id=1, created_at=clock["now"].isoformat()),),
         )
 
-    # 基于指定 WatchStore 实例构造共用假模型与策略的值班引擎（支持重启重载验证）
     def _make_engine(st: WatchStore) -> WatchmanEngine:
-        return WatchmanEngine(
+        return WatchmanEngine.for_app(
+            app,
             store=st,
-            watch_llm=_OracleDrivenWatchLLM(),
-            memory=app.memory,
-            state=app.state,
+            watch_llm=ScriptedModelClient(_oracle_responder),
             cache_monitor=CacheMonitor(),
             target_chat_id="telegram:777",
             is_busy=lambda _cid: busy_flag["on"],
-            deliver=lambda _cid, _t: None,
             run_background_turn=_fake_bg,
             policy=policy,
-            now_fn=lambda: clock["now"],
         )
 
     engine = _make_engine(store)
@@ -690,7 +573,7 @@ async def test_watchman_post_delivery_oserror_and_daily_review_idempotency(
         data_root=tmp_path / "data",
         auto_consolidate=False,
         auto_compact=False,
-        today_fn=lambda: clock["now"].date(),
+        now_fn=lambda: clock["now"],
     )
     store = app.watch_store
     store.ensure_workspace()
@@ -724,7 +607,7 @@ async def test_watchman_post_delivery_oserror_and_daily_review_idempotency(
             pushed_messages=(PushedMessage(text="紧急告警推送", message_id=1, created_at=clock["now"].isoformat()),),
         )
 
-    watch_llm = _ScriptedWatchLLM(
+    watch_llm = _watch_llm(
         [
             json.dumps(
                 [
@@ -735,17 +618,15 @@ async def test_watchman_post_delivery_oserror_and_daily_review_idempotency(
             )
         ]
     )
-    engine = WatchmanEngine(
+    engine = WatchmanEngine.for_app(
+        app,
         store=store,
         watch_llm=watch_llm,
-        memory=app.memory,
-        state=app.state,
         cache_monitor=CacheMonitor(),
         target_chat_id="telegram:777",
         is_busy=lambda _cid: False,
         deliver=lambda _cid, text: delivered_msgs.append(text),
         run_background_turn=_bg_wake_then_break_inbox,
-        now_fn=lambda: clock["now"],
     )
     try:
         out_dir = await engine.tick(now=clock["now"])
@@ -763,7 +644,7 @@ async def test_watchman_post_delivery_oserror_and_daily_review_idempotency(
         # 2) 纯 wake 批次真实送达后若 watch_state.json 磁盘满（OSError）：不崩溃且内存游标防重推，磁盘恢复后自动补齐落盘
         ev3 = store.emit(WatchEventDraft(source="rss:tech", title="第二次关键告警"), now=clock["now"])
         assert ev3 is not None
-        engine._watch_llm_source = _ScriptedWatchLLM(
+        engine._watch_llm_source = _watch_llm(
             [json.dumps([{"id": ev3.id, "action": "wake", "reason": "紧急"}], ensure_ascii=False)]
         )
 
@@ -851,7 +732,7 @@ async def test_watchman_post_delivery_oserror_and_daily_review_idempotency(
         # 4) 唤醒与每日复盘若已真实外发（delivered > 0）后又触发 busy_deferred_push（且 pushed_messages=()），绝不让位重推
         ev4 = store.emit(WatchEventDraft(source="rss:tech", title="部分推送后撞忙告警"), now=clock["now"])
         assert ev4 is not None
-        engine._watch_llm_source = _ScriptedWatchLLM(
+        engine._watch_llm_source = _watch_llm(
             [json.dumps([{"id": ev4.id, "action": "wake", "reason": "紧急"}], ensure_ascii=False)]
         )
         busy_wake_pushes: list[str] = []

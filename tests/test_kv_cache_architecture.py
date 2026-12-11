@@ -23,48 +23,11 @@ from personal_assistant.ai import (
 )
 
 
-# 异步录制型测试模型（实现纯异步 ModelInvoker）：保存每轮收到的 Context 与 StreamOptions 并按剧本回放事件
-class _AsyncOptionsRecordingLLM:
-    # 初始化预设回复序列并记录每次请求上下文与选项
-    def __init__(self, replies: list[AssistantMessage]) -> None:
-        self._replies = list(replies)
-        self.requests: list[Context] = []
-        self.options_seen: list[StreamOptions | None] = []
-        self.last_usage: TokenUsage | None = None
+from tests._fakes import ScriptedModelClient
 
-    # 弹出下一条预设回复（列表耗尽时返回简单兜底文本）
-    def _next_reply(self) -> AssistantMessage:
-        if self._replies:
-            return self._replies.pop(0)
-        return AssistantMessage.from_text("收到", stop_reason="stop")
 
-    # 异步记录上下文与选项并以流式 StreamDone 返回
-    async def stream(
-        self,
-        context: Context,
-        options: StreamOptions | None = None,
-    ) -> AsyncIterator[AssistantMessageEvent]:
-        self.requests.append(context)
-        self.options_seen.append(options)
-        msg = self._next_reply()
-        self.last_usage = msg.usage
-        reason = "toolUse" if msg.tool_calls else "stop"
-        yield StreamDone(reason=reason, message=msg, usage=msg.usage)
-
-    # 异步完成封装
-    async def complete(
-        self,
-        context: Context,
-        options: StreamOptions | None = None,
-    ) -> AssistantMessage:
-        async for ev in self.stream(context, options):
-            if isinstance(ev, StreamDone):
-                return ev.message
-        raise AssertionError("未收到 StreamDone")
-
-    # 异步关闭句柄
-    async def aclose(self) -> None:
-        return None
+def _AsyncOptionsRecordingLLM(replies: list[AssistantMessage]) -> ScriptedModelClient:
+    return ScriptedModelClient(replies, default_reply="收到", emit_lifecycle_events=False)
 
 
 # 验收 1：CacheMonitor 精准归因 tools / system / message[0]:user 失配、统计上下文构成，且 TrackingModelClient 优先遵循 options.session_id

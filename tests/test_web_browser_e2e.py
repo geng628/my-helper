@@ -129,14 +129,6 @@ async def _open_browser_page(
             await browser.close()
 
 
-def _clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    for key in (
-        "LLM_MODE", "LLM_API_KEY", "TELEGRAM_BOT_TOKEN", "TELEGRAM_ALLOWED_CHAT_ID",
-        "MY_HELPER_WEB_TOKEN", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy",
-    ):
-        monkeypatch.delenv(key, raising=False)
-
-
 def _write_models_dsl(
     data_root: Path,
     base_url: str,
@@ -161,11 +153,7 @@ def _write_models_dsl(
 
 
 # 旅程 1：一次性 #t= 自动登录清 hash -> 思维链 + 工具调用 + send_file 出站附件下载卡片 -> 刷新保留历史与卡片
-async def test_playwright_login_streaming_thinking_tool_send_file_and_reload(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _clean_env(monkeypatch)
+async def test_playwright_login_streaming_thinking_tool_send_file_and_reload(tmp_path: Path) -> None:
     call_count = 0
 
     def _respond(_payload: dict[str, object]) -> Response:
@@ -241,11 +229,7 @@ async def test_playwright_login_streaming_thinking_tool_send_file_and_reload(
 
 
 # 旅程 2：底部模型胶囊热切 + 设置弹窗纯网页无 Telegram Token 保存值班参数 -> 刷新后均持久化生效
-async def test_playwright_model_quick_switch_and_web_only_watchman_settings_persist(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _clean_env(monkeypatch)
+async def test_playwright_model_quick_switch_and_web_only_watchman_settings_persist(tmp_path: Path) -> None:
     mock_llm = MockOpenAISSEServer("sk-e2e-alpha", lambda _p: Response(openai_text_sse("ok"), media_type="text/event-stream"))
     llm_base = await mock_llm.start()
 
@@ -304,11 +288,7 @@ async def test_playwright_model_quick_switch_and_web_only_watchman_settings_pers
 
 
 # 旅程 3：右侧工作台三 Tab（值班 / 记忆 / 用量）切换 + SSE 实时 Toast 与主动推送 + 主题切换刷新持久化
-async def test_playwright_workbench_3_tabs_sse_live_updates_and_theme_persist(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _clean_env(monkeypatch)
+async def test_playwright_workbench_3_tabs_sse_live_updates_and_theme_persist(tmp_path: Path) -> None:
     mock_llm = MockOpenAISSEServer("sk-e2e-alpha", lambda _p: Response(openai_text_sse("收到"), media_type="text/event-stream"))
     llm_base = await mock_llm.start()
 
@@ -394,11 +374,7 @@ async def test_playwright_workbench_3_tabs_sse_live_updates_and_theme_persist(
 
 
 # 旅程 4：68 条长会话分页加载与虚拟化滚动 + 390x844 移动抽屉无横向溢出
-async def test_playwright_long_history_pagination_virtualization_and_mobile_drawer(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _clean_env(monkeypatch)
+async def test_playwright_long_history_pagination_virtualization_and_mobile_drawer(tmp_path: Path) -> None:
     mock_llm = MockOpenAISSEServer("sk-e2e-alpha", lambda _p: Response(openai_text_sse("ok"), media_type="text/event-stream"))
     llm_base = await mock_llm.start()
     data_root = tmp_path / "data"

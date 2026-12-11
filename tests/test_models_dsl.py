@@ -143,15 +143,7 @@ def test_models_dsl_reports_precise_syntax_and_semantic_errors() -> None:
 
 
 # 测试直写明文密钥端到端零环境变量运行、落盘 JSON 自动 chmod 600 与回退 models.json
-async def test_tools_config_compiles_models_dsl_chmod_600_and_builds_llm(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # 清空环境变量，验证用户完全不配 .env 也能靠 models.dsl 直接运行
-    monkeypatch.delenv("LLM_MODE", raising=False)
-    monkeypatch.delenv("LLM_API_KEY", raising=False)
-    monkeypatch.delenv("LLM_BASE_URL", raising=False)
-    monkeypatch.delenv("LLM_MODEL", raising=False)
-
+async def test_tools_config_compiles_models_dsl_chmod_600_and_builds_llm(tmp_path: Path) -> None:
     cfg_dir = tmp_path / "config"
     cfg_dir.mkdir()
     tools_json = cfg_dir / "tools.json"
@@ -262,10 +254,7 @@ async def test_system_owned_leak_prevention_gitignore_and_tool_sandboxes(tmp_pat
 
 
 # 测试极简一行预设语法（含 anthropic/gemini/reasoner/中英文别名/免密钥 ollama）与自动生成配置
-async def test_models_dsl_one_line_preset_sugar_and_auto_generation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("LLM_MODE", raising=False)
-    monkeypatch.delenv("LLM_API_KEY", raising=False)
-
+async def test_models_dsl_one_line_preset_sugar_and_auto_generation(tmp_path: Path) -> None:
     compiler = PluginManager.from_entries(["plugins"], REPO_ROOT).compilers["models_dsl"]
     dsl = """
     # 非程序员极简写法：一行自动补全网址、默认模型、api 协议与 temperature
@@ -488,10 +477,6 @@ def test_models_config_and_dsl_support_consolidator_slot() -> None:
 async def test_tools_config_and_app_dual_model_consolidator_slot_and_reload(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.delenv("LLM_MODE", raising=False)
-    monkeypatch.delenv("LLM_API_KEY", raising=False)
-    monkeypatch.delenv("LLM_CONSOLIDATOR_MODEL", raising=False)
-
     cfg_dir = tmp_path / "config"
     cfg_dir.mkdir()
     tools_json = cfg_dir / "tools.json"
@@ -638,31 +623,9 @@ async def test_tools_config_and_app_dual_model_consolidator_slot_and_reload(
         await app_override.aclose()
 
     # 6. 显式注入 llm= Mock（且未传 consolidator_model）时，绝不穿透读取宿主 models.dsl 或 LLM_CONSOLIDATOR_MODEL
-    class _FixedLLM:
-        last_usage: TokenUsage | None = None
+    from tests._fakes import ScriptedModelClient
 
-        # 异步流式返回固定应答
-        async def stream(
-            self,
-            context: Context,
-            options: StreamOptions | None = None,
-        ) -> AsyncIterator[AssistantMessageEvent]:
-            del context, options
-            yield StreamDone(reason="stop", message=AssistantMessage.from_text("fixed", stop_reason="stop"))
-
-        # 异步返回固定应答
-        async def complete(
-            self,
-            context: Context,
-            options: StreamOptions | None = None,
-        ) -> AssistantMessage:
-            del context, options
-            return AssistantMessage.from_text("fixed", stop_reason="stop")
-
-        # 异步关闭空实现
-        async def aclose(self) -> None:
-            return None
-
+    _FixedLLM = lambda: ScriptedModelClient(default_reply="fixed", emit_lifecycle_events=False)
     fixed_main = _FixedLLM()
     monkeypatch.setenv("LLM_CONSOLIDATOR_MODEL", "deepseek")
     app_mock_iso = await AssistantApp.create(
@@ -863,7 +826,6 @@ async def test_user_config_dir_separation_readonly_tools_json_perms_and_symlink_
     os.chmod(cfg_dir, 0o555)
     try:
         # 1) 未设置 MY_HELPER_USER_CONFIG 时保持向后兼容默认指向 config_path.parent
-        monkeypatch.delenv("MY_HELPER_USER_CONFIG", raising=False)
         host_app = await build_app(
             data_root=data_dir,
             config_root=cfg_dir,

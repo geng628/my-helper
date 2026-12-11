@@ -4,26 +4,24 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import errno
+import io
 import json
 import os
 import signal
-import socket
 import sys
-import threading
 import time
-from collections.abc import AsyncIterator, Iterator
-from contextlib import closing
+from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
-from typing import Any
 
 import httpx
 import pytest
 
-from personal_assistant.agent import ToolRegistry, iter_react, run_react, tool
+from personal_assistant.agent import ToolRegistry, ToolUpdate, ToolUpdateCallback, iter_react, run_react, tool
 from personal_assistant.ai import (
     AnthropicMessagesProvider,
     ApiProviderRegistry,
     AssistantMessage,
+    AssistantMessageEvent,
     CacheMonitor,
     Context,
     GoogleGenAIProvider,
@@ -32,7 +30,6 @@ from personal_assistant.ai import (
     OpenAICompletionsProvider,
     OpenAIReasoningProvider,
     StreamDone,
-    StreamError,
     StreamOptions,
     StreamStart,
     TextDelta,
@@ -42,17 +39,24 @@ from personal_assistant.ai import (
     UserMessage,
     complete,
 )
-from personal_assistant.ai.providers import http as http_mod
-from personal_assistant.ai.providers.http import AsyncProviderHttpClient, ProviderHttpStatusError
+from personal_assistant.ai.providers.http import AsyncProviderHttpClient
+from personal_assistant.assistant.app import AssistantApp
+from personal_assistant.assistant.channels import ChannelAdapter
+from personal_assistant.assistant.channels.cli import CLIChannel
+from personal_assistant.assistant.events import BaseEvent, TurnAbortRequested, TurnError
+from personal_assistant.assistant.mailbox import TurnAbortedError
+from personal_assistant.assistant.runtime import AssistantRuntime
+from personal_assistant.assistant.turn_guard import GuardedTurnLLM
 from personal_assistant.shared import net_http as net_http_mod
 from plugins.telemetry import TelemetryObserver
 from plugins.tools import shell_tools, web_tools
+from tests._fakes import ScriptedModelClient
+from tests._harness import open_web_runtime, wait_until
 
 
 # 异步检查指定 OS PID 是否已彻底退出（ESRCH 表示进程已不存在，杜绝孤儿/孙进程残留）
 async def _pid_is_dead(pid: int, *, timeout: float = 3.0) -> bool:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
+    def _gone() -> bool:
         try:
             os.kill(pid, 0)
         except ProcessLookupError:
@@ -60,93 +64,93 @@ async def _pid_is_dead(pid: int, *, timeout: float = 3.0) -> bool:
         except PermissionError:
             return False
         except OSError as exc:
-            if exc.errno == errno.ESRCH:
-                return True
-            return False
-        await asyncio.sleep(0.03)
-    return False
+            return exc.errno == errno.ESRCH
+        return False
+
+    return await wait_until(_gone, timeout=timeout, interval=0.03)
 
 
 # 启动纯异步一次性本地挂起 TCP 服务端（用于确定性模拟 TTFB 挂起或 SSE 中途挂起，不依赖外网与线程）
-async def _start_async_stalling_server(
+@contextlib.asynccontextmanager
+async def _stalling_server(
     *,
     send_before_stall: bytes = b"",
     on_connected: asyncio.Event | None = None,
-) -> tuple[int, asyncio.AbstractServer, asyncio.Event]:
+) -> AsyncIterator[int]:
     release = asyncio.Event()
 
-    # 接受单条连接、消费请求头、按需发送半截字节后异步挂起直至释放
     async def _handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
-            try:
+            with contextlib.suppress(TimeoutError, ConnectionError, OSError):
                 await asyncio.wait_for(reader.read(4096), timeout=2.0)
-            except (TimeoutError, ConnectionError, OSError):
-                pass
             if send_before_stall:
-                try:
+                with contextlib.suppress(ConnectionError, OSError):
                     writer.write(send_before_stall)
                     await writer.drain()
-                except (ConnectionError, OSError):
-                    pass
             if on_connected is not None:
                 on_connected.set()
-            try:
+            with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(release.wait(), timeout=10.0)
-            except TimeoutError:
-                pass
         finally:
             writer.close()
-            try:
+            with contextlib.suppress(OSError):
                 await writer.wait_closed()
-            except OSError:
-                pass
 
     server = await asyncio.start_server(_handle, "127.0.0.1", 0)
-    port = int(server.sockets[0].getsockname()[1])
-    return port, server, release
+    try:
+        yield int(server.sockets[0].getsockname()[1])
+    finally:
+        release.set()
+        server.close()
+        await server.wait_closed()
 
 
-# 启动一次性线程版挂起 TCP 服务端（仅保留供尚未迁移至纯异步的 Layer 3 SIGINT 契约测试使用）
-def _start_stalling_tcp_server(
-    *,
-    send_before_stall: bytes = b"",
-    on_connected: threading.Event | None = None,
-    release: threading.Event | None = None,
-) -> tuple[int, threading.Thread, threading.Event]:
-    srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    srv_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    srv_sock.bind(("127.0.0.1", 0))
-    port = int(srv_sock.getsockname()[1])
-    srv_sock.listen(4)
-    srv_sock.settimeout(5.0)
-    stop_event = release or threading.Event()
+# 可配置挂起型异步模型桩：统一覆盖进入挂起、忽略首次取消与按消息区分事件信号
+class _StallingLLM:
+    last_usage = None
 
-    # 接受单条连接、消费请求头、按需发送半截字节后阻塞等待释放信号
-    def _serve() -> None:
-        try:
-            conn, _ = srv_sock.accept()
-            with conn:
-                conn.settimeout(2.0)
-                try:
-                    conn.recv(4096)
-                except OSError:
-                    pass
-                if send_before_stall:
-                    try:
-                        conn.sendall(send_before_stall)
-                    except OSError:
-                        pass
-                if on_connected is not None:
-                    on_connected.set()
-                stop_event.wait(timeout=5.0)
-        except OSError:
-            pass
-        finally:
-            srv_sock.close()
+    def __init__(
+        self,
+        *,
+        on_enter: asyncio.Event | None = None,
+        prefix_events: Sequence[AssistantMessageEvent] = (),
+        swallow_first_cancel: bool = False,
+        release: asyncio.Event | None = None,
+        on_context: object = None,
+    ) -> None:
+        self._on_enter = on_enter
+        self._prefix = tuple(prefix_events)
+        self._swallow = swallow_first_cancel
+        self._release = release
+        self._on_context = on_context
 
-    thread = threading.Thread(target=_serve, daemon=True)
-    thread.start()
-    return port, thread, stop_event
+    async def stream(
+        self,
+        context: Context,
+        options: StreamOptions | None = None,
+    ) -> AsyncIterator[AssistantMessageEvent]:
+        del options
+        for ev in self._prefix:
+            yield ev
+        if callable(self._on_context):
+            self._on_context(context)
+        if self._on_enter is not None:
+            self._on_enter.set()
+        if self._swallow and self._release is not None:
+            try:
+                await self._release.wait()
+            except asyncio.CancelledError:
+                await self._release.wait()
+                raise
+        else:
+            await asyncio.sleep(30.0)
+        yield StreamDone(reason="stop", message=AssistantMessage.from_text("never"))
+
+    async def complete(self, context: Context, options: StreamOptions | None = None) -> AssistantMessage:
+        raise NotImplementedError
+
+    async def aclose(self) -> None:
+        return None
 
 
 # 测试 1：原生 asyncio.Task.cancel() 与 contextlib.aclosing 确定性清理语义（零 AbortSignal / 零线程）
@@ -225,36 +229,30 @@ async def test_http_transport_cancels_retry_backoff_and_blocking_socket_immediat
 
     # 2b) 真实异步 TCP 服务端接收请求后永不发响应头（TTFB 挂起），取消后应立刻中断
     ttfb_connected = asyncio.Event()
-    ttfb_port, ttfb_srv, ttfb_release = await _start_async_stalling_server(on_connected=ttfb_connected)
-    async with AsyncProviderHttpClient(trust_env=False) as client_ttfb:
-        # 消费挂起 TTFB 流以验证 task.cancel 毫秒级退出
-        async def _consume_ttfb() -> list[str]:
-            out: list[str] = []
-            async with contextlib.aclosing(
-                client_ttfb.post_stream(
-                    f"http://127.0.0.1:{ttfb_port}/v1/chat/completions",
-                    {"messages": []},
-                    {},
-                    max_retries=0,
-                )
-            ) as stream:
-                async for line in stream:
-                    out.append(line)
-            return out
+    async with _stalling_server(on_connected=ttfb_connected) as ttfb_port:
+        async with AsyncProviderHttpClient(trust_env=False) as client_ttfb:
+            async def _consume_ttfb() -> list[str]:
+                out: list[str] = []
+                async with contextlib.aclosing(
+                    client_ttfb.post_stream(
+                        f"http://127.0.0.1:{ttfb_port}/v1/chat/completions",
+                        {"messages": []},
+                        {},
+                        max_retries=0,
+                    )
+                ) as stream:
+                    async for line in stream:
+                        out.append(line)
+                return out
 
-        t0 = time.monotonic()
-        task_ttfb = asyncio.create_task(_consume_ttfb())
-        try:
+            t0 = time.monotonic()
+            task_ttfb = asyncio.create_task(_consume_ttfb())
             await asyncio.wait_for(ttfb_connected.wait(), timeout=2.0)
             await asyncio.sleep(0.02)
             task_ttfb.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task_ttfb
-        finally:
-            ttfb_release.set()
-            ttfb_srv.close()
-            await ttfb_srv.wait_closed()
-        assert (time.monotonic() - t0) < 0.8
+            assert (time.monotonic() - t0) < 0.8
 
     # 2c) 真实异步 TCP 服务端发送首帧 SSE 后挂起：读完首帧后取消应在 <0.8s 立即穿透
     sse_head = (
@@ -263,40 +261,33 @@ async def test_http_transport_cancels_retry_backoff_and_blocking_socket_immediat
         b"Connection: close\r\n\r\n"
         b'data: {"choices":[{"delta":{"content":"hello"}}]}\n\n'
     )
-    sse_port, sse_srv, sse_release = await _start_async_stalling_server(send_before_stall=sse_head)
     first_frame_read = asyncio.Event()
     received: list[str] = []
+    async with _stalling_server(send_before_stall=sse_head) as sse_port:
+        async with AsyncProviderHttpClient(trust_env=False) as client_sse:
+            async def _consume_sse() -> None:
+                async with contextlib.aclosing(
+                    client_sse.post_stream(
+                        f"http://127.0.0.1:{sse_port}/v1/chat/completions",
+                        {"messages": []},
+                        {},
+                        max_retries=0,
+                    )
+                ) as stream:
+                    async for line in stream:
+                        received.append(line)
+                        if "hello" in line:
+                            first_frame_read.set()
 
-    async with AsyncProviderHttpClient(trust_env=False) as client_sse:
-        # 逐行消费 SSE 并在收到首帧后挂起等待取消
-        async def _consume_sse() -> None:
-            async with contextlib.aclosing(
-                client_sse.post_stream(
-                    f"http://127.0.0.1:{sse_port}/v1/chat/completions",
-                    {"messages": []},
-                    {},
-                    max_retries=0,
-                )
-            ) as stream:
-                async for line in stream:
-                    received.append(line)
-                    if "hello" in line:
-                        first_frame_read.set()
-
-        t0 = time.monotonic()
-        task_sse = asyncio.create_task(_consume_sse())
-        try:
+            t0 = time.monotonic()
+            task_sse = asyncio.create_task(_consume_sse())
             await asyncio.wait_for(first_frame_read.wait(), timeout=2.0)
             await asyncio.sleep(0.03)
             task_sse.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task_sse
-        finally:
-            sse_release.set()
-            sse_srv.close()
-            await sse_srv.wait_closed()
-        assert any("hello" in line for line in received)
-        assert (time.monotonic() - t0) < 0.8
+            assert any("hello" in line for line in received)
+            assert (time.monotonic() - t0) < 0.8
 
     # 2d) AsyncProviderHttpClient 绝不能吞掉 KeyboardInterrupt 等 BaseException
     def _raise_kb(_request: httpx.Request) -> httpx.Response:
@@ -459,41 +450,22 @@ async def test_react_loop_native_cancellation_parallel_batch_and_queued_tasks() 
         write_called = True
         return f"wrote:{x}"
 
-    # 固定返回 [r1, r2, r3, r4, write_barrier] 的单轮纯异步模型桩
-    class _ToolBatchLLM:
-        last_usage = None
-
-        # 初始化调用计数
-        def __init__(self) -> None:
-            self.calls = 0
-
-        # 异步产出 4 个并发只读工具加 1 个写路障
-        async def stream(self, context: Context, options: StreamOptions | None = None) -> AsyncIterator[Any]:
-            del context, options
-            self.calls += 1
-            msg = AssistantMessage(
-                blocks=(
-                    ToolCall(id="c1", name="slow_read", arguments='{"tag":"r1"}'),
-                    ToolCall(id="c2", name="slow_read", arguments='{"tag":"r2"}'),
-                    ToolCall(id="c3", name="slow_read", arguments='{"tag":"r3"}'),
-                    ToolCall(id="c4", name="slow_read", arguments='{"tag":"r4"}'),
-                    ToolCall(id="c5", name="write_barrier", arguments='{"x":"1"}'),
-                ),
-                stop_reason="toolUse",
-            )
-            yield StreamDone(reason="toolUse", message=msg)
-
-        # 异步占位
-        async def complete(self, context: Context, options: StreamOptions | None = None) -> AssistantMessage:
-            raise NotImplementedError
-
+    batch_msg = AssistantMessage(
+        blocks=(
+            ToolCall(id="c1", name="slow_read", arguments='{"tag":"r1"}'),
+            ToolCall(id="c2", name="slow_read", arguments='{"tag":"r2"}'),
+            ToolCall(id="c3", name="slow_read", arguments='{"tag":"r3"}'),
+            ToolCall(id="c4", name="slow_read", arguments='{"tag":"r4"}'),
+            ToolCall(id="c5", name="write_barrier", arguments='{"x":"1"}'),
+        ),
+        stop_reason="toolUse",
+    )
     registry = ToolRegistry(slow_read.__agent_tool__, write_barrier.__agent_tool__)
 
     # 4a) 并发批上限 2：r1/r2 同时进入后取消 task，r3/r4 与 write_barrier 绝不启动，caller_ctx 零变异
     caller_ctx: dict[str, object] = {"custom": "keep"}
-    llm = _ToolBatchLLM()
+    llm = ScriptedModelClient([batch_msg], emit_lifecycle_events=False)
 
-    # 驱动 iter_react 直至被取消
     async def _drive_react() -> None:
         async with contextlib.aclosing(
             iter_react(
@@ -529,7 +501,7 @@ async def test_react_loop_native_cancellation_parallel_batch_and_queued_tasks() 
     two_running.clear()
     run_task = asyncio.create_task(
         run_react(
-            _ToolBatchLLM(),
+            ScriptedModelClient([batch_msg], emit_lifecycle_events=False),
             Context(messages=(UserMessage("go"),)),
             registry,
             max_parallel_tools=2,
@@ -576,36 +548,16 @@ async def test_react_parallel_batch_structured_cancellation_mode_a_and_b(tmp_pat
         res = await shell_mgr.start_command(cmd, cwd=tmp_path, yield_time_ms=15000, hard_timeout_s=15.0)
         return res.output
 
-    # 返回单轮并行工具调用的模型桩
-    class _ParallelCancelLLM:
-        last_usage = None
-
-        # 绑定待发出的工具调用列表
-        def __init__(self, calls: tuple[ToolCall, ...]) -> None:
-            self._calls = calls
-
-        # 异步产出指定并发工具批次
-        async def stream(self, context: Context, options: StreamOptions | None = None) -> AsyncIterator[Any]:
-            del context, options
-            yield StreamDone(
-                reason="toolUse",
-                message=AssistantMessage(blocks=self._calls, stop_reason="toolUse"),
-            )
-
-        # 异步占位
-        async def complete(self, context: Context, options: StreamOptions | None = None) -> AssistantMessage:
-            raise NotImplementedError
+    def _batch_llm(*calls: ToolCall) -> ScriptedModelClient:
+        return ScriptedModelClient([AssistantMessage(blocks=calls, stop_reason="toolUse")], emit_lifecycle_events=False)
 
     reg_a = ToolRegistry(async_teardown_tool.__agent_tool__, parallel_shell.__agent_tool__)
-    llm_a = _ParallelCancelLLM(
-        (
-            ToolCall(id="a1", name="async_teardown_tool", arguments='{"tag":"a1"}'),
-            ToolCall(id="a2", name="async_teardown_tool", arguments='{"tag":"a2"}'),
-            ToolCall(id="a3", name="parallel_shell", arguments='{"pid_name":"mode_a_pids.txt"}'),
-        )
+    llm_a = _batch_llm(
+        ToolCall(id="a1", name="async_teardown_tool", arguments='{"tag":"a1"}'),
+        ToolCall(id="a2", name="async_teardown_tool", arguments='{"tag":"a2"}'),
+        ToolCall(id="a3", name="parallel_shell", arguments='{"pid_name":"mode_a_pids.txt"}'),
     )
 
-    # 驱动 Mode A iter_react 流直至被取消
     async def _drive_a() -> None:
         async with contextlib.aclosing(
             iter_react(llm_a, Context(messages=(UserMessage("mode-a"),)), reg_a, max_parallel_tools=4)
@@ -615,12 +567,11 @@ async def test_react_parallel_batch_structured_cancellation_mode_a_and_b(tmp_pat
 
     task_a = asyncio.create_task(_drive_a())
     await asyncio.wait_for(a_all_started.wait(), timeout=2.0)
-    deadline = time.monotonic() + 3.0
-    while (
-        not mode_a_pid_file.exists() or len(mode_a_pid_file.read_text(encoding="utf-8").strip().split()) < 2
-    ) and time.monotonic() < deadline:
-        await asyncio.sleep(0.02)
-    assert mode_a_pid_file.is_file()
+    assert await wait_until(
+        lambda: mode_a_pid_file.exists() and len(mode_a_pid_file.read_text(encoding="utf-8").strip().split()) >= 2,
+        timeout=3.0,
+        interval=0.02,
+    )
     a_parent_pid, a_child_pid = (int(x) for x in mode_a_pid_file.read_text(encoding="utf-8").strip().split())
 
     t0 = time.monotonic()
@@ -669,11 +620,9 @@ async def test_react_parallel_batch_structured_cancellation_mode_a_and_b(tmp_pat
             b_sibling_cleaned = True
 
     reg_b = ToolRegistry(cancel_raiser.__agent_tool__, sibling_shell.__agent_tool__)
-    llm_b = _ParallelCancelLLM(
-        (
-            ToolCall(id="b1", name="cancel_raiser", arguments="{}"),
-            ToolCall(id="b2", name="sibling_shell", arguments="{}"),
-        )
+    llm_b = _batch_llm(
+        ToolCall(id="b1", name="cancel_raiser", arguments="{}"),
+        ToolCall(id="b2", name="sibling_shell", arguments="{}"),
     )
 
     t1 = time.monotonic()
@@ -693,8 +642,6 @@ async def test_react_parallel_batch_structured_cancellation_mode_a_and_b(tmp_pat
     await shell_mgr.aclose()
 
     # Mode A2：aclosing() 在并行批发出首条 ToolUpdate 后立刻提前 break，所有同伴的异步 finally 必须完整收尾且零悬挂任务
-    from personal_assistant.agent import ToolUpdate, ToolUpdateCallback
-
     a2_cleaned: set[str] = set()
     a2_both_started = asyncio.Event()
     a2_started: set[str] = set()
@@ -716,11 +663,9 @@ async def test_react_parallel_batch_structured_cancellation_mode_a_and_b(tmp_pat
             a2_cleaned.add(tag)
 
     reg_a2 = ToolRegistry(parallel_update_and_wait.__agent_tool__)
-    llm_a2 = _ParallelCancelLLM(
-        (
-            ToolCall(id="u1", name="parallel_update_and_wait", arguments='{"tag":"u1"}'),
-            ToolCall(id="u2", name="parallel_update_and_wait", arguments='{"tag":"u2"}'),
-        )
+    llm_a2 = _batch_llm(
+        ToolCall(id="u1", name="parallel_update_and_wait", arguments='{"tag":"u1"}'),
+        ToolCall(id="u2", name="parallel_update_and_wait", arguments='{"tag":"u2"}'),
     )
     async with contextlib.aclosing(
         iter_react(llm_a2, Context(messages=(UserMessage("mode-a2"),)), reg_a2, max_parallel_tools=2)
@@ -764,10 +709,7 @@ async def test_shell_and_web_tools_honor_native_cancellation_and_clean_up(
                 hard_timeout_s=15.0,
             )
         )
-        deadline = time.monotonic() + 3.0
-        while not pid_file.exists() and time.monotonic() < deadline:
-            await asyncio.sleep(0.02)
-        assert pid_file.is_file()
+        assert await wait_until(pid_file.exists, timeout=3.0, interval=0.02)
         sub_pid = int(pid_file.read_text(encoding="utf-8").strip())
         t0 = time.monotonic()
         sh_task.cancel()
@@ -786,9 +728,7 @@ async def test_shell_and_web_tools_honor_native_cancellation_and_clean_up(
             run_in_background=True,
         )
         assert bg_res.execution_id is not None
-        deadline = time.monotonic() + 3.0
-        while not bg_pid_file.exists() and time.monotonic() < deadline:
-            await asyncio.sleep(0.02)
+        assert await wait_until(bg_pid_file.exists, timeout=3.0, interval=0.02)
         bg_pid = int(bg_pid_file.read_text(encoding="utf-8").strip())
 
         read_task = asyncio.create_task(mgr.read_output(bg_res.execution_id, wait_seconds=10.0))
@@ -804,37 +744,27 @@ async def test_shell_and_web_tools_honor_native_cancellation_and_clean_up(
 
     # 5d) web_tools：阻塞抓页套接字被原生 task.cancel() 在 <0.8s 内打断并重抛 CancelledError
     web_connected = asyncio.Event()
-    web_port, web_srv, web_release = await _start_async_stalling_server(on_connected=web_connected)
+    async with _stalling_server(on_connected=web_connected) as web_port:
+        async def _fake_async_resolve(url: str, **_kwargs: object) -> tuple[str, str, int, str]:
+            return url, "example.test", web_port, "127.0.0.1"
 
-    # 将测试 URL 指向本地挂起服务端以验证底层异步连接取消打断
-    async def _fake_async_resolve(url: str, **_kwargs: object) -> tuple[str, str, int, str]:
-        return url, "example.test", web_port, "127.0.0.1"
-
-    monkeypatch.setattr(net_http_mod, "async_resolve_and_validate_public_url", _fake_async_resolve)
-
-    t0 = time.monotonic()
-    web_task = asyncio.create_task(
-        web_tools.execute_fetch_webpage(
-            f"http://example.test:{web_port}/slow",
-            web_tools.WebPolicy(timeout=15.0),
-        )
-    )
-    try:
-        await asyncio.wait_for(web_connected.wait(), timeout=2.0)
-        await asyncio.sleep(0.02)
-        web_task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await web_task
-    finally:
-        web_release.set()
-        web_srv.close()
-        await web_srv.wait_closed()
-        monkeypatch.undo()
-    assert (time.monotonic() - t0) < 0.8
+        with monkeypatch.context() as mp:
+            mp.setattr(net_http_mod, "async_resolve_and_validate_public_url", _fake_async_resolve)
+            t0 = time.monotonic()
+            web_task = asyncio.create_task(
+                web_tools.execute_fetch_webpage(
+                    f"http://example.test:{web_port}/slow",
+                    web_tools.WebPolicy(timeout=15.0),
+                )
+            )
+            await asyncio.wait_for(web_connected.wait(), timeout=2.0)
+            await asyncio.sleep(0.02)
+            web_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await web_task
+            assert (time.monotonic() - t0) < 0.8
 
     # 5e) web_search 在 DDG 请求期间被取消时，绝不能吞掉 CancelledError 去回退查 Bing RSS
-    monkeypatch.delenv("TAVILY_API_KEY", raising=False)
-    monkeypatch.delenv("BRAVE_API_KEY", raising=False)
     search_urls: list[str] = []
     ddg_started = asyncio.Event()
 
@@ -864,10 +794,6 @@ async def test_shell_and_web_tools_honor_native_cancellation_and_clean_up(
 
 # 测试 6（Layer 3，Phase 3C 纯异步）：AssistantApp.abort_turn 与任务取消回滚 facts、零写 SQLite、清遥测并即释邮箱
 async def test_app_abort_turn_rolls_back_facts_telemetry_and_releases_lock_plus_cli(tmp_path: Path) -> None:
-    from personal_assistant.assistant.app import AssistantApp
-    from personal_assistant.assistant.mailbox import TurnAbortedError
-    from personal_assistant.assistant.turn_guard import GuardedTurnLLM
-
     round2_entered = asyncio.Event()
     round2_cancelled = asyncio.Event()
 
@@ -875,11 +801,9 @@ async def test_app_abort_turn_rolls_back_facts_telemetry_and_releases_lock_plus_
     class _BlockingAppLLM:
         last_usage = None
 
-        # 初始化回合计数
         def __init__(self) -> None:
             self.calls = 0
 
-        # 异步模拟先写暂存事实再挂起等待取消的多步流
         async def stream(self, context: Context, options: StreamOptions | None = None) -> AsyncIterator[object]:
             del context, options
             self.calls += 1
@@ -909,11 +833,9 @@ async def test_app_abort_turn_rolls_back_facts_telemetry_and_releases_lock_plus_
             yield TextEnd(content_index=0, text="恢复后正常回复", partial=reply)
             yield StreamDone(reason="stop", message=reply)
 
-        # 异步占位
         async def complete(self, context: Context, options: StreamOptions | None = None) -> AssistantMessage:
             raise NotImplementedError
 
-        # 异步关闭（无资源可释放）
         async def aclose(self) -> None:
             return None
 
@@ -984,28 +906,8 @@ async def test_app_abort_turn_rolls_back_facts_telemetry_and_releases_lock_plus_
         assert isinstance(g_evs[-1], StreamDone) and guarded.breach is not None and guarded.breach.kind == "max_steps"
 
         cancel_entered = asyncio.Event()
-
-        # 挂起等待原生取消的最小假模型，用于校验 GuardedTurnLLM 穿透 CancelledError 且不误记 breach
-        class _GuardCancelLLM:
-            last_usage = None
-
-            # 触发进入信号后挂起等待取消
-            async def stream(self, context: Context, options: StreamOptions | None = None) -> AsyncIterator[object]:
-                del context, options
-                yield StreamStart(partial=AssistantMessage())
-                cancel_entered.set()
-                await asyncio.sleep(30.0)
-
-            # 异步占位
-            async def complete(self, context: Context, options: StreamOptions | None = None) -> AssistantMessage:
-                raise NotImplementedError
-
-            # 异步关闭
-            async def aclose(self) -> None:
-                return None
-
         guarded_cancel = GuardedTurnLLM(
-            _GuardCancelLLM(),
+            _StallingLLM(on_enter=cancel_entered, prefix_events=(StreamStart(partial=AssistantMessage()),)),
             max_steps=5,
             max_tokens=100,
             max_seconds=10.0,
@@ -1055,27 +957,11 @@ async def test_app_abort_turn_rolls_back_facts_telemetry_and_releases_lock_plus_
 
         # aclose() 关服时即时取消在途流并产出 aborted 帧
         close_entered = asyncio.Event()
-
-        # 异步阻塞等待关服取消的最小模型桩
-        class _CloseBlockingLLM:
-            last_usage = None
-
-            # 进入后挂起直至收到 CancelledError
-            async def stream(self, context: Context, options: StreamOptions | None = None) -> AsyncIterator[object]:
-                del context, options
-                yield StreamStart(partial=AssistantMessage())
-                close_entered.set()
-                await asyncio.sleep(30.0)
-
-            # 异步占位
-            async def complete(self, context: Context, options: StreamOptions | None = None) -> AssistantMessage:
-                raise NotImplementedError
-
-            # 异步关闭（无资源可释放）
-            async def aclose(self) -> None:
-                return None
-
-        close_app = await AssistantApp.create(tmp_path / "data_close", llm=_CloseBlockingLLM(), auto_consolidate=False)
+        close_app = await AssistantApp.create(
+            tmp_path / "data_close",
+            llm=_StallingLLM(on_enter=close_entered, prefix_events=(StreamStart(partial=AssistantMessage()),)),
+            auto_consolidate=False,
+        )
         close_frames: list[dict[str, object]] = []
 
         # 收集关服前在途流的帧输出
@@ -1099,52 +985,13 @@ async def test_sigint_to_abort_real_signal_no_deadlock_and_second_sigint(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import io
-
-    from personal_assistant.assistant.app import AssistantApp
-    from personal_assistant.assistant.channels import ChannelAdapter
-    from personal_assistant.assistant.channels.cli import CLIChannel
-    from personal_assistant.assistant.events import BaseEvent, TurnAbortRequested, TurnError
-    from personal_assistant.assistant.runtime import AssistantRuntime
-
     started_ev = asyncio.Event()
     second_sig_started = asyncio.Event()
     release_swallow = asyncio.Event()
 
-    # 阻塞等待原生协程取消的异步模型替身（支持模拟忽略首次取消的场景）
-    class _BlockingAsyncCliLLM:
-        last_usage = None
-
-        # 初始化阻塞模式
-        def __init__(self, *, swallow_cancel: bool = False) -> None:
-            self._swallow_cancel = swallow_cancel
-
-        # 挂起等待取消信号或二次 SIGINT 强退
-        async def stream(
-            self,
-            context: Context,
-            options: StreamOptions | None = None,
-        ) -> AsyncIterator[AssistantMessageEvent]:
-            del context, options
-            if self._swallow_cancel:
-                second_sig_started.set()
-                try:
-                    await release_swallow.wait()
-                except asyncio.CancelledError:
-                    await release_swallow.wait()
-                    raise
-            else:
-                started_ev.set()
-                await asyncio.sleep(30.0)
-            yield StreamDone(reason="stop", message=AssistantMessage.from_text("never"))
-
-        # 兼容关闭协议
-        async def aclose(self) -> None:
-            return None
-
     app = await AssistantApp.create(
         data_root=tmp_path / "data_sig",
-        llm=_BlockingAsyncCliLLM(swallow_cancel=False),
+        llm=_StallingLLM(on_enter=started_ev),
         auto_consolidate=False,
         auto_compact=False,
     )
@@ -1189,7 +1036,7 @@ async def test_sigint_to_abort_real_signal_no_deadlock_and_second_sigint(
         assert signal.getsignal(signal.SIGINT) is orig_handler
 
         # 2) 二次真实 SIGINT：立即触发 KeyboardInterrupt 打破阻塞并恢复原信号处理器
-        app.llm = _BlockingAsyncCliLLM(swallow_cancel=True)
+        app.llm = _StallingLLM(on_enter=second_sig_started, swallow_first_cancel=True, release=release_swallow)
 
         # 连续两次发送 SIGINT 触发强制中断路径
         async def _send_double_sigint() -> None:
@@ -1216,24 +1063,7 @@ async def test_sigint_to_abort_real_signal_no_deadlock_and_second_sigint(
 
         with monkeypatch.context() as mp:
             mp.setattr(loop, "add_signal_handler", _unsupported_signal)
-            # 即时完成模型验证降级路径下对话仍可正常完成
-            class _QuickLLM:
-                last_usage = None
-
-                # 立即产出单条回复
-                async def stream(
-                    self,
-                    context: Context,
-                    options: StreamOptions | None = None,
-                ) -> AsyncIterator[AssistantMessageEvent]:
-                    del context, options
-                    yield StreamDone(reason="stop", message=AssistantMessage.from_text("ok"))
-
-                # 兼容关闭协议
-                async def aclose(self) -> None:
-                    return None
-
-            app.llm = _QuickLLM()
+            app.llm = ScriptedModelClient(["ok"], emit_lifecycle_events=False)
             res_ok = await channel.send_user_message("降级路径测试")
             assert getattr(res_ok, "reply", "") == "ok"
         assert signal.getsignal(signal.SIGINT) is orig_handler
@@ -1243,45 +1073,25 @@ async def test_sigint_to_abort_real_signal_no_deadlock_and_second_sigint(
 
 # 测试 7（Layer 3/Web）：WebChannel POST /api/chat/abort 毫秒级打断在途 SSE 与 JSON 对话流及安全守卫
 async def test_web_chat_abort_endpoint_and_security_boundaries(tmp_path: Path) -> None:
-    from personal_assistant.assistant.app import AssistantApp
-    from personal_assistant.assistant.channels.web import WebChannel
-    from personal_assistant.assistant.runtime import AssistantRuntime
-
     stream_entered = asyncio.Event()
     blocking_entered = asyncio.Event()
 
-    # 异步阻塞直至原生 asyncio.CancelledError 触发的最小模型桩
-    class _WebBlockingLLM:
-        last_usage = None
+    def _mark_web_enter(ctx: Context) -> None:
+        last_msg = ctx.messages[-1].content if ctx.messages else ""
+        (blocking_entered if "sync-block" in str(last_msg) else stream_entered).set()
 
-        # 吐出首包后挂起等待协同取消
-        async def stream(self, context: Context, options: StreamOptions | None = None) -> AsyncIterator[object]:
-            del options
-            last_msg = context.messages[-1].content if context.messages else ""
-            yield StreamStart(partial=AssistantMessage())
-            yield TextStart(content_index=0, partial=AssistantMessage())
-            yield TextDelta(content_index=0, text="思考中", partial=AssistantMessage.from_text("思考中"))
-            if "sync-block" in str(last_msg):
-                blocking_entered.set()
-            else:
-                stream_entered.set()
-            await asyncio.Event().wait()
-
-        # 异步占位
-        async def complete(self, context: Context, options: StreamOptions | None = None) -> AssistantMessage:
-            raise NotImplementedError
-
-        # 异步关闭占位
-        async def aclose(self) -> None:
-            return None
-
-    app = await AssistantApp.create(tmp_path / "data", llm=_WebBlockingLLM(), auto_consolidate=False)
-    runtime = AssistantRuntime(app, start_scheduler=False, start_watchman=False)
-    web = WebChannel(runtime, host="127.0.0.1", port=0, auth_token="secret-token")
-    runtime.register_channel(web)
+    web_llm = _StallingLLM(
+        prefix_events=(
+            StreamStart(partial=AssistantMessage()),
+            TextStart(content_index=0, partial=AssistantMessage()),
+            TextDelta(content_index=0, text="思考中", partial=AssistantMessage.from_text("思考中")),
+        ),
+        on_context=_mark_web_enter,
+    )
     auth_headers = {"Content-Type": "application/json", "Authorization": "Bearer secret-token"}
 
-    async with runtime:
+    async with open_web_runtime(tmp_path, llm=web_llm, auth_token="secret-token", serve_http=True) as (runtime, web):
+        app = runtime.app
         async with httpx.AsyncClient(base_url=web.base_url, trust_env=False, timeout=5.0) as client:
             r_unauth = await client.post(
                 "/api/chat/abort",

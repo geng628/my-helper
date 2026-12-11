@@ -142,7 +142,6 @@ def test_telegram_config_from_env_and_dual_form_secret_redaction(
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "778899:ENV-SECRET-TOKEN")
     monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_ID", "-100555666")
     monkeypatch.setenv("TELEGRAM_API_BASE", "https://tg-mirror.example.com/")
-    monkeypatch.delenv("TELEGRAM_PROXY", raising=False)
     monkeypatch.setenv("https_proxy", "http://bob:p%40ssPROXY99@127.0.0.1:7890")
 
     cfg = TelegramStoredConfig.from_env()

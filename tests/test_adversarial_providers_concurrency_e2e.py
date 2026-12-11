@@ -30,9 +30,6 @@ from personal_assistant.ai import (
     StreamOptions,
     StreamStart,
     TextBlock,
-    TextDelta,
-    TextEnd,
-    TextStart,
     TokenUsage,
     ToolCall,
     UserMessage,
@@ -41,84 +38,13 @@ from personal_assistant.ai import (
 from personal_assistant.ai.providers import http as http_mod
 from personal_assistant.ai.providers.openai_completions import extract_openai_usage
 from personal_assistant.shared.primitives import REPO_ROOT
-
-
-# 将预设 SSE 行列表包装为异步行迭代器，供模糊测试复用
-async def _aiter_lines(lines: list[str]) -> AsyncIterator[str]:
-    for line in lines:
-        yield line
+from tests._fakes import (
+    ScriptedModelClient as _ScriptedModelInvoker,
+    aiter_lines as _aiter_lines,
+    emit_assistant_message,
+)
 
 SEED = 20261204
-
-
-# 构造供纯异步并发竞态与端到端测试使用的可脚本化 ModelInvoker
-class _ScriptedModelInvoker:
-    # 初始化预设回复函数与请求记录列表
-    def __init__(self, responder: object) -> None:
-        self._responder = responder
-        self.requests: list[Context] = []
-        self.last_usage: TokenUsage | None = None
-
-    # 异步生成下一条响应并记录请求上下文
-    async def complete(
-        self,
-        context: Context,
-        options: StreamOptions | None = None,
-    ) -> AssistantMessage:
-        del options
-        snapshot = Context(
-            system_prompt=context.system_prompt,
-            messages=tuple(context.messages),
-            tools=tuple(context.tools),
-        )
-        self.requests.append(snapshot)
-        if callable(self._responder):
-            msg = self._responder(self, snapshot)
-        else:
-            assert isinstance(self._responder, list)
-            item = self._responder.pop(0)
-            msg = AssistantMessage.from_text(str(item), stop_reason="stop", usage=self.last_usage)
-        self.last_usage = msg.usage
-        return msg
-
-    # 异步流式产出 TextDelta 与 StreamDone 事件（支持流中主动产出 aborted 或多帧事件）
-    async def stream(
-        self,
-        context: Context,
-        options: StreamOptions | None = None,
-    ) -> AsyncIterator[AssistantMessageEvent]:
-        if callable(self._responder):
-            snapshot = Context(
-                system_prompt=context.system_prompt,
-                messages=tuple(context.messages),
-                tools=tuple(context.tools),
-            )
-            self.requests.append(snapshot)
-            result = self._responder(self, snapshot, options)
-            if isinstance(result, list):
-                for ev in result:
-                    if isinstance(ev, StreamDone):
-                        self.last_usage = ev.usage
-                    yield ev
-                return
-            msg = result
-        else:
-            msg = await self.complete(context, options)
-        yield StreamStart(partial=AssistantMessage())
-        if msg.text:
-            yield TextStart(content_index=0, partial=AssistantMessage())
-            yield TextDelta(content_index=0, text=msg.text, partial=msg)
-            yield TextEnd(content_index=0, text=msg.text, partial=msg)
-        self.last_usage = msg.usage or self.last_usage
-        yield StreamDone(
-            reason="toolUse" if msg.tool_calls else "stop",
-            message=msg,
-            usage=self.last_usage,
-        )
-
-    # 异步关闭假模型（无资源可释放）
-    async def aclose(self) -> None:
-        return None
 
 
 # 从异步流式事件迭代器中消费全部事件，校验零未捕获异常、最终收口于 StreamDone/StreamError 且绝不泄漏 TypeError/KeyError
@@ -376,27 +302,20 @@ async def test_http_transport_error_retry_after_redaction_and_abort_edge_cases(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # A. non_negative_int 覆盖 NaN / Inf / bool / 负数 / 非数字 / 浮点截断
-    assert http_mod.non_negative_int(float("nan")) == 0
-    assert http_mod.non_negative_int(float("inf")) == 0
-    assert http_mod.non_negative_int(float("-inf")) == 0
-    assert http_mod.non_negative_int(True) == 0
-    assert http_mod.non_negative_int(False) == 0
-    assert http_mod.non_negative_int(-5) == 0
-    assert http_mod.non_negative_int("bad") == 0
-    assert http_mod.non_negative_int(None) == 0
-    assert http_mod.non_negative_int(3.7) == 3
+    for bad_val, expected in (
+        (float("nan"), 0), (float("inf"), 0), (float("-inf"), 0),
+        (True, 0), (False, 0), (-5, 0), ("bad", 0), (None, 0), (3.7, 3),
+    ):
+        assert http_mod.non_negative_int(bad_val) == expected
 
     # B. parse_retry_after_seconds 覆盖小写 Mapping 回退、布尔/非有限/负数/夹紧 [0.1, 10.0]
-    assert http_mod.parse_retry_after_seconds(None) is None
-    assert http_mod.parse_retry_after_seconds(object()) is None
-    assert http_mod.parse_retry_after_seconds({"retry-after": "2.5"}) == 2.5
-    assert http_mod.parse_retry_after_seconds({"Retry-After": True}) is None
-    assert http_mod.parse_retry_after_seconds({"Retry-After": "nan"}) is None
-    assert http_mod.parse_retry_after_seconds({"Retry-After": "inf"}) is None
-    assert http_mod.parse_retry_after_seconds({"Retry-After": "-1"}) is None
-    assert http_mod.parse_retry_after_seconds({"Retry-After": "0"}) == 0.1
-    assert http_mod.parse_retry_after_seconds({"Retry-After": "999"}) == 10.0
-    assert http_mod.parse_retry_after_seconds({"Retry-After": "garbage"}) is None
+    for headers_in, expected in (
+        (None, None), (object(), None), ({"retry-after": "2.5"}, 2.5),
+        ({"Retry-After": True}, None), ({"Retry-After": "nan"}, None), ({"Retry-After": "inf"}, None),
+        ({"Retry-After": "-1"}, None), ({"Retry-After": "0"}, 0.1), ({"Retry-After": "999"}, 10.0),
+        ({"Retry-After": "garbage"}, None),
+    ):
+        assert http_mod.parse_retry_after_seconds(headers_in) == expected
 
     # C. ProviderHttpStatusError 与 build_stream_error 全凭据脱敏覆盖（URL ?key= / 账密 / Bearer / sk- / x-api-key / x-goog-api-key / AIza）
     status_err = ProviderHttpStatusError(
@@ -559,11 +478,8 @@ async def test_multithread_concurrent_race_fuzz_app_lifecycle(tmp_path: Path) ->
                 stop_reason="stop",
                 usage=TokenUsage(prompt_tokens=60, cached_tokens=20, completion_tokens=10),
             )
-            yield StreamStart(partial=AssistantMessage())
-            yield TextStart(content_index=0, partial=AssistantMessage())
-            yield TextDelta(content_index=0, text=reply_text, partial=msg)
-            yield TextEnd(content_index=0, text=reply_text, partial=msg)
-            yield StreamDone(reason="stop", message=msg, usage=msg.usage)
+            async for ev in emit_assistant_message(msg):
+                yield ev
 
         # 异步关闭假翻译器（无资源可释放）
         async def aclose(self) -> None:
@@ -754,7 +670,12 @@ async def test_real_user_cross_restart_e2e_journey(tmp_path: Path) -> None:
             ),
         ]
 
-    # 沉淀模型脚本：按待沉淀原始对话内容精准生成对应记忆操作，长上下文阶段无新事实返回空数组
+    def _mem_payload(topic: str, title: str, summary: str, ops: list[dict[str, object]]) -> str:
+        return json.dumps(
+            {"memories": [{"topic": topic, "title": title, "index_summary": summary, "operations": ops}]},
+            ensure_ascii=False,
+        )
+
     def _cons_responder(
         _self: _ScriptedModelInvoker,
         ctx: Context,
@@ -762,75 +683,16 @@ async def test_real_user_cross_restart_e2e_journey(tmp_path: Path) -> None:
     ) -> AssistantMessage:
         prompt_text = str(ctx.messages[0].content) if isinstance(ctx.messages[0], UserMessage) else ""
         batch_text = prompt_text.split("【待沉淀的原始对话")[-1]
+        op_add_9091 = {"op": "add", "text": "极光端口为 9091，使用 PostgreSQL 存储。"}
+        op_rep_9092 = {"op": "replace", "old": "9091", "new": "极光端口为 9092，使用 PostgreSQL 存储，并保留只读查询路由。"}
         if "9092" in batch_text and "9091" in batch_text:
-            payload = json.dumps(
-                {
-                    "memories": [
-                        {
-                            "topic": "projects",
-                            "title": "项目配置",
-                            "index_summary": "极光服务与存储配置",
-                            "operations": [
-                                {"op": "add", "text": "极光端口为 9091，使用 PostgreSQL 存储。"},
-                                {
-                                    "op": "replace",
-                                    "old": "9091",
-                                    "new": "极光端口为 9092，使用 PostgreSQL 存储，并保留只读查询路由。",
-                                },
-                            ],
-                        }
-                    ]
-                },
-                ensure_ascii=False,
-            )
+            payload = _mem_payload("projects", "项目配置", "极光服务与存储配置", [op_add_9091, op_rep_9092])
         elif "9092" in batch_text:
-            payload = json.dumps(
-                {
-                    "memories": [
-                        {
-                            "topic": "projects",
-                            "title": "项目配置",
-                            "index_summary": "极光服务与存储配置",
-                            "operations": [
-                                {
-                                    "op": "replace",
-                                    "old": "9091",
-                                    "new": "极光端口为 9092，使用 PostgreSQL 存储，并保留只读查询路由。",
-                                }
-                            ],
-                        }
-                    ]
-                },
-                ensure_ascii=False,
-            )
+            payload = _mem_payload("projects", "项目配置", "极光服务与存储配置", [op_rep_9092])
         elif "9091" in batch_text:
-            payload = json.dumps(
-                {
-                    "memories": [
-                        {
-                            "topic": "projects",
-                            "title": "项目配置",
-                            "index_summary": "极光服务与存储配置",
-                            "operations": [{"op": "add", "text": "极光端口为 9091，使用 PostgreSQL 存储。"}],
-                        }
-                    ]
-                },
-                ensure_ascii=False,
-            )
+            payload = _mem_payload("projects", "项目配置", "极光服务与存储配置", [op_add_9091])
         elif "18080" in batch_text:
-            payload = json.dumps(
-                {
-                    "memories": [
-                        {
-                            "topic": "preferences",
-                            "title": "个人偏好",
-                            "index_summary": "本地测试端口偏好",
-                            "operations": [{"op": "add", "text": "本地测试端口固定使用 18080。"}],
-                        }
-                    ]
-                },
-                ensure_ascii=False,
-            )
+            payload = _mem_payload("preferences", "个人偏好", "本地测试端口偏好", [{"op": "add", "text": "本地测试端口固定使用 18080。"}])
         else:
             payload = json.dumps({"memories": []})
         return AssistantMessage.from_text(payload, stop_reason="stop", usage=TokenUsage(90, 20, 30))

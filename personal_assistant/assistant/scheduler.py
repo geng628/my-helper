@@ -24,10 +24,7 @@ from personal_assistant.assistant.schedule_store import (
     parse_shanghai_datetime,
     to_shanghai_datetime,
 )
-from personal_assistant.shared.primitives import (
-    now_shanghai,
-    require_non_negative_float,
-)
+from personal_assistant.shared.primitives import require_non_negative_float
 
 TickAction = Literal["fired", "deferred_busy", "aborted", "failed"]
 DEFAULT_RETRY_BASE_SECONDS = 10.0
@@ -108,7 +105,7 @@ class SchedulerEngine:
         self._run_background_turn = run_background_turn
         self._chat_id = (chat_id.strip() or None) if chat_id is not None else None
         self._chat_filter = chat_filter
-        self._now_fn = now_fn if now_fn is not None else now_shanghai
+        self._now_fn = now_fn if now_fn is not None else store.now
         self._retry_base = require_non_negative_float(retry_base_seconds, "retry_base_seconds")
         self._retry_max = require_non_negative_float(retry_max_seconds, "retry_max_seconds")
         if self._retry_base <= 0 or self._retry_max < self._retry_base:

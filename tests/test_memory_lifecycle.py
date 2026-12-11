@@ -22,46 +22,7 @@ from personal_assistant.assistant.consolidator import ConsolidationPolicy, Memor
 from personal_assistant.assistant.db import StateStore
 from personal_assistant.assistant.memory import MemoryStore
 from personal_assistant.assistant.memory_lifecycle import is_line_expired
-
-
-# 录制每次请求的异步预设回复模型，用于验证沉淀器传给模型的上下文内容（实现异步 ModelInvoker）
-class CapturingLLM:
-    # 保存预设回复并初始化请求记录
-    def __init__(self, contents: list[str]) -> None:
-        self._contents = list(contents)
-        self.requests: list[Context] = []
-        self.last_usage: TokenUsage | None = None
-
-    # 异步记录请求 Context 并弹出下一条预设回复
-    async def complete(
-        self,
-        context: Context,
-        options: StreamOptions | None = None,
-    ) -> AssistantMessage:
-        del options
-        self.requests.append(
-            Context(
-                system_prompt=context.system_prompt,
-                messages=tuple(context.messages),
-                tools=tuple(context.tools),
-            )
-        )
-        return AssistantMessage.from_text(self._contents.pop(0), stop_reason="stop")
-
-    # 异步流式入口委派 complete
-    async def stream(
-        self,
-        context: Context,
-        options: StreamOptions | None = None,
-    ) -> AsyncIterator[AssistantMessageEvent]:
-        msg = await self.complete(context, options)
-        if msg.text:
-            yield TextDelta(content_index=0, text=msg.text, partial=msg)
-        yield StreamDone(reason="stop", message=msg)
-
-    # 异步关闭空操作
-    async def aclose(self) -> None:
-        return None
+from tests._fakes import ScriptedModelClient as CapturingLLM
 
 
 # 测试写入期冲突消解：在极短文件上原地 replace、remove、跳过已过期新增以及拦截保留主题名

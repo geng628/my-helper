@@ -30,57 +30,15 @@ from personal_assistant.assistant.background_turn import (
     BLOCKED_BACKGROUND_TOOLS,
     run_isolated_background_turn,
 )
+from tests._fakes import ScriptedModelClient
 
 
-# 确定性脚本化纯异步假模型：按轮次返回预置文本或工具调用，记录每次入参 Context 供断言
-class _ScriptedLLM:
-    last_usage: TokenUsage | None = None
-
-    # 初始化待回放的流式回复序列与上下文录制列表
-    def __init__(self, turns: list[tuple[str, list[ToolCall]]]) -> None:
-        self._turns = list(turns)
-        self.contexts: list[Context] = []
-
-    # 按序异步产出标准中立流式事件并记录收到的 Context
-    async def stream(
-        self,
-        context: Context,
-        options: StreamOptions | None = None,
-    ) -> AsyncIterator[AssistantMessageEvent]:
-        del options
-        self.contexts.append(context)
-        text, calls = self._turns.pop(0) if self._turns else ("完成", [])
-        yield StreamStart()
-        if text:
-            yield TextStart(content_index=0)
-            yield TextDelta(content_index=0, text=text)
-            yield TextEnd(content_index=0, text=text)
-        for idx, call in enumerate(calls):
-            yield ToolCallStart(content_index=idx, call_id=call.id, name=call.name)
-            yield ToolCallEnd(content_index=idx, tool_call=call)
-        blocks = ([TextBlock(text=text)] if text else []) + list(calls)
-        msg = AssistantMessage(blocks=tuple(blocks))
-        reason = "toolUse" if calls else "stop"
-        yield StreamDone(
-            message=msg,
-            reason=reason,
-            usage=TokenUsage(prompt_tokens=100, completion_tokens=20),
-        )
-
-    # 满足 ModelInvoker 协议
-    async def complete(
-        self,
-        context: Context,
-        options: StreamOptions | None = None,
-    ) -> AssistantMessage:
-        async for ev in self.stream(context, options):
-            if isinstance(ev, StreamDone):
-                return ev.message
-        raise AssertionError("_ScriptedLLM did not emit StreamDone")
-
-    # 异步关闭空实现
-    async def aclose(self) -> None:
-        return None
+def _ScriptedLLM(turns: list[tuple[str, list[ToolCall]]]) -> ScriptedModelClient:
+    return ScriptedModelClient(
+        turns,
+        default_reply="完成",
+        default_usage=TokenUsage(prompt_tokens=100, completion_tokens=20),
+    )
 
 
 # 验证未调用 push_message 的后台回合静默退出：零送达、零写入 messages、零触发记忆沉淀
@@ -384,45 +342,16 @@ async def test_background_turn_push_cap_busy_yield_cancel_and_recent_context(tmp
         assert "未接话" in user_blob
 
         # 原生 asyncio 任务取消：挂起中的后台回合立即终止并向上传播 CancelledError
-        bg_started = asyncio.Event()
-        bg_never = asyncio.Event()
-
-        # 挂起等待取消的后台假模型
-        class _HangLLM:
-            last_usage: TokenUsage | None = None
-
-            # 流式挂起直至被任务取消
-            async def stream(
-                self,
-                context: Context,
-                options: StreamOptions | None = None,
-            ) -> AsyncIterator[AssistantMessageEvent]:
-                del context, options
-                bg_started.set()
-                await bg_never.wait()
-                yield StreamStart()  # pragma: no cover
-
-            # 满足 ModelInvoker 协议
-            async def complete(
-                self,
-                context: Context,
-                options: StreamOptions | None = None,
-            ) -> AssistantMessage:
-                raise AssertionError("unreachable")
-
-            # 异步关闭空实现
-            async def aclose(self) -> None:
-                return None
-
+        hang_llm = ScriptedModelClient(block_until_cancelled=True)
         bg_task = asyncio.create_task(
             app.run_background_turn(
                 "将被取消",
                 target_chat_id="tg:1",
                 deliver=delivered.append,
-                llm=_HangLLM(),
+                llm=hang_llm,
             )
         )
-        await bg_started.wait()
+        await hang_llm.started_event.wait()
         bg_task.cancel("测试取消")
         with pytest.raises(asyncio.CancelledError):
             await bg_task

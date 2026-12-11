@@ -4,13 +4,17 @@ from __future__ import annotations
 import asyncio
 import json
 import random
+import sqlite3
 import time
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
 
 from personal_assistant.agent.tools import ToolRegistry
+from personal_assistant.ai import TokenUsage, ToolCall
+from personal_assistant.assistant.app import AssistantApp
 from personal_assistant.assistant.background_turn import BackgroundTurnResult, PushedMessage
 from personal_assistant.assistant.events import EventBus, ScheduleFired, StateChanged
 from personal_assistant.assistant.schedule_store import (
@@ -24,13 +28,65 @@ from personal_assistant.assistant.scheduler import (
     SchedulerEngine,
     SchedulerService,
     SchedulerToolsetProvider,
+    format_notify_payload,
 )
-from personal_assistant.shared.primitives import SHANGHAI_TZ
+from personal_assistant.shared.primitives import REPO_ROOT
+from tests._fakes import ScriptedModelClient
+from tests._harness import shanghai_dt as _sh
 
 
-# 构造北京时间固定测试时刻辅助函数
-def _sh(year: int, month: int, day: int, hour: int, minute: int, second: int = 0) -> datetime:
-    return datetime(year, month, day, hour, minute, second, tzinfo=SHANGHAI_TZ)
+# 构造最小合法调度任务 JSON 字典，供损坏落盘校验覆盖字段
+def _job_dict(**overrides: object) -> dict[str, object]:
+    base: dict[str, object] = {
+        "job_id": "job-1",
+        "chat_id": "tg:1",
+        "kind": "notify",
+        "schedule_type": "daily",
+        "spec": "09:00",
+        "payload": "hi",
+        "next_run_at": "2026-12-05T09:00:00+08:00",
+        "status": "active",
+        "created_at": "2026-12-05T08:00:00+08:00",
+    }
+    base.update(overrides)
+    return base
+
+
+# 构造带轻量默认桩的 SchedulerEngine，聚焦各用例真正关心的回调
+def _make_engine(
+    store: ScheduleStore,
+    *,
+    is_busy: Callable[[str], bool] = lambda _cid: False,
+    deliver: Callable[[str, str], object] = lambda _cid, _text: None,
+    append_proactive: Callable[[str, str, str], object] = lambda _c, _t, _ts: 1,
+    run_background_turn: Callable[..., object] | None = None,
+    chat_id: str | None = None,
+    chat_filter: Callable[[str], bool] | None = None,
+    now_fn: Callable[[], datetime] | None = None,
+    bus: EventBus | None = None,
+    retry_base_seconds: float = 10.0,
+    retry_max_seconds: float = 300.0,
+) -> SchedulerEngine:
+    bg_fn = run_background_turn or (
+        lambda *_a, **kw: BackgroundTurnResult(
+            purpose="scheduled_run",
+            target_chat_id=str(kw.get("target_chat_id", "tg:1")),
+            internal_reply="",
+        )
+    )
+    return SchedulerEngine(
+        store=store,
+        is_busy=is_busy,
+        deliver=deliver,
+        append_proactive=append_proactive,
+        run_background_turn=bg_fn,
+        chat_id=chat_id,
+        chat_filter=chat_filter,
+        now_fn=now_fn,
+        bus=bus,
+        retry_base_seconds=retry_base_seconds,
+        retry_max_seconds=retry_max_seconds,
+    )
 
 
 # 验证四种调度规格归一化、边界拒绝与下一次触发时间精确计算（含跨天、跨周、停机非雪崩跳跃）
@@ -125,51 +181,15 @@ def test_schedule_store_corrupt_fail_loud_and_candidate_commit_rollback(
             json.dumps(
                 {
                     "jobs": [
-                        {
-                            "job_id": "job-1",
-                            "chat_id": "tg:1",
-                            "kind": "notify",
-                            "schedule_type": "daily",
-                            "spec": "09:00",
-                            "payload": "a",
-                            "next_run_at": "2026-12-06T09:00:00+08:00",
-                            "status": "active",
-                            "created_at": "2026-12-05T10:00:00+08:00",
-                        },
-                        {
-                            "job_id": "job-1",
-                            "chat_id": "tg:1",
-                            "kind": "notify",
-                            "schedule_type": "daily",
-                            "spec": "10:00",
-                            "payload": "b",
-                            "next_run_at": "2026-12-06T10:00:00+08:00",
-                            "status": "active",
-                            "created_at": "2026-12-05T10:00:00+08:00",
-                        },
+                        _job_dict(job_id="job-1", payload="a", next_run_at="2026-12-06T09:00:00+08:00"),
+                        _job_dict(job_id="job-1", spec="10:00", payload="b", next_run_at="2026-12-06T10:00:00+08:00"),
                     ]
                 }
             ),
         ),
         (
             "bad_kind.json",
-            json.dumps(
-                {
-                    "jobs": [
-                        {
-                            "job_id": "job-2",
-                            "chat_id": "tg:1",
-                            "kind": "delete_all",
-                            "schedule_type": "daily",
-                            "spec": "09:00",
-                            "payload": "a",
-                            "next_run_at": "2026-12-06T09:00:00+08:00",
-                            "status": "active",
-                            "created_at": "2026-12-05T10:00:00+08:00",
-                        }
-                    ]
-                }
-            ),
+            json.dumps({"jobs": [_job_dict(job_id="job-2", kind="delete_all", next_run_at="2026-12-06T09:00:00+08:00")]}),
         ),
     ]:
         bad_path = tmp_path / bad_name
@@ -264,13 +284,12 @@ async def test_scheduler_engine_notify_run_busy_defer_failure_backoff_and_toolse
             ),
         )
 
-    engine = SchedulerEngine(
-        store=store,
+    engine = _make_engine(
+        store,
         is_busy=lambda _cid: busy["value"],
         deliver=_deliver,
         append_proactive=_project,
         run_background_turn=_run_bg,
-        now_fn=lambda: clock["now"],
         bus=bus,
     )
 
@@ -336,16 +355,7 @@ async def test_scheduler_daemon_non_blocking_lifecycle_and_stop(tmp_path: Path) 
         delivered.append(text)
         fired.set()
 
-    engine = SchedulerEngine(
-        store=store,
-        is_busy=lambda _cid: False,
-        deliver=_deliver,
-        append_proactive=lambda _c, _t, _ts: 1,
-        run_background_turn=lambda *a, **kw: BackgroundTurnResult(
-            purpose="scheduled_run", target_chat_id="telegram:777", internal_reply=""
-        ),
-        now_fn=lambda: clock["now"],
-    )
+    engine = _make_engine(store, deliver=_deliver)
     service = SchedulerService(engine, poll_interval=0.02)
     service.start()
     try:
@@ -418,13 +428,11 @@ async def test_scheduler_200_step_shadow_oracle_difftest(tmp_path: Path) -> None
             internal_reply="ok",
         )
 
-    engine = SchedulerEngine(
-        store=store,
+    engine = _make_engine(
+        store,
         is_busy=lambda cid: cid in busy_chats,
         deliver=_deliver,
-        append_proactive=lambda _c, _t, _ts: 1,
         run_background_turn=_run_bg,
-        now_fn=lambda: clock["now"],
     )
 
     for step in range(200):
@@ -490,13 +498,11 @@ async def test_scheduler_200_step_shadow_oracle_difftest(tmp_path: Path) -> None
             assert reloaded.list_jobs() == store.list_jobs()
             store = reloaded
             oracle_backoff.clear()
-            engine = SchedulerEngine(
-                store=store,
+            engine = _make_engine(
+                store,
                 is_busy=lambda cid: cid in busy_chats,
                 deliver=_deliver,
-                append_proactive=lambda _c, _t, _ts: 1,
                 run_background_turn=_run_bg,
-                now_fn=lambda: clock["now"],
             )
 
         else:
@@ -599,72 +605,10 @@ async def test_scheduler_strict_disk_validation_backoff_overflow_midtick_cancel_
         {"version": 99, "jobs": []},
         {"version": True, "jobs": []},
         {"version": "1", "jobs": []},
-        {
-            "version": 1,
-            "jobs": [
-                {
-                    "job_id": True,
-                    "chat_id": "tg:1",
-                    "kind": "notify",
-                    "schedule_type": "daily",
-                    "spec": "09:00",
-                    "payload": "hi",
-                    "next_run_at": "2026-12-05T09:00:00+08:00",
-                    "status": "active",
-                    "created_at": "2026-12-05T08:00:00+08:00",
-                }
-            ],
-        },
-        {
-            "version": 1,
-            "jobs": [
-                {
-                    "job_id": "job-1",
-                    "chat_id": 777,
-                    "kind": "notify",
-                    "schedule_type": "interval",
-                    "spec": 30,
-                    "payload": ["bad"],
-                    "next_run_at": "2026-12-05T09:00:00+08:00",
-                    "status": "active",
-                    "created_at": "2026-12-05T08:00:00+08:00",
-                }
-            ],
-        },
-        {
-            "version": 1,
-            "jobs": [
-                {
-                    "job_id": "job-2",
-                    "chat_id": "tg:1",
-                    "kind": "notify",
-                    "schedule_type": "daily",
-                    "spec": "09:00",
-                    "payload": "hi",
-                    "next_run_at": "2026-12-05T09:00:00+08:00",
-                    "status": "active",
-                    "created_at": "2026-12-05T08:00:00+08:00",
-                    "last_fired_at": "not-a-timestamp",
-                }
-            ],
-        },
-        {
-            "version": 1,
-            "jobs": [
-                {
-                    "job_id": "job-3",
-                    "chat_id": "tg:1",
-                    "kind": "notify",
-                    "schedule_type": "daily",
-                    "spec": "09:00",
-                    "payload": "hi",
-                    "next_run_at": "2026-12-05T09:00:00+08:00",
-                    "status": "active",
-                    "created_at": "2026-12-05T08:00:00+08:00",
-                    "last_error": {"secret": True},
-                }
-            ],
-        },
+        {"version": 1, "jobs": [_job_dict(job_id=True)]},
+        {"version": 1, "jobs": [_job_dict(chat_id=777, schedule_type="interval", spec=30, payload=["bad"])]},
+        {"version": 1, "jobs": [_job_dict(job_id="job-2", last_fired_at="not-a-timestamp")]},
+        {"version": 1, "jobs": [_job_dict(job_id="job-3", last_error={"secret": True})]},
     ]
     for bad in bad_payloads:
         store_path.write_text(json.dumps(bad), encoding="utf-8")
@@ -682,18 +626,14 @@ async def test_scheduler_strict_disk_validation_backoff_overflow_midtick_cancel_
             {
                 "version": 1,
                 "jobs": [
-                    {
-                        "job_id": "job-utc",
-                        "chat_id": "tg:1",
-                        "kind": "notify",
-                        "schedule_type": "daily",
-                        "spec": "9:00",
-                        "payload": "UTC 转北京时间",
-                        "next_run_at": "2026-12-05T02:00:00Z",
-                        "status": "active",
-                        "created_at": "2026-12-05T00:00:00Z",
-                        "last_fired_key": "2026-12-04T02:00:00Z",
-                    }
+                    _job_dict(
+                        job_id="job-utc",
+                        spec="9:00",
+                        payload="UTC 转北京时间",
+                        next_run_at="2026-12-05T02:00:00Z",
+                        created_at="2026-12-05T00:00:00Z",
+                        last_fired_key="2026-12-04T02:00:00Z",
+                    )
                 ],
             }
         ),
@@ -714,13 +654,9 @@ async def test_scheduler_strict_disk_validation_backoff_overflow_midtick_cancel_
     s2_path = tmp_path / "state" / "s2.json"
     s2 = ScheduleStore(s2_path, now_fn=lambda: clock["now"])
     job_bo = s2.add_job(chat_id="tg:1", kind="notify", schedule_type="once", spec="2026-12-05 10:01", payload="退避测试")
-    eng = SchedulerEngine(
-        store=s2,
-        is_busy=lambda _c: False,
+    eng = _make_engine(
+        s2,
         deliver=lambda _c, _t: (_ for _ in ()).throw(OSError("proxy http://alice:secret@127.0.0.1:7890 failed")),
-        append_proactive=lambda _c, _t, _ts: 1,
-        run_background_turn=lambda *a, **k: BackgroundTurnResult(purpose="scheduled_run", target_chat_id="tg:1", internal_reply=""),
-        now_fn=lambda: clock["now"],
         retry_base_seconds=1.0,
         retry_max_seconds=5.0,
     )
@@ -766,11 +702,9 @@ async def test_scheduler_strict_disk_validation_backoff_overflow_midtick_cancel_
             busy_deferred_push=True,
         )
 
-    eng3 = SchedulerEngine(
-        store=s3,
-        is_busy=lambda _c: False,
+    eng3 = _make_engine(
+        s3,
         deliver=lambda _c, t: delivered_s3.append(t),
-        append_proactive=lambda _c, _t, _ts: 1,
         run_background_turn=_run_mid_cancel,
         now_fn=lambda: _sh(2026, 12, 5, 10, 5),
     )
@@ -786,73 +720,7 @@ async def test_scheduler_strict_disk_validation_backoff_overflow_midtick_cancel_
 
 # 端到端集成测试：AssistantApp 前台聊天调用定时工具 + create_scheduler_engine 触发 notify/run 并隔离会话
 async def test_assistant_app_scheduler_chat_and_engine_e2e(tmp_path: Path) -> None:
-    from collections.abc import AsyncIterator
-    from datetime import date
-
-    from personal_assistant.ai import (
-        AssistantMessage,
-        AssistantMessageEvent,
-        Context,
-        StreamDone,
-        StreamOptions,
-        StreamStart,
-        TextBlock,
-        TextDelta,
-        TextEnd,
-        TextStart,
-        TokenUsage,
-        ToolCall,
-        ToolCallEnd,
-        ToolCallStart,
-    )
-    from personal_assistant.assistant.app import AssistantApp
-
-    # 脚本化异步假模型：依次驱动前台建任务/查任务与后台 run 回合推送消息
-    class _AppScriptedLLM:
-        last_usage: TokenUsage | None = None
-
-        # 初始化预设回复序列
-        def __init__(self, turns: list[tuple[str, list[ToolCall]]]) -> None:
-            self._turns = list(turns)
-
-        # 按序异步返回流式工具调用或文本回复
-        async def stream(
-            self,
-            context: Context,
-            options: StreamOptions | None = None,
-        ) -> AsyncIterator[AssistantMessageEvent]:
-            del context, options
-            text, calls = self._turns.pop(0) if self._turns else ("好的", [])
-            yield StreamStart()
-            if text:
-                yield TextStart(content_index=0)
-                yield TextDelta(content_index=0, text=text)
-                yield TextEnd(content_index=0, text=text)
-            for idx, call in enumerate(calls):
-                yield ToolCallStart(content_index=idx, call_id=call.id, name=call.name)
-                yield ToolCallEnd(content_index=idx, tool_call=call)
-            blocks = ([TextBlock(text=text)] if text else []) + list(calls)
-            yield StreamDone(
-                message=AssistantMessage(blocks=tuple(blocks)),
-                reason="toolUse" if calls else "stop",
-                usage=TokenUsage(prompt_tokens=80, completion_tokens=20),
-            )
-
-        # 异步完整回复占位
-        async def complete(
-            self,
-            context: Context,
-            options: StreamOptions | None = None,
-        ) -> AssistantMessage:
-            del context, options
-            return AssistantMessage.from_text("好的", stop_reason="stop")
-
-        # 异步关闭假模型（无资源可释放）
-        async def aclose(self) -> None:
-            return None
-
-    repo_root = Path(__file__).resolve().parent.parent
-    llm = _AppScriptedLLM(
+    llm = ScriptedModelClient(
         [
             # 第 1 轮前台对话：创建一个 notify 和一个 run，同时验证试图伪造 chat_id 被 schema 拒绝
             (
@@ -923,17 +791,19 @@ async def test_assistant_app_scheduler_chat_and_engine_e2e(tmp_path: Path) -> No
                 ],
             ),
             ("后台完成", []),
-        ]
+        ],
+        default_reply="好的",
+        default_usage=TokenUsage(prompt_tokens=80, completion_tokens=20),
     )
 
     app = await AssistantApp.create(
         data_root=tmp_path / "data",
-        config_path=repo_root / "config" / "tools.json",
-        project_root=repo_root,
+        config_path=REPO_ROOT / "config" / "tools.json",
+        project_root=REPO_ROOT,
         llm=llm,
         auto_consolidate=False,
         auto_compact=False,
-        today_fn=lambda: date(2026, 12, 5),
+        now_fn=lambda: _sh(2026, 12, 5, 10, 0),
     )
     try:
         # 系统提示词自动包含 schedule_job 指引
@@ -1025,11 +895,8 @@ async def test_assistant_app_scheduler_chat_and_engine_e2e(tmp_path: Path) -> No
                 abort_reason="停机中止",
             )
 
-        abort_engine = SchedulerEngine(
-            store=app.schedule_store,
-            is_busy=lambda _cid: False,
-            deliver=lambda _cid, _t: None,
-            append_proactive=lambda _c, _t, _ts: 1,
+        abort_engine = _make_engine(
+            app.schedule_store,
             run_background_turn=_fake_abort_bg,
             chat_id="tg:777",
             now_fn=lambda: _sh(2026, 12, 5, 16, 30),
@@ -1045,8 +912,6 @@ async def test_assistant_app_scheduler_chat_and_engine_e2e(tmp_path: Path) -> No
 
 # 验证停机/重启后 notify 提醒超过 15 分钟自动附带 [延迟触发，原定 MM-DD HH:MM] 标注（15 分钟内不加前缀）
 async def test_scheduler_delayed_notify_annotation_boundary_and_chat_filter(tmp_path: Path) -> None:
-    from personal_assistant.assistant.scheduler import format_notify_payload
-
     due_at = _sh(2026, 12, 5, 9, 0)
     assert format_notify_payload("喝水", due_dt=due_at, ref_now=_sh(2026, 12, 5, 9, 15, 0)) == "喝水"
     assert (
@@ -1080,16 +945,11 @@ async def test_scheduler_delayed_notify_annotation_boundary_and_chat_filter(tmp_
 
     delivered: list[tuple[str, str]] = []
     projected: list[tuple[str, str]] = []
-    engine = SchedulerEngine(
-        store=store,
-        is_busy=lambda _cid: False,
+    engine = _make_engine(
+        store,
         deliver=lambda cid, text: delivered.append((cid, text)),
         append_proactive=lambda cid, text, _ts: projected.append((cid, text)) or len(projected),
-        run_background_turn=lambda *a, **kw: BackgroundTurnResult(
-            purpose="scheduled_run", target_chat_id="web", internal_reply=""
-        ),
         chat_filter=lambda cid: cid in {"web", "default"} or cid.startswith("web-"),
-        now_fn=lambda: clock["now"],
     )
 
     # 停机至 09:10 恢复：09:00 任务延迟 10 分钟不加前缀，08:30 任务延迟 40 分钟带原定时间标注，陌生 telegram:999 被过滤
@@ -1107,8 +967,6 @@ async def test_scheduler_post_delivery_append_proactive_and_mark_fired_idempoten
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import sqlite3
-
     clock = {"now": _sh(2026, 12, 6, 10, 0)}
     store = ScheduleStore(tmp_path / "state" / "schedules.json", now_fn=lambda: clock["now"])
     job_db_fail = store.add_job(
@@ -1147,15 +1005,10 @@ async def test_scheduler_post_delivery_append_proactive_and_mark_fired_idempoten
         return real_mark_fired(*args, **kwargs)  # type: ignore[arg-type]
 
     monkeypatch.setattr(store, "mark_fired", _flaky_mark_fired)
-    engine = SchedulerEngine(
-        store=store,
-        is_busy=lambda _cid: False,
+    engine = _make_engine(
+        store,
         deliver=lambda cid, text: deliveries.append((cid, text)),
         append_proactive=_append_proactive,
-        run_background_turn=lambda *a, **kw: BackgroundTurnResult(
-            purpose="scheduled_run", target_chat_id="telegram:777", internal_reply=""
-        ),
-        now_fn=lambda: clock["now"],
         retry_base_seconds=5.0,
         retry_max_seconds=30.0,
     )
@@ -1205,16 +1058,10 @@ async def test_scheduler_post_delivery_append_proactive_and_mark_fired_idempoten
     tg_online = {"on": True}
     deliveries_c: list[tuple[str, str]] = []
     fail_mark["on"] = True
-    engine_c = SchedulerEngine(
-        store=store,
-        is_busy=lambda _cid: False,
+    engine_c = _make_engine(
+        store,
         deliver=lambda cid, text: deliveries_c.append((cid, text)),
-        append_proactive=lambda _c, _t, _ts: 1,
-        run_background_turn=lambda *a, **kw: BackgroundTurnResult(
-            purpose="scheduled_run", target_chat_id="telegram:777", internal_reply=""
-        ),
         chat_filter=lambda cid: tg_online["on"] or cid == "web",
-        now_fn=lambda: clock["now"],
         retry_base_seconds=5.0,
         retry_max_seconds=30.0,
     )
@@ -1261,13 +1108,10 @@ async def test_scheduler_post_delivery_append_proactive_and_mark_fired_idempoten
             busy_deferred_push=True,
         )
 
-    engine_d = SchedulerEngine(
-        store=store,
-        is_busy=lambda _cid: False,
+    engine_d = _make_engine(
+        store,
         deliver=lambda _c, text: run_deliveries.append(text),
-        append_proactive=lambda _c, _t, _ts: 1,
         run_background_turn=_bg_push_then_busy,
-        now_fn=lambda: clock["now"],
     )
     clock["now"] = _sh(2026, 12, 6, 10, 30)
     out_d = await engine_d.tick()
