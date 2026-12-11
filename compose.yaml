@@ -1,9 +1,12 @@
-# My Helper v2 零克隆单文件只读内核硬隔离 Docker Compose 入口（网页对话 + 主动值班一体化）
-# 三步上手（仅需下载本文件，无需 git clone、无需装 Python、无需手写 .env 或 models.dsl）：
+# My Helper v2 只读内核硬隔离 Docker Compose 入口（网页对话 + 主动值班一体化）
+# 推荐直接运行一行启动脚本（自动建目录、避让端口冲突、拉镜像并打开浏览器登录）：
+#   macOS / Linux:       curl -fsSL https://raw.githubusercontent.com/geng628/my-helper/main/install.sh | sh
+#   Windows PowerShell:  irm https://raw.githubusercontent.com/geng628/my-helper/main/install.ps1 | iex
+# 或手动三步运行：
 #   1. docker compose up -d
 #   2. docker compose exec my-helper python scripts/web_chat.py --login-url
-#   3. 浏览器打开上一步输出的 10 分钟一次性登录链接，按弹窗填入任意模型 API Key 即可开聊！
-# 日常更新：docker compose pull && docker compose up -d
+#   3. 浏览器打开上一步输出的 10 分钟一次性登录链接，按弹窗填入任意模型 API Key 即可开聊
+# 日常更新：再次运行一行脚本，或执行 docker compose pull && docker compose up -d
 # 更换端口：macOS/Linux 可执行 MY_HELPER_PORT=9000 docker compose up -d，或在同目录新建 .env 写入 MY_HELPER_PORT=9000
 # 开发者本地源码构建：docker compose -f compose.yaml -f compose.dev.yaml up -d --build
 
