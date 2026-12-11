@@ -46,58 +46,17 @@ from personal_assistant.assistant.watchman import (
     format_background_audit_entry,
     snapshot_background_audit_state,
 )
-from personal_assistant.shared.primitives import SHANGHAI_TZ
-
-REPO_ROOT = Path(__file__).resolve().parent.parent
-
-
-# 构造北京时间固定测试时刻辅助函数
-def _sh(year: int, month: int, day: int, hour: int, minute: int) -> datetime:
-    return datetime(year, month, day, hour, minute, 0, tzinfo=SHANGHAI_TZ)
+from personal_assistant.shared.primitives import REPO_ROOT
+from tests._fakes import ScriptedModelClient
+from tests._harness import shanghai_dt as _sh
 
 
-# 按脚本依次吐出预设回复并记录每次入参 Context 的测试假模型
-class _ScriptedLLM:
-    last_usage: TokenUsage | None = None
-
-    # 保存预设回复序列并初始化上下文捕获列表
-    def __init__(self, responses: list[AssistantMessage]) -> None:
-        self._responses = list(responses)
-        self.contexts: list[Context] = []
-
-    # 异步吐出单轮回复流并记录入参 Context
-    async def stream(
-        self,
-        context: Context,
-        options: StreamOptions | None = None,
-    ) -> AsyncIterator[AssistantMessageEvent]:
-        del options
-        self.contexts.append(context)
-        msg = (
-            self._responses.pop(0)
-            if self._responses
-            else AssistantMessage.from_text("已完成。", stop_reason="stop")
-        )
-        yield StreamDone(
-            message=msg,
-            reason=msg.stop_reason,
-            usage=TokenUsage(prompt_tokens=60, completion_tokens=20),
-        )
-
-    # 满足 ModelInvoker 完整回复协议
-    async def complete(
-        self,
-        context: Context,
-        options: StreamOptions | None = None,
-    ) -> AssistantMessage:
-        async for ev in self.stream(context, options):
-            if isinstance(ev, StreamDone):
-                return ev.message
-        raise AssertionError("未收到 StreamDone")
-
-    # 异步关闭空实现
-    async def aclose(self) -> None:
-        return None
+def _ScriptedLLM(responses: list[AssistantMessage]) -> ScriptedModelClient:
+    return ScriptedModelClient(
+        responses,
+        default_reply="已完成。",
+        default_usage=TokenUsage(prompt_tokens=60, completion_tokens=20),
+    )
 
 
 # 验证 WatchStore.add_checkback_watch 时间窗边界、单行/围栏消毒、强制 [回看]+(once) 与绝不篡改用户常驻嘱托
@@ -582,19 +541,11 @@ async def test_watchman_prompts_and_deterministic_audit_trail_in_day_log(tmp_pat
         (app.memory.memory_dir / "link.md").symlink_to(outside_secret)
         (app.memory.memory_dir / "link_internal.md").symlink_to(internal_secret)
 
-        engine = WatchmanEngine(
-            store=app.watch_store,
+        engine = WatchmanEngine.for_app(
+            app,
             watch_llm=watch_llm,
-            memory=app.memory,
-            state=app.state,
-            cache_monitor=app.cache_monitor,
-            target_chat_id="default",
-            is_busy=app.is_session_busy,
-            deliver=lambda _cid, _txt: None,
-            run_background_turn=app.run_background_turn,
             policy=WatchmanPolicy(max_wakes_per_day=5, quiet_start_hour=23, quiet_end_hour=8, daily_review_time="21:30"),
             now_fn=lambda: wake_now,
-            bus=app.bus,
         )
 
         # 2) 运行 watch_wake：检查升级后的唤醒提示词纪律 + 留痕脱敏审计
@@ -715,32 +666,8 @@ async def test_watchman_prompts_and_deterministic_audit_trail_in_day_log(tmp_pat
         await app.aclose()
 
 
-# 永远抛出运行期异常的崩溃假模型（用于验证评测对崩溃模型绝不产生克制题假绿）
-class _CrashingLLM:
-    last_usage: TokenUsage | None = None
-
-    # 模拟上游模型 HTTP 500 崩溃
-    async def stream(
-        self,
-        context: Context,
-        options: StreamOptions | None = None,
-    ) -> AsyncIterator[AssistantMessageEvent]:
-        del context, options
-        raise RuntimeError("HTTP 500 upstream crash")
-        yield  # pragma: no cover
-
-    # 满足 ModelInvoker 协议
-    async def complete(
-        self,
-        context: Context,
-        options: StreamOptions | None = None,
-    ) -> AssistantMessage:
-        del context, options
-        raise RuntimeError("HTTP 500 upstream crash")
-
-    # 异步关闭空实现
-    async def aclose(self) -> None:
-        return None
+def _CrashingLLM() -> ScriptedModelClient:
+    return ScriptedModelClient(lambda _ctx, _opts: RuntimeError("HTTP 500 upstream crash"))
 
 
 # 验证离线确定性主动行为评测全套（18 场景）、真实模型崩溃/乱码 JSON 绝不假绿、NoopModelClient 诚实拒绝与双轮 KV 核验

@@ -410,6 +410,7 @@ class AssistantApp:
         auto_compact: bool = True,
         watch_llm: ModelInvoker | None = None,
         today_fn: Callable[[], date] | None = None,
+        now_fn: Callable[[], datetime] | None = None,
         model_name: str | None = None,
         consolidator_model: str | None = None,
         watch_model: str | None = None,
@@ -441,6 +442,7 @@ class AssistantApp:
         self.data_root = Path(data_root).resolve()
         self.data_root.mkdir(parents=True, exist_ok=True)
         self._today_fn = today_fn
+        self._now_fn = now_fn
 
         self._owns_tools_config = tools_config is None
         if tools_config is not None:
@@ -673,6 +675,7 @@ class AssistantApp:
         auto_compact: bool = True,
         watch_llm: ModelInvoker | None = None,
         today_fn: Callable[[], date] | None = None,
+        now_fn: Callable[[], datetime] | None = None,
         model_name: str | None = None,
         consolidator_model: str | None = None,
         watch_model: str | None = None,
@@ -715,6 +718,7 @@ class AssistantApp:
                 auto_compact=auto_compact,
                 watch_llm=watch_llm,
                 today_fn=today_fn,
+                now_fn=now_fn,
                 model_name=model_name,
                 consolidator_model=consolidator_model,
                 watch_model=watch_model,
@@ -1244,14 +1248,20 @@ class AssistantApp:
                 await self.bus.aclose()
             await self.state.close()
 
-    # 返回当前逻辑日期（默认北京时间，评测时可通过 today_fn 注入历史日期）
+    # 返回当前逻辑日期（优先 today_fn，其次 now_fn 的北京时间自然日，默认北京时间今日）
     def _today(self) -> date:
         if self._today_fn is not None:
             return self._today_fn()
+        if self._now_fn is not None:
+            return to_shanghai_datetime(self._now_fn()).date()
         return today_shanghai()
 
     # 单次采样本轮统一的逻辑自然日与持久化 ISO 时间戳，确保跨零点瞬间仍逐字节一致
     def _turn_clock_stamp(self) -> tuple[date, str]:
+        if self._now_fn is not None:
+            now = to_shanghai_datetime(self._now_fn())
+            day = self._today_fn() if self._today_fn is not None else now.date()
+            return day, now.isoformat()
         if self._today_fn is not None:
             day = self._today_fn()
             return day, f"{day.isoformat()}T12:00:00+08:00"
@@ -1260,6 +1270,8 @@ class AssistantApp:
 
     # 返回调度器与值班服务使用的逻辑当前北京时间
     def _scheduler_now(self) -> datetime:
+        if self._now_fn is not None:
+            return to_shanghai_datetime(self._now_fn())
         if self._today_fn is not None:
             day = self._today_fn()
             return datetime(day.year, day.month, day.day, 12, 0, 0, tzinfo=SHANGHAI_TZ)
@@ -2102,10 +2114,6 @@ class AssistantApp:
             bus=self.bus,
         )
 
-    # 读取当前生效的值班只读 ModelInvoker（支持热重载后实时生效）
-    def _get_watch_llm(self) -> ModelInvoker:
-        return self.watch_llm
-
     # 构造绑定当前应用观察存储、值班模型、忙态检查与隔离后台回合能力的轻量值班引擎
     def create_watchman_engine(
         self,
@@ -2117,19 +2125,12 @@ class AssistantApp:
     ) -> WatchmanEngine:
         from personal_assistant.assistant.watchman import WatchmanEngine
 
-        return WatchmanEngine(
-            store=self.watch_store,
-            watch_llm=self._get_watch_llm,
-            memory=self.memory,
-            state=self.state,
-            cache_monitor=self.cache_monitor,
+        return WatchmanEngine.for_app(
+            self,
             target_chat_id=target_chat_id,
-            is_busy=self.is_session_busy,
             deliver=deliver,
-            run_background_turn=self.run_background_turn,
             policy=policy,
-            now_fn=now_fn if now_fn is not None else self._scheduler_now,
-            bus=self.bus,
+            now_fn=now_fn,
         )
 
     # 纯异步运行统一观察源巡检（JSONL / 可选异步探针 / 异步安全 RSS-Atom / 本地到期扫描）
@@ -2282,6 +2283,7 @@ async def build_app(
     bus: EventBus | None = None,
     channels: ChannelRegistry | None = None,
     mailbox_manager: SessionMailboxManager | None = None,
+    now_fn: Callable[[], datetime] | None = None,
 ) -> AssistantApp:
     data_dir = (data_root or Path(os.getenv("MY_HELPER_DATA", "data"))).resolve()
     cfg_dir = (config_root or Path(os.getenv("MY_HELPER_CONFIG", "config"))).resolve()
@@ -2313,4 +2315,5 @@ async def build_app(
         bus=bus,
         channels=channels,
         mailbox_manager=mailbox_manager,
+        now_fn=now_fn,
     )

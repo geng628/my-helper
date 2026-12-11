@@ -27,35 +27,9 @@ from personal_assistant.assistant.watch_store import (
     WatchStoreError,
 )
 from personal_assistant.assistant.watchman import WatchmanEngine, WatchmanPolicy
-from personal_assistant.shared.primitives import SHANGHAI_TZ
-
-REPO_ROOT = Path(__file__).resolve().parent.parent
-
-
-# 构造北京时间固定测试时刻辅助函数
-def _sh(year: int, month: int, day: int, hour: int, minute: int, second: int = 0) -> datetime:
-    return datetime(year, month, day, hour, minute, second, tzinfo=SHANGHAI_TZ)
-
-
-# 按脚本依次吐出预设回复并记录每次收到的 Context（用于多轮 KV 缓存与安全护栏验证）
-class _ScriptedStreamLLM:
-    last_usage: TokenUsage | None = None
-
-    # 初始化预设回复序列与上下文捕获槽
-    def __init__(self, responses: list[AssistantMessage | Exception]) -> None:
-        self._responses = list(responses)
-        self.contexts: list[Context] = []
-
-    # 顺序异步产出单轮事件流（若脚本条目为异常则直接抛出模拟模型故障）
-    async def stream(self, context: Context, options: StreamOptions | None = None):
-        del options
-        self.contexts.append(context)
-        if not self._responses:
-            raise AssertionError("脚本模型预设回复已耗尽。")
-        item = self._responses.pop(0)
-        if isinstance(item, Exception):
-            raise item
-        yield StreamDone(message=item, reason=item.stop_reason)
+from personal_assistant.shared.primitives import REPO_ROOT
+from tests._fakes import ScriptedModelClient as _ScriptedStreamLLM
+from tests._harness import shanghai_dt as _sh
 
 
 # 验证 WATCH.md 跨任意小节解析 (at: YYYY-MM-DD[ HH:MM])、(once)、过期 (until) 抑制、坏时间容错与 (once) 原子归档
@@ -340,19 +314,13 @@ async def test_due_watch_collection_and_watchman_once_archive_commit_safety(tmp_
         # 2) 值班 LLM 失败时：游标不前进，(once) 行绝不被归档丢失
         failing_llm = _ScriptedStreamLLM([RuntimeError("upstream 503")])
         delivered: list[tuple[str, str]] = []
-        engine_fail = WatchmanEngine(
-            store=app.watch_store,
+        engine_fail = WatchmanEngine.for_app(
+            app,
             watch_llm=failing_llm,
-            memory=app.memory,
-            state=app.state,
-            cache_monitor=app.cache_monitor,
-            target_chat_id="default",
             is_busy=lambda _cid: False,
             deliver=lambda cid, text: delivered.append((cid, text)),
-            run_background_turn=app.run_background_turn,
             policy=WatchmanPolicy(max_wakes_per_day=5, quiet_start_hour=23, quiet_end_hour=8),
             now_fn=lambda: now,
-            bus=app.bus,
         )
         fail_out = await engine_fail.tick(now=now)
         assert fail_out.status == "failed"
@@ -388,19 +356,14 @@ async def test_due_watch_collection_and_watchman_once_archive_commit_safety(tmp_
                 abort_reason="测试模拟中止",
             )
 
-        engine_abort = WatchmanEngine(
-            store=app.watch_store,
+        engine_abort = WatchmanEngine.for_app(
+            app,
             watch_llm=abort_watch_llm,
-            memory=app.memory,
-            state=app.state,
-            cache_monitor=app.cache_monitor,
-            target_chat_id="default",
             is_busy=lambda _cid: False,
             deliver=lambda cid, text: delivered.append((cid, text)),
             run_background_turn=_aborted_bg,
             policy=WatchmanPolicy(max_wakes_per_day=5, quiet_start_hour=23, quiet_end_hour=8),
             now_fn=lambda: now,
-            bus=app.bus,
         )
         abort_out = await engine_abort.tick(now=now)
         assert abort_out.status == "aborted"
@@ -434,19 +397,14 @@ async def test_due_watch_collection_and_watchman_once_archive_commit_safety(tmp_
                 internal_reply="已提醒用户发送周报。",
             )
 
-        engine_ok = WatchmanEngine(
-            store=app.watch_store,
+        engine_ok = WatchmanEngine.for_app(
+            app,
             watch_llm=ok_watch_llm,
-            memory=app.memory,
-            state=app.state,
-            cache_monitor=app.cache_monitor,
-            target_chat_id="default",
             is_busy=lambda _cid: False,
             deliver=lambda cid, text: delivered.append((cid, text)),
             run_background_turn=_ok_bg,
             policy=WatchmanPolicy(max_wakes_per_day=5, quiet_start_hour=23, quiet_end_hour=8),
             now_fn=lambda: now,
-            bus=app.bus,
         )
         ok_out = await engine_ok.tick(now=now)
         assert ok_out.status == "ok" and ok_out.waked == 1 and ok_out.pushed == 1
@@ -918,18 +876,7 @@ async def test_adversarial_commit_failure_fence_variants_and_symlink_isolation(
             raise OSError("disk full")
 
         monkeypatch.setattr(app.watch_store, "commit_watch_batch", _boom_commit)
-        engine = WatchmanEngine(
-            store=app.watch_store,
-            watch_llm=watch_llm,
-            memory=app.memory,
-            state=app.state,
-            cache_monitor=app.cache_monitor,
-            target_chat_id="default",
-            is_busy=lambda _cid: False,
-            deliver=lambda _cid, _txt: None,
-            run_background_turn=app.run_background_turn,
-            now_fn=lambda: now,
-        )
+        engine = WatchmanEngine.for_app(app, watch_llm=watch_llm, is_busy=lambda _cid: False, now_fn=lambda: now)
         with pytest.raises(OSError, match="disk full"):
             await engine.tick(now=now)
         assert "不可丢单任务" in app.watch_store.read_watch_instructions()

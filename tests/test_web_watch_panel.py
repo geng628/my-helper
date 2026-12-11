@@ -16,9 +16,10 @@ from personal_assistant.assistant.events import StateChanged
 from personal_assistant.assistant.runtime import AssistantRuntime
 from personal_assistant.assistant.watch_store import WatchEventDraft
 from personal_assistant.shared.primitives import SHANGHAI_TZ
+from tests._harness import collect_live_sse, open_web_runtime, wait_until
 
 
-# 构造挂载 WebChannel 的轻量纯异步 ASGI 测试运行时（支持固定逻辑时钟与可选 Bearer 鉴权）
+# 构造挂载 WebChannel 的轻量纯异步 ASGI 测试运行时（使用 AssistantApp.now_fn 逻辑时钟）
 async def _create_watch_web_runtime(
     tmp_path: Path,
     *,
@@ -31,8 +32,8 @@ async def _create_watch_web_runtime(
         data_root=tmp_path / "data",
         auto_consolidate=False,
         auto_compact=False,
+        now_fn=lambda: fixed_now,
     )
-    app.watch_store._now_fn = lambda: fixed_now  # noqa: SLF001
     runtime = AssistantRuntime(app, start_scheduler=False, start_watchman=False)
     web = WebChannel(
         runtime,
@@ -538,50 +539,17 @@ async def test_watch_panel_write_endpoints_validation_symlinks_and_sse_broadcast
 
 # 测试 /api/events 实时 SSE 流在调用新增 3 个值班写接口时均推送 watch_updated 语义事件
 async def test_watch_panel_mutations_emit_watch_updated_over_live_sse(tmp_path: Path) -> None:
-    app = await AssistantApp.create(
-        data_root=tmp_path / "data",
-        auto_consolidate=False,
-        auto_compact=False,
-    )
-    store = app.watch_store
-    store.ensure_workspace()
-    store.append_inbox("SSE 联调待看项", source="manual")
+    async with open_web_runtime(tmp_path, port=0, sse_heartbeat_seconds=5.0, serve_http=True) as (runtime, web):
+        store = runtime.app.watch_store
+        store.ensure_workspace()
+        store.append_inbox("SSE 联调待看项", source="manual")
 
-    runtime = AssistantRuntime(app, start_scheduler=False, start_watchman=False)
-    web = WebChannel(
-        runtime,
-        host="127.0.0.1",
-        port=0,
-        sse_heartbeat_seconds=5.0,
-        serve_http=True,
-    )
-    runtime.register_channel(web)
-    await runtime.start()
-    try:
         received_events: list[tuple[str, dict[str, object]]] = []
         connected = asyncio.Event()
-        enough = asyncio.Event()
-
-        # 订阅真实回环 /api/events 并收集前 3 条 watch_updated 帧
-        async def _consume_sse() -> None:
-            async with httpx.AsyncClient(base_url=web.base_url, trust_env=False, timeout=5.0) as sse_client:
-                async with sse_client.stream("GET", "/api/events") as resp:
-                    assert resp.status_code == 200
-                    cur_event = ""
-                    async for line in resp.aiter_lines():
-                        if line == ": connected":
-                            connected.set()
-                            continue
-                        if line.startswith("event: "):
-                            cur_event = line[7:].strip()
-                        elif line.startswith("data: "):
-                            payload = json.loads(line[6:])
-                            received_events.append((cur_event, payload))
-                            if len(received_events) >= 3:
-                                enough.set()
-                                break
-
-        sse_task = asyncio.create_task(_consume_sse(), name="test-watch-sse")
+        sse_task = asyncio.create_task(
+            collect_live_sse(web.base_url, headers=None, connected=connected, sink=received_events),
+            name="test-watch-sse",
+        )
         try:
             await asyncio.wait_for(connected.wait(), timeout=3.0)
             async with httpx.AsyncClient(base_url=web.base_url, trust_env=False, timeout=5.0) as client:
@@ -593,20 +561,18 @@ async def test_watch_panel_mutations_emit_watch_updated_over_live_sse(tmp_path: 
                     )
                 ).status_code == 200
                 assert (await client.post("/api/watch/inbox/resolve", json={"query": "#1"})).status_code == 200
-            await asyncio.wait_for(enough.wait(), timeout=3.0)
+            assert await wait_until(lambda: len(received_events) >= 3, timeout=3.0)
         finally:
             if not sse_task.done():
                 sse_task.cancel()
             await asyncio.gather(sse_task, return_exceptions=True)
 
-        assert [ev for ev, _ in received_events] == ["watch_updated", "watch_updated", "watch_updated"]
-        assert [str(p.get("detail")) for _, p in received_events] == [
+        assert [ev for ev, _ in received_events[:3]] == ["watch_updated", "watch_updated", "watch_updated"]
+        assert [str(p.get("detail")) for _, p in received_events[:3]] == [
             "notes_updated",
             "feed_added:SSEFeed",
             "inbox_resolved",
         ]
-    finally:
-        await runtime.aclose(timeout=3.0)
 
 
 # 测试 WatchStore.read_day_events 直接读取指定日期事件的顺序、上限与重复 seq 故障报错

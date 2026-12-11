@@ -288,38 +288,7 @@ def test_compaction_budget_exact_cases_validation_and_property_fuzz() -> None:
         assert higher_res is not None and higher_res[2] <= redline
 
 
-# 构造实现异步 ModelInvoker 的可控测试模型（记录上下文并在每次调用按序异步回复）
-class _StaticCompactorLLM:
-    # 初始化待返回的预设响应列表与调用记录
-    def __init__(self, responses: list[str]) -> None:
-        self._responses = list(responses)
-        self.calls = 0
-        self.last_usage: TokenUsage | None = None
-
-    # 异步消费一条预设响应，并记录调用次数
-    async def complete(
-        self,
-        context: Context,
-        options: StreamOptions | None = None,
-    ) -> AssistantMessage:
-        del context, options
-        self.calls += 1
-        text = self._responses.pop(0)
-        return AssistantMessage.from_text(text, stop_reason="stop", usage=self.last_usage)
-
-    # 异步流式包装 complete 的结果供通用客户端协议消费
-    async def stream(
-        self,
-        context: Context,
-        options: StreamOptions | None = None,
-    ) -> AsyncIterator[AssistantMessageEvent]:
-        msg = await self.complete(context, options)
-        yield TextDelta(content_index=0, text=msg.text, partial=msg)
-        yield StreamDone(reason="stop", message=msg, usage=msg.usage)
-
-    # 异步关闭空操作
-    async def aclose(self) -> None:
-        return None
+from tests._fakes import ScriptedModelClient as _StaticCompactorLLM
 
 
 # 测试 3：SessionCompactor 动态红线触发、小窗口短轮次应急选批、防陈旧循环、服务端优先、无 usage 兜底、纯动态模式与无锁 ContextVar 隔离

@@ -11,7 +11,7 @@ import stat
 import subprocess
 import sys
 import time
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
 from urllib.parse import quote
 
@@ -27,7 +27,6 @@ from personal_assistant.ai import (
     AssistantMessage,
     AssistantMessageEvent,
     Context,
-    ModelInvoker,
     StreamDone,
     StreamOptions,
     TextDelta,
@@ -35,22 +34,13 @@ from personal_assistant.ai import (
     ToolCall,
     UserMessage,
 )
-from personal_assistant.assistant.app import AssistantApp
 from personal_assistant.assistant.attachments import MAX_ATTACHMENT_BYTES
-from personal_assistant.assistant.channels import (
-    ChannelAdapter,
-    ChannelCapabilities,
-    ChannelRegistry,
-)
+from personal_assistant.assistant.channels import ChannelAdapter
 from personal_assistant.assistant.channels.telegram_config import (
     TelegramStoredConfig,
     save_telegram_config,
 )
-from personal_assistant.assistant.channels.web import (
-    TelegramProbeProtocol,
-    WebChannel,
-    is_local_owner_chat_id,
-)
+from personal_assistant.assistant.channels.web import WebChannel, is_local_owner_chat_id
 from personal_assistant.assistant.channels.web_security import (
     _allowed_hosts_and_origins,
     _is_loopback_host,
@@ -60,116 +50,40 @@ from personal_assistant.assistant.channels.web_security import (
 )
 from personal_assistant.assistant.events import (
     BackgroundTaskCompleted,
-    BaseEvent,
-    ChannelState,
-    ChannelStatusChanged,
-    EventBus,
-    OutboundMessage,
     StateChanged,
     TurnAbortRequested,
 )
-from personal_assistant.assistant.runtime import AssistantRuntime
 from personal_assistant.assistant.web_auth import SESSION_COOKIE_NAME, WebAuthStore
-from tests._fakes import ScriptedModelClient as WebTestLLM
-from tests._harness import run_loopback_asgi as _run_loopback_asgi_server
+from personal_assistant.shared.primitives import REPO_ROOT
+from tests._fakes import MockChannel, ScriptedModelClient as WebTestLLM
+from tests._harness import (
+    open_web_runtime as _open_web_runtime,
+    run_loopback_asgi as _run_loopback_asgi_server,
+)
 
 
-# 最小非本地不透明通道桩（如飞书 feishu:*），用于验证 /api/sessions 与 /api/events 动态前景零硬编码
-class _MockOpaqueFeishuChannel:
-    channel_id: str = "feishu"
-    chat_prefixes: tuple[str, ...] = ("feishu:",)
-    mirrors_proactive_to_peers: bool = False
-    receives_proactive_mirror: bool = False
-
-    # 初始化飞书模拟通道能力与授权会话集合
-    def __init__(self, allowed_chat_id: str = "feishu:1001") -> None:
-        self._allowed = allowed_chat_id
-        self.capabilities = ChannelCapabilities(
-            chat_prefixes=self.chat_prefixes,
-            mirrors_proactive_to_peers=False,
-            receives_proactive_mirror=False,
-            default_chat_id=allowed_chat_id,
-        )
-        self._state: ChannelState = "stopped"
-
-    # 仅拥有白名单飞书会话
-    def owns(self, chat_id: str) -> bool:
-        return chat_id == self._allowed
-
-    # 返回通道就绪态
-    def is_ready(self) -> bool:
-        return self._state == "running"
-
-    # 返回通道脱敏状态快照
-    def status_snapshot(self) -> Mapping[str, object]:
-        return {"state": self._state}
-
-    # 启动通道
-    async def start(self, bus: EventBus, registry: ChannelRegistry) -> None:
-        del bus, registry
-        self._state = "running"
-
-    # 空投递钩子
-    async def deliver(self, event: OutboundMessage) -> None:
-        del event
-
-    # 停止通道
-    async def stop(self) -> None:
-        self._state = "stopped"
-
-
-# 构建挂载 WebChannel 的纯异步测试运行时（支持 serve_http=False 纯 ASGI 或 True 真 Uvicorn 回环）
-@contextlib.asynccontextmanager
-async def _open_web_runtime(
-    tmp_path: Path,
-    *,
-    llm: ModelInvoker | None = None,
-    host: str = "127.0.0.1",
-    port: int = 0,
-    auth_token: str | None = None,
-    auth_store: WebAuthStore | None = None,
-    public_port: int | None = None,
-    proactive_enabled: bool = False,
-    serve_http: bool = False,
-    use_repo_config: bool = False,
-    config_path: Path | None = None,
-    user_config_dir: Path | None = None,
-    sse_heartbeat_seconds: float = 15.0,
-    telegram_probe: TelegramProbeProtocol | None = None,
-    extra_channels: Sequence[ChannelAdapter] = (),
-) -> AsyncIterator[tuple[AssistantRuntime, WebChannel]]:
-    repo_root = Path(__file__).resolve().parent.parent
-    cfg_path = (repo_root / "config" / "tools.json") if use_repo_config else config_path
-    app = await AssistantApp.create(
-        data_root=tmp_path / "data",
-        config_path=cfg_path,
-        user_config_dir=user_config_dir,
-        project_root=repo_root,
-        llm=llm,
-        auto_consolidate=False,
-        auto_compact=False,
+# 构造启用 models_dsl 插件的最小隔离 tools.json
+def _write_min_tools_json(tmp_path: Path) -> tuple[Path, Path]:
+    cfg_dir = tmp_path / "config"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    tools_path = cfg_dir / "tools.json"
+    tools_path.write_text(
+        json.dumps(
+            {
+                "enabled_tools": ["list_files"],
+                "plugins": ["plugins"],
+                "files": {"read_roots": ["data/memory"], "write_root": "data/workspace"},
+                "commands": [],
+            }
+        ),
+        encoding="utf-8",
     )
-    runtime = AssistantRuntime(app, start_scheduler=False, start_watchman=False)
-    web = WebChannel(
-        runtime,
-        host=host,
-        port=port,
-        auth_token=auth_token,
-        auth_store=auth_store,
-        public_port=public_port,
-        proactive_enabled=proactive_enabled,
-        telegram_probe=telegram_probe,
-        sse_heartbeat_seconds=sse_heartbeat_seconds,
-        serve_http=serve_http,
-    )
-    runtime.register_channel(web)
-    for ch in extra_channels:
-        runtime.register_channel(ch)
-    await runtime.start()
-    try:
-        yield runtime, web
-    finally:
-        await runtime.aclose(timeout=3.0)
+    return cfg_dir, tools_path
+
+
+# 创建绑定到本地 ASGI WebChannel 的 httpx 异步客户端
+def _asgi_client(web: WebChannel) -> httpx.AsyncClient:
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=web.asgi_app), base_url="http://127.0.0.1:8765")
 
 
 # 直接对 ASGI 应用发送可控底层原始头（支持重复同名 Host/Origin/Content-Type/Content-Length 或完全省略 Host）
@@ -266,8 +180,7 @@ async def test_web_chat_server_end_to_end(tmp_path: Path) -> None:
         assert is_local_owner_chat_id("telegram:1") is False
         assert is_local_owner_chat_id(" web ") is False
 
-        transport = httpx.ASGITransport(app=web.asgi_app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8765") as client:
+        async with _asgi_client(web) as client:
             # 1. 首页 HTML 与免认证 /api/health
             r_idx = await client.get("/")
             assert r_idx.status_code == 200
@@ -323,30 +236,12 @@ async def test_web_chat_server_end_to_end(tmp_path: Path) -> None:
 
 
 # 测试网页端零代码模型向导接口（/api/models 与 /api/models/setup）：自动生成配置、热切换、广播 models 事件且不回显密钥
-async def test_web_chat_model_setup_api_auto_generates_and_hot_reloads(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.delenv("LLM_MODE", raising=False)
-    monkeypatch.delenv("LLM_API_KEY", raising=False)
-
-    cfg_dir = tmp_path / "config"
-    cfg_dir.mkdir()
-    (cfg_dir / "tools.json").write_text(
-        json.dumps(
-            {
-                "enabled_tools": ["list_files"],
-                "plugins": ["plugins"],
-                "files": {"read_roots": ["data/memory"], "write_root": "data/workspace"},
-                "commands": [],
-            }
-        ),
-        encoding="utf-8",
-    )
+async def test_web_chat_model_setup_api_auto_generates_and_hot_reloads(tmp_path: Path) -> None:
+    cfg_dir, tools_path = _write_min_tools_json(tmp_path)
     seen_model_events: list[StateChanged] = []
-    async with _open_web_runtime(tmp_path, config_path=cfg_dir / "tools.json") as (runtime, web):
+    async with _open_web_runtime(tmp_path, config_path=tools_path) as (runtime, web):
         runtime.bus.subscribe(StateChanged, lambda ev: seen_model_events.append(ev) if isinstance(ev, StateChanged) and ev.scope == "models" else None)
-        transport = httpx.ASGITransport(app=web.asgi_app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8765") as client:
+        async with _asgi_client(web) as client:
             r_models = await client.get("/api/models")
             assert r_models.status_code == 200
             preset_ids = [p["id"] for p in r_models.json()["presets"]]
@@ -367,26 +262,10 @@ async def test_web_chat_model_setup_api_auto_generates_and_hot_reloads(
 
 
 # 测试 Content-Type 非 application/json 拦截：POST 简单请求返回 415 且不篡改 models.dsl
-async def test_web_chat_rejects_non_json_content_type_with_415(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.delenv("LLM_MODE", raising=False)
-    monkeypatch.delenv("LLM_API_KEY", raising=False)
-    cfg_dir = tmp_path / "config"
-    cfg_dir.mkdir()
-    (cfg_dir / "tools.json").write_text(
-        json.dumps(
-            {
-                "enabled_tools": ["list_files"],
-                "plugins": ["plugins"],
-                "files": {"read_roots": ["data/memory"], "write_root": "data/workspace"},
-                "commands": [],
-            }
-        ),
-        encoding="utf-8",
-    )
-    llm = WebTestLLM([(AssistantMessage.from_text("不应触发", stop_reason="stop"), None)])
-    async with _open_web_runtime(tmp_path, config_path=cfg_dir / "tools.json", llm=llm) as (_rt, web):
+async def test_web_chat_rejects_non_json_content_type_with_415(tmp_path: Path) -> None:
+    cfg_dir, tools_path = _write_min_tools_json(tmp_path)
+    llm = WebTestLLM(["不应触发"])
+    async with _open_web_runtime(tmp_path, config_path=tools_path, llm=llm) as (_rt, web):
         for ct in (
             "text/plain",
             "text/plain; charset=utf-8",
@@ -437,31 +316,10 @@ async def test_web_chat_rejects_non_json_content_type_with_415(
 
 
 # 测试跨站 Origin、Sec-Fetch-Site 与 DNS Rebinding Host 防护、安全响应头及 IPv6 ::1 真监听
-async def test_web_chat_csrf_dns_rebinding_security_headers_and_ipv6(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.delenv("LLM_MODE", raising=False)
-    monkeypatch.delenv("LLM_API_KEY", raising=False)
-    cfg_dir = tmp_path / "config"
-    cfg_dir.mkdir()
-    (cfg_dir / "tools.json").write_text(
-        json.dumps(
-            {
-                "enabled_tools": ["list_files"],
-                "plugins": ["plugins"],
-                "files": {"read_roots": ["data/memory"], "write_root": "data/workspace"},
-                "commands": [],
-            }
-        ),
-        encoding="utf-8",
-    )
-    llm = WebTestLLM(
-        [
-            (AssistantMessage.from_text("同源正常响应", stop_reason="stop"), None),
-            (AssistantMessage.from_text("Host 合法", stop_reason="stop"), None),
-        ]
-    )
-    async with _open_web_runtime(tmp_path, config_path=cfg_dir / "tools.json", llm=llm) as (_rt, web):
+async def test_web_chat_csrf_dns_rebinding_security_headers_and_ipv6(tmp_path: Path) -> None:
+    cfg_dir, tools_path = _write_min_tools_json(tmp_path)
+    llm = WebTestLLM(["同源正常响应", "Host 合法"])
+    async with _open_web_runtime(tmp_path, config_path=tools_path, llm=llm) as (_rt, web):
         port = 8765
         # 1. 跨站 Origin / Sec-Fetch-Site / 重复双 Origin 拦截 403
         forbidden_header_sets: list[list[tuple[str, str]]] = [
@@ -694,7 +552,32 @@ async def test_web_channel_live_events_shutdown_expiry_cap_and_privacy_gate(tmp_
         session_ttl_seconds=60,
         now_fn=lambda: now_box[0],
     )
-    feishu = _MockOpaqueFeishuChannel(allowed_chat_id="feishu:1001")
+    feishu = MockChannel.opaque("feishu", allowed_chat_id="feishu:1001", ready_requires_running=True)
+
+    async def _read_events(
+        client: httpx.AsyncClient,
+        headers: dict[str, str],
+        ready_ev: asyncio.Event,
+        sink: list[tuple[str, dict[str, object]]] | None = None,
+        *,
+        limit: int | None = None,
+        suppress_http_err: bool = False,
+    ) -> None:
+        cm = contextlib.suppress(httpx.HTTPError) if suppress_http_err else contextlib.nullcontext()
+        with cm:
+            async with client.stream("GET", "/api/events", headers=headers, timeout=5.0) as resp:
+                assert resp.status_code == 200
+                cur_event = ""
+                async for line in resp.aiter_lines():
+                    if line == ": connected":
+                        ready_ev.set()
+                        continue
+                    if line.startswith("event:"):
+                        cur_event = line.split(":", 1)[1].strip()
+                    elif line.startswith("data:") and sink is not None:
+                        sink.append((cur_event, json.loads(line.split(":", 1)[1].strip())))
+                        if limit is not None and len(sink) >= limit:
+                            return
 
     async with _open_web_runtime(
         tmp_path,
@@ -704,34 +587,18 @@ async def test_web_channel_live_events_shutdown_expiry_cap_and_privacy_gate(tmp_
         extra_channels=(feishu,),
     ) as (runtime, web):
         base = f"http://127.0.0.1:{web.bound_port}"
-        ticket = auth_store.issue_ticket()
         async with httpx.AsyncClient(base_url=base, trust_env=False) as client:
-            r_login = await client.post("/api/auth/ticket", json={"ticket": ticket})
-            assert r_login.status_code == 200
-            cookie_pair = (r_login.headers.get("set-cookie") or "").split(";", 1)[0]
-            auth_hdr = {"Cookie": cookie_pair}
+            async def _login_cookie() -> str:
+                r = await client.post("/api/auth/ticket", json={"ticket": auth_store.issue_ticket()})
+                assert r.status_code == 200
+                return (r.headers.get("set-cookie") or "").split(";", 1)[0]
+
+            auth_hdr = {"Cookie": await _login_cookie()}
 
             # 1) 实时推送 + 双隐私闸门（擦除 feishu:1001 为 feishu:***、剥离 command/output_tail 并脱敏密钥）
             received_frames: list[tuple[str, dict[str, object]]] = []
             ready_ev = asyncio.Event()
-
-            # 消费前 2 条 SSE 事件帧并记录 event 名与 JSON 负载
-            async def _read_two_events() -> None:
-                async with client.stream("GET", "/api/events", headers=auth_hdr, timeout=5.0) as resp:
-                    assert resp.status_code == 200
-                    cur_event = ""
-                    async for line in resp.aiter_lines():
-                        if line == ": connected":
-                            ready_ev.set()
-                            continue
-                        if line.startswith("event:"):
-                            cur_event = line.split(":", 1)[1].strip()
-                        elif line.startswith("data:"):
-                            received_frames.append((cur_event, json.loads(line.split(":", 1)[1].strip())))
-                            if len(received_frames) >= 2:
-                                return
-
-            reader_task = asyncio.create_task(_read_two_events())
+            reader_task = asyncio.create_task(_read_events(client, auth_hdr, ready_ev, received_frames, limit=2))
             await asyncio.wait_for(ready_ev.wait(), timeout=2.0)
             await runtime.bus.publish(
                 StateChanged(
@@ -765,27 +632,10 @@ async def test_web_channel_live_events_shutdown_expiry_cap_and_privacy_gate(tmp_
             # 2) 活跃突发流量下会话过期：推进时钟超过 60s 后瞬间发布 5 条事件，必须 0 条泄漏并立即下发 auth_expired
             burst_frames: list[tuple[str, dict[str, object]]] = []
             burst_ready = asyncio.Event()
-
-            # 读取突发流量期间收到的全部事件直至服务端主动闭流
-            async def _read_until_close() -> None:
-                async with client.stream("GET", "/api/events", headers=auth_hdr, timeout=5.0) as resp:
-                    assert resp.status_code == 200
-                    cur_event = ""
-                    async for line in resp.aiter_lines():
-                        if line == ": connected":
-                            burst_ready.set()
-                            continue
-                        if line.startswith("event:"):
-                            cur_event = line.split(":", 1)[1].strip()
-                        elif line.startswith("data:"):
-                            burst_frames.append((cur_event, json.loads(line.split(":", 1)[1].strip())))
-
-            burst_task = asyncio.create_task(_read_until_close())
+            burst_task = asyncio.create_task(_read_events(client, auth_hdr, burst_ready, burst_frames))
             await asyncio.wait_for(burst_ready.wait(), timeout=2.0)
-            # 先验证过期前 1 条正常到达
             await runtime.bus.publish(StateChanged(scope="jobs", chat_id="web", detail="before-expiry"))
             await asyncio.sleep(0.02)
-            # 推进时钟令会话过期，立即连续突发 5 条敏感变更事件（早于心跳超时！）
             now_box[0] += 61.0
             for idx in range(5):
                 await runtime.bus.publish(StateChanged(scope="jobs", chat_id="web", detail=f"after-expiry-{idx}"))
@@ -797,36 +647,17 @@ async def test_web_channel_live_events_shutdown_expiry_cap_and_privacy_gate(tmp_
             )
 
             # 3) 静默连接心跳过期复核：新签有效 Cookie，无任何事件发布，推进时钟后心跳 0.06s 内主动发 auth_expired 并闭流
-            tkt2 = auth_store.issue_ticket()
-            r_login2 = await client.post("/api/auth/ticket", json={"ticket": tkt2})
-            cookie2 = (r_login2.headers.get("set-cookie") or "").split(";", 1)[0]
+            cookie2 = await _login_cookie()
             hb_frames: list[tuple[str, dict[str, object]]] = []
             hb_ready = asyncio.Event()
-
-            # 等待心跳触发 auth_expired 关闭
-            async def _read_hb_expiry() -> None:
-                async with client.stream("GET", "/api/events", headers={"Cookie": cookie2}, timeout=5.0) as resp:
-                    assert resp.status_code == 200
-                    cur_event = ""
-                    async for line in resp.aiter_lines():
-                        if line == ": connected":
-                            hb_ready.set()
-                            continue
-                        if line.startswith("event:"):
-                            cur_event = line.split(":", 1)[1].strip()
-                        elif line.startswith("data:"):
-                            hb_frames.append((cur_event, json.loads(line.split(":", 1)[1].strip())))
-
-            hb_task = asyncio.create_task(_read_hb_expiry())
+            hb_task = asyncio.create_task(_read_events(client, {"Cookie": cookie2}, hb_ready, hb_frames))
             await asyncio.wait_for(hb_ready.wait(), timeout=2.0)
             now_box[0] += 61.0
             await asyncio.wait_for(hb_task, timeout=2.0)
             assert hb_frames == [("auth_expired", {"reason": "session_expired"})]
 
             # 4) 32 订阅上限保护：占满 32 个外部流槽位后第 33 个 /api/events 返回 503 + Retry-After: 5，释放 1 个立刻恢复
-            tkt3 = auth_store.issue_ticket()
-            r_login3 = await client.post("/api/auth/ticket", json={"ticket": tkt3})
-            cookie3 = (r_login3.headers.get("set-cookie") or "").split(";", 1)[0]
+            cookie3 = await _login_cookie()
             async with contextlib.AsyncExitStack() as stack:
                 first_cm = runtime.bus.open_stream(StateChanged, external=True)
                 await first_cm.__aenter__()
@@ -839,17 +670,9 @@ async def test_web_channel_live_events_shutdown_expiry_cap_and_privacy_gate(tmp_
 
                 # 释放 1 个槽位后保持 1 条开放 SSE 连接，实测 Trap #2 零死锁停机 < 0.5s
                 open_sse_ready = asyncio.Event()
-
-                # 持续保持开放的 /api/events 连接直至服务端停机闭流
-                async def _hold_open_sse() -> None:
-                    with contextlib.suppress(httpx.HTTPError):
-                        async with client.stream("GET", "/api/events", headers={"Cookie": cookie3}, timeout=5.0) as resp:
-                            assert resp.status_code == 200
-                            async for line in resp.aiter_lines():
-                                if line == ": connected":
-                                    open_sse_ready.set()
-
-                holder = asyncio.create_task(_hold_open_sse())
+                holder = asyncio.create_task(
+                    _read_events(client, {"Cookie": cookie3}, open_sse_ready, suppress_http_err=True)
+                )
                 await asyncio.wait_for(open_sse_ready.wait(), timeout=2.0)
 
                 t0 = time.monotonic()
@@ -895,8 +718,7 @@ async def test_web_channel_chat_stream_tool_update_disconnect_abort_stop_and_red
                 accepted_context_keys=frozenset({"on_update"}),
             )
         )
-        transport = httpx.ASGITransport(app=web.asgi_app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8765") as client:
+        async with _asgi_client(web) as client:
             r_sse = await client.post("/api/chat/stream", json={"message": "跑个长命令", "chat_id": "web-tu"})
             assert r_sse.status_code == 200
             assert "event: tool_execution_update" in r_sse.text
@@ -1022,28 +844,8 @@ async def test_web_channel_chat_stream_tool_update_disconnect_abort_stop_and_red
         "x-api-key: sk-ant-SECRET8888 "
         "https://user:PassWord777@proxy.internal/bot123456:TG_SECRET_TOKEN_ABCD1234/sendMessage"
     )
-
-    # 模拟在流式推理时抛出含多重敏感凭据异常的模型
-    class _ExplodingAsyncLLM:
-        last_usage: TokenUsage | None = None
-
-        # 抛出含多重凭据的 RuntimeError
-        async def stream(
-            self,
-            context: Context,
-            options: StreamOptions | None = None,
-        ) -> AsyncIterator[AssistantMessageEvent]:
-            del context, options
-            raise RuntimeError(leaked_msg)
-            yield TextDelta(content_index=0, text="")  # pragma: no cover
-
-        # 异步空关闭
-        async def aclose(self) -> None:
-            return None
-
-    async with _open_web_runtime(tmp_path / "redact", llm=_ExplodingAsyncLLM()) as (_rt_r, web_r):
-        transport = httpx.ASGITransport(app=web_r.asgi_app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8765") as client:
+    async with _open_web_runtime(tmp_path / "redact", llm=WebTestLLM(lambda _ctx: RuntimeError(leaked_msg))) as (_rt_r, web_r):
+        async with _asgi_client(web_r) as client:
             r_c = await client.post("/api/chat", json={"message": "hi", "chat_id": "web-r1"})
             assert r_c.status_code == 500
             r_s = await client.post("/api/chat/stream", json={"message": "hi", "chat_id": "web-r2"})
@@ -1070,45 +872,27 @@ async def test_web_uploads_chat_attachments_and_secure_workspace_file_download(t
     os.mkfifo(ws / "block.fifo")
 
     seen_prompts: list[str] = []
+    step_box = [0]
 
-    # 记录每轮用户输入并在首步调用 send_file 回传工作区文件的异步测试模型
-    class _AttachmentEchoAsyncLLM:
-        last_usage: TokenUsage | None = None
-
-        # 初始化步数计数
-        def __init__(self) -> None:
-            self._step = 0
-
-        # 异步流式返回工具调用或最终回复
-        async def stream(
-            self,
-            context: Context,
-            options: StreamOptions | None = None,
-        ) -> AsyncIterator[AssistantMessageEvent]:
-            del options
-            if self._step % 2 == 0:
-                for m in reversed(context.messages):
-                    if isinstance(m, UserMessage):
-                        seen_prompts.append(m.content)
-                        break
-                call = ToolCall(
-                    id=f"c_{self._step}",
-                    name="send_file",
-                    arguments=json.dumps({"path": "out/结果 报告.html", "caption": "导出报表"}),
-                )
-                msg = AssistantMessage(blocks=(call,), stop_reason="toolUse")
-                self._step += 1
-                yield StreamDone(reason="toolUse", message=msg)
-                return
-            reply = f"已处理第 {self._step // 2 + 1} 轮附件"
-            msg = AssistantMessage.from_text(reply, stop_reason="stop")
-            self._step += 1
-            yield TextDelta(content_index=0, text=reply, partial=msg)
-            yield StreamDone(reason="stop", message=msg)
-
-        # 异步空关闭
-        async def aclose(self) -> None:
-            return None
+    def _att_responder(ctx: Context) -> AssistantMessage:
+        step = step_box[0]
+        step_box[0] += 1
+        if step % 2 == 0:
+            for m in reversed(ctx.messages):
+                if isinstance(m, UserMessage):
+                    seen_prompts.append(m.content)
+                    break
+            return AssistantMessage(
+                blocks=(
+                    ToolCall(
+                        id=f"c_{step}",
+                        name="send_file",
+                        arguments=json.dumps({"path": "out/结果 报告.html", "caption": "导出报表"}),
+                    ),
+                ),
+                stop_reason="toolUse",
+            )
+        return AssistantMessage.from_text(f"已处理第 {step // 2 + 1} 轮附件", stop_reason="stop")
 
     token = "web-attach-secret-token"
     auth_hdr = {"Authorization": f"Bearer {token}"}
@@ -1116,7 +900,7 @@ async def test_web_uploads_chat_attachments_and_secure_workspace_file_download(t
 
     async with _open_web_runtime(
         tmp_path,
-        llm=_AttachmentEchoAsyncLLM(),
+        llm=WebTestLLM(_att_responder),
         auth_token=token,
         use_repo_config=True,
         serve_http=True,
@@ -1274,31 +1058,18 @@ async def test_web_chat_models_guard_and_test_endpoint(tmp_path: Path) -> None:
         return Response(content=sse, status_code=200, media_type="text/event-stream; charset=utf-8")
 
     mock_app = Starlette(routes=[Route("/{path:path}", _mock_model_post, methods=["POST"])])
-    cfg_dir = tmp_path / "config"
-    cfg_dir.mkdir()
-    (cfg_dir / "tools.json").write_text(
-        json.dumps(
-            {
-                "enabled_tools": ["list_files"],
-                "plugins": ["plugins"],
-                "files": {"read_roots": ["data/memory"], "write_root": "data/workspace"},
-                "commands": [],
-            }
-        ),
-        encoding="utf-8",
-    )
+    _cfg_dir, tools_path = _write_min_tools_json(tmp_path)
     user_cfg_dir = tmp_path / "data" / "config"
     async with _run_loopback_asgi_server(mock_app) as mock_origin:
         mock_base = f"{mock_origin}/v1"
         async with _open_web_runtime(
             tmp_path,
-            config_path=cfg_dir / "tools.json",
+            config_path=tools_path,
             user_config_dir=user_cfg_dir,
             auth_token="web-secret-tok",
         ) as (runtime, web):
-            transport = httpx.ASGITransport(app=web.asgi_app)
             auth_hdr = {"Authorization": "Bearer web-secret-tok"}
-            async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8765") as client:
+            async with _asgi_client(web) as client:
                 assert (await client.post("/api/models/test", json={"preset": "ollama", "base_url": mock_base})).status_code == 401
                 assert (
                     await client.post(
@@ -1406,8 +1177,7 @@ async def test_web_chat_telegram_forwarding_guard_redaction_watch_and_jobs(tmp_p
     async with _run_loopback_asgi_server(tg_mock_app) as tg_api_base:
         # 1) 未启用 proactive_enabled 时返回 available=False 与 503
         async with _open_web_runtime(tmp_path / "nopro", proactive_enabled=False) as (_rt0, web0):
-            t0 = httpx.ASGITransport(app=web0.asgi_app)
-            async with httpx.AsyncClient(transport=t0, base_url="http://127.0.0.1:8765") as c0:
+            async with _asgi_client(web0) as c0:
                 assert (await c0.get("/api/telegram")).json()["available"] is False
                 assert (await c0.get("/api/telegram/status")).json()["available"] is False
                 for ep in ("/api/telegram/test", "/api/telegram/detect-chat-id", "/api/telegram/setup"):
@@ -1419,8 +1189,7 @@ async def test_web_chat_telegram_forwarding_guard_redaction_watch_and_jobs(tmp_p
             user_config_dir=user_cfg_dir,
             proactive_enabled=True,
         ) as (runtime, web):
-            transport = httpx.ASGITransport(app=web.asgi_app)
-            async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8765") as client:
+            async with _asgi_client(web) as client:
                 assert (await client.get("/api/telegram")).json()["state"] == "not_configured"
                 assert (await client.get("/api/telegram/status")).json()["available"] is True
 
@@ -1614,8 +1383,7 @@ async def test_web_chat_telegram_forwarding_guard_redaction_watch_and_jobs(tmp_p
         proactive_enabled=True,
         telegram_probe=_LeakyReturnProbe(),
     ) as (rt_leak, web_leak):
-        transport_leak = httpx.ASGITransport(app=web_leak.asgi_app)
-        async with httpx.AsyncClient(transport=transport_leak, base_url="http://127.0.0.1:8765") as client:
+        async with _asgi_client(web_leak) as client:
             for ep, payload in (
                 ("/api/telegram/test", {"bot_token": ""}),
                 ("/api/telegram/detect-chat-id", {"bot_token": ""}),
@@ -1638,15 +1406,14 @@ async def test_web_chat_telegram_forwarding_guard_redaction_watch_and_jobs(tmp_p
 
 # 测试 GET /api/sessions 动态过滤注册表不透明前缀（零硬编码 telegram:）、排序、日期/附件剥离与 limit 边界
 async def test_web_chat_sessions_endpoint_and_dynamic_opaque_prefix_filtering(tmp_path: Path) -> None:
-    feishu = _MockOpaqueFeishuChannel(allowed_chat_id="feishu:1001")
+    feishu = MockChannel.opaque("feishu", allowed_chat_id="feishu:1001", ready_requires_running=True)
     async with _open_web_runtime(
         tmp_path,
         auth_token="sessions-secret-tok",
         extra_channels=(feishu,),
     ) as (runtime, web):
-        transport = httpx.ASGITransport(app=web.asgi_app)
         auth_hdr = {"Authorization": "Bearer sessions-secret-tok"}
-        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8765") as client:
+        async with _asgi_client(web) as client:
             assert (await client.get("/api/sessions")).status_code == 401
             assert (await client.get("/api/sessions", headers={**auth_hdr, "Origin": "https://evil.example"})).status_code == 403
             assert (await client.get("/api/sessions", headers=auth_hdr)).json() == {"sessions": []}
@@ -1756,7 +1523,6 @@ def test_web_chat_cli_login_url_sigterm_and_corrupt_telegram_log(
     assert "警告" in capsys.readouterr().err
 
     # 真实子进程运行 --require-auth --enable-proactive + 损坏 telegram.json（不崩溃、不泄令牌、SIGTERM 优雅 0 退出）
-    repo_root = Path(__file__).resolve().parent.parent
     probe_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     probe_sock.bind(("127.0.0.1", 0))
     free_port = probe_sock.getsockname()[1]
@@ -1772,7 +1538,7 @@ def test_web_chat_cli_login_url_sigterm_and_corrupt_telegram_log(
 
     env = dict(os.environ)
     env["MY_HELPER_DATA"] = str(data_dir)
-    env["MY_HELPER_CONFIG"] = str(repo_root / "config")
+    env["MY_HELPER_CONFIG"] = str(REPO_ROOT / "config")
     env["MY_HELPER_USER_CONFIG"] = str(corrupt_cfg)
     env["MY_HELPER_WEB_TOKEN"] = ""
     env["TELEGRAM_BOT_TOKEN"] = ""
@@ -1780,7 +1546,7 @@ def test_web_chat_cli_login_url_sigterm_and_corrupt_telegram_log(
     proc = subprocess.Popen(
         [
             sys.executable,
-            str(repo_root / "scripts" / "web_chat.py"),
+            str(REPO_ROOT / "scripts" / "web_chat.py"),
             "--host",
             "127.0.0.1",
             "--port",
@@ -1789,7 +1555,7 @@ def test_web_chat_cli_login_url_sigterm_and_corrupt_telegram_log(
             "--enable-proactive",
             "--no-open",
         ],
-        cwd=repo_root,
+        cwd=REPO_ROOT,
         env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,

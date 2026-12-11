@@ -28,50 +28,7 @@ from personal_assistant.assistant.commands import ToolsConfig
 from personal_assistant.shared.primitives import REPO_ROOT
 from personal_assistant.assistant.db import StateStore
 from personal_assistant.assistant.prompts import SYSTEM_PROMPT
-
-
-# 测试用异步脚本化模拟模型（实现异步 ModelInvoker）
-class ScriptedHistoryLLM:
-    # 保存预设回复序列并记录每次收到的 Context
-    def __init__(self, responses: list[AssistantMessage]) -> None:
-        self._responses = list(responses)
-        self.requests: list[Context] = []
-        self.last_usage: TokenUsage | None = None
-
-    # 异步记录请求并以流式事件弹出下一条预设回复
-    async def stream(
-        self,
-        context: Context,
-        options: StreamOptions | None = None,
-    ) -> AsyncIterator[AssistantMessageEvent]:
-        del options
-        self.requests.append(
-            Context(
-                system_prompt=context.system_prompt,
-                messages=tuple(context.messages),
-                tools=tuple(context.tools),
-            )
-        )
-        msg = self._responses.pop(0)
-        if msg.text:
-            yield TextDelta(content_index=0, text=msg.text, partial=msg)
-        reason = "toolUse" if msg.tool_calls else "stop"
-        yield StreamDone(reason=reason, message=msg, usage=msg.usage)
-
-    # 异步弹出下一条预设回复
-    async def complete(
-        self,
-        context: Context,
-        options: StreamOptions | None = None,
-    ) -> AssistantMessage:
-        async for ev in self.stream(context, options):
-            if isinstance(ev, StreamDone):
-                return ev.message
-        raise AssertionError("ScriptedHistoryLLM did not emit StreamDone")
-
-    # 异步关闭空操作
-    async def aclose(self) -> None:
-        return None
+from tests._fakes import ScriptedModelClient as ScriptedHistoryLLM
 
 
 # 测试插件发现、ToolsConfig 白名单门控、单参数契约及对 chat_history.sqlite3 的异步只读零侵入边界

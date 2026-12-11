@@ -294,6 +294,10 @@ class ScheduleStore:
         self._max_active_jobs = require_positive_int(max_active_jobs, "max_active_jobs")
         self._jobs: list[ScheduledJob] = self._load_from_disk()
 
+    # 返回当前调度存储使用的规范化北京时间（供调度引擎默认复用同一逻辑时钟）
+    def now(self) -> datetime:
+        return to_shanghai_datetime(self._now_fn())
+
     # 解析并严格校验单条磁盘任务记录：严禁静默强转类型，并将全部时间戳与规则归一化为标准北京时间串
     def _parse_disk_job(self, raw: object, index: int) -> ScheduledJob:
         ctx = f"{self.path} jobs[{index}]"

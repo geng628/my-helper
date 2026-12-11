@@ -15,30 +15,7 @@ from personal_assistant.ai import AssistantMessage, Context, StreamDone, ToolCal
 from personal_assistant.assistant.memory import MemoryStore
 from personal_assistant.shared.files_policy import FilesPolicy
 from personal_assistant.agent.react import run_react
-
-
-# 预录回复的假模型（实现异步 ModelInvoker），用于确定性验证记忆工具与 ReAct 联动
-class ScriptedLLM:
-    last_usage = None
-
-    # 保存预设回复队列
-    def __init__(self, responses: list[AssistantMessage]) -> None:
-        self._responses = list(responses)
-
-    # 异步流式产出下一条预设回复
-    async def stream(self, context: Context, options=None):
-        del context, options
-        msg = self._responses.pop(0)
-        yield StreamDone(reason="toolUse" if msg.tool_calls else "stop", message=msg)
-
-    # 异步返回下一条预设回复
-    async def complete(self, context: Context, options=None) -> AssistantMessage:
-        del context, options
-        return self._responses.pop(0)
-
-    # 空关闭
-    async def aclose(self) -> None:
-        return None
+from tests._fakes import ScriptedModelClient as ScriptedLLM
 
 
 # 测试读写路径安全边界：拦截目录穿越、敏感段、越界软链接及只读目录写入

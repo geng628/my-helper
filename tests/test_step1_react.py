@@ -12,7 +12,6 @@ from personal_assistant.agent.tools import Tool, ToolRegistry
 from personal_assistant.ai import (
     ApiProviderRegistry,
     AssistantMessage,
-    AssistantMessageEvent,
     AsyncProviderHttpClient,
     Context,
     LLMNotConfigured,
@@ -21,23 +20,16 @@ from personal_assistant.ai import (
     NoopModelClient,
     OpenAICompletionsProvider,
     ProviderHttpStatusError,
-    StreamDone,
     StreamError,
-    StreamOptions,
     StreamStart,
     TextBlock,
-    TextDelta,
-    TextEnd,
-    TextStart,
     ThinkingBlock,
-    TokenUsage,
     ToolCall,
-    ToolCallEnd,
-    ToolCallStart,
     ToolResultMessage,
     UserMessage,
     from_env,
 )
+from tests._fakes import ScriptedModelClient as ScriptedLLM
 
 
 # 构造纯内存演示工具注册表，确保 Layer 1/2 单元测试与 Layer 3 cli.py 零反向耦合
@@ -50,62 +42,6 @@ def _demo_tools() -> ToolRegistry:
             handler=lambda: "2026-11-26 12:00:00 (Asia/Shanghai)",
         )
     )
-
-
-# 测试用确定性异步脚本模拟模型（实现纯异步 ModelInvoker 协议）
-class ScriptedLLM:
-    """Deterministic fake async ModelInvoker that snapshots every Context and replays scripted replies."""
-
-    # 初始化预设响应序列与请求记录列表
-    def __init__(self, responses: list[AssistantMessage]) -> None:
-        self._responses = list(responses)
-        self.requests: list[Context] = []
-        self.last_usage: TokenUsage | None = None
-
-    # 异步记录请求 Context 快照并按统一事件流回放下一条预设 AssistantMessage
-    async def stream(
-        self,
-        context: Context,
-        options: StreamOptions | None = None,
-    ) -> AsyncIterator[AssistantMessageEvent]:
-        del options
-        self.requests.append(
-            Context(
-                system_prompt=context.system_prompt,
-                messages=tuple(context.messages),
-                tools=tuple(context.tools),
-            )
-        )
-        if not self._responses:
-            raise AssertionError("ScriptedLLM ran out of scripted responses")
-        msg = self._responses.pop(0)
-        self.last_usage = msg.usage
-        yield StreamStart(partial=AssistantMessage())
-        for idx, block in enumerate(msg.blocks):
-            if isinstance(block, TextBlock):
-                yield TextStart(content_index=idx, partial=AssistantMessage())
-                yield TextDelta(content_index=idx, text=block.text, partial=msg)
-                yield TextEnd(content_index=idx, text=block.text, partial=msg)
-            elif isinstance(block, ToolCall):
-                yield ToolCallStart(content_index=idx, call_id=block.id, name=block.name, partial=msg)
-                yield ToolCallEnd(content_index=idx, tool_call=block, partial=msg)
-        reason = "toolUse" if msg.tool_calls else "stop"
-        yield StreamDone(reason=reason, message=msg, usage=msg.usage)
-
-    # 异步返回下一条预设响应
-    async def complete(
-        self,
-        context: Context,
-        options: StreamOptions | None = None,
-    ) -> AssistantMessage:
-        async for ev in self.stream(context, options):
-            if isinstance(ev, StreamDone):
-                return ev.message
-        raise AssertionError("ScriptedLLM did not emit StreamDone")
-
-    # 异步关闭资源占位
-    async def aclose(self) -> None:
-        return None
 
 
 # 构造仅含单个或多个工具调用的中立 AssistantMessage
@@ -302,7 +238,6 @@ async def test_unbounded_react_loop_stops_only_when_no_tool_calls() -> None:
 # 测试从环境变量构造句柄、OpenAI 翻译器载荷格式与 StreamError 在 iter_react/run_react 中的优雅收束
 async def test_model_invoker_from_env_payload_and_stream_error_handling(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("LLM_MODE", "off")
-    monkeypatch.delenv("LLM_API_KEY", raising=False)
     client = from_env()
     assert isinstance(client, NoopModelClient)
     with pytest.raises(LLMNotConfigured):
@@ -341,30 +276,17 @@ async def test_model_invoker_from_env_payload_and_stream_error_handling(monkeypa
     assert json.loads(json.dumps(sent_payload["tools"]))[0]["function"]["name"] == "get_current_time"
 
     # 验证 iter_react 遇 StreamError 透传事件后立即终止且不发 TurnEnd；run_react 遇 StreamError 抛 RuntimeError
-    class _ErrorLLM:
-        last_usage: TokenUsage | None = None
-
-        # 直接异步产出 StreamStart 与 StreamError
-        async def stream(
-            self, context: Context, options: StreamOptions | None = None
-        ) -> AsyncIterator[AssistantMessageEvent]:
-            del context, options
-            err_msg = AssistantMessage(stop_reason="error", error_message="rate limit 429")
-            yield StreamStart(partial=AssistantMessage())
-            yield StreamError(reason="error", message=err_msg, error_message="rate limit 429")
-
-        # 异步接口抛出对应错误
-        async def complete(self, context: Context, options: StreamOptions | None = None) -> AssistantMessage:
-            raise RuntimeError("rate limit 429")
-
-        # 异步关闭句柄
-        async def aclose(self) -> None:
-            return None
-
-    err_events = [ev async for ev in iter_react(_ErrorLLM(), Context(messages=(UserMessage("hi"),)), ToolRegistry())]
+    err_msg = AssistantMessage(stop_reason="error", error_message="rate limit 429")
+    err_events_seq = [
+        StreamStart(partial=AssistantMessage()),
+        StreamError(reason="error", message=err_msg, error_message="rate limit 429"),
+    ]
+    err_events = [
+        ev async for ev in iter_react(ScriptedLLM([err_events_seq]), Context(messages=(UserMessage("hi"),)), ToolRegistry())
+    ]
     assert [type(ev) for ev in err_events] == [StreamStart, StreamError]
     with pytest.raises(RuntimeError, match="rate limit 429"):
-        await run_react(_ErrorLLM(), Context(messages=(UserMessage("hi"),)), ToolRegistry())
+        await run_react(ScriptedLLM([err_events_seq]), Context(messages=(UserMessage("hi"),)), ToolRegistry())
 
 
 # 测试 AsyncProviderHttpClient.post_json 对瞬时网络抖动自动重试，但对 HTTP 400 客户端错误绝不重试

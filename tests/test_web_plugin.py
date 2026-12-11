@@ -361,8 +361,6 @@ async def test_web_search_supports_duckduckgo_bing_tavily_and_brave(monkeypatch:
     assert parsed[0]["url"] == "https://docs.python.org/3/"
 
     policy = WebPolicy(max_results=5)
-    monkeypatch.delenv("TAVILY_API_KEY", raising=False)
-    monkeypatch.delenv("BRAVE_API_KEY", raising=False)
 
     res_ddg = await execute_web_search(
         "Python 3.14",
@@ -756,7 +754,6 @@ async def test_web_search_malformed_non_dict_json_payloads_return_error(monkeypa
     policy = WebPolicy(max_results=5)
 
     monkeypatch.setenv("TAVILY_API_KEY", "tvly-malformed-test")
-    monkeypatch.delenv("BRAVE_API_KEY", raising=False)
     for bad_tavily in (["err"], "plain-string", 42, None):
         # 返回非字典异常载荷以验证 Tavily 顶层类型守卫
         async def _bad_post(_u: str, _p: dict[str, object], _h: dict[str, str], _t: float, val: Any = bad_tavily) -> Any:

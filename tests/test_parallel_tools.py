@@ -43,43 +43,11 @@ from personal_assistant.assistant.db import StateStore
 from personal_assistant.assistant.memory import MemoryStore
 from personal_assistant.shared.output_truncation import truncate_or_offload
 from personal_assistant.shared.primitives import REPO_ROOT
+from tests._fakes import ScriptedModelClient
 
 
-# 剧本型纯异步测试模型：按序回放预设 AssistantMessage 并记录每轮收到的 Context
-class _ScriptedLLM:
-    # 初始化待回放回复列表与请求记录表
-    def __init__(self, replies: list[AssistantMessage]) -> None:
-        self._replies = list(replies)
-        self.requests: list[Context] = []
-        self.last_usage: TokenUsage | None = None
-
-    # 异步流式回放下一条预设回复
-    async def stream(
-        self,
-        context: Context,
-        options: StreamOptions | None = None,
-    ) -> AsyncIterator[AssistantMessageEvent]:
-        del options
-        self.requests.append(context)
-        msg = self._replies.pop(0) if self._replies else AssistantMessage.from_text("完成", stop_reason="stop")
-        self.last_usage = msg.usage
-        reason = "toolUse" if msg.tool_calls else "stop"
-        yield StreamDone(reason=reason, message=msg, usage=msg.usage)
-
-    # 异步调用封装
-    async def complete(
-        self,
-        context: Context,
-        options: StreamOptions | None = None,
-    ) -> AssistantMessage:
-        async for ev in self.stream(context, options):
-            if isinstance(ev, StreamDone):
-                return ev.message
-        raise AssertionError("未收到 StreamDone")
-
-    # 异步关闭句柄
-    async def aclose(self) -> None:
-        return None
+def _ScriptedLLM(replies: list[AssistantMessage]) -> ScriptedModelClient:
+    return ScriptedModelClient(replies, default_reply="完成", emit_lifecycle_events=False)
 
 
 # 验收 1：ToolMetadata.parallel 默认 False、绝不泄漏至 ToolSchema，且全仓内置/插件工具安全标注准确

@@ -27,36 +27,7 @@ from personal_assistant.ai import (
 from personal_assistant.assistant.commands import ToolsConfig
 from personal_assistant.assistant.memory import MemoryStore
 from personal_assistant.shared.primitives import REPO_ROOT
-
-
-# 测试用纯异步脚本化模拟模型（实现 ModelInvoker）
-class ScriptedStudyLLM:
-    # 初始化预设回复序列
-    def __init__(self, responses: list[AssistantMessage]) -> None:
-        self._responses = list(responses)
-        self.last_usage: TokenUsage | None = None
-
-    # 异步流式弹出并返回下一条预设回复
-    async def stream(
-        self,
-        context: Context,
-        options: StreamOptions | None = None,
-    ) -> AsyncIterator[AssistantMessageEvent]:
-        del context, options
-        msg = self._responses.pop(0)
-        if msg.text:
-            yield TextDelta(content_index=0, text=msg.text, partial=msg)
-        reason = "toolUse" if msg.tool_calls else "stop"
-        yield StreamDone(reason=reason, message=msg, usage=msg.usage)
-
-    # 异步弹出并返回下一条预设回复
-    async def complete(
-        self,
-        context: Context,
-        options: StreamOptions | None = None,
-    ) -> AssistantMessage:
-        del context, options
-        return self._responses.pop(0)
+from tests._fakes import ScriptedModelClient as ScriptedStudyLLM
 
 
 # 测试 ToolsPlugin 自动发现、默认 tools.json 白名单启用、Schema 隐藏注入参数与关闭拦截

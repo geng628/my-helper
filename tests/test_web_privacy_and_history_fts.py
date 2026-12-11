@@ -78,40 +78,7 @@ class _CustomOpaqueChannel:
         return None
 
 
-# 测试用脚本化异步模拟模型（驱动 AssistantApp 调用 search_chat_history）
-class _ScriptedSearchLLM:
-    # 保存预设回复序列
-    def __init__(self, responses: list[AssistantMessage]) -> None:
-        self._responses = list(responses)
-        self.last_usage: TokenUsage | None = None
-
-    # 流式弹出预设回复
-    async def stream(
-        self,
-        context: Context,
-        options: StreamOptions | None = None,
-    ) -> AsyncIterator[AssistantMessageEvent]:
-        del context, options
-        msg = self._responses.pop(0)
-        if msg.text:
-            yield TextDelta(content_index=0, text=msg.text, partial=msg)
-        reason = "toolUse" if msg.tool_calls else "stop"
-        yield StreamDone(reason=reason, message=msg, usage=msg.usage)
-
-    # 聚合弹出预设回复
-    async def complete(
-        self,
-        context: Context,
-        options: StreamOptions | None = None,
-    ) -> AssistantMessage:
-        async for ev in self.stream(context, options):
-            if isinstance(ev, StreamDone):
-                return ev.message
-        raise AssertionError("未收到 StreamDone 事件")
-
-    # 异步关闭空实现
-    async def aclose(self) -> None:
-        return None
+from tests._fakes import ScriptedModelClient as _ScriptedSearchLLM
 
 
 # 构造挂载 WebChannel 与多个自定义不透明外部通道的轻量运行态

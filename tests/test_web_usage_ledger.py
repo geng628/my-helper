@@ -1,7 +1,7 @@
 """Web 用量账本与历史回合轨迹接口（PR 2）单元测试：验证 /api/history 批量挂接轨迹、/api/usage 鉴权/参数/聚合与跨通道零硬编码隐私隔离。"""
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from datetime import datetime
 from pathlib import Path
 
@@ -11,158 +11,59 @@ import pytest
 from personal_assistant.agent import ToolExecutionResult, build_tool
 from personal_assistant.ai import (
     AssistantMessage,
-    AssistantMessageEvent,
-    Context,
     ModelInvoker,
     StreamDone,
-    StreamOptions,
     TextDelta,
     TokenUsage,
     ToolCall,
     ToolCallEnd,
     ToolCallStart,
 )
-from personal_assistant.assistant.app import AssistantApp
-from personal_assistant.assistant.channels import (
-    ChannelAdapter,
-    ChannelCapabilities,
-    ChannelRegistry,
-)
+from personal_assistant.assistant.channels import ChannelAdapter
 from personal_assistant.assistant.channels.web import WebChannel
-from personal_assistant.assistant.events import ChannelState, EventBus, OutboundMessage
 from personal_assistant.assistant.runtime import AssistantRuntime
 from personal_assistant.shared.primitives import SHANGHAI_TZ
+from tests._fakes import MockChannel, ScriptedModelClient
+from tests._harness import open_web_runtime
 
 
-# 通用可配置外部不透明通道测试桩（支持任意前缀与格式，验证零硬编码通道名隔离）
-class _MockOpaqueChannel:
-    mirrors_proactive_to_peers: bool = False
-    receives_proactive_mirror: bool = False
-
-    # 初始化自定义外部通道标识、前缀元组与白名单会话
-    def __init__(
-        self,
-        *,
-        channel_id: str,
-        chat_prefixes: tuple[str, ...],
-        allowed_chat_id: str,
-    ) -> None:
-        self.channel_id = channel_id
-        self.chat_prefixes = chat_prefixes
-        self._allowed = allowed_chat_id
-        self.capabilities = ChannelCapabilities(
-            chat_prefixes=chat_prefixes,
-            mirrors_proactive_to_peers=False,
-            receives_proactive_mirror=False,
-            default_chat_id=allowed_chat_id,
-        )
-        self._state: ChannelState = "stopped"
-
-    # 仅归属授权的外部会话标识
-    def owns(self, chat_id: str) -> bool:
-        return chat_id == self._allowed
-
-    # 返回通道就绪状态
-    def is_ready(self) -> bool:
-        return self._state == "running"
-
-    # 返回通道脱敏状态快照
-    def status_snapshot(self) -> Mapping[str, object]:
-        return {"state": self._state}
-
-    # 启动外部通道桩
-    async def start(self, bus: EventBus, registry: ChannelRegistry) -> None:
-        del bus, registry
-        self._state = "running"
-
-    # 空投递钩子
-    async def deliver(self, event: OutboundMessage) -> None:
-        del event
-
-    # 停止外部通道桩
-    async def stop(self) -> None:
-        self._state = "stopped"
+def _single_tool_usage_llm(model: str = "deepseek-chat") -> ScriptedModelClient:
+    tc = ToolCall(id="tc_usage_1", name="usage_probe", arguments='{"topic":"ledger"}')
+    u1 = TokenUsage(prompt_tokens=800, cached_tokens=600, completion_tokens=30)
+    u2 = TokenUsage(prompt_tokens=1000, cached_tokens=900, completion_tokens=50)
+    reply = "已完成账本探针查询。"
+    return ScriptedModelClient(
+        [
+            [
+                ToolCallStart(content_index=0, call_id=tc.id, name=tc.name),
+                ToolCallEnd(content_index=0, tool_call=tc),
+                StreamDone(reason="toolUse", message=AssistantMessage(blocks=(tc,), stop_reason="toolUse", usage=u1), usage=u1, latency_ms=110.0, ttft_ms=35.0),
+            ],
+            [
+                TextDelta(content_index=0, text=reply),
+                StreamDone(reason="stop", message=AssistantMessage.from_text(reply, stop_reason="stop", usage=u2), usage=u2, latency_ms=85.0, ttft_ms=25.0),
+            ],
+        ],
+        model=model,
+    )
 
 
-# 触发一次工具调用后返回正文的双步流式桩模型（用于实跑 /api/chat -> /api/history & /api/usage 全链路）
-class _SingleToolUsageLLM:
-    # 初始化模型名称与调用计数
-    def __init__(self, *, model: str = "deepseek-chat") -> None:
-        self.model = model
-        self._calls = 0
-
-    # 首步发起工具调用，次步流式输出最终回复并携带确定性 Token/耗时指标
-    async def stream(
-        self,
-        context: Context,
-        options: StreamOptions | None = None,
-    ) -> AsyncIterator[AssistantMessageEvent]:
-        del context, options
-        self._calls += 1
-        if self._calls == 1:
-            tc = ToolCall(id="tc_usage_1", name="usage_probe", arguments='{"topic":"ledger"}')
-            yield ToolCallStart(content_index=0, call_id=tc.id, name=tc.name)
-            yield ToolCallEnd(content_index=0, tool_call=tc)
-            usage = TokenUsage(prompt_tokens=800, cached_tokens=600, completion_tokens=30)
-            yield StreamDone(
-                reason="toolUse",
-                message=AssistantMessage(blocks=(tc,), stop_reason="toolUse", usage=usage),
-                usage=usage,
-                latency_ms=110.0,
-                ttft_ms=35.0,
-            )
-            return
-        reply = "已完成账本探针查询。"
-        yield TextDelta(content_index=0, text=reply)
-        usage2 = TokenUsage(prompt_tokens=1000, cached_tokens=900, completion_tokens=50)
-        yield StreamDone(
-            reason="stop",
-            message=AssistantMessage.from_text(reply, stop_reason="stop", usage=usage2),
-            usage=usage2,
-            latency_ms=85.0,
-            ttft_ms=25.0,
-        )
-
-    # 非流式兼容实现（复用 stream）
-    async def complete(
-        self,
-        context: Context,
-        options: StreamOptions | None = None,
-    ) -> AssistantMessage:
-        final = AssistantMessage()
-        async for ev in self.stream(context, options=options):
-            if isinstance(ev, StreamDone):
-                final = ev.message
-        return final
-
-
-# 构造挂载 WebChannel 与可选额外通道的纯异步 ASGI 测试运行时
-async def _create_runtime_with_web(
+def _web_runtime(
     tmp_path: Path,
     *,
     llm: ModelInvoker | None = None,
     auth_token: str | None = None,
+    now_fn: Callable[[], datetime] | None = None,
     extra_channels: Sequence[ChannelAdapter] = (),
-) -> tuple[AssistantRuntime, WebChannel]:
-    app = await AssistantApp.create(
-        data_root=tmp_path / "data",
+):
+    return open_web_runtime(
+        tmp_path,
         llm=llm,
-        auto_consolidate=False,
-        auto_compact=False,
-    )
-    runtime = AssistantRuntime(app, start_scheduler=False, start_watchman=False)
-    web = WebChannel(
-        runtime,
-        host="127.0.0.1",
         port=8765,
         auth_token=auth_token,
-        serve_http=False,
+        now_fn=now_fn,
+        extra_channels=extra_channels,
     )
-    runtime.register_channel(web)
-    for ch in extra_channels:
-        runtime.register_channel(ch)
-    await runtime.start()
-    return runtime, web
 
 
 # 测试 GET /api/history 单次批量挂接持久化回合轨迹（零 N+1）、保留旧无轨迹消息兼容与 403 跨会话隔离
@@ -170,8 +71,7 @@ async def test_web_history_attaches_persisted_traces_in_single_batch_and_preserv
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    runtime, web = await _create_runtime_with_web(tmp_path)
-    try:
+    async with _web_runtime(tmp_path) as (runtime, web):
         state = runtime.app.state
         # 1) 旧无轨迹历史回合
         _, legacy_aid = await state.append_turn(
@@ -305,8 +205,6 @@ async def test_web_history_attaches_persisted_traces_in_single_batch_and_preserv
             assert t2["model"] == "deepseek-reasoner"
             assert t2["tool_calls"] == []
             assert t2["completion_tokens"] == 120
-    finally:
-        await runtime.aclose(timeout=3.0)
 
 
 # 测试 GET /api/usage 的 401/403 门禁、非法参数 400、超大 days/limit 安全夹紧与跨天时间窗口聚合
@@ -315,10 +213,8 @@ async def test_web_usage_endpoint_auth_validation_aggregation_and_window_clampin
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     fixed_now = datetime(2026, 12, 8, 14, 30, tzinfo=SHANGHAI_TZ)
-    monkeypatch.setattr("personal_assistant.assistant.app.now_shanghai", lambda: fixed_now)
 
-    runtime, web = await _create_runtime_with_web(tmp_path, auth_token="usage-secret-tok")
-    try:
+    async with _web_runtime(tmp_path, auth_token="usage-secret-tok", now_fn=lambda: fixed_now) as (runtime, web):
         auth_hdr = {"Authorization": "Bearer usage-secret-tok"}
         transport = httpx.ASGITransport(app=web.asgi_app)
         async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8765") as client:
@@ -484,35 +380,17 @@ async def test_web_usage_endpoint_auth_validation_aggregation_and_window_clampin
             r_lim500 = await client.get("/api/usage?limit=500", headers=auth_hdr)
             assert r_lim500.status_code == 200
             assert seen_limits == [100]
-    finally:
-        await runtime.aclose(timeout=3.0)
 
 
 # 测试 GET /api/usage 严格外部通道隐私隔离（覆盖 telegram:*、自定义 feishu:* / dingtalk-*、未注册外部通道与损坏耗时容错）
 async def test_web_usage_strict_external_channel_privacy_isolation(
     tmp_path: Path,
 ) -> None:
-    tg_mock = _MockOpaqueChannel(
-        channel_id="telegram",
-        chat_prefixes=("telegram:",),
-        allowed_chat_id="telegram:987654321",
-    )
-    feishu_mock = _MockOpaqueChannel(
-        channel_id="feishu",
-        chat_prefixes=("feishu:",),
-        allowed_chat_id="feishu:1001",
-    )
-    ding_mock = _MockOpaqueChannel(
-        channel_id="dingtalk",
-        chat_prefixes=("dingtalk-",),
-        allowed_chat_id="dingtalk-889900",
-    )
+    tg_mock = MockChannel.opaque("telegram", chat_prefixes=("telegram:",), allowed_chat_id="telegram:987654321", ready_requires_running=True)
+    feishu_mock = MockChannel.opaque("feishu", chat_prefixes=("feishu:",), allowed_chat_id="feishu:1001", ready_requires_running=True)
+    ding_mock = MockChannel.opaque("dingtalk", chat_prefixes=("dingtalk-",), allowed_chat_id="dingtalk-889900", ready_requires_running=True)
 
-    runtime, web = await _create_runtime_with_web(
-        tmp_path,
-        extra_channels=(tg_mock, feishu_mock, ding_mock),
-    )
-    try:
+    async with _web_runtime(tmp_path, extra_channels=(tg_mock, feishu_mock, ding_mock)) as (runtime, web):
         state = runtime.app.state
         # 1) 本地 web 会话（应标记 local 并保留脱敏后的工具参数与观察）
         await state.append_turn(
@@ -743,70 +621,44 @@ async def test_web_usage_strict_external_channel_privacy_isolation(
             assert local_row["tool_calls"][0]["arguments"] == '{"path":"LOCAL_SAFE_ARG"}'
             assert local_row["tool_calls"][0]["observation"] == "LOCAL_SAFE_OBS"
             assert local_row["tool_calls"][0]["label"] == "本地读文件"
-    finally:
-        await runtime.aclose(timeout=3.0)
 
 
 # 测试真实 POST /api/chat -> /api/history 轨迹回放与 /api/usage 统计在重启前后保持一致
 async def test_web_chat_persists_trace_for_history_and_usage_across_restart(
     tmp_path: Path,
 ) -> None:
-    llm = _SingleToolUsageLLM(model="deepseek-chat")
-    runtime, web = await _create_runtime_with_web(tmp_path, llm=llm)
-    try:
-        # 注册单步确定性探针工具
+    llm = _single_tool_usage_llm(model="deepseek-chat")
+    async with _web_runtime(tmp_path, llm=llm) as (runtime, web):
         async def _probe_tool(**kwargs: object) -> ToolExecutionResult:
             return ToolExecutionResult(content=f"probe_ok:{kwargs.get('topic', '')}", is_error=False)
 
         runtime.app._tool_registry.register(  # noqa: SLF001
-            build_tool(
-                _probe_tool,
-                name="usage_probe",
-                description="用量账本探针工具",
-                parameters={"topic": "主题"},
-            )
+            build_tool(_probe_tool, name="usage_probe", description="用量账本探针工具", parameters={"topic": "主题"})
         )
-
         transport = httpx.ASGITransport(app=web.asgi_app)
         async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8765") as client:
-            r_chat = await client.post(
-                "/api/chat",
-                json={"chat_id": "web", "message": "跑一下账本探针"},
-            )
+            r_chat = await client.post("/api/chat", json={"chat_id": "web", "message": "跑一下账本探针"})
             assert r_chat.status_code == 200
-            chat_data = r_chat.json()
-            assert chat_data["reply"] == "已完成账本探针查询。"
-    finally:
-        await runtime.aclose(timeout=3.0)
+            assert r_chat.json()["reply"] == "已完成账本探针查询。"
 
     # 模拟服务完全重启（同一 data_root，无活跃 LLM），验证历史轨迹与用量账本持久不丢
-    runtime2, web2 = await _create_runtime_with_web(tmp_path)
-    try:
+    async with _web_runtime(tmp_path) as (_, web2):
         transport2 = httpx.ASGITransport(app=web2.asgi_app)
         async with httpx.AsyncClient(transport=transport2, base_url="http://127.0.0.1:8765") as client2:
             r_hist = await client2.get("/api/history?chat_id=web")
             assert r_hist.status_code == 200
-            hist_msgs = r_hist.json()["messages"]
-            asst_msgs = [m for m in hist_msgs if m["role"] == "assistant"]
+            asst_msgs = [m for m in r_hist.json()["messages"] if m["role"] == "assistant"]
             assert len(asst_msgs) == 1
             trace = asst_msgs[0]["trace"]
-            assert trace["model"] == "deepseek-chat"
-            assert trace["llm_calls"] == 2
-            assert trace["prompt_tokens"] == 1800
-            assert trace["cached_tokens"] == 1500
-            assert trace["completion_tokens"] == 80
-            assert trace["tool_calls_count"] == 1
-            assert trace["tool_calls"][0]["tool"] == "usage_probe"
+            assert (trace["model"], trace["llm_calls"], trace["prompt_tokens"], trace["cached_tokens"], trace["completion_tokens"]) == (
+                "deepseek-chat", 2, 1800, 1500, 80,
+            )
+            assert trace["tool_calls_count"] == 1 and trace["tool_calls"][0]["tool"] == "usage_probe"
             assert "probe_ok:ledger" in trace["tool_calls"][0]["observation"]
 
             r_usage = await client2.get("/api/usage?days=1")
             assert r_usage.status_code == 200
             u_data = r_usage.json()
-            assert u_data["summary"]["turns"] == 1
-            assert u_data["summary"]["total_tokens"] == 1880
-            assert u_data["summary"]["tool_calls"] == 1
+            assert (u_data["summary"]["turns"], u_data["summary"]["total_tokens"], u_data["summary"]["tool_calls"]) == (1, 1880, 1)
             assert len(u_data["recent"]) == 1
-            assert u_data["recent"][0]["channel_scope"] == "local"
-            assert u_data["recent"][0]["chat_id"] == "web"
-    finally:
-        await runtime2.aclose(timeout=3.0)
+            assert u_data["recent"][0]["channel_scope"] == "local" and u_data["recent"][0]["chat_id"] == "web"

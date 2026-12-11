@@ -23,38 +23,12 @@ from personal_assistant.assistant.memory import MemoryStore
 from personal_assistant.assistant.prompts import format_system_prompt
 from personal_assistant.assistant.web_auth import DEFAULT_TICKET_TTL_SECONDS, WebAuthStore
 from personal_assistant.shared.primitives import REPO_ROOT
+from tests._fakes import ScriptedModelClient
 
 
-# 捕获每次模型请求上下文的异步假模型，用于验证系统提示词冻结与切换模型后的即时刷新
-class _CapturingLLM:
-    last_usage: TokenUsage | None = None
-
-    # 初始化预设回复文本列表与请求捕获列表
+class _CapturingLLM(ScriptedModelClient):
     def __init__(self, replies: list[str]) -> None:
-        self._replies = list(replies)
-        self.requests: list[Context] = []
-
-    # 异步流式记录 Context 并返回单条完成回复
-    async def stream(
-        self, context: Context, options: StreamOptions | None = None
-    ) -> AsyncIterator[AssistantMessageEvent]:
-        del options
-        self.requests.append(context)
-        text = self._replies.pop(0) if self._replies else "ok"
-        yield StreamDone(reason="stop", message=AssistantMessage.from_text(text, stop_reason="stop"))
-
-    # 异步返回单条完成回复
-    async def complete(
-        self, context: Context, options: StreamOptions | None = None
-    ) -> AssistantMessage:
-        del options
-        self.requests.append(context)
-        text = self._replies.pop(0) if self._replies else "ok"
-        return AssistantMessage.from_text(text, stop_reason="stop")
-
-    # 兼容异步资源释放契约
-    async def aclose(self) -> None:
-        return None
+        super().__init__(replies, default_reply="ok", emit_lifecycle_events=False)
 
 
 # 模拟带敏感字段与可选故障注入的通道适配器，用于验证通用 channels 快照聚合与中心脱敏

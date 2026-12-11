@@ -3,9 +3,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import stat
-from datetime import datetime
+from collections.abc import Mapping
 from pathlib import Path
 
 import httpx
@@ -15,32 +14,27 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
-from personal_assistant.ai import (
-    AssistantMessage,
-    ModelClient,
-    ModelsConfig,
-)
+from personal_assistant.ai import ModelClient, ModelsConfig
 from personal_assistant.assistant.app import AssistantApp, build_app
-from personal_assistant.assistant.channels.telegram_config import (
-    TelegramStoredConfig,
-    load_telegram_config,
-    save_telegram_config,
-)
+from personal_assistant.assistant.channels.telegram import TelegramChannel
+from personal_assistant.assistant.channels.telegram_config import load_telegram_config
 from personal_assistant.assistant.channels.web import WebChannel
-from personal_assistant.assistant.commands import ToolsConfig
 from personal_assistant.assistant.events import ConfigReloadRequested, StateChanged
 from personal_assistant.assistant.runtime import AssistantRuntime
-from personal_assistant.assistant.watch_store import WatchEventDraft
 from personal_assistant.assistant.watchman import WatchmanPolicy
-from personal_assistant.shared.primitives import REPO_ROOT, SHANGHAI_TZ
-from tests._harness import run_loopback_asgi as _run_loopback_asgi
+from personal_assistant.shared.primitives import REPO_ROOT
+from tests._harness import run_loopback_asgi as _run_loopback_asgi, shanghai_dt
 
 
-# 构造最小可用的 tools.json（启用 models_dsl 插件，隔离测试目录）
-def _write_tools_json(cfg_dir: Path) -> Path:
+# 构造最小可用的 tools.json 并创建隔离 AssistantApp
+async def _build_test_app(
+    tmp_path: Path,
+    *,
+    user_config_dir: Path | None = None,
+) -> tuple[AssistantApp, Path, Path]:
+    cfg_dir = tmp_path / "config"
     cfg_dir.mkdir(parents=True, exist_ok=True)
-    tools_path = cfg_dir / "tools.json"
-    tools_path.write_text(
+    (cfg_dir / "tools.json").write_text(
         json.dumps(
             {
                 "enabled_tools": ["list_files"],
@@ -51,7 +45,38 @@ def _write_tools_json(cfg_dir: Path) -> Path:
         ),
         encoding="utf-8",
     )
-    return tools_path
+    data_root = tmp_path / "data"
+    user_cfg_dir = user_config_dir or (data_root / "config")
+    app = await build_app(
+        data_root=data_root,
+        config_root=cfg_dir,
+        user_config_dir=user_cfg_dir,
+        project_root=REPO_ROOT,
+        auto_consolidate=False,
+        auto_compact=False,
+    )
+    return app, cfg_dir, user_cfg_dir
+
+
+# 断言值班巡检快照的关键配置字段一致
+def _assert_watchman_snap(
+    snap: Mapping[str, object],
+    *,
+    running: bool,
+    watch_interval: float | None = None,
+    daily_review_time: str | None = None,
+    watch_max_wakes: int | None = None,
+    enable_watch_probes: bool | None = None,
+) -> None:
+    assert snap["running"] is running
+    if watch_interval is not None:
+        assert snap["watch_interval"] == watch_interval
+    if daily_review_time is not None:
+        assert snap["daily_review_time"] == daily_review_time
+    if watch_max_wakes is not None:
+        assert snap["watch_max_wakes"] == watch_max_wakes
+    if enable_watch_probes is not None:
+        assert snap["enable_watch_probes"] is enable_watch_probes
 
 
 # 统计当前事件循环中处于活跃未完成态的 WatchmanService 后台任务数量
@@ -68,21 +93,7 @@ async def test_configure_model_blank_key_reuse_and_cross_upstream_guard(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.delenv("LLM_MODE", raising=False)
-    monkeypatch.delenv("LLM_API_KEY", raising=False)
-
-    cfg_dir = tmp_path / "config"
-    tools_json = _write_tools_json(cfg_dir)
-    user_cfg_dir = tmp_path / "data" / "config"
-
-    app = await build_app(
-        data_root=tmp_path / "data",
-        config_root=cfg_dir,
-        user_config_dir=user_cfg_dir,
-        project_root=REPO_ROOT,
-        auto_consolidate=False,
-        auto_compact=False,
-    )
+    app, _cfg_dir, user_cfg_dir = await _build_test_app(tmp_path)
     try:
         # 1) 首次配置 deepseek（验证空环境首次引导与 0600 落盘）
         first = app.configure_model(preset="deepseek", api_key="sk-ds-primary-secret")
@@ -260,12 +271,8 @@ async def test_save_model_setup_preserves_multimodel_and_role_slots(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.delenv("LLM_MODE", raising=False)
-    monkeypatch.delenv("LLM_API_KEY", raising=False)
     monkeypatch.setenv("TEST_WATCH_QWEN_KEY", "sk-watch-env-secret")
 
-    cfg_dir = tmp_path / "config"
-    _write_tools_json(cfg_dir)
     user_cfg_dir = tmp_path / "data" / "config"
     user_cfg_dir.mkdir(parents=True, exist_ok=True)
     (user_cfg_dir / "models.dsl").write_text(
@@ -303,14 +310,7 @@ async def test_save_model_setup_preserves_multimodel_and_role_slots(
         encoding="utf-8",
     )
 
-    app = await build_app(
-        data_root=tmp_path / "data",
-        config_root=cfg_dir,
-        user_config_dir=user_cfg_dir,
-        project_root=REPO_ROOT,
-        auto_consolidate=False,
-        auto_compact=False,
-    )
+    app, _cfg_dir, _ = await _build_test_app(tmp_path, user_config_dir=user_cfg_dir)
     try:
         # 1) 更新已有 deepseek 模型名且留空 Key：保留其余 3 个模型与 consolidator/watch 槽位，且保留原有 temp/cache_retention
         res_upd = app.configure_model(preset="deepseek", api_key="", model="deepseek-chat-latest")
@@ -382,12 +382,8 @@ async def test_web_api_models_switch_auth_persistence_and_redaction(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.delenv("LLM_MODE", raising=False)
-    monkeypatch.delenv("LLM_API_KEY", raising=False)
     monkeypatch.delenv("MISSING_KEY_ENV_203", raising=False)
 
-    cfg_dir = tmp_path / "config"
-    _write_tools_json(cfg_dir)
     user_cfg_dir = tmp_path / "data" / "config"
     user_cfg_dir.mkdir(parents=True, exist_ok=True)
     (user_cfg_dir / "models.dsl").write_text(
@@ -412,14 +408,7 @@ async def test_web_api_models_switch_auth_persistence_and_redaction(
         encoding="utf-8",
     )
 
-    app = await build_app(
-        data_root=tmp_path / "data",
-        config_root=cfg_dir,
-        user_config_dir=user_cfg_dir,
-        project_root=REPO_ROOT,
-        auto_consolidate=False,
-        auto_compact=False,
-    )
+    app, _cfg_dir, _ = await _build_test_app(tmp_path, user_config_dir=user_cfg_dir)
     runtime = AssistantRuntime(app, start_scheduler=False, start_watchman=False, start_idle_consolidator=False)
     web = WebChannel(runtime, host="127.0.0.1", port=0, auth_token="tok-switch-203", serve_http=False)
     runtime.register_channel(web)
@@ -487,14 +476,7 @@ async def test_web_api_models_switch_auth_persistence_and_redaction(
             assert r_models.json()["active_model"]["alias"] == "qwen"
 
             # 4) 验证持久化后重启直接加载 qwen 为默认模型，且 consolidator/watch 槽位完整保留
-            restarted = await build_app(
-                data_root=tmp_path / "data",
-                config_root=cfg_dir,
-                user_config_dir=user_cfg_dir,
-                project_root=REPO_ROOT,
-                auto_consolidate=False,
-                auto_compact=False,
-            )
+            restarted, _, _ = await _build_test_app(tmp_path, user_config_dir=user_cfg_dir)
             try:
                 assert isinstance(restarted.llm, ModelClient)
                 assert restarted.llm.profile.name == "qwen"
@@ -510,33 +492,14 @@ async def test_web_api_models_switch_auth_persistence_and_redaction(
 
 
 # 验证 AssistantRuntime.reconfigure_watchman 与 POST /api/telegram/setup 真热重载、防双任务泄漏、非法参数隔离与停机收敛
-async def test_runtime_reconfigure_watchman_and_telegram_setup_hot_reload(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.delenv("LLM_MODE", raising=False)
-    monkeypatch.delenv("LLM_API_KEY", raising=False)
-
-    # 模拟纯异步回环 Telegram Bot API（供 /api/telegram/setup 启动探测）
+async def test_runtime_reconfigure_watchman_and_telegram_setup_hot_reload(tmp_path: Path) -> None:
     async def _mock_tg_api(request: Request) -> Response:
         if request.url.path.endswith("/getMe"):
             return JSONResponse({"ok": True, "result": {"id": 99, "username": "watch_reload_bot"}})
         return JSONResponse({"ok": True, "result": []})
 
     tg_mock_app = Starlette(routes=[Route("/{path:path}", _mock_tg_api, methods=["POST"])])
-
-    cfg_dir = tmp_path / "config"
-    _write_tools_json(cfg_dir)
-    user_cfg_dir = tmp_path / "data" / "config"
-
-    app = await build_app(
-        data_root=tmp_path / "data",
-        config_root=cfg_dir,
-        user_config_dir=user_cfg_dir,
-        project_root=REPO_ROOT,
-        auto_consolidate=False,
-        auto_compact=False,
-    )
+    app, _cfg_dir, user_cfg_dir = await _build_test_app(tmp_path)
     runtime = AssistantRuntime(
         app,
         watch_interval=0.0,
@@ -593,14 +556,16 @@ async def test_runtime_reconfigure_watchman_and_telegram_setup_hot_reload(
                 watch_max_wakes=7,
                 enable_watch_probes=True,
             )
-            assert snap_on["running"] is True
-            assert snap_on["watch_interval"] == 30.0
-            assert snap_on["daily_review_time"] == "22:10"
-            assert snap_on["watch_max_wakes"] == 7
-            assert snap_on["enable_watch_probes"] is True
+            _assert_watchman_snap(
+                snap_on,
+                running=True,
+                watch_interval=30.0,
+                daily_review_time="22:10",
+                watch_max_wakes=7,
+                enable_watch_probes=True,
+            )
             assert runtime.watchman_service is not None and runtime.watchman_service.is_running is True
-            assert runtime.watchman_service.poll_interval == 30.0
-            assert runtime.watchman_service.enable_probes is True
+            assert runtime.watchman_service.poll_interval == 30.0 and runtime.watchman_service.enable_probes is True
             assert runtime.watchman_engine.policy.daily_review_time == "22:10"
             assert runtime.watchman_engine.policy.max_wakes_per_day == 7
             assert len(_active_watchman_tasks()) == 1
@@ -627,15 +592,12 @@ async def test_runtime_reconfigure_watchman_and_telegram_setup_hot_reload(
             assert runtime.watchman_service is same_svc
             assert runtime.watchman_engine.policy.daily_review_time == ""
             assert runtime.watchman_engine.policy.max_wakes_per_day == 2
-            review_disabled = await runtime.watchman_engine.maybe_run_daily_review(
-                now=datetime(2026, 12, 10, 21, 40, tzinfo=SHANGHAI_TZ)
-            )
+            review_disabled = await runtime.watchman_engine.maybe_run_daily_review(now=shanghai_dt(2026, 12, 10, 21, 40))
             assert review_disabled.status == "disabled"
             assert len(_active_watchman_tasks()) == 1
 
             # 热停止（>0 -> 0）
-            snap_off = await runtime.reconfigure_watchman(watch_interval=0.0)
-            assert snap_off["running"] is False
+            _assert_watchman_snap(await runtime.reconfigure_watchman(watch_interval=0.0), running=False)
             assert runtime.watchman_service is None
             assert len(_active_watchman_tasks()) == 0
 
@@ -657,45 +619,32 @@ async def test_runtime_reconfigure_watchman_and_telegram_setup_hot_reload(
                     },
                 )
                 assert r_setup.status_code == 200 and secret_tok not in r_setup.text
-                assert r_setup.json()["watchman"]["running"] is True
-                assert r_setup.json()["watchman"]["watch_interval"] == 180.0
-                assert r_setup.json()["watchman"]["daily_review_time"] == "22:45"
-                assert r_setup.json()["watchman"]["watch_max_wakes"] == 9
-                assert r_setup.json()["watchman"]["enable_watch_probes"] is True
+                expected_180 = dict(
+                    running=True,
+                    watch_interval=180.0,
+                    daily_review_time="22:45",
+                    watch_max_wakes=9,
+                    enable_watch_probes=True,
+                )
+                _assert_watchman_snap(r_setup.json()["watchman"], **expected_180)
                 assert runtime.watchman_service is not None and runtime.watchman_service.is_running is True
-                assert runtime.watchman_service.poll_interval == 180.0
-                assert runtime.watchman_service.enable_probes is True
+                assert runtime.watchman_service.poll_interval == 180.0 and runtime.watchman_service.enable_probes is True
                 assert runtime.watchman_engine.policy.daily_review_time == "22:45"
                 assert runtime.watchman_engine.policy.max_wakes_per_day == 9
                 assert len(_active_watchman_tasks()) == 1
 
                 r_status = await client.get("/api/status")
-                assert r_status.status_code == 200
-                st_json = r_status.json()
-                assert st_json["runtime"]["watchman_running"] is True
-                assert st_json["watchman"]["running"] is True
-                assert st_json["watchman"]["watch_interval"] == 180.0
-                assert st_json["watchman"]["daily_review_time"] == "22:45"
-                assert st_json["watchman"]["watch_max_wakes"] == 9
-                assert st_json["watchman"]["enable_watch_probes"] is True
+                assert r_status.status_code == 200 and r_status.json()["runtime"]["watchman_running"] is True
+                _assert_watchman_snap(r_status.json()["watchman"], **expected_180)
 
                 r_watch = await client.get("/api/watch")
                 assert r_watch.status_code == 200
-                w_json = r_watch.json()
-                assert w_json["watchman"]["running"] is True
-                assert w_json["watchman"]["watch_interval"] == 180.0
-                assert w_json["watchman"]["daily_review_time"] == "22:45"
-                assert w_json["watchman"]["watch_max_wakes"] == 9
-                assert w_json["watchman"]["enable_watch_probes"] is True
+                _assert_watchman_snap(r_watch.json()["watchman"], **expected_180)
 
                 # 非法值班参数经 /api/telegram/setup 拦截（400），原磁盘配置与运行中值班策略纹丝不动
                 r_bad_tg = await client.post(
                     "/api/telegram/setup",
-                    json={
-                        "bot_token": "",
-                        "watch_interval": -10,
-                        "daily_review_time": "29:99",
-                    },
+                    json={"bot_token": "", "watch_interval": -10, "daily_review_time": "29:99"},
                 )
                 assert r_bad_tg.status_code == 400 and secret_tok not in r_bad_tg.text
                 disk_cfg = load_telegram_config(user_cfg_dir / "telegram.json")
@@ -715,20 +664,21 @@ async def test_runtime_reconfigure_watchman_and_telegram_setup_hot_reload(
                     },
                 )
                 assert r_stop.status_code == 200 and secret_tok not in r_stop.text
-                assert runtime.watchman_service is None
-                assert len(_active_watchman_tasks()) == 0
+                assert runtime.watchman_service is None and len(_active_watchman_tasks()) == 0
                 assert runtime.watchman_engine.policy.daily_review_time == "21:15"
                 assert runtime.watchman_engine.policy.max_wakes_per_day == 3
 
                 st_after = (await client.get("/api/status")).json()
                 w_after = (await client.get("/api/watch")).json()
                 assert st_after["runtime"]["watchman_running"] is False
-                assert st_after["watchman"]["running"] is False
-                assert st_after["watchman"]["watch_interval"] == 0.0
-                assert w_after["watchman"]["running"] is False
-                assert w_after["watchman"]["daily_review_time"] == "21:15"
-                assert w_after["watchman"]["watch_max_wakes"] == 3
-                assert w_after["watchman"]["enable_watch_probes"] is False
+                _assert_watchman_snap(st_after["watchman"], running=False, watch_interval=0.0)
+                _assert_watchman_snap(
+                    w_after["watchman"],
+                    running=False,
+                    daily_review_time="21:15",
+                    watch_max_wakes=3,
+                    enable_watch_probes=False,
+                )
 
                 # 重新开启后再停机 aclose()，确认干净收敛零残留且停机后禁止再热重载
                 await client.post(
@@ -745,22 +695,8 @@ async def test_runtime_reconfigure_watchman_and_telegram_setup_hot_reload(
 
 
 # 验证 ConfigReloadRequested(scope="watch") 接入外部 watch_config_loader 时触发真热重载
-async def test_config_reload_watch_event_invokes_watchman_reconfigure(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.delenv("LLM_MODE", raising=False)
-    monkeypatch.delenv("LLM_API_KEY", raising=False)
-
-    cfg_dir = tmp_path / "config"
-    _write_tools_json(cfg_dir)
-    app = await build_app(
-        data_root=tmp_path / "data",
-        config_root=cfg_dir,
-        project_root=REPO_ROOT,
-        auto_consolidate=False,
-        auto_compact=False,
-    )
+async def test_config_reload_watch_event_invokes_watchman_reconfigure(tmp_path: Path) -> None:
+    app, _, _ = await _build_test_app(tmp_path)
     dynamic_cfg: dict[str, object] = {
         "watch_interval": 75.0,
         "daily_review_time": "20:05",
@@ -800,18 +736,7 @@ async def test_reconfigure_watchman_concurrent_partial_updates_and_aclose_race(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.delenv("LLM_MODE", raising=False)
-    monkeypatch.delenv("LLM_API_KEY", raising=False)
-
-    cfg_dir = tmp_path / "config"
-    _write_tools_json(cfg_dir)
-    app = await build_app(
-        data_root=tmp_path / "data",
-        config_root=cfg_dir,
-        project_root=REPO_ROOT,
-        auto_consolidate=False,
-        auto_compact=False,
-    )
+    app, _, _ = await _build_test_app(tmp_path)
     runtime = AssistantRuntime(
         app,
         watch_interval=5.0,
@@ -907,33 +832,8 @@ async def test_reconfigure_watchman_concurrent_partial_updates_and_aclose_race(
 
 
 # 验证纯网页用户（无 Telegram Bot Token / chat_id 且 enabled=False）可修改并热重载值班参数、0600 落盘重启持久，同时启用 Telegram 或测试连接缺凭据仍必返 400
-async def test_web_only_watchman_setup_without_telegram_token_persists_across_restart(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import stat
-
-    from personal_assistant.assistant.channels.telegram import TelegramChannel
-    from personal_assistant.assistant.channels.telegram_config import load_telegram_config
-
-    monkeypatch.delenv("LLM_MODE", raising=False)
-    monkeypatch.delenv("LLM_API_KEY", raising=False)
-    monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
-    monkeypatch.delenv("TELEGRAM_ALLOWED_CHAT_ID", raising=False)
-
-    cfg_dir = tmp_path / "config"
-    _write_tools_json(cfg_dir)
-    data_root = tmp_path / "data"
-    user_cfg_dir = data_root / "config"
-
-    app1 = await build_app(
-        data_root=data_root,
-        config_root=cfg_dir,
-        user_config_dir=user_cfg_dir,
-        project_root=REPO_ROOT,
-        auto_consolidate=False,
-        auto_compact=False,
-    )
+async def test_web_only_watchman_setup_without_telegram_token_persists_across_restart(tmp_path: Path) -> None:
+    app1, _cfg_dir, user_cfg_dir = await _build_test_app(tmp_path)
     tg1 = TelegramChannel.from_app(app1)
     assert tg1.config is None
     runtime1 = AssistantRuntime(
@@ -969,50 +869,44 @@ async def test_web_only_watchman_setup_without_telegram_token_persists_across_re
             assert body["telegram"]["state"] == "not_configured"
             assert body["telegram"]["config_redacted"]["token_configured"] is False
             assert body["telegram"]["config_redacted"]["watch_interval"] == 90.0
-            assert body["watchman"]["running"] is True
-            assert body["watchman"]["watch_interval"] == 90.0
-            assert body["watchman"]["daily_review_time"] == "22:15"
-            assert body["watchman"]["watch_max_wakes"] == 7
-            assert body["watchman"]["enable_watch_probes"] is True
+            _assert_watchman_snap(
+                body["watchman"],
+                running=True,
+                watch_interval=90.0,
+                daily_review_time="22:15",
+                watch_max_wakes=7,
+                enable_watch_probes=True,
+            )
             assert len(_active_watchman_tasks()) == 1
 
             tg_file = user_cfg_dir / "telegram.json"
-            assert tg_file.is_file()
-            assert stat.S_IMODE(tg_file.stat().st_mode) == 0o600
+            assert tg_file.is_file() and stat.S_IMODE(tg_file.stat().st_mode) == 0o600
 
             # GET /api/telegram、/api/status 与 /api/watch 全部同步
             r_tg = await client.get("/api/telegram")
             assert r_tg.status_code == 200
-            assert r_tg.json()["state"] == "not_configured"
-            assert r_tg.json()["watch_interval"] == 90.0
-            assert r_tg.json()["daily_review_time"] == "22:15"
-            assert r_tg.json()["config_redacted"]["watch_max_wakes"] == 7
-            assert r_tg.json()["config_redacted"]["enable_watch_probes"] is True
+            tg_json = r_tg.json()
+            assert tg_json["state"] == "not_configured"
+            assert tg_json["watch_interval"] == 90.0 and tg_json["daily_review_time"] == "22:15"
+            assert tg_json["config_redacted"]["watch_max_wakes"] == 7
+            assert tg_json["config_redacted"]["enable_watch_probes"] is True
 
             r_watch = await client.get("/api/watch")
             assert r_watch.status_code == 200
-            assert r_watch.json()["watchman"]["running"] is True
-            assert r_watch.json()["watchman"]["watch_interval"] == 90.0
+            _assert_watchman_snap(r_watch.json()["watchman"], running=True, watch_interval=90.0)
 
             # 2) 安全回归：试图启用 Telegram (enabled=True) 或测试连接却缺凭据必须依然返回 400
             r_enable_no_tok = await client.post(
                 "/api/telegram/setup",
                 json={"bot_token": "", "allowed_chat_id": "", "enabled": True, "watch_interval": 60},
             )
-            assert r_enable_no_tok.status_code == 400
-            assert "TELEGRAM_BOT_TOKEN" in r_enable_no_tok.text
-
-            r_bad_chat = await client.post(
-                "/api/telegram/setup",
-                json={"bot_token": "", "allowed_chat_id": "not_num", "enabled": False, "watch_interval": 60},
-            )
-            assert r_bad_chat.status_code == 400
-
-            r_test_no_tok = await client.post("/api/telegram/test", json={"bot_token": ""})
-            assert r_test_no_tok.status_code == 400
-
-            r_detect_no_tok = await client.post("/api/telegram/detect-chat-id", json={"bot_token": ""})
-            assert r_detect_no_tok.status_code == 400
+            assert r_enable_no_tok.status_code == 400 and "TELEGRAM_BOT_TOKEN" in r_enable_no_tok.text
+            for path, payload in (
+                ("/api/telegram/setup", {"bot_token": "", "allowed_chat_id": "not_num", "enabled": False, "watch_interval": 60}),
+                ("/api/telegram/test", {"bot_token": ""}),
+                ("/api/telegram/detect-chat-id", {"bot_token": ""}),
+            ):
+                assert (await client.post(path, json=payload)).status_code == 400
 
             # 校验安全拒绝未破坏已生效的值班策略
             assert runtime1.watchman_service is not None and runtime1.watchman_service.poll_interval == 90.0
@@ -1021,14 +915,7 @@ async def test_web_only_watchman_setup_without_telegram_token_persists_across_re
     assert len(_active_watchman_tasks()) == 0
 
     # 3) 模拟重启：TelegramChannel.from_app 与 load_telegram_config 准确读回值班策略，且绝不误认空 telegram: 会话
-    app2 = await build_app(
-        data_root=data_root,
-        config_root=cfg_dir,
-        user_config_dir=user_cfg_dir,
-        project_root=REPO_ROOT,
-        auto_consolidate=False,
-        auto_compact=False,
-    )
+    app2, _, _ = await _build_test_app(tmp_path, user_config_dir=user_cfg_dir)
     tg2 = TelegramChannel.from_app(app2)
     loaded = load_telegram_config(user_cfg_dir / "telegram.json")
     assert loaded is not None and tg2.config == loaded

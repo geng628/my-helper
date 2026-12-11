@@ -27,40 +27,7 @@ from personal_assistant.ai import (
     register_api_provider,
 )
 from personal_assistant.assistant.memory import MemoryStore
-
-
-# 预录回复的假模型（实现 ModelInvoker），用于确定性测试端到端 Agent 评测器
-class ScriptedLLM:
-    # 保存预设回复队列
-    def __init__(self, responses: list[AssistantMessage]) -> None:
-        self._responses = list(responses)
-        self.last_usage: TokenUsage | None = None
-
-    # 异步流式按序弹出下一条预设回复
-    async def stream(
-        self,
-        context: Context,
-        options: StreamOptions | None = None,
-    ) -> AsyncIterator[AssistantMessageEvent]:
-        del context, options
-        msg = self._responses.pop(0)
-        if msg.text:
-            yield TextDelta(content_index=0, text=msg.text, partial=msg)
-        reason = "toolUse" if msg.tool_calls else "stop"
-        yield StreamDone(reason=reason, message=msg, usage=msg.usage)
-
-    # 异步按序弹出下一条预设回复
-    async def complete(
-        self,
-        context: Context,
-        options: StreamOptions | None = None,
-    ) -> AssistantMessage:
-        del context, options
-        return self._responses.pop(0)
-
-    # 异步关闭假模型（无资源可释放）
-    async def aclose(self) -> None:
-        return None
+from tests._fakes import ScriptedModelClient as ScriptedLLM
 
 
 # 测试公开样本集离线检索评测，并确认不会改写样本目录任何文件
@@ -257,13 +224,10 @@ def test_search_eval_supports_categories_and_temporal_today(tmp_path: Path) -> N
 
 
 # 测试 agent_eval 直接复用 AssistantApp 挂载 fts5_bm25、接入 case["today"] 防到期失效并隔离 TOAST 落盘
-def test_agent_eval_mounts_configured_retriever_and_isolates_toast_offload(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_agent_eval_mounts_configured_retriever_and_isolates_toast_offload(tmp_path: Path) -> None:
     from personal_assistant.assistant.commands import ToolsConfig
     from personal_assistant.shared.primitives import REPO_ROOT
 
-    monkeypatch.delenv("MY_HELPER_DATA", raising=False)
     data_dir = tmp_path / "temporal_data"
     (data_dir / "memory").mkdir(parents=True)
     (data_dir / "memory" / "schedule.md").write_text(
@@ -392,9 +356,6 @@ def test_eval_cli_unifies_build_llm_with_models_dsl_presets_and_judge_model(
     from personal_assistant.assistant.commands import ToolsConfig
     from personal_assistant.shared.primitives import REPO_ROOT
 
-    # 隔离宿主 .env，模拟干净 CLI 进程
-    monkeypatch.setattr("evals.cli.load_dotenv", lambda *_a, **_kw: None)
-
     # 在仓库外临时目录放置独立 tools.json（验证非 repo/config 层级下仍能回退加载仓库 plugins）
     ext_cfg_dir = tmp_path / "ext_cfg"
     ext_cfg_dir.mkdir()
@@ -430,7 +391,6 @@ def test_eval_cli_unifies_build_llm_with_models_dsl_presets_and_judge_model(
     monkeypatch.setenv("LLM_API_KEY", "sk-eval-cli-test")
     monkeypatch.setenv("LLM_BASE_URL", "https://proxy.example.com/v1")
     monkeypatch.setenv("LLM_MODEL", "deepseek-chat")
-    monkeypatch.delenv("LLM_API", raising=False)
 
     assert main(["--mode", "agent", "--config", str(ext_tools_json), "--cases", str(agent_cases), "--model", "reasoner"]) == 0
     assert isinstance(captured_agent[-1], ModelClient)

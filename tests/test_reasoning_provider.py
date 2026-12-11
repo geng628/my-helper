@@ -42,21 +42,13 @@ API_NAME = "openai-reasoning"
 
 
 # 将预设 SSE 行列表包装为异步行迭代器，供推理翻译器单测复用
-async def _aiter_lines(lines: list[str]) -> AsyncIterator[str]:
-    for line in lines:
-        yield line
+from tests._fakes import aiter_lines as _aiter_lines
 
 
 # 测试 openai-reasoning 内建自动注册（无需加载 plugins/）与 models_dsl 一键切换 DeepSeek Reasoner（零环境变量）
-async def test_builtin_openai_reasoning_provider_registers_and_builds_llm(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_builtin_openai_reasoning_provider_registers_and_builds_llm(tmp_path: Path) -> None:
     from personal_assistant.assistant.app import build_app
     from personal_assistant.assistant.commands import ToolsConfig
-
-    monkeypatch.delenv("LLM_MODE", raising=False)
-    monkeypatch.delenv("LLM_API_KEY", raising=False)
-    monkeypatch.delenv("LLM_API", raising=False)
 
     # 1. 不加载 plugins/ 目录时，Layer 1 默认注册表直接开箱支持 openai-reasoning
     assert API_NAME in available_api_providers()

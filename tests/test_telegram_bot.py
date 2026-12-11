@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import importlib.util
 import io
 import json
 import random
 import time
-from collections.abc import AsyncIterator, Callable
-from datetime import date, datetime
+from collections.abc import AsyncIterator, Sequence
+from datetime import date
 from pathlib import Path
 
 import httpx
@@ -18,21 +19,14 @@ from personal_assistant.ai import (
     AssistantMessage,
     AssistantMessageEvent,
     Context,
-    StreamDone,
-    StreamError,
+    ModelInvoker,
     StreamOptions,
-    StreamStart,
-    TextBlock,
-    TextDelta,
-    TextEnd,
-    TextStart,
     TokenUsage,
     ToolCall,
-    ToolCallEnd,
-    ToolCallStart,
+    UserMessage,
 )
 from personal_assistant.assistant.app import AssistantApp
-from personal_assistant.assistant.channels import ChannelAdapter, ChannelCapabilities
+from personal_assistant.assistant.channels import ChannelAdapter
 from personal_assistant.assistant.channels.telegram import (
     TelegramChannel,
     load_update_offset,
@@ -42,11 +36,11 @@ from personal_assistant.assistant.channels.telegram_config import TelegramStored
 from personal_assistant.assistant.events import (
     BaseEvent,
     ChannelStatusChanged,
-    EventBus,
     InboundMessage,
     OutboundMessage,
     StateChanged,
     TurnAbortRequested,
+    TurnStarted,
 )
 from personal_assistant.assistant.runtime import AssistantRuntime
 from personal_assistant.assistant.telegram_client import (
@@ -61,52 +55,85 @@ from personal_assistant.assistant.telegram_client import (
     split_telegram_message,
 )
 from personal_assistant.assistant.watch_store import WatchEventDraft
-from personal_assistant.assistant.watchman import WatchmanPolicy
-from personal_assistant.shared.primitives import SHANGHAI_TZ
-from tests._fakes import AsyncMockTelegramServer as _AsyncMockTelegramServer, ScriptedModelClient
-from tests._harness import wait_until as _wait_until
+from personal_assistant.shared.primitives import REPO_ROOT
+from plugins.tools.history_tools import execute_search_chat_history
+from tests._fakes import (
+    AsyncMockTelegramServer as _AsyncMockTelegramServer,
+    MockChannel,
+    ScriptedModelClient,
+    emit_assistant_message,
+)
+from tests._harness import shanghai_dt as _sh, wait_until as _wait_until
 
 
-# 最小本地模拟通道适配器（用于验证主动提醒跨通道镜像到就绪 TelegramChannel）
-class _LocalMirrorSourceChannel:
-    channel_id = "web"
-    chat_prefixes = ("web", "web-")
-    mirrors_proactive_to_peers = True
-    receives_proactive_mirror = False
-    capabilities = ChannelCapabilities(
-        chat_prefixes=("web", "web-"),
-        mirrors_proactive_to_peers=True,
-        receives_proactive_mirror=False,
-        default_chat_id="web",
-    )
-
-    # 初始化本地已接收出站消息列表
-    def __init__(self) -> None:
-        self.delivered: list[OutboundMessage] = []
-
-    # 声明归属 web 会话
-    def owns(self, chat_id: str) -> bool:
-        return chat_id == "web" or chat_id.startswith("web-")
-
-    # 始终就绪
-    def is_ready(self) -> bool:
-        return True
-
-    # 返回极简快照
-    def status_snapshot(self) -> dict[str, object]:
-        return {"state": "running"}
-
-    # 启动无副作用
-    async def start(self, bus: EventBus, registry: object) -> None:
-        del bus, registry
-
-    # 记录收到的本地出站消息
-    async def deliver(self, event: OutboundMessage) -> None:
-        self.delivered.append(event)
-
-    # 停止无副作用
-    async def stop(self) -> None:
-        return None
+# 启动隔离的异步 Mock Telegram + AssistantApp + AssistantRuntime + TelegramChannel 栈
+@contextlib.asynccontextmanager
+async def _open_tg_stack(
+    root: Path,
+    secret_token: str,
+    *,
+    llm: ModelInvoker | None = None,
+    watch_llm: ModelInvoker | None = None,
+    config_path: Path | None = None,
+    project_root: Path | None = None,
+    allowed_chat_id: str = "777",
+    today: date = date(2026, 12, 8),
+    extra_channels: Sequence[ChannelAdapter] = (),
+    retry_base_seconds: float = 0.05,
+    retry_max_seconds: float = 0.1,
+    scheduler_interval: float = 0.02,
+    auto_start: bool = True,
+) -> AsyncIterator[tuple[_AsyncMockTelegramServer, AssistantApp, AssistantRuntime, TelegramChannel, TelegramStoredConfig, io.StringIO]]:
+    mock = _AsyncMockTelegramServer(secret_token)
+    await mock.start()
+    app: AssistantApp | None = None
+    runtime: AssistantRuntime | None = None
+    try:
+        cfg = TelegramStoredConfig(
+            bot_token=secret_token,
+            allowed_chat_id=allowed_chat_id,
+            api_base=mock.base_url,
+            poll_timeout=0,
+        )
+        app = await AssistantApp.create(
+            data_root=root / "data",
+            config_path=config_path,
+            project_root=project_root if project_root is not None else REPO_ROOT,
+            llm=llm,
+            watch_llm=watch_llm,
+            auto_consolidate=False,
+            auto_compact=False,
+            today_fn=lambda: today,
+        )
+        log_buf = io.StringIO()
+        channel = TelegramChannel(
+            app=app,
+            config=cfg,
+            offset_path=root / "data" / "state" / "telegram_offset.json",
+            retry_base_seconds=retry_base_seconds,
+            retry_max_seconds=retry_max_seconds,
+            log_stream=log_buf,
+        )
+        runtime = AssistantRuntime(
+            app,
+            scheduler_interval=scheduler_interval,
+            watch_interval=0.0,
+            start_scheduler=False,
+            start_watchman=False,
+        )
+        for ch in extra_channels:
+            runtime.register_channel(ch)
+        runtime.register_channel(channel)
+        if auto_start:
+            await runtime.start()
+            assert await channel.wait_until_ready(timeout=2.0) is True
+        yield mock, app, runtime, channel, cfg, log_buf
+    finally:
+        if runtime is not None:
+            await runtime.aclose(close_app=False)
+        if app is not None:
+            await app.aclose()
+        await mock.aclose()
 
 
 # 固定种子模糊测试：校验 split_telegram_message 始终满足 <= max_len、零内容丢失与边界参数拒绝
@@ -433,57 +460,35 @@ async def test_telegram_channel_allowlist_foreign_reject_commands_live_stop_and_
     tmp_path: Path,
 ) -> None:
     secret_token = "888888:AA-XYZ-TOKEN-999"
-    mock = _AsyncMockTelegramServer(secret_token)
-    await mock.start()
-    try:
-        cfg_dir = tmp_path / "config"
-        cfg_dir.mkdir(parents=True, exist_ok=True)
-        (cfg_dir / "tools.json").write_text(
-            json.dumps({"plugins": ["plugins/models_dsl.py"], "enabled_tools": ["list_files"]}),
-            encoding="utf-8",
-        )
-        (cfg_dir / "models.dsl").write_text(
-            "use deepseek sk-test-primary\nadd openai sk-test-secondary\n",
-            encoding="utf-8",
-        )
-        cfg = TelegramStoredConfig(
-            bot_token=secret_token,
-            allowed_chat_id="777",
-            api_base=mock.base_url,
-            poll_timeout=0,
-        )
-        llm = ScriptedModelClient(
-            [("你好，这是 Telegram 助手回复。", [])],
-            default_reply="默认回复",
-            default_usage=TokenUsage(prompt_tokens=100, completion_tokens=20, cached_tokens=50),
-        )
-        app = await AssistantApp.create(
-            data_root=tmp_path / "data",
-            config_path=cfg_dir / "tools.json",
-            project_root=Path(__file__).resolve().parent.parent,
-            llm=llm,
-            auto_consolidate=False,
-            auto_compact=False,
-            today_fn=lambda: date(2026, 12, 5),
-        )
-        log_buf = io.StringIO()
-        offset_path = tmp_path / "data" / "state" / "telegram_offset.json"
-        channel = TelegramChannel(
-            app=app,
-            config=cfg,
-            offset_path=offset_path,
-            retry_base_seconds=0.05,
-            retry_max_seconds=0.2,
-            log_stream=log_buf,
-        )
-        runtime = AssistantRuntime(app, start_scheduler=False, start_watchman=False)
-        runtime.register_channel(channel)
-
+    cfg_dir = tmp_path / "config"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    (cfg_dir / "tools.json").write_text(
+        json.dumps({"plugins": ["plugins/models_dsl.py"], "enabled_tools": ["list_files"]}),
+        encoding="utf-8",
+    )
+    (cfg_dir / "models.dsl").write_text(
+        "use deepseek sk-test-primary\nadd openai sk-test-secondary\n",
+        encoding="utf-8",
+    )
+    llm = ScriptedModelClient(
+        [("你好，这是 Telegram 助手回复。", [])],
+        default_reply="默认回复",
+        default_usage=TokenUsage(prompt_tokens=100, completion_tokens=20, cached_tokens=50),
+    )
+    offset_path = tmp_path / "data" / "state" / "telegram_offset.json"
+    async with _open_tg_stack(
+        tmp_path,
+        secret_token,
+        llm=llm,
+        config_path=cfg_dir / "tools.json",
+        today=date(2026, 12, 5),
+        retry_max_seconds=0.2,
+        auto_start=False,
+    ) as (mock, app, runtime, channel, cfg, log_buf):
         observed_inbound: list[InboundMessage] = []
         observed_aborts: list[TurnAbortRequested] = []
         observed_states: list[StateChanged] = []
 
-        # 记录总线流经的入站、取消与状态失效事件，证明零绕过 EventBus
         def _tap(ev: BaseEvent) -> None:
             if isinstance(ev, InboundMessage):
                 observed_inbound.append(ev)
@@ -494,349 +499,271 @@ async def test_telegram_channel_allowlist_foreign_reject_commands_live_stop_and_
 
         app.bus.subscribe((InboundMessage, TurnAbortRequested, StateChanged), _tap)
 
-        try:
-            # 1) 归属谓词与未授权外部会话故障关闭拦截（含 mirror_proactive=True 攻击面）
-            assert channel.owns("telegram:777") is True
-            assert channel.owns("telegram:999999") is False
-            assert channel.is_foreign_chat("telegram:999999") is True
-            assert channel.is_foreign_chat("telegram:777") is False
-            assert channel.is_foreign_chat("web") is False
-            assert channel.capabilities.supports_attachments is True
-            assert channel.primary_chat_id == "telegram:777"
+        # 1) 归属谓词与未授权外部会话故障关闭拦截（含 mirror_proactive=True 攻击面）
+        assert channel.owns("telegram:777") is True
+        assert channel.owns("telegram:999999") is False
+        assert channel.is_foreign_chat("telegram:999999") is True
+        assert channel.is_foreign_chat("telegram:777") is False
+        assert channel.is_foreign_chat("web") is False
+        assert channel.capabilities.supports_attachments is True
+        assert channel.primary_chat_id == "telegram:777"
 
-            await runtime.start()
-            assert await channel.wait_until_ready(timeout=2.0) is True
+        await runtime.start()
+        assert await channel.wait_until_ready(timeout=2.0) is True
 
-            with pytest.raises(ValueError, match="未授权 Telegram 会话"):
-                await channel.deliver(OutboundMessage(chat_id="telegram:999999", text="leak"))
-            with pytest.raises(ValueError, match="未授权 Telegram 会话"):
-                await channel.deliver(
-                    OutboundMessage(chat_id="telegram:999999", text="mirror leak", mirror_proactive=True)
-                )
-            with pytest.raises(ValueError, match="非本通道归属"):
-                await channel.deliver(OutboundMessage(chat_id="web", text="direct leak", mirror_proactive=False))
+        with pytest.raises(ValueError, match="未授权 Telegram 会话"):
+            await channel.deliver(OutboundMessage(chat_id="telegram:999999", text="leak"))
+        with pytest.raises(ValueError, match="未授权 Telegram 会话"):
+            await channel.deliver(
+                OutboundMessage(chat_id="telegram:999999", text="mirror leak", mirror_proactive=True)
+            )
+        with pytest.raises(ValueError, match="非本通道归属"):
+            await channel.deliver(OutboundMessage(chat_id="web", text="direct leak", mirror_proactive=False))
 
-            # 2) 陌生人、None/bool chat.id、edited_message 均不发射 InboundMessage；授权消息经 EventBus 完成闭环
-            mock.updates = [
-                {"update_id": 10, "message": {"chat": {"id": 999999}, "text": "陌生人试探"}},
-                {"update_id": 11, "message": {"chat": {"id": None}, "text": "空 ID"}},
-                {"update_id": 12, "message": {"chat": {"id": True}, "text": "布尔 ID"}},
-                {"update_id": 13, "edited_message": {"chat": {"id": 777}, "text": "编辑消息"}},
-                {"update_id": 14, "message": {"chat": {"id": 777}, "text": "你好机器人"}},
+        # 2) 陌生人、None/bool chat.id、edited_message 均不发射 InboundMessage；授权消息经 EventBus 完成闭环
+        mock.updates = [
+            {"update_id": 10, "message": {"chat": {"id": 999999}, "text": "陌生人试探"}},
+            {"update_id": 11, "message": {"chat": {"id": None}, "text": "空 ID"}},
+            {"update_id": 12, "message": {"chat": {"id": True}, "text": "布尔 ID"}},
+            {"update_id": 13, "edited_message": {"chat": {"id": 777}, "text": "编辑消息"}},
+            {"update_id": 14, "message": {"chat": {"id": 777}, "text": "你好机器人"}},
+        ]
+        assert await _wait_until(
+            lambda: any("你好，这是 Telegram 助手回复。" in str(m["text"]) for m in mock.sent_messages)
+        )
+        assert llm.calls == 1
+        assert len(observed_inbound) == 1 and observed_inbound[0].chat_id == "telegram:777"
+        assert "已静默拦截未授权会话消息：chat_id=999999" in log_buf.getvalue()
+        assert load_update_offset(offset_path) == 15
+
+        # 3) 验证全部斜杠命令（/help /status /model /memory /watch /watches /new /refresh /unknown）
+        before_cmd = len(mock.sent_messages)
+        mock.updates.extend(
+            [
+                {"update_id": 15, "message": {"chat": {"id": 777}, "text": "/help"}},
+                {"update_id": 16, "message": {"chat": {"id": 777}, "text": "/status"}},
+                {"update_id": 17, "message": {"chat": {"id": 777}, "text": "/model"}},
+                {"update_id": 18, "message": {"chat": {"id": 777}, "text": "/model nope"}},
+                {"update_id": 19, "message": {"chat": {"id": 777}, "text": "/model openai"}},
+                {"update_id": 20, "message": {"chat": {"id": 777}, "text": "/memory"}},
+                {"update_id": 21, "message": {"chat": {"id": 777}, "text": "/watch"}},
+                {"update_id": 22, "message": {"chat": {"id": 777}, "text": "/new"}},
+                {"update_id": 23, "message": {"chat": {"id": 777}, "text": "/refresh"}},
+                {"update_id": 24, "message": {"chat": {"id": 777}, "text": "/nope"}},
             ]
-            assert await _wait_until(
-                lambda: any("你好，这是 Telegram 助手回复。" in str(m["text"]) for m in mock.sent_messages)
-            )
-            assert llm.calls == 1
-            assert len(observed_inbound) == 1 and observed_inbound[0].chat_id == "telegram:777"
-            assert "已静默拦截未授权会话消息：chat_id=999999" in log_buf.getvalue()
-            assert load_update_offset(offset_path) == 15
+        )
+        assert await _wait_until(lambda: len(mock.sent_messages) >= before_cmd + 10)
+        texts = [str(m["text"]) for m in mock.sent_messages[before_cmd:]]
+        status_msgs = [t for t in texts if "状态：运行中（会话 telegram:777）" in t]
+        assert len(status_msgs) == 1
+        assert "消息总数：2" in status_msgs[0] and "服务端 KV 命中率：50.0%" in status_msgs[0]
+        assert any("已配置模型：deepseek、openai" in t for t in texts)
+        assert any("未找到模型 'nope'" in t for t in texts)
+        assert any("已热切换当前模型为：openai" in t for t in texts)
+        assert any(s.scope == "models" and s.detail == "openai" for s in observed_states)
+        assert any("MEMORY.md" in t for t in texts)
+        assert any("嘱托清单（WATCH.md）为空" in t for t in texts)
+        help_msgs = [t for t in texts if t.startswith("可用命令：")]
+        assert len(help_msgs) == 1
+        assert "/new - 开启全新空白对话" in help_msgs[0] and "/refresh - 刷新系统提示词" in help_msgs[0]
+        assert any("已开启全新空白对话" in t for t in texts)
+        assert any("已刷新系统提示词并重置压缩状态。" in t for t in texts)
+        assert any("未知命令：/nope" in t for t in texts)
+        assert all(str(m["chat_id"]) == "777" for m in mock.sent_messages)
 
-            # 3) 验证全部斜杠命令（/help /status /model /memory /watch /watches /new /refresh /unknown）
-            before_cmd = len(mock.sent_messages)
-            mock.updates.extend(
-                [
-                    {"update_id": 15, "message": {"chat": {"id": 777}, "text": "/help"}},
-                    {"update_id": 16, "message": {"chat": {"id": 777}, "text": "/status"}},
-                    {"update_id": 17, "message": {"chat": {"id": 777}, "text": "/model"}},
-                    {"update_id": 18, "message": {"chat": {"id": 777}, "text": "/model nope"}},
-                    {"update_id": 19, "message": {"chat": {"id": 777}, "text": "/model openai"}},
-                    {"update_id": 20, "message": {"chat": {"id": 777}, "text": "/memory"}},
-                    {"update_id": 21, "message": {"chat": {"id": 777}, "text": "/watch"}},
-                    {"update_id": 22, "message": {"chat": {"id": 777}, "text": "/new"}},
-                    {"update_id": 23, "message": {"chat": {"id": 777}, "text": "/refresh"}},
-                    {"update_id": 24, "message": {"chat": {"id": 777}, "text": "/nope"}},
-                ]
-            )
-            assert await _wait_until(lambda: len(mock.sent_messages) >= before_cmd + 10)
-            texts = [str(m["text"]) for m in mock.sent_messages[before_cmd:]]
-            status_msgs = [t for t in texts if "状态：运行中（会话 telegram:777）" in t]
-            assert len(status_msgs) == 1
-            assert "消息总数：2" in status_msgs[0]
-            assert "服务端 KV 命中率：50.0%" in status_msgs[0]
-            assert any("已配置模型：deepseek、openai" in t for t in texts)
-            assert any("未找到模型 'nope'" in t for t in texts)
-            assert any("已热切换当前模型为：openai" in t for t in texts)
-            assert any(s.scope == "models" and s.detail == "openai" for s in observed_states)
-            assert any("MEMORY.md" in t for t in texts)
-            assert any("嘱托清单（WATCH.md）为空" in t for t in texts)
-            help_msgs = [t for t in texts if t.startswith("可用命令：")]
-            assert len(help_msgs) == 1
-            assert "/new - 开启全新空白对话" in help_msgs[0]
-            assert "/refresh - 刷新系统提示词" in help_msgs[0]
-            assert any("已开启全新空白对话" in t for t in texts)
-            assert any("已刷新系统提示词并重置压缩状态。" in t for t in texts)
-            assert any("未知命令：/nope" in t for t in texts)
-            assert all(str(m["chat_id"]) == "777" for m in mock.sent_messages)
+        # 4) 验证 /stop 发射 TurnAbortRequested、立即中止在途回合、清空排队消息且 SQLite 零脏写
+        blocking_llm = ScriptedModelClient(block_until_cancelled=True)
+        app.llm = blocking_llm
+        msg_count_before = await app.state.count_messages(cfg.chat_id)
+        mock.updates.extend(
+            [
+                {"update_id": 25, "message": {"chat": {"id": 777}, "text": "开始长任务"}},
+                {"update_id": 26, "message": {"chat": {"id": 777}, "text": "排队不该跑的第二句"}},
+            ]
+        )
+        await asyncio.wait_for(blocking_llm.started_event.wait(), timeout=2.0)
 
-            # 4) 验证 /stop 发射 TurnAbortRequested、立即中止在途回合、清空排队消息且 SQLite 零脏写
-            blocking_llm = ScriptedModelClient(block_until_cancelled=True)
-            app.llm = blocking_llm
-            msg_count_before = await app.state.count_messages(cfg.chat_id)
-            mock.updates.extend(
-                [
-                    {"update_id": 25, "message": {"chat": {"id": 777}, "text": "开始长任务"}},
-                    {"update_id": 26, "message": {"chat": {"id": 777}, "text": "排队不该跑的第二句"}},
-                ]
-            )
-            await asyncio.wait_for(blocking_llm.started_event.wait(), timeout=2.0)
+        mock.updates.append({"update_id": 27, "message": {"chat": {"id": 777}, "text": "/stop"}})
+        assert await _wait_until(
+            lambda: any(str(m["text"]) == "已停止本次生成。" for m in mock.sent_messages)
+        )
+        assert any(ab.chat_id == cfg.chat_id and ab.clear_pending for ab in observed_aborts)
+        assert blocking_llm.calls == 1
+        assert await app.state.count_messages(cfg.chat_id) == msg_count_before
 
-            mock.updates.append({"update_id": 27, "message": {"chat": {"id": 777}, "text": "/stop"}})
-            assert await _wait_until(
-                lambda: any(str(m["text"]) == "已停止本次生成。" for m in mock.sent_messages)
-            )
-            assert any(ab.chat_id == cfg.chat_id and ab.clear_pending for ab in observed_aborts)
-            assert blocking_llm.calls == 1
-            assert await app.state.count_messages(cfg.chat_id) == msg_count_before
-
-            # 5) 验证 deliver() 在阻塞发信时毫秒级响应 asyncio.CancelledError
-            mock.block_send_message_event = asyncio.Event()
-            mock.send_message_entered.clear()
-            deliver_task = asyncio.create_task(
-                channel.deliver(OutboundMessage(chat_id=cfg.chat_id, text="slow delivery"))
-            )
-            await asyncio.wait_for(mock.send_message_entered.wait(), timeout=2.0)
-            t_cancel = time.monotonic()
-            deliver_task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await deliver_task
-            assert (time.monotonic() - t_cancel) < 0.5
-        finally:
-            await runtime.aclose()
-    finally:
-        await mock.aclose()
+        # 5) 验证 deliver() 在阻塞发信时毫秒级响应 asyncio.CancelledError
+        mock.block_send_message_event = asyncio.Event()
+        mock.send_message_entered.clear()
+        deliver_task = asyncio.create_task(
+            channel.deliver(OutboundMessage(chat_id=cfg.chat_id, text="slow delivery"))
+        )
+        await asyncio.wait_for(mock.send_message_entered.wait(), timeout=2.0)
+        t_cancel = time.monotonic()
+        deliver_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await deliver_task
+        assert (time.monotonic() - t_cancel) < 0.5
 
 
 # 验证热重载 reconfigure、probe 守卫（防已存令牌转发）、/jobs /inbox /log 与定时/值班端到端主动推送与镜像
 async def test_telegram_channel_reconfigure_probes_jobs_watch_and_mirror(tmp_path: Path) -> None:
     secret_token = "555555:AA-PROACTIVE-TOKEN-111"
     saved_proxy = "http://alice:SavedProxySecret88@127.0.0.1:7890"
-    mock = _AsyncMockTelegramServer(secret_token)
-    await mock.start()
-    try:
-        cfg = TelegramStoredConfig(
+    main_llm = ScriptedModelClient(
+        [
+            ("", [ToolCall(id="bg-push", name="push_message", arguments=json.dumps({"text": "定时巡检汇总完毕"}))]),
+            ("巡检结束", []),
+            ("", [ToolCall(id="wake-1", name="push_message", arguments=json.dumps({"text": "【值班唤醒】论文截稿就在明天！"}))]),
+            ("已告知用户", []),
+        ],
+        default_reply="默认回复",
+        default_usage=TokenUsage(prompt_tokens=100, completion_tokens=20, cached_tokens=50),
+    )
+    watch_llm = ScriptedModelClient(
+        [
+            json.dumps(
+                {
+                    "decisions": [
+                        {"id": "evt-000001", "action": "wake", "reason": "命中嘱托"},
+                        {"id": "evt-000002", "action": "inbox", "reason": "稍后阅读"},
+                    ]
+                },
+                ensure_ascii=False,
+            )
+        ]
+    )
+    fixed_now = _sh(2026, 12, 5, 15, 0)
+    local_ch = MockChannel.web_mirror_source()
+    async with _open_tg_stack(
+        tmp_path,
+        secret_token,
+        llm=main_llm,
+        watch_llm=watch_llm,
+        project_root=tmp_path,
+        today=fixed_now.date(),
+        extra_channels=(local_ch,),
+        retry_base_seconds=0.02,
+        retry_max_seconds=0.05,
+    ) as (mock, app, runtime, channel, cfg, _log_buf):
+        # 1) 验证 /jobs 跨会话隔离、取消命令与 SchedulerService 端到端 notify + run
+        t0 = _sh(2026, 12, 5, 10, 0)
+        job_cancel = app.schedule_store.add_job(
+            chat_id=cfg.chat_id, kind="notify", schedule_type="daily", spec="20:00", payload="准备取消的晚间提醒", now=t0
+        )
+        job_notify = app.schedule_store.add_job(
+            chat_id=cfg.chat_id, kind="notify", schedule_type="once", spec="2026-12-05 10:05", payload="十点零五喝水提醒", now=t0
+        )
+        app.schedule_store.add_job(
+            chat_id=cfg.chat_id, kind="run", schedule_type="once", spec="2026-12-05 10:05", payload="运行一次后台定时汇总", now=t0
+        )
+        other_job = app.schedule_store.add_job(
+            chat_id="other:1", kind="notify", schedule_type="once", spec="2026-12-05 10:05", payload="未授权会话任务", now=t0
+        )
+        before = len(mock.sent_messages)
+        mock.updates.extend(
+            [
+                {"update_id": 1, "message": {"chat": {"id": 777}, "text": "/jobs"}},
+                {"update_id": 2, "message": {"chat": {"id": 777}, "text": f"/jobs cancel {other_job.job_id}"}},
+                {"update_id": 3, "message": {"chat": {"id": 777}, "text": f"/jobs cancel {job_cancel.job_id}"}},
+                {"update_id": 4, "message": {"chat": {"id": 777}, "text": "/jobs all"}},
+            ]
+        )
+        assert await _wait_until(lambda: len(mock.sent_messages) >= before + 4)
+        j_texts = [str(m["text"]) for m in mock.sent_messages[before:]]
+        assert any(job_notify.job_id in t and other_job.job_id not in t for t in j_texts)
+        assert any("无权取消" in t for t in j_texts)
+        assert any(f"已取消定时任务 `{job_cancel.job_id}`" in t for t in j_texts)
+        assert any("[cancelled]" in t for t in j_texts)
+
+        await runtime.scheduler_engine.tick(now=_sh(2026, 12, 5, 10, 6))
+        assert any("十点零五喝水提醒" in str(m["text"]) for m in mock.sent_messages)
+        assert any("定时巡检汇总完毕" in str(m["text"]) for m in mock.sent_messages)
+        assert app.schedule_store.get_job(other_job.job_id).status == "active"
+
+        # 2) 验证本地 Web 主动提醒自动镜像至就绪 TelegramChannel
+        await runtime.deliver_proactive("web", "本地提醒镜像验证", mirror_proactive=True)
+        assert any(m.text == "本地提醒镜像验证" for m in local_ch.delivered)
+        assert any("本地提醒镜像验证" in str(m["text"]) for m in mock.sent_messages)
+
+        # 3) 验证 Watchman 唤醒推送与 /inbox /watches /log（含截断、全角拒绝与软链容错）
+        app.watch_store.ensure_workspace()
+        app.watch_store.watch_file.write_text("# 嘱托\n- 论文截稿务必提醒\n", encoding="utf-8")
+        app.watch_store.emit_many(
+            [
+                WatchEventDraft(source="local:memory_deadline", title="论文截稿提醒"),
+                WatchEventDraft(source="rss:tech", title="内核架构长文", url="https://example.com/kernel"),
+            ],
+            now=fixed_now,
+        )
+        tick_out = await runtime.watchman_engine.tick(now=fixed_now)
+        assert tick_out.status == "ok" and tick_out.waked == 1 and tick_out.pushed == 1
+        assert any("【值班唤醒】论文截稿就在明天！" in str(m["text"]) for m in mock.sent_messages)
+
+        (app.watch_store.log_dir / "2026-12-04.md").write_text("L" * 9500 + "\nTAIL_MARKER\n", encoding="utf-8")
+        before_w = len(mock.sent_messages)
+        mock.updates.extend(
+            [
+                {"update_id": 5, "message": {"chat": {"id": 777}, "text": "/inbox"}},
+                {"update_id": 6, "message": {"chat": {"id": 777}, "text": "/watches"}},
+                {"update_id": 7, "message": {"chat": {"id": 777}, "text": "/log 2026-12-04"}},
+                {"update_id": 8, "message": {"chat": {"id": 777}, "text": "/log ２０２６-１２-０５"}},
+            ]
+        )
+        assert await _wait_until(
+            lambda: len(mock.sent_messages) >= before_w + 5
+            and any("用法：/log [YYYY-MM-DD]" in str(m["text"]) for m in mock.sent_messages[before_w:])
+        )
+        w_joined = "\n".join(str(m["text"]) for m in mock.sent_messages[before_w:])
+        assert "内核架构长文" in w_joined and "论文截稿务必提醒" in w_joined
+        assert "日志较长，仅展示最近部分" in w_joined and "TAIL_MARKER" in w_joined
+        assert "用法：/log [YYYY-MM-DD]" in w_joined
+
+        # 4) 验证运行中同令牌 detect_chat_id 友好提示防 409、防已存令牌转发守卫、test_connection 与热重载 reconfigure
+        running_detect = await channel.detect_chat_id(bot_token="")
+        assert running_detect["ok"] is False and "轮询中" in str(running_detect["error"])
+
+        with pytest.raises(ValueError, match="禁止将已保存的令牌转发至新地址"):
+            await channel.test_connection(bot_token="", api_base="https://evil.example.com")
+        with pytest.raises(ValueError, match="禁止将已保存的令牌经变更后的代理路径发送"):
+            await channel.detect_chat_id(bot_token="", proxy_url="http://127.0.0.1:9999")
+
+        probe_ok = await channel.test_connection(bot_token="", send_test_message=True)
+        assert probe_ok["ok"] is True and probe_ok["test_message_sent"] is True
+        assert probe_ok["bot_username"] == "my_helper_bot"
+
+        # 热停用后允许 detect_chat_id 优先识别私聊 Chat ID，且热切换新 chat_id 立即更新 owns() 与落盘
+        disabled_cfg = TelegramStoredConfig(
             bot_token=secret_token,
             allowed_chat_id="777",
             api_base=mock.base_url,
+            proxy_url=saved_proxy,
+            enabled=False,
             poll_timeout=0,
         )
-        main_llm = ScriptedModelClient(
-            [
-                ("", [ToolCall(id="bg-push", name="push_message", arguments=json.dumps({"text": "定时巡检汇总完毕"}))]),
-                ("巡检结束", []),
-                ("", [ToolCall(id="wake-1", name="push_message", arguments=json.dumps({"text": "【值班唤醒】论文截稿就在明天！"}))]),
-                ("已告知用户", []),
-            ],
-            default_reply="默认回复",
-            default_usage=TokenUsage(prompt_tokens=100, completion_tokens=20, cached_tokens=50),
+        snap_dis = await channel.reconfigure(disabled_cfg)
+        assert snap_dis["state"] == "disabled" and channel.is_ready() is False
+
+        with pytest.raises(ValueError, match="禁止自动复用已保存的代理凭据"):
+            await channel.test_connection(bot_token="999999:AA-NEW-TOKEN-123", api_base="https://other.example.com")
+
+        mock.updates = [
+            {"update_id": 100, "message": {"chat": {"id": -100999, "type": "group", "title": "群"}, "text": "g"}},
+            {"update_id": 101, "message": {"chat": {"id": 888, "type": "private", "first_name": "Crane"}, "text": "hi"}},
+        ]
+        detected = await channel.detect_chat_id(bot_token=secret_token, api_base=mock.base_url, proxy_url="")
+        assert detected["ok"] is True and detected["chat_id"] == "888" and detected["chat_name"] == "Crane"
+
+        new_cfg = TelegramStoredConfig(
+            bot_token=secret_token,
+            allowed_chat_id="888",
+            api_base=mock.base_url,
+            enabled=True,
+            poll_timeout=0,
         )
-        watch_llm = ScriptedModelClient(
-            [
-                (
-                    json.dumps(
-                        {
-                            "decisions": [
-                                {"id": "evt-000001", "action": "wake", "reason": "命中嘱托"},
-                                {"id": "evt-000002", "action": "inbox", "reason": "稍后阅读"},
-                            ]
-                        },
-                        ensure_ascii=False,
-                    ),
-                    [],
-                )
-            ]
-        )
-        fixed_now = datetime(2026, 12, 5, 15, 0, tzinfo=SHANGHAI_TZ)
-        app = await AssistantApp.create(
-            data_root=tmp_path / "data",
-            project_root=tmp_path,
-            llm=main_llm,
-            watch_llm=watch_llm,
-            auto_consolidate=False,
-            auto_compact=False,
-            today_fn=lambda: fixed_now.date(),
-        )
-        channel = TelegramChannel(
-            app=app,
-            config=cfg,
-            retry_base_seconds=0.02,
-            retry_max_seconds=0.05,
-            log_stream=io.StringIO(),
-        )
-        local_ch = _LocalMirrorSourceChannel()
-        runtime = AssistantRuntime(
-            app,
-            scheduler_interval=0.02,
-            watch_interval=0.0,
-            start_scheduler=False,
-            start_watchman=False,
-        )
-        runtime.register_channel(local_ch)
-        runtime.register_channel(channel)
-
-        try:
-            await runtime.start()
-            assert await channel.wait_until_ready(timeout=2.0) is True
-
-            # 1) 验证 /jobs 跨会话隔离、取消命令与 SchedulerService 端到端 notify + run
-            t0 = datetime(2026, 12, 5, 10, 0, tzinfo=SHANGHAI_TZ)
-            job_cancel = app.schedule_store.add_job(
-                chat_id=cfg.chat_id,
-                kind="notify",
-                schedule_type="daily",
-                spec="20:00",
-                payload="准备取消的晚间提醒",
-                now=t0,
-            )
-            job_notify = app.schedule_store.add_job(
-                chat_id=cfg.chat_id,
-                kind="notify",
-                schedule_type="once",
-                spec="2026-12-05 10:05",
-                payload="十点零五喝水提醒",
-                now=t0,
-            )
-            job_run = app.schedule_store.add_job(
-                chat_id=cfg.chat_id,
-                kind="run",
-                schedule_type="once",
-                spec="2026-12-05 10:05",
-                payload="运行一次后台定时汇总",
-                now=t0,
-            )
-            other_job = app.schedule_store.add_job(
-                chat_id="other:1",
-                kind="notify",
-                schedule_type="once",
-                spec="2026-12-05 10:05",
-                payload="未授权会话任务",
-                now=t0,
-            )
-            before = len(mock.sent_messages)
-            mock.updates.extend(
-                [
-                    {"update_id": 1, "message": {"chat": {"id": 777}, "text": "/jobs"}},
-                    {"update_id": 2, "message": {"chat": {"id": 777}, "text": f"/jobs cancel {other_job.job_id}"}},
-                    {"update_id": 3, "message": {"chat": {"id": 777}, "text": f"/jobs cancel {job_cancel.job_id}"}},
-                    {"update_id": 4, "message": {"chat": {"id": 777}, "text": "/jobs all"}},
-                ]
-            )
-            assert await _wait_until(lambda: len(mock.sent_messages) >= before + 4)
-            j_texts = [str(m["text"]) for m in mock.sent_messages[before:]]
-            assert any(job_notify.job_id in t and other_job.job_id not in t for t in j_texts)
-            assert any("无权取消" in t for t in j_texts)
-            assert any(f"已取消定时任务 `{job_cancel.job_id}`" in t for t in j_texts)
-            assert any("[cancelled]" in t for t in j_texts)
-
-            await runtime.scheduler_engine.tick(now=datetime(2026, 12, 5, 10, 6, tzinfo=SHANGHAI_TZ))
-            assert any("十点零五喝水提醒" in str(m["text"]) for m in mock.sent_messages)
-            assert any("定时巡检汇总完毕" in str(m["text"]) for m in mock.sent_messages)
-            assert app.schedule_store.get_job(other_job.job_id).status == "active"
-
-            # 2) 验证本地 Web 主动提醒自动镜像至就绪 TelegramChannel
-            await runtime.deliver_proactive("web", "本地提醒镜像验证", mirror_proactive=True)
-            assert any(m.text == "本地提醒镜像验证" for m in local_ch.delivered)
-            assert any("本地提醒镜像验证" in str(m["text"]) for m in mock.sent_messages)
-
-            # 3) 验证 Watchman 唤醒推送与 /inbox /watches /log（含截断、全角拒绝与软链容错）
-            app.watch_store.ensure_workspace()
-            app.watch_store.watch_file.write_text("# 嘱托\n- 论文截稿务必提醒\n", encoding="utf-8")
-            app.watch_store.emit_many(
-                [
-                    WatchEventDraft(source="local:memory_deadline", title="论文截稿提醒"),
-                    WatchEventDraft(source="rss:tech", title="内核架构长文", url="https://example.com/kernel"),
-                ],
-                now=fixed_now,
-            )
-            tick_out = await runtime.watchman_engine.tick(now=fixed_now)
-            assert tick_out.status == "ok" and tick_out.waked == 1 and tick_out.pushed == 1
-            assert any("【值班唤醒】论文截稿就在明天！" in str(m["text"]) for m in mock.sent_messages)
-
-            (app.watch_store.log_dir / "2026-12-04.md").write_text("L" * 9500 + "\nTAIL_MARKER\n", encoding="utf-8")
-            before_w = len(mock.sent_messages)
-            mock.updates.extend(
-                [
-                    {"update_id": 5, "message": {"chat": {"id": 777}, "text": "/inbox"}},
-                    {"update_id": 6, "message": {"chat": {"id": 777}, "text": "/watches"}},
-                    {"update_id": 7, "message": {"chat": {"id": 777}, "text": "/log 2026-12-04"}},
-                    {"update_id": 8, "message": {"chat": {"id": 777}, "text": "/log ２０２６-１２-０５"}},
-                ]
-            )
-            assert await _wait_until(
-                lambda: len(mock.sent_messages) >= before_w + 5
-                and any(
-                    "用法：/log [YYYY-MM-DD]" in str(m["text"])
-                    for m in mock.sent_messages[before_w:]
-                )
-            )
-            w_joined = "\n".join(str(m["text"]) for m in mock.sent_messages[before_w:])
-            assert "内核架构长文" in w_joined and "论文截稿务必提醒" in w_joined
-            assert "日志较长，仅展示最近部分" in w_joined and "TAIL_MARKER" in w_joined
-            assert "用法：/log [YYYY-MM-DD]" in w_joined
-
-            # 4) 验证运行中同令牌 detect_chat_id 友好提示防 409、防已存令牌转发守卫、test_connection 与热重载 reconfigure
-            running_detect = await channel.detect_chat_id(bot_token="")
-            assert running_detect["ok"] is False and "轮询中" in str(running_detect["error"])
-
-            with pytest.raises(ValueError, match="禁止将已保存的令牌转发至新地址"):
-                await channel.test_connection(bot_token="", api_base="https://evil.example.com")
-            with pytest.raises(ValueError, match="禁止将已保存的令牌经变更后的代理路径发送"):
-                await channel.detect_chat_id(bot_token="", proxy_url="http://127.0.0.1:9999")
-
-            probe_ok = await channel.test_connection(
-                bot_token="",
-                send_test_message=True,
-            )
-            assert probe_ok["ok"] is True and probe_ok["test_message_sent"] is True
-            assert probe_ok["bot_username"] == "my_helper_bot"
-
-            # 热停用后允许 detect_chat_id 优先识别私聊 Chat ID，且热切换新 chat_id 立即更新 owns() 与落盘
-            disabled_cfg = TelegramStoredConfig(
-                bot_token=secret_token,
-                allowed_chat_id="777",
-                api_base=mock.base_url,
-                proxy_url=saved_proxy,
-                enabled=False,
-                poll_timeout=0,
-            )
-            snap_dis = await channel.reconfigure(disabled_cfg)
-            assert snap_dis["state"] == "disabled"
-            assert channel.is_ready() is False
-
-            # 验证改 api_base 省略 proxy_url 时被拦截，防止隐式复用已存代理密码
-            with pytest.raises(ValueError, match="禁止自动复用已保存的代理凭据"):
-                await channel.test_connection(
-                    bot_token="999999:AA-NEW-TOKEN-123",
-                    api_base="https://other.example.com",
-                )
-
-            mock.updates = [
-                {"update_id": 100, "message": {"chat": {"id": -100999, "type": "group", "title": "群"}, "text": "g"}},
-                {"update_id": 101, "message": {"chat": {"id": 888, "type": "private", "first_name": "Crane"}, "text": "hi"}},
-            ]
-            detected = await channel.detect_chat_id(
-                bot_token=secret_token,
-                api_base=mock.base_url,
-                proxy_url="",
-            )
-            assert detected["ok"] is True and detected["chat_id"] == "888" and detected["chat_name"] == "Crane"
-
-            new_cfg = TelegramStoredConfig(
-                bot_token=secret_token,
-                allowed_chat_id="888",
-                api_base=mock.base_url,
-                enabled=True,
-                poll_timeout=0,
-            )
-            await channel.reconfigure(new_cfg)
-            assert await channel.wait_until_ready(timeout=2.0) is True
-            assert channel.owns("telegram:888") is True
-            assert channel.owns("telegram:777") is False
-            assert channel.capabilities.default_chat_id == "telegram:888"
-        finally:
-            await runtime.aclose()
-    finally:
-        await mock.aclose()
+        await channel.reconfigure(new_cfg)
+        assert await channel.wait_until_ready(timeout=2.0) is True
+        assert channel.owns("telegram:888") is True and channel.owns("telegram:777") is False
+        assert channel.capabilities.default_chat_id == "telegram:888"
 
 
 # 纯异步随机风暴并发测试：混入陌生人/异常帧/命令/故障/并发后台推送与随机停机，严守安全与零脏写不变式
@@ -846,72 +773,42 @@ async def test_telegram_channel_async_storm_fuzz_and_invariants(tmp_path: Path) 
     secret_llm_key = "sk-storm-secret-999"
 
     for round_idx in range(4):
-        mock = _AsyncMockTelegramServer(secret_token)
-        await mock.start()
         round_dir = tmp_path / f"round_{round_idx}"
         offset_file = round_dir / "data" / "state" / "telegram_offset.json"
-        log_buf = io.StringIO()
 
-        # 模拟带随机异步延迟与偶发含密钥报错的模型
         class _StormAsyncLLM:
             last_usage: TokenUsage | None = None
 
-            # 绑定本轮随机种子
             def __init__(self, seed: int) -> None:
                 self._rng = random.Random(seed)
 
-            # 异步产出回复或偶发含密异常
             async def stream(
-                self,
-                context: Context,
-                options: StreamOptions | None = None,
+                self, context: Context, options: StreamOptions | None = None
             ) -> AsyncIterator[AssistantMessageEvent]:
                 del context, options
                 await asyncio.sleep(self._rng.uniform(0.002, 0.015))
                 if self._rng.random() < 0.15:
                     raise RuntimeError(f"upstream failed with {secret_llm_key} and {secret_token}")
-                text = f"storm-reply-{round_idx}-{self._rng.randint(1, 999)}"
-                yield StreamStart()
-                yield TextStart(content_index=0)
-                yield TextDelta(content_index=0, text=text)
-                yield TextEnd(content_index=0, text=text)
-                yield StreamDone(
-                    reason="stop",
-                    message=AssistantMessage(blocks=(TextBlock(text=text),)),
-                    usage=TokenUsage(prompt_tokens=80, completion_tokens=16, cached_tokens=40),
+                msg = AssistantMessage.from_text(
+                    f"storm-reply-{round_idx}-{self._rng.randint(1, 999)}", stop_reason="stop"
                 )
+                async for ev in emit_assistant_message(
+                    msg, usage=TokenUsage(prompt_tokens=80, completion_tokens=16, cached_tokens=40)
+                ):
+                    yield ev
 
-            # 兼容关闭协议
             async def aclose(self) -> None:
                 return None
 
-        app = await AssistantApp.create(
-            data_root=round_dir / "data",
-            project_root=tmp_path,
+        async with _open_tg_stack(
+            round_dir,
+            secret_token,
             llm=_StormAsyncLLM(2026120701 + round_idx),
-            auto_consolidate=False,
-            auto_compact=False,
-            today_fn=lambda: date(2026, 12, 5),
-        )
-        cfg = TelegramStoredConfig(
-            bot_token=secret_token,
-            allowed_chat_id="777",
-            api_base=mock.base_url,
-            poll_timeout=0,
-        )
-        channel = TelegramChannel(
-            app=app,
-            config=cfg,
-            offset_path=offset_file,
+            project_root=tmp_path,
+            today=date(2026, 12, 5),
             retry_base_seconds=0.005,
             retry_max_seconds=0.02,
-            log_stream=log_buf,
-        )
-        runtime = AssistantRuntime(app, start_scheduler=False, start_watchman=False)
-        runtime.register_channel(channel)
-        try:
-            await runtime.start()
-            assert await channel.wait_until_ready(timeout=2.0) is True
+        ) as (mock, app, runtime, channel, cfg, log_buf):
             next_uid = 1
             for _ in range(16):
                 kind = rng.choices(
@@ -965,8 +862,7 @@ async def test_telegram_channel_async_storm_fuzz_and_invariants(tmp_path: Path) 
                 assert leaked not in all_logs
 
             persisted_offset = load_update_offset(offset_file)
-            assert persisted_offset == channel._offset
-            assert persisted_offset >= 0
+            assert persisted_offset == channel._offset and persisted_offset >= 0
 
             all_msgs = await app.state.active_messages(cfg.chat_id)
             chat_msgs = [m for m in all_msgs if m["source"] == "chat"]
@@ -974,10 +870,6 @@ async def test_telegram_channel_async_storm_fuzz_and_invariants(tmp_path: Path) 
             for idx in range(0, len(chat_msgs), 2):
                 assert chat_msgs[idx]["role"] == "user"
                 assert chat_msgs[idx + 1]["role"] == "assistant"
-        finally:
-            await runtime.aclose(close_app=False)
-            await app.aclose()
-            await mock.aclose()
 
 
 # 验证薄异步启动脚本 scripts/telegram_bot.py 参数解析、非法值 fail-fast、错误路径关闭 app 与优雅停机
@@ -985,7 +877,7 @@ async def test_telegram_bot_script_parser_validation_and_async_shutdown(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    script_path = Path(__file__).resolve().parent.parent / "scripts" / "telegram_bot.py"
+    script_path = REPO_ROOT / "scripts" / "telegram_bot.py"
     spec = importlib.util.spec_from_file_location("telegram_bot_script_async_mod", script_path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
@@ -1052,26 +944,25 @@ async def test_telegram_bot_script_parser_validation_and_async_shutdown(
     def _boom_runtime(*_a: object, **_kw: object) -> object:
         raise RuntimeError("runtime init boom")
 
-    monkeypatch.setattr(mod, "build_app", _tracking_build_app)
-    monkeypatch.setattr(mod, "AssistantRuntime", _boom_runtime)
-    with pytest.raises(RuntimeError, match="runtime init boom"):
-        await mod._run_async(
-            parser.parse_args(
-                [
-                    "--allowed-chat-id",
-                    "123",
-                    "--data-dir",
-                    str(tmp_path / "bad_start_data"),
-                    "--config-dir",
-                    str(tmp_path / "empty_cfg"),
-                ]
+    with monkeypatch.context() as mp:
+        mp.setattr(mod, "build_app", _tracking_build_app)
+        mp.setattr(mod, "AssistantRuntime", _boom_runtime)
+        with pytest.raises(RuntimeError, match="runtime init boom"):
+            await mod._run_async(
+                parser.parse_args(
+                    [
+                        "--allowed-chat-id",
+                        "123",
+                        "--data-dir",
+                        str(tmp_path / "bad_start_data"),
+                        "--config-dir",
+                        str(tmp_path / "empty_cfg"),
+                    ]
+                )
             )
-        )
     assert closed["flag"] is True
 
     # 真实跑通 _run_async 挂载 AssistantRuntime + TelegramChannel 并由 SystemShutdown 优雅停机
-    monkeypatch.setattr(mod, "build_app", real_build_app)
-    monkeypatch.setattr(mod, "AssistantRuntime", AssistantRuntime)
     live_token = "555555:AA-LIVE-ASYNC-RUNTIME"
     live_mock = _AsyncMockTelegramServer(live_token)
     await live_mock.start()
@@ -1126,8 +1017,6 @@ async def test_telegram_bot_script_parser_validation_and_async_shutdown(
 async def test_telegram_channel_lifecycle_race_injected_restart_disabled_deliver_and_typing(
     tmp_path: Path,
 ) -> None:
-    from personal_assistant.assistant.events import TurnStarted
-
     tok_a = "111111:AA_RACE_TOKEN_A_12345"
     tok_b = "222222:AA_RACE_TOKEN_B_12345"
     tok_c = "333333:AA_RACE_TOKEN_C_12345"
@@ -1274,54 +1163,19 @@ async def test_telegram_channel_lifecycle_race_injected_restart_disabled_deliver
 
 # 端到端回归：验证 Telegram /new 开启真正空白上下文（清旧消息与摘要、零空 system-reminder、保留可检索历史与沉淀游标）且 /refresh 保留上下文
 async def test_telegram_slash_new_vs_refresh_context_isolation(tmp_path: Path) -> None:
-    from personal_assistant.ai import UserMessage
-    from plugins.tools.history_tools import execute_search_chat_history
-
     secret_token = "999111:AA-REAL-NEW-CMD-TEST"
-    mock = _AsyncMockTelegramServer(secret_token)
-    await mock.start()
-    try:
-        cfg = TelegramStoredConfig(
-            bot_token=secret_token,
-            allowed_chat_id="777",
-            api_base=mock.base_url,
-            poll_timeout=0,
-        )
-        llm = ScriptedModelClient(
-            [
-                ("收到，记住暗号 OrionStar99。", []),
-                ("继续讨论中。", []),
-                ("这是全新空白话题的回复。", []),
-                ("连续 /new 后的全新回复。", []),
-            ]
-        )
-        app = await AssistantApp.create(
-            data_root=tmp_path / "data",
-            project_root=Path(__file__).resolve().parent.parent,
-            llm=llm,
-            auto_consolidate=False,
-            auto_compact=False,
-            today_fn=lambda: date(2026, 12, 8),
-        )
+    llm = ScriptedModelClient(
+        [
+            "收到，记住暗号 OrionStar99。",
+            "继续讨论中。",
+            "这是全新空白话题的回复。",
+            "连续 /new 后的全新回复。",
+        ]
+    )
+    async with _open_tg_stack(tmp_path, secret_token, llm=llm) as (mock, app, _runtime, _channel, cfg, _log_buf):
         observed_states: list[StateChanged] = []
+        app.bus.subscribe(StateChanged, lambda ev: observed_states.append(ev) if isinstance(ev, StateChanged) else None)
 
-        # 记录总线状态变更事件，验证 /new 发布 sessions 失效事件
-        def _tap_state(ev: BaseEvent) -> None:
-            if isinstance(ev, StateChanged):
-                observed_states.append(ev)
-
-        app.bus.subscribe(StateChanged, _tap_state)
-        channel = TelegramChannel(
-            app=app,
-            config=cfg,
-            offset_path=tmp_path / "data" / "state" / "telegram_offset.json",
-            retry_base_seconds=0.05,
-            retry_max_seconds=0.1,
-            log_stream=io.StringIO(),
-        )
-        runtime = AssistantRuntime(app, start_scheduler=False, start_watchman=False)
-        runtime.register_channel(channel)
-        # 轮询等待指定会话已持久化消息数达到目标值
         async def _wait_msg_count(expected: int, *, timeout: float = 4.0) -> bool:
             deadline = time.monotonic() + timeout
             while time.monotonic() < deadline:
@@ -1330,109 +1184,81 @@ async def test_telegram_slash_new_vs_refresh_context_isolation(tmp_path: Path) -
                 await asyncio.sleep(0.01)
             return await app.state.count_messages(cfg.chat_id) >= expected
 
-        try:
-            await runtime.start()
-            assert await channel.wait_until_ready(timeout=2.0) is True
+        # 0) 空会话先发 /new 必须幂等成功且不写入多余消息
+        mock.updates.append({"update_id": 1, "message": {"chat": {"id": 777}, "text": "/new"}})
+        assert await _wait_until(lambda: any("已开启全新空白对话" in str(m["text"]) for m in mock.sent_messages))
+        comp_empty, active_empty = await app.state.get_context_snapshot(cfg.chat_id)
+        assert comp_empty["summary"] == "" and comp_empty["compacted_until_id"] == 0 and active_empty == []
 
-            # 0) 空会话先发 /new 必须幂等成功且不写入多余消息
-            mock.updates.append({"update_id": 1, "message": {"chat": {"id": 777}, "text": "/new"}})
-            assert await _wait_until(
-                lambda: any("已开启全新空白对话" in str(m["text"]) for m in mock.sent_messages)
-            )
-            comp_empty, active_empty = await app.state.get_context_snapshot(cfg.chat_id)
-            assert comp_empty["summary"] == ""
-            assert comp_empty["compacted_until_id"] == 0
-            assert active_empty == []
+        # 1) 首轮正常对话并注入前情压缩摘要、降级标记与独立沉淀游标
+        mock.updates.append({"update_id": 2, "message": {"chat": {"id": 777}, "text": "我的专属暗号是 OrionStar99"}})
+        assert await _wait_until(lambda: llm.calls == 1) and await _wait_msg_count(2)
+        await app.state.save_compaction(cfg.chat_id, "早期前情摘要：猫娘人设与白名单限制。", 0)
+        await app.state.record_compaction_failure(cfg.chat_id, retry_budget=1)
+        await app.state.advance_consolidation_cursor(cfg.chat_id, 1)
+        app.memory.save_rule("回复保持简明", "回复尽量简短。")
 
-            # 1) 首轮正常对话并注入前情压缩摘要、降级标记与独立沉淀游标
-            mock.updates.append(
-                {"update_id": 2, "message": {"chat": {"id": 777}, "text": "我的专属暗号是 OrionStar99"}}
-            )
-            assert await _wait_until(lambda: llm.calls == 1)
-            assert await _wait_msg_count(2)
-            await app.state.save_compaction(cfg.chat_id, "早期前情摘要：猫娘人设与白名单限制。", 0)
-            await app.state.record_compaction_failure(cfg.chat_id, retry_budget=1)
-            await app.state.advance_consolidation_cursor(cfg.chat_id, 1)
-            app.memory.save_rule("回复保持简明", "回复尽量简短。")
+        # 2) /refresh 仅刷新系统提示词并解除降级，必须保留活跃历史与前情摘要
+        before_ref = len(mock.sent_messages)
+        mock.updates.append({"update_id": 3, "message": {"chat": {"id": 777}, "text": "/refresh"}})
+        assert await _wait_until(lambda: len(mock.sent_messages) >= before_ref + 1)
+        assert str(mock.sent_messages[-1]["text"]) == "已刷新系统提示词并重置压缩状态。"
+        assert (await app.state.get_compaction(cfg.chat_id))["degraded"] is False
 
-            # 2) /refresh 仅刷新系统提示词并解除降级，必须保留活跃历史与前情摘要
-            before_ref = len(mock.sent_messages)
-            mock.updates.append({"update_id": 3, "message": {"chat": {"id": 777}, "text": "/refresh"}})
-            assert await _wait_until(lambda: len(mock.sent_messages) >= before_ref + 1)
-            assert str(mock.sent_messages[-1]["text"]) == "已刷新系统提示词并重置压缩状态。"
-            assert (await app.state.get_compaction(cfg.chat_id))["degraded"] is False
+        mock.updates.append({"update_id": 4, "message": {"chat": {"id": 777}, "text": "接着刚才聊"}})
+        assert await _wait_until(lambda: llm.calls == 2) and await _wait_msg_count(4)
+        ctx_after_refresh = llm.contexts[1]
+        refresh_dump = "\n".join(
+            m.content if isinstance(m, UserMessage) else getattr(m, "text", "")
+            for m in ctx_after_refresh.messages
+        )
+        assert "OrionStar99" in refresh_dump
+        assert "早期前情摘要：猫娘人设与白名单限制。" in refresh_dump
+        assert "<system-reminder>" in refresh_dump
+        assert "回复保持简明" in ctx_after_refresh.system_prompt
 
-            mock.updates.append({"update_id": 4, "message": {"chat": {"id": 777}, "text": "接着刚才聊"}})
-            assert await _wait_until(lambda: llm.calls == 2)
-            assert await _wait_msg_count(4)
-            ctx_after_refresh = llm.contexts[1]
-            refresh_dump = "\n".join(
-                m.content if isinstance(m, UserMessage) else getattr(m, "text", "")
-                for m in ctx_after_refresh.messages
-            )
-            assert "OrionStar99" in refresh_dump
-            assert "早期前情摘要：猫娘人设与白名单限制。" in refresh_dump
-            assert "<system-reminder>" in refresh_dump
-            assert "回复保持简明" in ctx_after_refresh.system_prompt
+        # 3) /new 开启真正空白对话：清旧消息与摘要、发 clear_session_context 变更、刷新提示词、不删历史且不改沉淀游标
+        await app.state.record_compaction_failure(cfg.chat_id, retry_budget=1)
+        app.memory.save_rule("新对话强制直奔主题", "首句直给结论。")
+        observed_states.clear()
+        before_new = len(mock.sent_messages)
+        mock.updates.append({"update_id": 5, "message": {"chat": {"id": 777}, "text": "/new"}})
+        assert await _wait_until(lambda: len(mock.sent_messages) >= before_new + 1)
+        assert str(mock.sent_messages[-1]["text"]) == "已开启全新空白对话（历史聊天记录已保留，不会再带入当前上下文）。"
+        assert any(
+            s.scope == "sessions" and s.chat_id == cfg.chat_id and s.detail == "clear_session_context"
+            for s in observed_states
+        )
+        comp_cleared, active_cleared = await app.state.get_context_snapshot(cfg.chat_id)
+        assert comp_cleared["summary"] == "" and comp_cleared["compacted_until_id"] == 4
+        assert comp_cleared["retry_failures"] == 0 and comp_cleared["degraded"] is False
+        assert active_cleared == []
 
-            # 3) /new 开启真正空白对话：清旧消息与摘要、发 clear_session_context 变更、刷新提示词、不删历史且不改沉淀游标
-            await app.state.record_compaction_failure(cfg.chat_id, retry_budget=1)
-            app.memory.save_rule("新对话强制直奔主题", "首句直给结论。")
-            observed_states.clear()
-            before_new = len(mock.sent_messages)
-            mock.updates.append({"update_id": 5, "message": {"chat": {"id": 777}, "text": "/new"}})
-            assert await _wait_until(lambda: len(mock.sent_messages) >= before_new + 1)
-            assert str(mock.sent_messages[-1]["text"]) == (
-                "已开启全新空白对话（历史聊天记录已保留，不会再带入当前上下文）。"
-            )
-            assert any(
-                s.scope == "sessions" and s.chat_id == cfg.chat_id and s.detail == "clear_session_context"
-                for s in observed_states
-            )
-            comp_cleared, active_cleared = await app.state.get_context_snapshot(cfg.chat_id)
-            assert comp_cleared["summary"] == ""
-            assert comp_cleared["compacted_until_id"] == 4
-            assert comp_cleared["retry_failures"] == 0
-            assert comp_cleared["degraded"] is False
-            assert active_cleared == []
+        mock.updates.append({"update_id": 6, "message": {"chat": {"id": 777}, "text": "开始全新话题：量子计算"}})
+        assert await _wait_until(lambda: llm.calls == 3) and await _wait_msg_count(6)
+        ctx_after_new = llm.contexts[2]
+        assert len(ctx_after_new.messages) == 1 and isinstance(ctx_after_new.messages[0], UserMessage)
+        only_msg = ctx_after_new.messages[0].content
+        assert "开始全新话题：量子计算" in only_msg
+        assert "OrionStar99" not in only_msg and "猫娘人设" not in only_msg and "<system-reminder>" not in only_msg
+        assert "新对话强制直奔主题" in ctx_after_new.system_prompt
 
-            mock.updates.append({"update_id": 6, "message": {"chat": {"id": 777}, "text": "开始全新话题：量子计算"}})
-            assert await _wait_until(lambda: llm.calls == 3)
-            assert await _wait_msg_count(6)
-            ctx_after_new = llm.contexts[2]
-            assert len(ctx_after_new.messages) == 1
-            assert isinstance(ctx_after_new.messages[0], UserMessage)
-            only_msg = ctx_after_new.messages[0].content
-            assert "开始全新话题：量子计算" in only_msg
-            assert "OrionStar99" not in only_msg
-            assert "猫娘人设" not in only_msg
-            assert "<system-reminder>" not in only_msg
-            assert "新对话强制直奔主题" in ctx_after_new.system_prompt
-
-            # 4) 连续两次 /new 幂等，且历史消息仍完整保留可检索、沉淀游标原封未动
-            before_dup = len(mock.sent_messages)
-            mock.updates.extend(
-                [
-                    {"update_id": 7, "message": {"chat": {"id": 777}, "text": "/new"}},
-                    {"update_id": 8, "message": {"chat": {"id": 777}, "text": "/new"}},
-                ]
-            )
-            assert await _wait_until(lambda: len(mock.sent_messages) >= before_dup + 2)
-            assert (await app.state.get_compaction(cfg.chat_id))["compacted_until_id"] == 6
-            mock.updates.append({"update_id": 9, "message": {"chat": {"id": 777}, "text": "再次新开第一句"}})
-            assert await _wait_until(lambda: llm.calls == 4)
-            assert await _wait_msg_count(8)
-            assert len(llm.contexts[3].messages) == 1
-            assert await app.state.count_messages(cfg.chat_id) == 8
-            assert (await app.state.get_consolidation_cursor(cfg.chat_id))["consolidated_until_id"] == 1
-            recalled = await execute_search_chat_history(
-                app.state.db_path, "OrionStar99", chat_id=cfg.chat_id
-            )
-            assert "OrionStar99" in recalled
-        finally:
-            await runtime.aclose()
-    finally:
-        await mock.aclose()
+        # 4) 连续两次 /new 幂等，且历史消息仍完整保留可检索、沉淀游标原封未动
+        before_dup = len(mock.sent_messages)
+        mock.updates.extend(
+            [
+                {"update_id": 7, "message": {"chat": {"id": 777}, "text": "/new"}},
+                {"update_id": 8, "message": {"chat": {"id": 777}, "text": "/new"}},
+            ]
+        )
+        assert await _wait_until(lambda: len(mock.sent_messages) >= before_dup + 2)
+        assert (await app.state.get_compaction(cfg.chat_id))["compacted_until_id"] == 6
+        mock.updates.append({"update_id": 9, "message": {"chat": {"id": 777}, "text": "再次新开第一句"}})
+        assert await _wait_until(lambda: llm.calls == 4) and await _wait_msg_count(8)
+        assert len(llm.contexts[3].messages) == 1
+        assert await app.state.count_messages(cfg.chat_id) == 8
+        assert (await app.state.get_consolidation_cursor(cfg.chat_id))["consolidated_until_id"] == 1
+        assert "OrionStar99" in await execute_search_chat_history(app.state.db_path, "OrionStar99", chat_id=cfg.chat_id)
 
 
 # 并发回归（Must-Fix #1 & #2）：Telegram 在途回合+排队消息及在途附件下载期间发送 /new，零旧回复/旧消息/附件泄漏进新空白会话
@@ -1440,196 +1266,121 @@ async def test_telegram_slash_new_aborts_inflight_turn_queue_and_attachment_down
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from personal_assistant.ai import UserMessage
-
     secret_token = "999222:AA-INFLIGHT-NEW-RACE-TEST"
-    mock = _AsyncMockTelegramServer(secret_token)
-    await mock.start()
-    try:
-        cfg = TelegramStoredConfig(
-            bot_token=secret_token,
-            allowed_chat_id="777",
-            api_base=mock.base_url,
-            poll_timeout=0,
-        )
-        turn2_entered = asyncio.Event()
-        turn2_cancelled = asyncio.Event()
-        contexts_seen: list[Context] = []
+    turn2_entered = asyncio.Event()
+    turn2_cancelled = asyncio.Event()
+    contexts_seen: list[Context] = []
 
-        # 第 2 次调用阻塞等待原生取消，其余轮次按脚本返回回复并记录 Context
-        class _GatedSecondTurnLLM:
-            last_usage = None
+    class _GatedSecondTurnLLM:
+        last_usage = None
 
-            # 初始化调用计数与回复脚本
-            def __init__(self) -> None:
-                self.calls = 0
-                self._replies = [
-                    "旧回合 1 回复",
-                    "不应发出的慢回合 2 回复",
-                    "新空白会话首轮回复",
-                ]
+        def __init__(self) -> None:
+            self.calls = 0
 
-            # 流式输出，第 2 次调用挂起等待 /new 发起的取消信号
-            async def stream(
-                self,
-                context: Context,
-                options: StreamOptions | None = None,
-            ) -> AsyncIterator[AssistantMessageEvent]:
-                del options
-                contexts_seen.append(context)
-                self.calls += 1
-                if self.calls == 2:
-                    turn2_entered.set()
-                    try:
-                        await asyncio.Future()
-                    except asyncio.CancelledError:
-                        turn2_cancelled.set()
-                        raise
-                text = self._replies[0] if self.calls == 1 else self._replies[2]
-                msg = AssistantMessage.from_text(text, stop_reason="stop")
-                yield StreamStart()
-                yield TextStart(content_index=0)
-                yield TextDelta(content_index=0, text=text)
-                yield TextEnd(content_index=0, text=text)
-                yield StreamDone(reason="stop", message=msg)
-
-            # 兼容异步资源释放协议
-            async def aclose(self) -> None:
-                return None
-
-        llm = _GatedSecondTurnLLM()
-        app = await AssistantApp.create(
-            data_root=tmp_path / "data",
-            project_root=Path(__file__).resolve().parent.parent,
-            llm=llm,
-            auto_consolidate=False,
-            auto_compact=False,
-            today_fn=lambda: date(2026, 12, 8),
-        )
-        channel = TelegramChannel(
-            app=app,
-            config=cfg,
-            offset_path=tmp_path / "data" / "state" / "telegram_offset.json",
-            retry_base_seconds=0.05,
-            retry_max_seconds=0.1,
-            log_stream=io.StringIO(),
-        )
-        runtime = AssistantRuntime(app, start_scheduler=False, start_watchman=False)
-        runtime.register_channel(channel)
-        try:
-            await runtime.start()
-            assert await channel.wait_until_ready(timeout=2.0) is True
-
-            # 1) 先建立旧历史 Turn 1
-            mock.updates.append(
-                {"update_id": 1, "message": {"chat": {"id": 777}, "text": "OldCatgirlPersona 历史对话"}}
-            )
-            assert await _wait_until(
-                lambda: any(str(m["text"]) == "旧回合 1 回复" for m in mock.sent_messages)
-            )
-            assert await app.state.count_messages(cfg.chat_id) == 2
-
-            # 2) 发送慢消息 Turn 2 与紧随排队消息 Turn 3，在 Turn 2 阻塞于模型流期间发送 /new
-            mock.updates.extend(
-                [
-                    {"update_id": 2, "message": {"chat": {"id": 777}, "text": "慢回合2 OldSlowMsg"}},
-                    {"update_id": 3, "message": {"chat": {"id": 777}, "text": "排队回合3 OldQueuedMsg"}},
-                ]
-            )
-            await asyncio.wait_for(turn2_entered.wait(), timeout=2.0)
-
-            before_new = len(mock.sent_messages)
-            mock.updates.append({"update_id": 4, "message": {"chat": {"id": 777}, "text": "/new"}})
-            assert await _wait_until(
-                lambda: any(
-                    "已开启全新空白对话" in str(m["text"]) for m in mock.sent_messages[before_new:]
-                )
-            )
-            assert turn2_cancelled.is_set() is True
-            # /new 确认必须是最新一条发出的消息，旧慢回合与排队消息均不得在 /new 后回推或落库
-            assert str(mock.sent_messages[-1]["text"]) == (
-                "已开启全新空白对话（历史聊天记录已保留，不会再带入当前上下文）。"
-            )
-            assert not any("不应发出的慢回合 2 回复" in str(m["text"]) for m in mock.sent_messages)
-            assert llm.calls == 2
-            assert await app.state.count_messages(cfg.chat_id) == 2
-            comp_after_turn_new, active_after_turn_new = await app.state.get_context_snapshot(cfg.chat_id)
-            assert comp_after_turn_new["summary"] == ""
-            assert comp_after_turn_new["compacted_until_id"] == 2
-            assert active_after_turn_new == []
-
-            # 3) 新会话首问必须完全空白（仅 1 条当前用户消息，0 旧消息/旧回复/摘要）
-            mock.updates.append(
-                {"update_id": 5, "message": {"chat": {"id": 777}, "text": "全新空白首问 FreshTopic"}}
-            )
-            assert await _wait_until(
-                lambda: any(str(m["text"]) == "新空白会话首轮回复" for m in mock.sent_messages)
-            )
-            ctx_fresh = contexts_seen[-1]
-            assert len(ctx_fresh.messages) == 1
-            assert isinstance(ctx_fresh.messages[0], UserMessage)
-            assert "FreshTopic" in ctx_fresh.messages[0].content
-            assert "OldCatgirlPersona" not in ctx_fresh.messages[0].content
-            assert "OldSlowMsg" not in ctx_fresh.messages[0].content
-            assert "OldQueuedMsg" not in ctx_fresh.messages[0].content
-            assert "<system-reminder>" not in ctx_fresh.messages[0].content
-
-            # 4) 在途附件下载（_inbound_tasks）期间发送 /new：必须取消并等待下载退场，零入站派发、零模型调用
-            dl_entered = asyncio.Event()
-            dl_cancelled = asyncio.Event()
-
-            # 模拟挂起的入站附件下载协程，验证 /new 能取消并等待其彻底退出
-            async def _hanging_download(_attachments: object) -> list[object]:
-                dl_entered.set()
+        async def stream(
+            self, context: Context, options: StreamOptions | None = None
+        ) -> AsyncIterator[AssistantMessageEvent]:
+            del options
+            contexts_seen.append(context)
+            self.calls += 1
+            if self.calls == 2:
+                turn2_entered.set()
                 try:
                     await asyncio.Future()
                 except asyncio.CancelledError:
-                    dl_cancelled.set()
+                    turn2_cancelled.set()
                     raise
-                return []  # pragma: no cover
+            text = "旧回合 1 回复" if self.calls == 1 else "新空白会话首轮回复"
+            async for ev in emit_assistant_message(AssistantMessage.from_text(text, stop_reason="stop")):
+                yield ev
 
-            with monkeypatch.context() as mp:
-                mp.setattr(channel, "_download_inbound_attachments", _hanging_download)
-                calls_before_dl = llm.calls
-                msgs_before_dl = await app.state.count_messages(cfg.chat_id)
-                mock.updates.append(
-                    {
-                        "update_id": 6,
-                        "message": {
-                            "chat": {"id": 777},
-                            "caption": "在途附件旧说明",
-                            "document": {
-                                "file_id": "doc-hang-1",
-                                "file_name": "notes.txt",
-                                "mime_type": "text/plain",
-                                "file_size": 32,
-                            },
+        async def aclose(self) -> None:
+            return None
+
+    llm = _GatedSecondTurnLLM()
+    async with _open_tg_stack(tmp_path, secret_token, llm=llm) as (mock, app, _runtime, channel, cfg, _log_buf):
+        # 1) 先建立旧历史 Turn 1
+        mock.updates.append({"update_id": 1, "message": {"chat": {"id": 777}, "text": "OldCatgirlPersona 历史对话"}})
+        assert await _wait_until(lambda: any(str(m["text"]) == "旧回合 1 回复" for m in mock.sent_messages))
+        assert await app.state.count_messages(cfg.chat_id) == 2
+
+        # 2) 发送慢消息 Turn 2 与紧随排队消息 Turn 3，在 Turn 2 阻塞于模型流期间发送 /new
+        mock.updates.extend(
+            [
+                {"update_id": 2, "message": {"chat": {"id": 777}, "text": "慢回合2 OldSlowMsg"}},
+                {"update_id": 3, "message": {"chat": {"id": 777}, "text": "排队回合3 OldQueuedMsg"}},
+            ]
+        )
+        await asyncio.wait_for(turn2_entered.wait(), timeout=2.0)
+
+        before_new = len(mock.sent_messages)
+        mock.updates.append({"update_id": 4, "message": {"chat": {"id": 777}, "text": "/new"}})
+        assert await _wait_until(
+            lambda: any("已开启全新空白对话" in str(m["text"]) for m in mock.sent_messages[before_new:])
+        )
+        assert turn2_cancelled.is_set() is True
+        assert str(mock.sent_messages[-1]["text"]) == "已开启全新空白对话（历史聊天记录已保留，不会再带入当前上下文）。"
+        assert not any("不应发出的慢回合 2 回复" in str(m["text"]) for m in mock.sent_messages)
+        assert llm.calls == 2 and await app.state.count_messages(cfg.chat_id) == 2
+        comp_after_turn_new, active_after_turn_new = await app.state.get_context_snapshot(cfg.chat_id)
+        assert comp_after_turn_new["summary"] == "" and comp_after_turn_new["compacted_until_id"] == 2
+        assert active_after_turn_new == []
+
+        # 3) 新会话首问必须完全空白（仅 1 条当前用户消息，0 旧消息/旧回复/摘要）
+        mock.updates.append({"update_id": 5, "message": {"chat": {"id": 777}, "text": "全新空白首问 FreshTopic"}})
+        assert await _wait_until(lambda: any(str(m["text"]) == "新空白会话首轮回复" for m in mock.sent_messages))
+        ctx_fresh = contexts_seen[-1]
+        assert len(ctx_fresh.messages) == 1 and isinstance(ctx_fresh.messages[0], UserMessage)
+        fresh_content = ctx_fresh.messages[0].content
+        assert "FreshTopic" in fresh_content
+        for stale in ("OldCatgirlPersona", "OldSlowMsg", "OldQueuedMsg", "<system-reminder>"):
+            assert stale not in fresh_content
+
+        # 4) 在途附件下载（_inbound_tasks）期间发送 /new：必须取消并等待下载退场，零入站派发、零模型调用
+        dl_entered = asyncio.Event()
+        dl_cancelled = asyncio.Event()
+
+        async def _hanging_download(_attachments: object) -> list[object]:
+            dl_entered.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                dl_cancelled.set()
+                raise
+            return []  # pragma: no cover
+
+        with monkeypatch.context() as mp:
+            mp.setattr(channel, "_download_inbound_attachments", _hanging_download)
+            calls_before_dl = llm.calls
+            msgs_before_dl = await app.state.count_messages(cfg.chat_id)
+            mock.updates.append(
+                {
+                    "update_id": 6,
+                    "message": {
+                        "chat": {"id": 777},
+                        "caption": "在途附件旧说明",
+                        "document": {
+                            "file_id": "doc-hang-1",
+                            "file_name": "notes.txt",
+                            "mime_type": "text/plain",
+                            "file_size": 32,
                         },
-                    }
-                )
-                await asyncio.wait_for(dl_entered.wait(), timeout=2.0)
+                    },
+                }
+            )
+            await asyncio.wait_for(dl_entered.wait(), timeout=2.0)
 
-                before_new_dl = len(mock.sent_messages)
-                mock.updates.append({"update_id": 7, "message": {"chat": {"id": 777}, "text": "/new"}})
-                assert await _wait_until(
-                    lambda: any(
-                        "已开启全新空白对话" in str(m["text"])
-                        for m in mock.sent_messages[before_new_dl:]
-                    )
-                )
-                assert dl_cancelled.is_set() is True
-                assert len(channel._inbound_tasks) == 0
-                assert str(mock.sent_messages[-1]["text"]) == (
-                    "已开启全新空白对话（历史聊天记录已保留，不会再带入当前上下文）。"
-                )
-                await asyncio.sleep(0.05)
-                assert llm.calls == calls_before_dl
-                assert await app.state.count_messages(cfg.chat_id) == msgs_before_dl
-                assert await app.state.active_messages(cfg.chat_id) == []
-        finally:
-            await runtime.aclose()
-    finally:
-        await mock.aclose()
+            before_new_dl = len(mock.sent_messages)
+            mock.updates.append({"update_id": 7, "message": {"chat": {"id": 777}, "text": "/new"}})
+            assert await _wait_until(
+                lambda: any("已开启全新空白对话" in str(m["text"]) for m in mock.sent_messages[before_new_dl:])
+            )
+            assert dl_cancelled.is_set() is True and len(channel._inbound_tasks) == 0
+            assert str(mock.sent_messages[-1]["text"]) == "已开启全新空白对话（历史聊天记录已保留，不会再带入当前上下文）。"
+            await asyncio.sleep(0.05)
+            assert llm.calls == calls_before_dl
+            assert await app.state.count_messages(cfg.chat_id) == msgs_before_dl
+            assert await app.state.active_messages(cfg.chat_id) == []
 
 
 # 验证 TelegramClient.send_message(parse_mode=...) 与 send_formatted_message 的 HTML 发送、HTTP 400 纯文本兜底与非 400 照常上抛
@@ -1754,105 +1505,65 @@ async def test_telegram_client_send_formatted_message_400_fallback_and_error_pro
 # 端到端验证：Telegram 对话出站渲染 HTML + Token/缓存脚注、SQLite 零脚注污染、主动推送无脚注且斜杠命令仍走纯文本
 async def test_telegram_rich_html_usage_footer_proactive_and_sqlite_purity(tmp_path: Path) -> None:
     secret_token = "333444:AA-RICH-USAGE-E2E-777"
-    mock = _AsyncMockTelegramServer(secret_token)
-    await mock.start()
-    try:
-        cfg = TelegramStoredConfig(
-            bot_token=secret_token,
-            allowed_chat_id="777",
-            api_base=mock.base_url,
-            poll_timeout=0,
-        )
-        rich_reply = (
-            "## 电脑配置与热门项目\n\n"
-            "| 硬件 | 型号 |\n"
-            "| --- | --- |\n"
-            "| **CPU** | `i7_13650HX` |\n\n"
-            "| 排名 | 项目 | 简介 |\n"
-            "| --- | --- | --- |\n"
-            "| 1. | [python/cpython](https://github.com/python/cpython) | 解释器 |\n\n"
-            "保留 `chat_id` 与 __init__。\n"
-            "```python\n"
-            "print(1 < 2)\n"
-            "```"
-        )
-        llm = ScriptedModelClient(
-            [(rich_reply, [])],
-            default_reply="默认回复",
-            default_usage=TokenUsage(prompt_tokens=2480, completion_tokens=146, cached_tokens=2113),
-        )
-        app = await AssistantApp.create(
-            data_root=tmp_path / "data",
-            project_root=Path(__file__).resolve().parent.parent,
-            llm=llm,
-            auto_consolidate=False,
-            auto_compact=False,
-            today_fn=lambda: date(2026, 12, 8),
-        )
-        channel = TelegramChannel(
-            app=app,
-            config=cfg,
-            offset_path=tmp_path / "data" / "state" / "telegram_offset.json",
-            retry_base_seconds=0.05,
-            retry_max_seconds=0.1,
-            log_stream=io.StringIO(),
-        )
-        runtime = AssistantRuntime(app, start_scheduler=False, start_watchman=False)
-        runtime.register_channel(channel)
-        try:
-            await runtime.start()
-            assert await channel.wait_until_ready(timeout=2.0) is True
+    rich_reply = (
+        "## 电脑配置与热门项目\n\n"
+        "| 硬件 | 型号 |\n"
+        "| --- | --- |\n"
+        "| **CPU** | `i7_13650HX` |\n\n"
+        "| 排名 | 项目 | 简介 |\n"
+        "| --- | --- | --- |\n"
+        "| 1. | [python/cpython](https://github.com/python/cpython) | 解释器 |\n\n"
+        "保留 `chat_id` 与 __init__。\n"
+        "```python\n"
+        "print(1 < 2)\n"
+        "```"
+    )
+    llm = ScriptedModelClient(
+        [rich_reply],
+        default_reply="默认回复",
+        default_usage=TokenUsage(prompt_tokens=2480, completion_tokens=146, cached_tokens=2113),
+    )
+    async with _open_tg_stack(tmp_path, secret_token, llm=llm) as (mock, app, runtime, _channel, cfg, _log_buf):
+        # 1) 真实入站对话回合：出站带 parse_mode="HTML"、排版 HTML 与单轮 Token/缓存脚注
+        mock.updates.append({"update_id": 1, "message": {"chat": {"id": 777}, "text": "给我汇总配置和项目"}})
+        assert await _wait_until(lambda: len(mock.sent_messages) >= 1)
+        chat_msg = mock.sent_messages[-1]
+        assert chat_msg["parse_mode"] == "HTML"
+        sent_html = str(chat_msg["text"])
+        assert "<b>电脑配置与热门项目</b>" in sent_html
+        assert "• <b>CPU</b>：<code>i7_13650HX</code>" in sent_html
+        assert '<b>1. <a href="https://github.com/python/cpython">python/cpython</a></b>' in sent_html
+        assert '<pre><code class="language-python">print(1 &lt; 2)</code></pre>' in sent_html
+        assert "__init__" in sent_html
+        assert "<i>⚡ 2,626 tok（入 2,480 / 出 146）· 缓存 85.2%</i>" in sent_html
 
-            # 1) 真实入站对话回合：出站带 parse_mode="HTML"、排版 HTML 与单轮 Token/缓存脚注
-            mock.updates.append(
-                {"update_id": 1, "message": {"chat": {"id": 777}, "text": "给我汇总配置和项目"}}
-            )
-            assert await _wait_until(lambda: len(mock.sent_messages) >= 1)
-            chat_msg = mock.sent_messages[-1]
-            assert chat_msg["parse_mode"] == "HTML"
-            sent_html = str(chat_msg["text"])
-            assert "<b>电脑配置与热门项目</b>" in sent_html
-            assert "• <b>CPU</b>：<code>i7_13650HX</code>" in sent_html
-            assert '<b>1. <a href="https://github.com/python/cpython">python/cpython</a></b>' in sent_html
-            assert '<pre><code class="language-python">print(1 &lt; 2)</code></pre>' in sent_html
-            assert "__init__" in sent_html
-            assert "<i>⚡ 2,626 tok（入 2,480 / 出 146）· 缓存 85.2%</i>" in sent_html
+        # 2) SQLite 历史仅保存原始回复文本，绝不含 Token 脚注与 HTML 渲染污染
+        db_msgs = await app.state.active_messages(cfg.chat_id)
+        assistant_rows = [m for m in db_msgs if m["role"] == "assistant"]
+        assert len(assistant_rows) == 1
+        stored_reply = str(assistant_rows[0]["content"])
+        assert stored_reply == rich_reply and "⚡" not in stored_reply and "缓存 85.2%" not in stored_reply
 
-            # 2) SQLite 历史仅保存原始回复文本，绝不含 Token 脚注与 HTML 渲染污染
-            db_msgs = await app.state.active_messages(cfg.chat_id)
-            assistant_rows = [m for m in db_msgs if m["role"] == "assistant"]
-            assert len(assistant_rows) == 1
-            stored_reply = str(assistant_rows[0]["content"])
-            assert stored_reply == rich_reply
-            assert "⚡" not in stored_reply
-            assert "缓存 85.2%" not in stored_reply
+        # 3) 主动推送（source="proactive"）渲染 HTML 但绝不带 Token 脚注
+        before_proactive = len(mock.sent_messages)
+        await runtime.deliver_proactive(
+            cfg.chat_id,
+            "### 值班提醒\n发现 **重要更新**，详见 [链接](https://example.com/news)",
+            source="proactive",
+            mirror_proactive=False,
+        )
+        assert len(mock.sent_messages) == before_proactive + 1
+        pro_msg = mock.sent_messages[-1]
+        assert pro_msg["parse_mode"] == "HTML"
+        pro_html = str(pro_msg["text"])
+        assert "<b>值班提醒</b>" in pro_html and "<b>重要更新</b>" in pro_html
+        assert '<a href="https://example.com/news">链接</a>' in pro_html
+        assert "⚡" not in pro_html and "tok" not in pro_html
 
-            # 3) 主动推送（source="proactive"）渲染 HTML 但绝不带 Token 脚注
-            before_proactive = len(mock.sent_messages)
-            await runtime.deliver_proactive(
-                cfg.chat_id,
-                "### 值班提醒\n发现 **重要更新**，详见 [链接](https://example.com/news)",
-                source="proactive",
-                mirror_proactive=False,
-            )
-            assert len(mock.sent_messages) == before_proactive + 1
-            pro_msg = mock.sent_messages[-1]
-            assert pro_msg["parse_mode"] == "HTML"
-            pro_html = str(pro_msg["text"])
-            assert "<b>值班提醒</b>" in pro_html
-            assert '<b>重要更新</b>' in pro_html
-            assert '<a href="https://example.com/news">链接</a>' in pro_html
-            assert "⚡" not in pro_html and "tok" not in pro_html
-
-            # 4) 斜杠命令经 _safe_deliver 保持纯文本，不附带 parse_mode 与脚注
-            before_help = len(mock.sent_messages)
-            mock.updates.append({"update_id": 2, "message": {"chat": {"id": 777}, "text": "/help"}})
-            assert await _wait_until(lambda: len(mock.sent_messages) >= before_help + 1)
-            help_msg = mock.sent_messages[-1]
-            assert "parse_mode" not in help_msg
-            assert str(help_msg["text"]).startswith("可用命令：")
-            assert "⚡" not in str(help_msg["text"])
-        finally:
-            await runtime.aclose()
-    finally:
-        await mock.aclose()
+        # 4) 斜杠命令经 _safe_deliver 保持纯文本，不附带 parse_mode 与脚注
+        before_help = len(mock.sent_messages)
+        mock.updates.append({"update_id": 2, "message": {"chat": {"id": 777}, "text": "/help"}})
+        assert await _wait_until(lambda: len(mock.sent_messages) >= before_help + 1)
+        help_msg = mock.sent_messages[-1]
+        assert "parse_mode" not in help_msg
+        assert str(help_msg["text"]).startswith("可用命令：") and "⚡" not in str(help_msg["text"])

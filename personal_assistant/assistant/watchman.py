@@ -13,7 +13,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Literal, TextIO
+from typing import Literal, Protocol, TextIO
 
 from personal_assistant.ai import (
     CacheMonitor,
@@ -57,6 +57,17 @@ from personal_assistant.shared.primitives import (
     format_date_with_weekday,
     require_positive_int,
 )
+
+# WatchmanEngine.for_app 所需的宿主应用最小结构协议（零反向导入 app.py，保持模块无环 DAG）
+class _WatchmanAppHost(Protocol):
+    watch_store: WatchStore
+    watch_llm: ModelInvoker
+    memory: MemoryStore
+    state: StateStore
+    cache_monitor: CacheMonitor
+    bus: EventBus
+    is_session_busy: Callable[[str], bool]
+    run_background_turn: WatchRunBackgroundTurnFn
 
 WatchAction = Literal["wake", "inbox", "log"]
 WatchTickStatus = Literal["ok", "empty", "deferred_busy", "aborted", "failed"]
@@ -118,6 +129,16 @@ async def _call_maybe_async(func: Callable[..., object], *args: object, **kwargs
     if inspect.isawaitable(result):
         return await result
     return result
+
+
+# 默认空操作主动投递回调（供无需外发通道的评测或测试直接构造值班引擎）
+def _noop_deliver(_chat_id: str, _text: str) -> None:
+    return None
+
+
+# 默认空闲忙态检查回调（未接入会话邮箱时默认允许值班评判）
+def _never_busy(_chat_id: str) -> bool:
+    return False
 
 
 # 校验 HH:MM 时刻字符串并返回 (hour, minute, 规范化串)
@@ -495,11 +516,11 @@ class WatchmanEngine:
         watch_llm: ModelInvoker | Callable[[], ModelInvoker],
         memory: MemoryStore,
         state: StateStore,
-        cache_monitor: CacheMonitor,
-        target_chat_id: str | Callable[[], str],
-        is_busy: Callable[[str], bool],
-        deliver: WatchDeliverFn,
         run_background_turn: WatchRunBackgroundTurnFn,
+        cache_monitor: CacheMonitor | None = None,
+        target_chat_id: str | Callable[[], str] = "default",
+        is_busy: Callable[[str], bool] | None = None,
+        deliver: WatchDeliverFn | None = None,
         policy: WatchmanPolicy | None = None,
         now_fn: Callable[[], datetime] | None = None,
         bus: EventBus | None = None,
@@ -518,9 +539,9 @@ class WatchmanEngine:
         self._watch_llm_source = watch_llm
         self.memory = memory
         self.state = state
-        self.cache_monitor = cache_monitor
-        self._is_busy = is_busy
-        self._deliver = deliver
+        self.cache_monitor = cache_monitor if cache_monitor is not None else CacheMonitor()
+        self._is_busy = is_busy if is_busy is not None else _never_busy
+        self._deliver = deliver if deliver is not None else _noop_deliver
         self._run_background_turn = run_background_turn
         self.policy = policy if policy is not None else WatchmanPolicy()
         self._now_fn = now_fn if now_fn is not None else store.now
@@ -531,6 +552,42 @@ class WatchmanEngine:
         self._pending_wake_commit: tuple[int, date, int] | None = None
         self._pending_once_archive_keys: tuple[str, ...] = ()
         self._pending_review_day: date | None = None
+
+    # 基于已有 AssistantApp 快速构造值班引擎，自动复用存储/记忆/状态/缓存监控与时钟并支持按需覆写单项依赖
+    @classmethod
+    def for_app(
+        cls,
+        app: _WatchmanAppHost,
+        *,
+        target_chat_id: str | Callable[[], str] = "default",
+        deliver: WatchDeliverFn | None = None,
+        store: WatchStore | None = None,
+        watch_llm: ModelInvoker | Callable[[], ModelInvoker] | None = None,
+        cache_monitor: CacheMonitor | None = None,
+        is_busy: Callable[[str], bool] | None = None,
+        run_background_turn: WatchRunBackgroundTurnFn | None = None,
+        policy: WatchmanPolicy | None = None,
+        now_fn: Callable[[], datetime] | None = None,
+        bus: EventBus | None = None,
+        log_stream: TextIO | None = None,
+    ) -> WatchmanEngine:
+        return cls(
+            store=store if store is not None else app.watch_store,
+            watch_llm=watch_llm if watch_llm is not None else (lambda: app.watch_llm),
+            memory=app.memory,
+            state=app.state,
+            cache_monitor=cache_monitor if cache_monitor is not None else app.cache_monitor,
+            target_chat_id=target_chat_id,
+            is_busy=is_busy if is_busy is not None else app.is_session_busy,
+            deliver=deliver,
+            run_background_turn=(
+                run_background_turn if run_background_turn is not None else app.run_background_turn
+            ),
+            policy=policy,
+            now_fn=now_fn,
+            bus=bus if bus is not None else app.bus,
+            log_stream=log_stream,
+        )
 
     # 返回当前解析出的主动推送目标 chat_id（支持静态字符串或通过 ChannelRegistry 动态解析）
     @property
@@ -1227,24 +1284,24 @@ class WatchmanService(AsyncPeriodicLoop):
 
     # 执行单轮纯异步「采集观察源 -> 记录采集故障 -> 值班员评判 -> 每日晚间复盘」流水线
     async def run_once(self, *, now: datetime | None = None) -> tuple[WatchTickOutcome, DailyReviewOutcome]:
+        ref_now = to_shanghai_datetime(now) if now is not None else self.engine.now()
         reports = await collect_all_sources(
             self.engine.store,
             enable_probes=self._enable_probes,
             fetch_fn=self._fetch_fn,
             http_client=self._http_client,
             deadline_lookahead_days=self._deadline_lookahead_days,
-            now=now,
+            now=ref_now,
         )
         failed_reports = [r for r in reports if r.status == "failed"]
         if failed_reports:
-            ref_now = to_shanghai_datetime(now) if now is not None else self.engine.now()
             lines = [f"- 观察源采集失败（{len(failed_reports)} 项）："]
             for rep in failed_reports:
                 safe_detail = redact_error_tokens(rep.detail)
                 lines.append(f"  - `{rep.source}`：{safe_detail}")
             self.engine._safe_append_log("\n".join(lines), now=ref_now)
-        tick_res = await self.engine.tick(now=now)
-        review_res = await self.engine.maybe_run_daily_review(now=now)
+        tick_res = await self.engine.tick(now=ref_now)
+        review_res = await self.engine.maybe_run_daily_review(now=ref_now)
         return tick_res, review_res
 
     # 单轮周期服务循环入口：转发至完整采源 + 值班 + 复盘流水线

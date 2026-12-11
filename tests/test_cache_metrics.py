@@ -35,38 +35,7 @@ from personal_assistant.ai import (
 )
 
 
-# 带预设 usage 的纯异步假模型（实现 ModelInvoker），用于确定性验证服务端缓存命中与本地前缀统计
-class UsageScriptedLLM:
-    # 保存预设回复与对应 usage 列表
-    def __init__(self, items: list[tuple[AssistantMessage, TokenUsage | None]]) -> None:
-        self._items = list(items)
-        self.last_usage: TokenUsage | None = None
-
-    # 异步流式弹出下一条回复并更新 last_usage
-    async def stream(
-        self,
-        context: Context,
-        options: StreamOptions | None = None,
-    ) -> AsyncIterator[AssistantMessageEvent]:
-        del context, options
-        reply, usage = self._items.pop(0)
-        self.last_usage = usage
-        yield StreamDone(reason="stop", message=reply, usage=usage)
-
-    # 异步弹出下一条回复并更新 last_usage
-    async def complete(
-        self,
-        context: Context,
-        options: StreamOptions | None = None,
-    ) -> AssistantMessage:
-        del context, options
-        reply, usage = self._items.pop(0)
-        self.last_usage = usage
-        return reply
-
-    # 异步关闭句柄
-    async def aclose(self) -> None:
-        return None
+from tests._fakes import ScriptedModelClient as UsageScriptedLLM
 
 
 # 测试 extract_openai_usage 兼容 DeepSeek、OpenAI 与 Anthropic 代理响应格式

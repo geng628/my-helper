@@ -198,17 +198,7 @@ async def test_commit1_watchman_fences_watch_instructions(tmp_path: Path) -> Non
         auto_compact=False,
     )
     try:
-        engine = WatchmanEngine(
-            store=store,
-            watch_llm=llm,
-            memory=app.memory,
-            state=app.state,
-            cache_monitor=app.cache_monitor,
-            target_chat_id="tg:1",
-            is_busy=lambda _c: False,
-            deliver=lambda _m: None,
-            run_background_turn=app.run_background_turn,
-        )
+        engine = WatchmanEngine.for_app(app, store=store, watch_llm=llm, target_chat_id="tg:1", is_busy=lambda _c: False)
         outcome = await engine.tick(now=datetime(2026, 12, 6, 10, 0, tzinfo=SHANGHAI_TZ))
         assert outcome.status == "ok"
         sys_prompt = llm.contexts[0].system_prompt
@@ -369,36 +359,12 @@ async def test_commit1_web_chat_error_responses_redact_secrets(tmp_path: Path) -
         "https://user:PassWord777@proxy.internal/bot123456:TG_SECRET_TOKEN_ABCD1234/sendMessage"
     )
 
-    # 模拟抛出携带多重机密异常的异步模型调用器
-    class _ExplodingLLM:
-        last_usage: TokenUsage | None = None
-
-        # 抛出含明文凭据的运行时异常
-        async def stream(
-            self,
-            context: Context,
-            options: StreamOptions | None = None,
-        ) -> AsyncIterator[AssistantMessageEvent]:
-            del context, options
-            raise RuntimeError(leaked_msg)
-            yield StreamStart()  # pragma: no cover
-
-        # 异步补全占位
-        async def complete(
-            self,
-            context: Context,
-            options: StreamOptions | None = None,
-        ) -> AssistantMessage:
-            raise RuntimeError(leaked_msg)
-
-        # 异步关闭占位
-        async def aclose(self) -> None:
-            return None
+    from tests._fakes import ScriptedModelClient
 
     app = await AssistantApp.create(
         data_root=tmp_path / "data",
         project_root=tmp_path,
-        llm=_ExplodingLLM(),
+        llm=ScriptedModelClient(lambda _ctx: RuntimeError(leaked_msg)),
         auto_consolidate=False,
         auto_compact=False,
     )
