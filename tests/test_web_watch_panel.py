@@ -702,7 +702,7 @@ async def test_inbox_md_redaction_and_resolve_query_collision_safety(tmp_path: P
 
 # 测试值班日志分类器：否定与零计数正常巡检不得误判 error，真实报错与混合异常句必须精准判为 error
 async def test_classify_watch_log_line_negation_context_and_mixed_errors(tmp_path: Path) -> None:
-    from personal_assistant.assistant.channels.web import _classify_watch_log_line
+    from personal_assistant.assistant.channels.web_watch import _classify_watch_log_line
 
     normal_lines = [
         "全链路心跳正常，无异常",

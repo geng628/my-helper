@@ -53,13 +53,15 @@ from personal_assistant.assistant.channels.web import (
     TelegramProbeProtocol,
     WebChannel,
     _EmbeddedUvicornServer,
-    _allowed_hosts_and_origins,
     _bind_listen_socket,
+    is_local_owner_chat_id,
+)
+from personal_assistant.assistant.channels.web_security import (
+    _allowed_hosts_and_origins,
     _is_loopback_host,
     _parse_bind_host,
     _resolve_public_port,
     _warn_if_non_loopback,
-    is_local_owner_chat_id,
 )
 from personal_assistant.assistant.events import (
     BackgroundTaskCompleted,
