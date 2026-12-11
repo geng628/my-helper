@@ -3,7 +3,7 @@
 ## 产品定位
 
 My Helper v2 是一个**单人自托管、轻量精简**的 Python 3.12+ 本地个人与学习 AI 助手：
-- **核心价值**：把长期记忆、复习卡片、待看清单与值班嘱托保存为透明可读的 Markdown 文件，配合多厂商流式模型、只读 Docker 内核沙箱与低门槛接入（终端 CLI、100% 离线单文件网页端、单人 Telegram 守护），做到“单文件 `compose.yaml` 分钟级启动、数据始终归自己、数年后换工具仍可读”。
+- **核心价值**：把长期记忆、复习卡片、待看与值班嘱托存为可读 Markdown，配合多厂商流式模型、只读 Docker 沙箱与低门槛接入（CLI、100% 离线零构建网页端、单人 Telegram），做到“单文件 `compose.yaml` 分钟级启动、数据归自己、数年后仍可读”。
 - **边界锚点**：本文档与 [architecture.md](architecture.md)、[ADR 目录](decisions/README.md) 共同构成产品减法守门人，防止项目向重型企业框架膨胀。
 
 ## 明确不做（Non-Goals）
@@ -14,7 +14,7 @@ My Helper v2 是一个**单人自托管、轻量精简**的 Python 3.12+ 本地�
 | **重型第三方运行时框架与外部中间件** | 遵循 [ADR 0003](decisions/0003-single-thread-async-event-driven-architecture.md) 仅按需引入精简成熟异步基座，不预埋无用功能；仍拒 LangChain/LlamaIndex/Redis/PostgreSQL/独立向量库集群，如确需向量检索仅经 `RetrieverProtocol` 外挂插件。 |
 | **多 Agent 编排网或双层插队编码代理** | Layer 2 刻意保持单层 ReAct 循环；多 Agent 状态机与长程抢占队列属于 IDE/编码代理赛道，会破坏个人伴读主路径的简洁可控与可预测性。 |
 | **内置插件市场、远程热拉代码或 LLM 自改源码** | 严禁运行期动态下载未审代码或允许 LLM 写入 `personal_assistant/` 与 `plugins/`，防止提示词注入升级为供应链/自我污染失控；扩展必须经代码评审显式合入。 |
-| **前端构建链与外部 CDN 依赖** | 网页端坚持零构建、零外部 CDN 的单文件原生 HTML/CSS/JS，不引入 React/Vite/Tailwind 构建体系，降低审计、离线运行与 XSS 暴露面。 |
+| **前端构建链与外部 CDN 依赖** | 网页端坚持零构建、零外部 CDN 的原生静态目录（`scripts/web_ui/`：CSS + ES Modules，见 [ADR 0005](decisions/0005-zero-build-modular-web-ui.md)），不引入 npm/React/Vite/Tailwind，降低审计与 XSS 暴露面。 |
 | **全通道 IM 大一统网关与托管云同步** | 仅维护本机 CLI、离线 Web 与单人 Telegram 双向守护；数据与 `0600` 密钥始终留在本地 `data/` 或 Docker 命名卷，跨机备份由用户自行用文件同步或加密备份解决。 |
 | **在应用层维护命令白名单替代内核沙箱** | 淘汰脆弱的 `host-readonly` 参数白名单，统一单轨完整沙箱 Shell 并由只读内核 Docker 容器承担真实隔离（见 [ADR 0004](decisions/0004-single-mode-sandbox-shell.md)）。 |
 

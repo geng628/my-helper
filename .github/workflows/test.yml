@@ -160,9 +160,32 @@ jobs:
                       time.sleep(0.1)
               assert ready, f"Default entrypoint failed to start: rc={srv.poll()}"
 
-              # 5) 未认证 GET /api/status 必须 401；用 --login-url 签发 10 分钟票据换取 HttpOnly Cookie 并拦截重放
+              # 5) 未认证 GET /api/status 与路径穿越必须拦截；免鉴权只读静态资源（/ 与 /static/css|js）正常放行并附带安全头
               st_unauth, _h, _b = _req("GET", "/api/status")
               assert st_unauth == 401, f"Expected 401 without auth, got {st_unauth}"
+
+              st_idx, idx_hdrs, idx_body = _req("GET", "/")
+              idx_hdr_map = {k.lower(): v for k, v in idx_hdrs}
+              assert st_idx == 200 and "/static/js/main.js" in idx_body
+              assert idx_hdr_map.get("cache-control") == "no-cache"
+
+              st_css, css_hdrs, css_body = _req("GET", "/static/css/tokens.css")
+              css_hdr_map = {k.lower(): v for k, v in css_hdrs}
+              assert st_css == 200 and "--ak-" in css_body
+              assert css_hdr_map.get("content-type") == "text/css; charset=utf-8"
+              assert css_hdr_map.get("x-content-type-options") == "nosniff"
+              assert css_hdr_map.get("cache-control") == "no-cache"
+
+              st_js, js_hdrs, js_body = _req("GET", "/static/js/main.js")
+              js_hdr_map = {k.lower(): v for k, v in js_hdrs}
+              assert st_js == 200 and "bootstrapApp" in js_body
+              assert js_hdr_map.get("content-type") == "text/javascript; charset=utf-8"
+              assert js_hdr_map.get("x-content-type-options") == "nosniff"
+
+              for bad_static in ("/static/../api/status", "/static/%2e%2e/api/status", "/static/../web_chat.py", "/static/../../config/models.dsl"):
+                  st_bad, _hb, bad_body = _req("GET", bad_static)
+                  assert st_bad in (401, 404), f"Expected 401/404 for {bad_static}, got {st_bad}"
+                  assert "llm_configured" not in bad_body and "sk-" not in bad_body
 
               login_proc = subprocess.run(
                   [sys.executable, "/app/scripts/web_chat.py", "--login-url"],

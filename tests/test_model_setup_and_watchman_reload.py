@@ -4,10 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import re
-import shutil
 import stat
-import subprocess
 from datetime import datetime
 from pathlib import Path
 
@@ -907,132 +904,6 @@ async def test_reconfigure_watchman_concurrent_partial_updates_and_aclose_race(
         release_second.set()
         await runtime.aclose(timeout=3.0)
     assert len(_active_watchman_tasks()) == 0
-
-
-# 验证 WebChannel 实际下发的单文件页面中模型胶囊快捷切换菜单纯 DOM API 渲染（零 innerHTML、防 XSS、角色徽标、激活高亮与防重复提交禁用态）
-async def test_web_ui_model_quick_switch_dom_contract_and_zero_xss(tmp_path: Path) -> None:
-    cfg_dir = tmp_path / "config"
-    _write_tools_json(cfg_dir)
-    app = await build_app(
-        data_root=tmp_path / "data",
-        config_root=cfg_dir,
-        project_root=REPO_ROOT,
-        auto_consolidate=False,
-        auto_compact=False,
-    )
-    runtime = AssistantRuntime(app, start_scheduler=False, start_watchman=False, start_idle_consolidator=False)
-    web = WebChannel(runtime, host="127.0.0.1", port=0, serve_http=False)
-    runtime.register_channel(web)
-    await runtime.start()
-    try:
-        transport = httpx.ASGITransport(app=web.asgi_app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8765") as client:
-            resp = await client.get("/")
-            assert resp.status_code == 200
-            html = resp.text
-    finally:
-        await runtime.aclose(timeout=3.0)
-
-    for marker in (
-        "modelQuickWrap",
-        "modelQuickPopover",
-        "modelQuickList",
-        "btnModelQuickConfig",
-        "/api/models/switch",
-        "renderModelQuickMenuItems",
-        "handleQuickModelSwitch",
-        "tgWatchMaxWakesInput",
-        "tgEnableProbesInput",
-        "watchRuntimeStatusPill",
-    ):
-        assert marker in html
-
-    if shutil.which("node") is None:
-        pytest.skip("本机未安装 node，跳过模型胶囊菜单纯函数验证")
-
-    script_match = re.search(r"<script>([\s\S]*)</script>", html)
-    assert script_match is not None
-    full_js = script_match.group(1)
-
-    fn_start = full_js.index("function renderModelQuickMenuItems(")
-    fn_end = full_js.index("function setModelQuickMessage(")
-    fn_code = full_js[fn_start:fn_end]
-
-    node_script = f"""
-const assert = require("node:assert/strict");
-function makeElement(tag) {{
-  return {{
-    tagName: tag.toUpperCase(),
-    type: "",
-    className: "",
-    _text: "",
-    get textContent() {{ return this._text; }},
-    set textContent(v) {{ this._text = String(v); if (this._text === "") this.children = []; }},
-    innerHTML: "",
-    title: "",
-    disabled: false,
-    attrs: {{}},
-    children: [],
-    listeners: {{}},
-    setAttribute(k, v) {{ this.attrs[k] = String(v); }},
-    getAttribute(k) {{ return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }},
-    appendChild(c) {{ this.children.push(c); return c; }},
-    addEventListener(ev, fn) {{ this.listeners[ev] = fn; }},
-  }};
-}}
-const document = {{ createElement: makeElement }};
-{fn_code}
-
-const listEl = makeElement("div");
-const picked = [];
-const count = renderModelQuickMenuItems(
-  listEl,
-  {{
-    configured: {{
-      default: "deepseek",
-      roles: {{ consolidator: "deepseek", watch: "xss<img src=x onerror=alert(1)>" }},
-      models: {{
-        deepseek: {{ model: "deepseek-chat", api: "openai-completions", api_key_configured: true }},
-        "xss<img src=x onerror=alert(1)>": {{ model: "<script>evil()</script>", api: "openai-completions", api_key_configured: true }},
-      }},
-    }},
-  }},
-  {{ activeAlias: "deepseek", switching: false, onSelect: (a) => picked.push(a) }}
-);
-assert.equal(count, 2);
-assert.equal(listEl.children.length, 2);
-assert.equal(listEl.children[0].attrs["aria-checked"], "true");
-assert(listEl.children[0].className.includes("active"));
-assert.equal(listEl.children[1].attrs["aria-checked"], "false");
-assert.equal(listEl.children[1].disabled, false);
-
-// 确认整个菜单子树零 innerHTML 写入（绝对纯 DOM API 防 XSS）
-function assertNoInnerHtml(node) {{
-  assert.equal(node.innerHTML, "", "model quick menu must never use innerHTML");
-  for (const ch of node.children) assertNoInnerHtml(ch);
-}}
-assertNoInnerHtml(listEl);
-
-listEl.children[1].listeners.click({{ stopPropagation() {{}} }});
-assert.deepEqual(picked, ["xss<img src=x onerror=alert(1)>"]);
-
-// 切换进行中必须禁用全部选项防重复提交
-renderModelQuickMenuItems(
-  listEl,
-  {{
-    configured: {{
-      default: "deepseek",
-      roles: {{}},
-      models: {{ deepseek: {{ model: "deepseek-chat", api: "openai-completions" }} }},
-    }},
-  }},
-  {{ activeAlias: "deepseek", switching: true }}
-);
-assert.equal(listEl.children[0].disabled, true);
-console.log("MODEL_QUICK_MENU_DOM_OK");
-"""
-    proc = subprocess.run(["node", "-e", node_script], capture_output=True, text=True, check=False)
-    assert proc.returncode == 0 and "MODEL_QUICK_MENU_DOM_OK" in proc.stdout, proc.stderr
 
 
 # 验证纯网页用户（无 Telegram Bot Token / chat_id 且 enabled=False）可修改并热重载值班参数、0600 落盘重启持久，同时启用 Telegram 或测试连接缺凭据仍必返 400

@@ -175,13 +175,11 @@ INVISIBLE_CHAR_ALLOWLIST: frozenset[str] = frozenset()
 _PROD_SOURCE_TREES: tuple[str, ...] = ("personal_assistant", "plugins", "scripts")
 _TEST_TMP_PARAM_NAMES: frozenset[str] = frozenset({"tmp_path", "tmpdir", "tmp_dir", "temp_dir"})
 _ALLOWED_NON_TEST_FILENAMES: frozenset[str] = frozenset({"__init__.py", "conftest.py"})
-# 生产源码文本读取豁免棘轮（文件 -> 允许的最大读取点数）：仅收纳既有架构元守卫与前端 HTML/Node 契约测试，禁止新增且只减不增
+# 生产源码文本读取豁免棘轮（文件 -> 允许的最大读取点数）：仅收纳既有架构元守卫，禁止新增且只减不增
 SOURCE_SCRAPING_TEST_RATCHET: dict[str, int] = {
     "tests/test_architecture.py": 7,
-    "tests/test_cancellation.py": 1,
     "tests/test_history_plugin.py": 1,
     "tests/test_step3_memory.py": 3,
-    "tests/test_web_chat.py": 7,
 }
 _URL_STRIP_RE = re.compile(r"""https?://[^\s)\]>'"`]+""")
 _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (

@@ -1,6 +1,6 @@
 # My Helper v2
 
-一个**单人自托管、轻量精简**的 Python 3.12+ 本地个人与学习 AI 助手：长期记忆、嘱托清单与待看记录全部以透明可读的 Markdown 文件保存在本地，搭配多厂商流式模型、只读 Docker 内核沙箱、100% 离线单文件 Web 工作台与单人 Telegram 双向守护。遵循 [ADR 0003](docs/decisions/0003-single-thread-async-event-driven-architecture.md) 仅按需引入精简异步基座（`httpx`、`aiosqlite`、`starlette`、`uvicorn`），拒绝重型 Agent 框架与外部中间件集群。
+一个**单人自托管、轻量精简**的 Python 3.12+ 本地个人与学习 AI 助手：长期记忆、嘱托清单与待看记录全部以透明可读的 Markdown 文件保存在本地，搭配多厂商流式模型、只读 Docker 内核沙箱、100% 离线零构建原生 Web 工作台与单人 Telegram 双向守护。遵循 [ADR 0003](docs/decisions/0003-single-thread-async-event-driven-architecture.md) 仅按需引入精简异步基座（`httpx`、`aiosqlite`、`starlette`、`uvicorn`），拒绝重型 Agent 框架与外部中间件集群。
 
 ![My Helper v2 网页工作台（羊皮纸暖昼主题与主动值班面板）](docs/assets/ui-preview-light.png)
 
@@ -97,7 +97,7 @@ uv run python -m personal_assistant setup && uv run python -m personal_assistant
 - **多厂商流式对话与模型热切换**
   原生支持 OpenAI、DeepSeek（含 Reasoner 思考流）、Anthropic Claude、Google Gemini、通义千问、Kimi、GLM 与 Ollama；完整保真多轮思考签名与加密思维块，支持网页底部胶囊随时热切模型，并可按角色分别指定主对话、`consolidator`（后台整理）与 `watch`（值班巡检）模型槽位。
 - **离线现代复古档案风 Web 工作台**
-  [scripts/web_ui.html](scripts/web_ui.html) 为 100% 离线、零构建、零外部 CDN 的单文件原生前端：内置 6 套亮暗档案主题（`paper`/`ochre`/`moss` × 亮暗）与无衬线/衬线阅读字体切换、本地自定义星盘藏书票；通过 `requestAnimationFrame` 流式合批与长会话虚拟化保持 60fps 丝滑渲染；支持跨压缩线历史分页、文件/图片上传与安全附件回传卡片，右侧分栏工作台经 SSE 实时同步 **值班**、**记忆** 与 **用量与轨迹** 三个视图。
+  [scripts/web_ui/](scripts/web_ui/) 为 100% 离线、零构建、零外部 CDN 的原生静态目录前端（`index.html` + 9 个原生 CSS + 18 个严格无环 ES Modules，经受限只读 `/static/*` 安全边界分发，见 [ADR 0005](docs/decisions/0005-zero-build-modular-web-ui.md)）：内置 6 套亮暗档案主题（`paper`/`ochre`/`moss` × 亮暗）与无衬线/衬线阅读字体切换、本地自定义星盘藏书票；通过 `requestAnimationFrame` 流式合批与长会话虚拟化保持 60fps 丝滑渲染；支持跨压缩线历史分页、文件/图片上传与安全附件回传卡片，右侧分栏工作台经 SSE 实时同步 **值班**、**记忆** 与 **用量与轨迹** 三个视图。
 - **透明 Markdown 长期记忆与主动值班**
   长期记忆以纯文本存放在 `data/memory/`，随时可用任意编辑器直接查看或修改；空闲时自动沉淀新事实、更新冲突条目并归档过期日程，配合零依赖 SQLite FTS5 双语两层融合检索按需召回。主动值班工作区位于 `data/workspace/watch/`（`WATCH.md` 嘱托、`inbox.md` 待看、`notes.md` 便签、RSS/Atom 订阅与受控脚本探针），默认每日最多主动唤醒 5 次、23:00–08:00 静默时段自动转待看、每日 21:30 自动晚间复盘；纯网页用户无需配置 Telegram 也可独立保存并热重载值班策略。
 - **24 个开箱即用工具与 Telegram 双向守护**
@@ -165,7 +165,7 @@ uv run python -m evals --mode memory --model deepseek --workers 3 --output /tmp/
 
 ## 测试基线与评测结果
 
-- **当前质量基线**：确定性单测 **`586 passed`**（含 6 场全链路整车黑盒联合测试、6 条真无头 Chrome/Chromium 浏览器 CDP E2E、10 条跨平台一键安装脚本行为校验、Telegram HTML/UTF-16 模糊分块与 Node 前端纯函数/XSS 校验），单遍 `pytest-cov` 语句覆盖率 **`92.26%`**（CI 门禁 `>= 85%`），4 生产树中文注释与 `0 # type: ignore`，离线检索 `fts5_bm25` 回归 **`38/40 (95.0%)`**，主动值班离线评测 **`18/18 (100.0%)`**，由 [scripts/check.py](scripts/check.py) 与 GitHub Actions Linux CI 同步守卫。
+- **当前质量基线**：确定性单测 **`570+ passed`**（含 6 场全链路整车黑盒联合测试、4 条 Playwright 真实浏览器端到端旅程、10 条跨平台一键安装脚本行为校验、Telegram HTML/UTF-16 模糊分块、`/static/*` 安全边界回归与 Node 原生 ESM 前端单测），单遍 `pytest-cov` 语句覆盖率 **`92.1%`**（CI 门禁 `>= 85%`），4 生产树中文注释与 `0 # type: ignore`，离线检索 `fts5_bm25` 回归 **`38/40 (95.0%)`**，主动值班离线评测 **`18/18 (100.0%)`**，由 [scripts/check.py](scripts/check.py) 与 GitHub Actions Linux CI 同步守卫。
 - **评测方法与局限说明**（当前基线见 [docs/dev-log.md](docs/dev-log.md)，历史明细见 [docs/archive/dev-log-history.md](docs/archive/dev-log-history.md)）：
   1. [evals/sample_cases.jsonl](evals/sample_cases.jsonl)（40 题）与 [evals/memory_scenarios.jsonl](evals/memory_scenarios.jsonl)（16 场景）为**仓库内开发回归集**，外部泛化请重点参考公开集。
   2. `LongMemEval_oracle` 为仅含证据会话的官方 Oracle 子集分层抽样（`70/500`，每类 10 题），衡量多轮提炼、更新与时序问答准确率，**非全库噪声检索召回率**。
@@ -212,13 +212,13 @@ my_helper_v2/
 │   ├── agent/                 # Layer 2：单层 ReAct 循环、工具流水线与插件主板
 │   └── assistant/             # Layer 3：单线程事件总线/通道注册表/会话邮箱/AssistantRuntime、Markdown 记忆、aiosqlite 双游标与回合轨迹、Web/Telegram/CLI 通道、定时与值班服务
 ├── plugins/                   # 可插拔工具（plugins/tools/*.py）、FTS5 检索、DSL 编译与遥测插件
-├── scripts/                   # 一键体检（check.py）、离线演示（demo.py）、单文件网页端（web_chat.py / web_ui.html）、Telegram 守护（telegram_bot.py）与覆盖率脚本
+├── scripts/                   # 一键体检（check.py）、离线演示（demo.py）、零构建网页端（web_chat.py / web_ui/）、Telegram 守护（telegram_bot.py）与覆盖率脚本
 ├── deploy/                    # Linux systemd 托管服务模板（my-helper-telegram.service）
 ├── evals/                     # 顶层离线与实模评测套件（search / agent / memory / proactive / bench / download）
-├── tests/                     # 确定性单测、离线端到端用户旅程、真 Chrome CDP E2E、安装脚本校验与架构守卫
+├── tests/                     # 确定性单测、离线端到端用户旅程、Playwright 真实浏览器 E2E、Node 原生 ESM 单测、安装脚本校验与架构守卫
 ├── docs/
 │   ├── non-goals.md           # 产品定位与“明确不做”清单（防止演进失控膨胀）
-│   ├── decisions/             # 轻量架构决策记录（ADR 0001–0004）
+│   ├── decisions/             # 轻量架构决策记录（ADR 0001–0005）
 │   ├── architecture.md        # 精简架构总览（<= 12 KB）
 │   ├── assets/                # 界面预览截图与量化消融 SVG 图表
 │   ├── archive/               # 历史归档
@@ -234,7 +234,7 @@ my_helper_v2/
 | 文档 | 内容说明 |
 | --- | --- |
 | [docs/non-goals.md](docs/non-goals.md) | 产品定位与“明确不做（Non-Goals）”清单，守住精简依赖边界、单人自托管与极简单层内核 |
-| [docs/decisions/](docs/decisions/README.md) | 轻量架构决策目录（ADR）：单轨沙箱完整 Shell、通道附件收发闭环与单线程全异步事件驱动架构 |
+| [docs/decisions/](docs/decisions/README.md) | 轻量架构决策目录（ADR）：单轨沙箱完整 Shell、通道附件收发闭环、单线程全异步事件驱动架构与零构建原生模块化前端 |
 | [docs/architecture.md](docs/architecture.md) | 精简架构总览（`<= 12 KB`）：共享底座与三层漏斗依赖图、五大插件插槽、KV Cache/读写解耦与纵深安全不变量 |
 | [docs/dev-log.md](docs/dev-log.md) | 原地覆盖更新的当前状态卡（`<= 6 KB`：主干基线、最新验证与评测指标、近期里程碑与下一步） |
 | [docs/archive/dev-log-history.md](docs/archive/dev-log-history.md) | 历史全量演进归档（截至 `#157` 的架构快照、排坑档案与评测总账；早期初稿归档见 [mvp-design-v1.md](docs/archive/mvp-design-v1.md)） |

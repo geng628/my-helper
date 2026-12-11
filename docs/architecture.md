@@ -97,13 +97,13 @@ flowchart TD
 1. **文件系统与凭据隔离**：`shared/files_policy.py` 以 `NFKC + casefold + 零宽剥离` 阻断 APFS 大小写折叠绕过，并以 `(st_dev, st_ino)` 递归封堵指向 `data/config`/`data/state`/凭据文件的软硬链接（统一覆盖文件工具、列举、检索与附件）；`write_root` 严格限定 `data/workspace/` 且覆盖自动备份；用户密钥以 `0700/0600` 存于 `data/config/`，与只读 `/app/config` 解耦。
 2. **单轨沙箱 Shell 与内核级只读 Docker 隔离**：淘汰脆弱的用户态命令白名单，全环境单轨运行纯异步 `SandboxProcessManager`（凭据/含 `@` 代理剥离、独立 POSIX 进程组整组回收、TOAST 卸载与后台无人值守硬封锁）；生产部署以单文件零克隆 [compose.yaml](../compose.yaml) 落实只读根文件系统、`cap_drop: [ALL]`、`no-new-privileges`、`noexec /tmp` 与非 root 硬隔离（详见 [ADR 0004](decisions/0004-single-mode-sandbox-shell.md)）。
 3. **直连防 SSRF 与防间接提示词注入**：联网与 RSS 采集统一经 `shared/net_http.py`（`AsyncSafeHttpClient` + `PinnedSSRFBackend`）做单次公网 IP 校验（拦截私网/隧道/IDNA 句号与非规范 IPv4）并直连已校验 IP（保留逻辑 Host/SNI、禁用跨源连接复用与环境代理）；同轮一旦调用任意网络工具，执行期门禁钩子立即 fail-closed 锁死 `save_rule`，防止网页内容持久化篡改全局规则。
-4. **Web 鉴权、附件闭环与脱敏自省**：一次性 `#t=` 票据仅落盘 SHA-256 哈希并原子兑换 `HttpOnly; SameSite=Lax` Cookie，全路由强校验 `Host`/`Origin`/`Sec-Fetch-Site` 与 CSP/`attachment`/`nosniff`；附件收发闭环与只读脱敏 `get_runtime_status` 决策见 [ADR 0002](decisions/0002-channel-attachments-and-runtime-introspection.md)。
+4. **Web 鉴权、静态边界与附件自省**：一次性 `#t=` 票据仅存 SHA-256 哈希并兑换 `HttpOnly; SameSite=Lax` Cookie，全路由强校验 `Host`/`Origin`/`Sec-Fetch-Site` 与安全头；零构建前端（`scripts/web_ui/`）经受限只读 `/static/*`（仅放行 `css/*.css`、`js/*.js`，拒穿越与 `O_NOFOLLOW` 拒软链，[ADR 0005](decisions/0005-zero-build-modular-web-ui.md)）分发；附件闭环与脱敏自省见 [ADR 0002](decisions/0002-channel-attachments-and-runtime-introspection.md)。
 
 ---
 
 ## 五、明确工程取舍
 
-- **跨轮历史剥离工具轨迹**：只持久化 `user`/`assistant` 正文以控 Token 与稳前缀缓存；代价是追问未写进上轮正文的工具细节时需重新读取。
-- **工作区写文件不做跨文件事务回滚**：回合中止仅回滚未提交问答对与暂存事实，已落盘工作区文件依靠 `data/workspace/.backups/` 恢复。
-- **轻量词面检索上限**：内置双语 SQLite FTS5 BM25 兼顾毫秒级延迟与可解释性，零词面重叠的同义改写/跨会话多跳存在天然上限，按需经 `RetrieverProtocol` 外挂独立检索插件。
-- **记忆插件显式白名单耦合**：仅 `plugins/fts5_retriever.py` 允许依赖 `assistant.memory` 与 `memory_lifecycle`，其余全部插件零耦合 `assistant.*` 且由 AST 与子进程守卫锁死。
+- **跨轮历史剥离工具轨迹**：只持久化 `user`/`assistant` 正文以控 Token 与稳前缀缓存；追问上轮未写入正文的工具细节需重读。
+- **工作区写文件不做跨文件回滚**：回合中止仅回滚未提交问答与暂存事实，已落盘文件靠 `data/workspace/.backups/` 恢复。
+- **轻量词面检索上限**：内置双语 SQLite FTS5 BM25 兼顾毫秒级延迟与可解释性，零词面重叠改写/多跳可经 `RetrieverProtocol` 外挂插件。
+- **记忆插件白名单耦合**：仅 `plugins/fts5_retriever.py` 允许依赖 `assistant.memory` 与 `memory_lifecycle`，其余插件零耦合 `assistant.*` 且由 AST 守卫锁死。

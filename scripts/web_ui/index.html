@@ -1,0 +1,447 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="paper-light" data-reading="sans">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23B85D3B'/%3E%3Ccircle cx='16' cy='16' r='10' fill='none' stroke='%23FFFDF9' stroke-width='1.5'/%3E%3Ccircle cx='16' cy='16' r='5.5' fill='none' stroke='%23E8C892' stroke-width='1.2'/%3E%3Cline x1='16' y1='16' x2='16' y2='10.5' stroke='%23FFFDF9' stroke-width='1.6' stroke-linecap='round'/%3E%3Cline x1='16' y1='16' x2='20.5' y2='13.5' stroke='%23FFFDF9' stroke-width='1.6' stroke-linecap='round'/%3E%3C/svg%3E" />
+  <title>My Helper — 手记工坊与主动值班工作台</title>
+  <link rel="stylesheet" href="/static/css/tokens.css" />
+  <link rel="stylesheet" href="/static/css/layout.css" />
+  <link rel="stylesheet" href="/static/css/messages.css" />
+  <link rel="stylesheet" href="/static/css/stream-files.css" />
+  <link rel="stylesheet" href="/static/css/composer.css" />
+  <link rel="stylesheet" href="/static/css/workbench.css" />
+  <link rel="stylesheet" href="/static/css/watch.css" />
+  <link rel="stylesheet" href="/static/css/memory-usage.css" />
+  <link rel="stylesheet" href="/static/css/overlays.css" />
+</head>
+<body>
+  <div id="appShell" class="app-shell">
+    <div id="mobileMask" class="mobile-mask"></div>
+
+    <!-- ============ 左栏：编号卷宗目录与个人藏书票 ============ -->
+    <aside id="leftRail" class="left-rail" aria-label="卷宗目录与控制栏">
+      <div class="rail-top">
+        <div class="brand-row">
+          <div class="brand-id">
+            <span class="brand-mark" aria-hidden="true">
+              <svg width="20" height="20" viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="24" cy="24" r="18"/><circle cx="24" cy="24" r="11.5" stroke="var(--ak-bronze)"/><ellipse cx="24" cy="24" rx="19.5" ry="7.4" transform="rotate(-28 24 24)" stroke="var(--ak-bronze)"/><line x1="24" y1="24" x2="24" y2="14"/><line x1="24" y1="24" x2="31" y2="20"/><circle cx="24" cy="24" r="2" fill="currentColor" stroke="none"/></svg>
+            </span>
+            <div class="brand-copy">
+              <div class="brand-name-row">
+                <span class="brand-name">My Helper</span>
+                <span id="statusDot" class="status-dot" title="等待连接"></span>
+              </div>
+              <span class="brand-code">ARCHIVE // NO.04</span>
+            </div>
+          </div>
+          <button id="btnCollapseLeft" type="button" class="ak-icon-btn" title="收起侧栏" aria-label="收起侧栏">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>
+          </button>
+        </div>
+        <button id="btnNewSession" type="button" class="new-session-btn" title="开启新对话（Cmd/Ctrl+Shift+O）">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg>
+          <span>新建卷宗</span>
+          <span class="kbd-hint">⌘⇧O</span>
+        </button>
+        <nav id="sessionList" class="session-list" aria-label="历史会话"></nav>
+      </div>
+      <div class="rail-bottom-stack">
+        <button id="btnOpenExLibris" type="button" class="exlibris-card" title="替换个人藏书票或自定义本地头像">
+          <span id="sidebarExLibrisPreview" class="exlibris-avatar" aria-hidden="true"></span>
+          <span class="exlibris-info">
+            <span class="exlibris-title">个人藏书票</span>
+            <span id="exLibrisLabel" class="exlibris-sub">星盘徽印 · 可本地替换</span>
+          </span>
+          <span class="exlibris-action">替换</span>
+        </button>
+        <div class="rail-footer">
+          <button id="btnTgStatus" type="button" class="ak-icon-btn tg-status-btn" title="查看或配置 Telegram 主动值班">
+            <span id="tgStatusDot" class="status-dot muted"></span>
+            <span id="tgStatusLabel" class="truncate">Telegram</span>
+          </button>
+          <button id="btnOpenThemePopover" type="button" class="ak-icon-btn" title="切换档案主题与阅读字体" aria-label="切换档案主题与阅读字体">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 0 0 18V3z" fill="currentColor" opacity="0.22"/></svg>
+          </button>
+          <button id="btnSettings" type="button" class="ak-icon-btn" title="模型与主动值班设置" aria-label="模型与主动值班设置">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09c-.66 0-1.25.4-1.51 1z"/></svg>
+          </button>
+          <button id="btnLogout" type="button" class="ak-icon-btn hidden" title="退出登录" aria-label="退出登录">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+          </button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- ============ 中栏：典藏手稿阅读对话列 ============ -->
+    <main class="main-column">
+      <header class="top-bar">
+        <div class="top-bar-left">
+          <button id="btnExpandLeft" type="button" class="ak-icon-btn hidden" title="展开侧栏" aria-label="展开侧栏">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>
+          </button>
+          <span id="convFolioTag" class="folio-tag">FOLIO 01</span>
+          <span id="convHeading" class="conv-heading">默认对话</span>
+          <span id="convSub" class="conv-sub hide-sm"></span>
+        </div>
+        <div class="top-bar-right">
+          <button id="btnWorkbenchWatch" type="button" data-wb="watch" class="ak-icon-btn text-btn" title="展开/收起右侧值班与提醒（嘱托与待看）">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5v4.8l3.2 1.8"/></svg>
+            <span class="hide-sm">值班</span>
+            <span id="watchDot" class="watch-dot"></span>
+          </button>
+          <button id="btnWorkbenchMemory" type="button" data-wb="memory" class="ak-icon-btn text-btn" title="展开/收起右侧长期记忆">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M5.5 4.5h11A2 2 0 0 1 18.5 6.5v13H7a2 2 0 0 0-1.5.7z"/><path d="M5.5 4.5v15"/><path d="M9 9h6"/><path d="M9 12.5h4.5"/></svg>
+            <span class="hide-sm">记忆</span>
+          </button>
+          <button id="btnWorkbenchUsage" type="button" data-wb="usage" class="ak-icon-btn text-btn" title="展开/收起右侧用量与轨迹">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4.5 19.5h15"/><path d="M7.5 16v-4.5"/><path d="M12 16V7.5"/><path d="M16.5 16v-6.5"/></svg>
+            <span class="hide-sm">用量</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- ============ 顶栏下方无遮挡安全槽通知栈（最多 4 条） ============ -->
+      <div id="toastStack" class="toast-stack" aria-live="polite"></div>
+      <div id="chat" role="log" aria-live="polite">
+        <div id="emptyState" class="empty-stage">
+          <div class="welcome-folio archival-framed">
+            <span class="archival-corner tl" aria-hidden="true"></span><span class="archival-corner tr" aria-hidden="true"></span><span class="archival-corner bl" aria-hidden="true"></span><span class="archival-corner br" aria-hidden="true"></span>
+            <button id="welcomeEmblemBtn" type="button" class="welcome-emblem-btn" title="点击更换个人藏书票或自定义本地头像" aria-label="更换个人藏书票"></button>
+            <div class="welcome-stamp">ARCHIVE // NO.04 · ATELIER DESK</div>
+            <h1 id="emptyGreeting" class="empty-heading">你好，今日卷宗已备妥</h1>
+            <p class="empty-subtitle">直接提问、粘贴截图或拖入本地文档。长篇研讨、定时值班记录与长期记忆均沉静归档于本地工作台，Enter 发送，Shift + Enter 换行。</p>
+          </div>
+          <div class="quick-chips">
+            <button type="button" class="quick-chip" data-quick="你现在用的是什么模型？当前是什么运行模式？Telegram 和值班开着吗？">
+              <span class="quick-chip-top"><span class="quick-chip-idx">01 · 自检</span><svg class="quick-chip-arrow" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M5 12h14"/><path d="m13 6 6 6-6 6"/></svg></span>
+              <span class="quick-chip-title">核验当前模型与运行态</span>
+              <span class="quick-chip-desc">检查默认模型、沙箱模式、值班巡检与通道状态。</span>
+            </button>
+            <button type="button" class="quick-chip" data-quick="帮我写个 Python 脚本算 1 到 100 里有多少质数，直接跑给我看。">
+              <span class="quick-chip-top"><span class="quick-chip-idx">02 · 沙箱</span><svg class="quick-chip-arrow" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M5 12h14"/><path d="m13 6 6 6-6 6"/></svg></span>
+              <span class="quick-chip-title">沙箱编写脚本并运行</span>
+              <span class="quick-chip-desc">实时流式查看工具输出与可折叠实验记录。</span>
+            </button>
+            <button type="button" class="quick-chip" data-quick="明天早上 9 点提醒我交周报。">
+              <span class="quick-chip-top"><span class="quick-chip-idx">03 · 值班</span><svg class="quick-chip-arrow" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M5 12h14"/><path d="m13 6 6 6-6 6"/></svg></span>
+              <span class="quick-chip-title">设定一条定时提醒</span>
+              <span class="quick-chip-desc">写入本地排程表，到点自动在网页与通道推送。</span>
+            </button>
+            <button type="button" class="quick-chip" data-quick="帮我总结一下最近记下的偏好、待办和记忆索引。">
+              <span class="quick-chip-top"><span class="quick-chip-idx">04 · 记忆</span><svg class="quick-chip-arrow" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M5 12h14"/><path d="m13 6 6 6-6 6"/></svg></span>
+              <span class="quick-chip-title">梳理近期沉淀记忆</span>
+              <span class="quick-chip-desc">审阅已归档的个人偏好、硬性规则与待看条目。</span>
+            </button>
+          </div>
+        </div>
+      </div>
+      <button id="btnScrollBottom" type="button" class="scroll-bottom-btn hidden" title="回到对话底部">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14"/><path d="m6 13 6 6 6-6"/></svg>
+        <span>回到底部</span>
+      </button>
+      <div class="composer-dock">
+        <div id="uploadStatus" class="upload-status hidden"></div>
+        <div id="composerBox" class="ak-composer">
+          <div id="pendingAttachments" class="pending-attachments hidden"></div>
+          <textarea id="input" rows="1" placeholder="输入指令、检索卷宗、粘贴截图或拖入文档…"></textarea>
+          <div class="composer-bar">
+            <div class="composer-tools">
+              <input id="fileInput" type="file" multiple class="hidden" />
+              <button id="btnUpload" type="button" class="ak-icon-btn text-btn" title="上传文件或图片（也支持直接粘贴截图或拖入）">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+                <span class="hide-sm">附件</span>
+              </button>
+              <div id="modelQuickWrap" class="model-quick-wrap">
+                <button id="btnModelQuick" type="button" class="ak-icon-btn text-btn model-pill-btn" title="点击快捷切换或配置模型" aria-haspopup="menu" aria-expanded="false" aria-controls="modelQuickPopover">
+                  <svg class="model-compass-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="8.5"/><path d="m15.5 8.5-2.2 5.3-5.3 2.2 2.2-5.3z"/></svg>
+                  <span id="modelPillLabel" class="truncate">模型配置</span>
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 9l6 6 6-6"/></svg>
+                </button>
+                <div id="modelQuickPopover" class="model-quick-popover hidden" role="menu" aria-label="快捷切换模型">
+                  <div class="model-quick-head">
+                    <span class="model-quick-title">切换当前卷宗模型</span>
+                    <span id="modelQuickHint" class="model-quick-hint">HOT SWAP</span>
+                  </div>
+                  <div id="modelQuickMsg" class="model-quick-msg hidden" role="status"></div>
+                  <div id="modelQuickList" class="model-quick-list"></div>
+                  <div class="model-quick-foot">
+                    <button id="btnModelQuickConfig" type="button" class="model-quick-config-btn" role="menuitem">配置模型与密钥…</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="composer-actions">
+              <button id="btnStop" type="button" class="stop-pill-btn hidden">停止</button>
+              <button id="btnSend" type="button" class="send-circle-btn" title="发送（Enter）" aria-label="发送">
+                <span class="hide-sm">发送</span>
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </main>
+
+    <!-- ============ 右栏：可拖拽分栏档案工作台（值班 / 记忆 / 用量） ============ -->
+    <div id="wbSplitter" class="wb-splitter hidden" title="左右拖动调整工作台宽度"></div>
+    <aside id="workbench" class="workbench hidden" aria-label="右侧分栏工作台">
+      <div class="wb-head">
+        <div class="wb-tabs" role="tablist" aria-label="工作台面板">
+          <span id="wbTabIndicator" class="wb-tab-indicator" aria-hidden="true"></span>
+          <button type="button" data-wb-tab="watch" class="wb-tab-btn active" role="tab" aria-selected="true" title="值班与提醒"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5v4.8l3.2 1.8"/></svg><span>值班</span></button>
+          <button type="button" data-wb-tab="memory" class="wb-tab-btn" role="tab" aria-selected="false" title="长期记忆"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M5.5 4.5h11A2 2 0 0 1 18.5 6.5v13H7a2 2 0 0 0-1.5.7z"/><path d="M5.5 4.5v15"/><path d="M9 9h6"/></svg><span>记忆</span></button>
+          <button type="button" data-wb-tab="usage" class="wb-tab-btn" role="tab" aria-selected="false" title="用量与轨迹"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4.5 19.5h15"/><path d="M7.5 16v-4.5"/><path d="M12 16V7.5"/><path d="M16.5 16v-6.5"/></svg><span>用量</span></button>
+        </div>
+        <button id="btnCloseWorkbench" type="button" class="ak-icon-btn" title="收起右侧工作台" aria-label="收起右侧工作台">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <!-- 工作台 1：值班（动态留痕 / 订阅源 / 便签 / 待看 / 嘱托 / 定时任务） -->
+      <div id="wb-watch" class="wb-pane" role="tabpanel">
+        <div id="wbWatchMeta" class="wb-meta-strip"></div>
+        <div id="watchActivitySection" class="wb-section">
+          <div class="wb-sec-head">
+            <span id="wbWatchActivityHeading" class="wb-sec-title">今日值班动态与留痕</span>
+            <button id="btnReloadWatch" type="button" class="wb-link-btn">刷新</button>
+          </div>
+          <div class="watch-date-bar">
+            <button id="btnWatchPrevDay" type="button" class="watch-date-btn" title="查看前一天">← 前一天</button>
+            <input id="watchDateInput" type="date" class="watch-date-input" aria-label="选择值班日期" />
+            <button id="btnWatchToday" type="button" class="watch-date-btn" title="回到今天">今天</button>
+          </div>
+          <div id="watchActivityMsg" class="setup-msg hidden" style="min-height:0;"></div>
+          <div class="watch-log-wrap">
+            <div id="watchLogEntries" class="watch-log-list"></div>
+          </div>
+          <details id="watchEventsDetails" class="watch-subdetails">
+            <summary id="watchEventsSummary" class="watch-subdetails-summary">当日事件流（0）</summary>
+            <div id="watchEventsError" class="job-error hidden"></div>
+            <div id="watchEventsList" class="watch-events-list"></div>
+          </details>
+          <details id="watchRawLogDetails" class="watch-subdetails">
+            <summary id="wbDayLogSummary" class="watch-subdetails-summary">今日值班日志</summary>
+            <pre id="watchLogPreview" class="mono-box">（今日暂无值班日志）</pre>
+          </details>
+        </div>
+        <div id="watchFeedsSection" class="wb-section">
+          <div class="wb-sec-head">
+            <span id="watchFeedsHeading" class="wb-sec-title">订阅信息源（RSS/Atom）</span>
+          </div>
+          <div id="watchFeedsError" class="job-error hidden"></div>
+          <div id="watchFeedsList" class="watch-feeds-list"></div>
+          <form id="watchFeedForm" class="watch-feed-form">
+            <div class="watch-feed-inputs">
+              <input id="watchFeedNameInput" type="text" class="ak-input watch-compact-input" placeholder="名称（如 arXiv CS.AI）" />
+              <input id="watchFeedUrlInput" type="text" class="ak-input watch-compact-input" placeholder="https://example.com/feed.xml" />
+            </div>
+            <div class="watch-feed-actions">
+              <div id="watchFeedsMsg" class="setup-msg" style="min-height:0;flex:1;"></div>
+              <button id="btnAddFeed" type="submit" class="ak-btn primary watch-compact-btn">添加</button>
+            </div>
+          </form>
+        </div>
+        <form id="watchNotesForm" class="wb-section">
+          <div class="wb-sec-head">
+            <span class="wb-sec-title">值班便签（notes.md）</span>
+            <button id="btnSaveNotes" type="submit" class="wb-link-btn">保存</button>
+          </div>
+          <textarea id="watchNotesInput" rows="4" class="ak-input" placeholder="# 值班便签（notes.md）&#10;- 记录暂缓提醒或下次聊天顺带一提的背景进展"></textarea>
+          <div id="watchNotesMsg" class="setup-msg"></div>
+        </form>
+        <div id="watchInboxSection" class="wb-section">
+          <div class="wb-sec-head">
+            <span id="wbInboxHeading" class="wb-sec-title">待看清单（inbox.md）</span>
+            <button id="btnAskInbox" type="button" class="wb-link-btn hidden">发进对话梳理</button>
+          </div>
+          <div id="watchInboxMsg" class="setup-msg hidden" style="min-height:0;"></div>
+          <div id="watchInboxItems" class="watch-inbox-list"></div>
+          <details id="watchInboxRawDetails" class="watch-subdetails">
+            <summary class="watch-subdetails-summary">查看原始 inbox.md</summary>
+            <pre id="watchInboxPreview" class="mono-box">加载中…</pre>
+          </details>
+        </div>
+        <form id="watchForm" class="wb-section">
+          <div class="wb-sec-head">
+            <span class="wb-sec-title">嘱托清单（WATCH.md）</span>
+            <button id="btnSaveWatch" type="submit" class="wb-link-btn">保存</button>
+          </div>
+          <textarea id="watchInstructionsInput" rows="5" class="ak-input" placeholder="# 嘱托清单（WATCH.md）&#10;- 留意某事项或复习卡片到期提醒 (until: 2026-12-31)"></textarea>
+          <div id="watchMsg" class="setup-msg"></div>
+        </form>
+        <div class="wb-section">
+          <div class="wb-sec-head">
+            <span id="wbJobsHeading" class="wb-sec-title">定时提醒</span>
+          </div>
+          <div id="jobsMsg" class="setup-msg"></div>
+          <div id="jobsList" style="display:flex;flex-direction:column;gap:8px;"></div>
+        </div>
+      </div>
+      <!-- 工作台 2：长期记忆 -->
+      <div id="wb-memory" class="wb-pane hidden" role="tabpanel">
+        <div class="wb-section">
+          <div class="wb-sec-head">
+            <span class="wb-sec-title">已归档长期记忆</span>
+            <div style="display:flex;gap:6px;align-items:center;flex-shrink:0;">
+              <button id="btnRefresh" type="button" class="wb-link-btn" title="刷新当前会话系统提示词与记忆索引缓存">刷新索引</button>
+              <button id="btnReloadMemory" type="button" class="wb-link-btn">重读</button>
+            </div>
+          </div>
+          <div id="memRefreshMsg" class="setup-msg"></div>
+          <div id="memoryCards" style="display:flex;flex-direction:column;gap:9px;"></div>
+        </div>
+        <details class="wb-section watch-subdetails">
+          <summary class="watch-subdetails-summary">运行态与工具诊断</summary>
+          <div id="memoryRuntimeSummary"></div>
+          <details class="watch-subdetails" style="margin-top:4px;">
+            <summary class="watch-subdetails-summary" style="font-size:11.5px;color:var(--ak-ink-muted);">原始诊断明细</summary>
+            <pre id="memoryRuntimeBox" class="mono-box" style="margin-top:6px;"></pre>
+          </details>
+        </details>
+      </div>
+      <!-- 工作台 3：用量 -->
+      <div id="wb-usage" class="wb-pane hidden" role="tabpanel">
+        <div class="usage-toolbar">
+          <div class="usage-range-seg" role="tablist" aria-label="用量统计时间范围">
+            <button type="button" data-usage-days="1" class="usage-range-btn">今日</button>
+            <button type="button" data-usage-days="7" class="usage-range-btn">近 7 天</button>
+            <button type="button" data-usage-days="0" class="usage-range-btn active">全部</button>
+          </div>
+          <button id="btnReloadUsage" type="button" class="wb-link-btn">刷新</button>
+        </div>
+        <div id="wbUsageMsg" class="setup-msg hidden" style="min-height:0;"></div>
+        <div id="wbUsageKpis" class="usage-kpi-grid"></div>
+        <div class="wb-section">
+          <div class="wb-sec-head">
+            <span class="wb-sec-title">按模型分布</span>
+          </div>
+          <div id="wbUsageModels"></div>
+        </div>
+        <div class="wb-section">
+          <div class="wb-sec-head">
+            <span id="wbUsageRecentHeading" class="wb-sec-title">近期回合轨迹</span>
+          </div>
+          <div id="wbUsageRecent" class="usage-feed"></div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- ============ 主题色盘与字体弹出菜单（精准限定于左栏宽度内） ============ -->
+    <div id="themePopover" class="theme-popover hidden" role="dialog" aria-label="档案主题与阅读字体">
+      <div class="popover-title">
+        <span>档案主题色系</span>
+        <span class="popover-title-sub">PALETTE</span>
+      </div>
+      <div class="theme-grid">
+        <button type="button" data-theme-pick="paper-light" class="theme-opt"><span class="swatch" style="background:#FAF7F2;border-color:#B85D3B;"></span>羊皮纸暖昼</button>
+        <button type="button" data-theme-pick="paper-dark" class="theme-opt"><span class="swatch" style="background:#161412;border-color:#D47A57;"></span>深胡桃暗室</button>
+        <button type="button" data-theme-pick="ochre-light" class="theme-opt"><span class="swatch" style="background:#F8F1E5;border-color:#9F5328;"></span>琥珀手稿昼</button>
+        <button type="button" data-theme-pick="ochre-dark" class="theme-opt"><span class="swatch" style="background:#1B1612;border-color:#DF9A6A;"></span>琥珀手稿夜</button>
+        <button type="button" data-theme-pick="moss-light" class="theme-opt"><span class="swatch" style="background:#F2F5F0;border-color:#256456;"></span>松石档案昼</button>
+        <button type="button" data-theme-pick="moss-dark" class="theme-opt"><span class="swatch" style="background:#121816;border-color:#6ABCA8;"></span>松石档案夜</button>
+      </div>
+      <div class="popover-title" style="padding-top:6px;border-top:1px solid var(--ak-rule-subtle);">
+        <span>正文阅读字体</span>
+        <span class="popover-title-sub">TYPE</span>
+      </div>
+      <div class="font-seg">
+        <button type="button" data-font-pick="sans" class="font-opt">现代无衬线</button>
+        <button type="button" data-font-pick="serif" class="font-opt">衬线书卷</button>
+      </div>
+    </div>
+
+    <!-- ============ 个人藏书票与自定义本地徽印弹窗 ============ -->
+    <div id="exLibrisModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="exLibrisModalTitle">
+      <div class="modal" style="width:min(480px,100%);">
+        <div class="modal-head">
+          <span id="exLibrisModalTitle" class="modal-title">个人藏书票与本地徽印</span>
+          <button id="btnCloseExLibrisModal" type="button" class="ak-icon-btn" title="关闭" aria-label="关闭">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
+          </button>
+        </div>
+        <div class="modal-body">
+          <div id="sealGrid" class="seal-grid">
+            <button type="button" class="seal-option selected" data-seal-preset="astrolabe">
+              <svg width="34" height="34" viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="24" cy="24" r="18"/><circle cx="24" cy="24" r="11.5" stroke="var(--ak-bronze)"/><ellipse cx="24" cy="24" rx="19.5" ry="7.2" transform="rotate(-28 24 24)" stroke="var(--ak-bronze)"/><line x1="24" y1="24" x2="24" y2="14"/><line x1="24" y1="24" x2="31" y2="20"/><circle cx="24" cy="24" r="2" fill="currentColor" stroke="none"/></svg>
+              <span>星盘徽印</span>
+            </button>
+            <button type="button" class="seal-option" data-seal-preset="hourglass">
+              <svg width="34" height="34" viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="24" cy="24" r="18" stroke="var(--ak-bronze)"/><path d="M16 12h16M16 36h16"/><path d="M18 12v4.5c0 3.2 6 5.5 6 7.5s-6 4.3-6 7.5V36"/><path d="M30 12v4.5c0 3.2-6 5.5-6 7.5s6 4.3 6 7.5V36"/><line x1="21" y1="33" x2="27" y2="33" stroke="var(--ak-bronze)"/></svg>
+              <span>沙漏印记</span>
+            </button>
+            <button type="button" class="seal-option" data-seal-preset="quill">
+              <svg width="34" height="34" viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="24" cy="24" r="18" stroke="var(--ak-bronze)"/><path d="M32 13c-6.5 1-12 6-14.5 13.5L15 34l7.5-2.5C30 29 34 22.5 32 13z"/><path d="M15 34 27 22"/><path d="M14 36.5h20" stroke="var(--ak-bronze)"/></svg>
+              <span>羽笔藏书票</span>
+            </button>
+          </div>
+          <div class="upload-slot">
+            <div class="upload-slot-text">
+              <strong>上传本地藏书票或自定义头像</strong>
+              仅保存在本机浏览器 <code>localStorage</code>，支持 PNG / JPG / WebP / GIF，大小不超过 512 KB。
+            </div>
+            <div class="btn-group">
+              <button id="btnUploadExLibris" type="button" class="ak-btn primary">选择图片</button>
+              <button id="btnResetExLibris" type="button" class="ak-btn">恢复默认</button>
+              <input id="exLibrisFileInput" type="file" accept="image/png,image/jpeg,image/webp,image/gif" class="hidden" />
+            </div>
+          </div>
+          <div id="exLibrisMsg" class="setup-msg" style="margin-top:8px;"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ============ 设置浮窗（模型与密钥 + 手机 Telegram 与值班参数） ============ -->
+    <div id="modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+      <div class="modal">
+        <div class="modal-head">
+          <span id="modalTitle" class="modal-title">主动值班与设置</span>
+          <button id="btnCloseModal" type="button" class="ak-icon-btn" title="关闭" aria-label="关闭">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
+          </button>
+        </div>
+        <div id="modalTabs" class="modal-tabs">
+          <button type="button" class="tab-btn active" data-tab="models">模型与密钥</button>
+          <button type="button" class="tab-btn" data-tab="telegram">值班与 Telegram</button>
+        </div>
+        <div id="modalBody" class="modal-body"></div>
+      </div>
+    </div>
+
+    <!-- ============ 档案风登录遮罩 ============ -->
+    <div id="loginOverlay" class="login-overlay" role="dialog" aria-modal="true" aria-labelledby="loginTitle">
+      <div class="login-card archival-framed">
+        <span class="archival-corner tl" aria-hidden="true"></span><span class="archival-corner tr" aria-hidden="true"></span><span class="archival-corner bl" aria-hidden="true"></span><span class="archival-corner br" aria-hidden="true"></span>
+        <div style="display:flex;align-items:center;gap:11px;">
+          <span class="brand-mark" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="24" cy="24" r="18"/><circle cx="24" cy="24" r="11.5" stroke="var(--ak-bronze)"/><line x1="24" y1="24" x2="24" y2="14"/><line x1="24" y1="24" x2="31" y2="20"/><circle cx="24" cy="24" r="2" fill="currentColor" stroke="none"/></svg>
+          </span>
+          <div>
+            <div class="brand-code" style="margin-top:0;margin-bottom:2px;">ARCHIVE ACCESS // AUTH</div>
+            <h2 id="loginTitle">My Helper 访问登录</h2>
+          </div>
+        </div>
+        <div class="setup-hint">
+          当前服务已启用安全访问保护。请在终端运行下方命令生成 10 分钟一次性登录链接，点击链接即可自动登录（链接用后即失效）：
+        </div>
+        <div class="cmd-wrap">
+          <pre id="loginCmdBox" class="cmd-box">docker compose exec my-helper python scripts/web_chat.py --login-url</pre>
+          <button id="btnCopyLoginCmd" type="button" class="ak-btn" style="padding:4px 9px;font-size:11.5px;">复制</button>
+        </div>
+        <form id="loginForm" class="setup-form">
+          <label>
+            手动粘贴登录链接、一次性票据或 Bearer Token
+            <input id="loginTokenInput" type="password" class="ak-input" autocomplete="off" placeholder="粘贴 http://127.0.0.1:8765/#t=... 或访问令牌" />
+          </label>
+          <div id="loginMsg" class="setup-msg"></div>
+          <div class="btn-row">
+            <span></span>
+            <button type="submit" class="ak-btn primary">验证并进入工作台</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="/static/js/main.js"></script>
+</body>
+</html>

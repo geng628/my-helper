@@ -1356,6 +1356,9 @@ async def test_web_chat_abort_endpoint_and_security_boundaries(tmp_path: Path) -
             assert sync_resp.status_code == 409
             assert sync_resp.json()["aborted"] is True
 
-            html = (Path(__file__).resolve().parent.parent / "scripts" / "web_ui.html").read_text(encoding="utf-8")
-            assert 'id="btnStop"' in html
-            assert "/api/chat/abort" in html
+            idx_resp = await client.get("/", headers=auth_headers)
+            assert idx_resp.status_code == 200 and 'id="btnStop"' in idx_resp.text
+            api_js = await client.get("/static/js/api_ui.js", headers=auth_headers)
+            assert api_js.status_code == 200 and "/api/chat/abort" in api_js.text
+            comp_js = await client.get("/static/js/composer.js", headers=auth_headers)
+            assert comp_js.status_code == 200 and "requestBackendAbort" in comp_js.text

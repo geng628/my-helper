@@ -8,6 +8,7 @@
 | [0002](0002-channel-attachments-and-runtime-introspection.md) | 通道附件收发闭环、单源脱敏运行态自省与防误填配置引导 | 已采纳 | — |
 | [0003](0003-single-thread-async-event-driven-architecture.md) | 单线程全异步事件驱动架构与精简成熟异步依赖策略 | 已采纳 | 替代“全栈严守零第三方运行依赖”与“多线程阻塞 I/O + 通道路由硬编码”前提 |
 | [0004](0004-single-mode-sandbox-shell.md) | 单轨完整沙箱 Shell（淘汰宿主机只读命令白名单与双模开关） | 已采纳 | 替代 [0001](0001-docker-sandbox-full-shell.md) 中的 `host-readonly` 双模分流与 `MY_HELPER_SANDBOX_SHELL` 开关 |
+| [0005](0005-zero-build-modular-web-ui.md) | 零构建原生静态目录前端（演进自单文件 HTML） | 已采纳 | 局部修订 [non-goals.md](../non-goals.md) 中“单文件”措辞，坚守零构建/零 CDN/零新增运行期依赖边界 |
 
 ## 编写约定
 
