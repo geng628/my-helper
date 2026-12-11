@@ -4,6 +4,8 @@ config/models.json
 .venv/
 .uv-cache/
 .pytest_cache/
+.coverage
+.coverage.*
 __pycache__/
 *.pyc
 data/

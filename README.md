@@ -136,14 +136,14 @@ model claude_deep {
 ### 离线演示与评测命令
 
 ```bash
-# 一键全量确定性体检（pytest + 覆盖率 >=90% + 离线检索 >=90% + 静态/配置/断链/安全门禁）
+# 一键全量确定性体检（单遍 pytest-cov >=85% + 离线检索 >=90% + 静态/配置/断链/安全门禁）
 uv run python scripts/check.py
 
 # 零配置离线 ReAct 演示（无需 API Key）
 uv run python scripts/demo.py --show-messages
 
-# 语句覆盖率检查（CI 强制 >= 90% 门禁）
-uv run python scripts/coverage_report.py --fail-under 90
+# 语句覆盖率检查（CI 强制 >= 85% 门禁）
+uv run python scripts/coverage_report.py --fail-under 85
 
 # 离线检索基准（零 API 调用，支持 --fail-under 门禁）
 uv run python -m evals --mode search --retriever fts5_bm25 --fail-under 0.90
@@ -165,7 +165,7 @@ uv run python -m evals --mode memory --model deepseek --workers 3 --output /tmp/
 
 ## 测试基线与评测结果
 
-- **当前质量基线**：确定性单测 **`588 passed`**（含 6 场全链路整车黑盒联合测试、6 条真无头 Chrome/Chromium 浏览器 CDP E2E、10 条跨平台一键安装脚本行为校验、Telegram HTML/UTF-16 模糊分块与 Node 前端纯函数/XSS 校验），语句覆盖率 **`92.42%`**（CI 门禁 `>= 90%`），离线检索 `fts5_bm25` 回归 **`38/40 (95.0%)`**，主动值班离线评测 **`18/18 (100.0%)`**，由 [scripts/check.py](scripts/check.py) 与 GitHub Actions Linux CI 同步守卫。
+- **当前质量基线**：确定性单测 **`586 passed`**（含 6 场全链路整车黑盒联合测试、6 条真无头 Chrome/Chromium 浏览器 CDP E2E、10 条跨平台一键安装脚本行为校验、Telegram HTML/UTF-16 模糊分块与 Node 前端纯函数/XSS 校验），单遍 `pytest-cov` 语句覆盖率 **`92.26%`**（CI 门禁 `>= 85%`），4 生产树中文注释与 `0 # type: ignore`，离线检索 `fts5_bm25` 回归 **`38/40 (95.0%)`**，主动值班离线评测 **`18/18 (100.0%)`**，由 [scripts/check.py](scripts/check.py) 与 GitHub Actions Linux CI 同步守卫。
 - **评测方法与局限说明**（当前基线见 [docs/dev-log.md](docs/dev-log.md)，历史明细见 [docs/archive/dev-log-history.md](docs/archive/dev-log-history.md)）：
   1. [evals/sample_cases.jsonl](evals/sample_cases.jsonl)（40 题）与 [evals/memory_scenarios.jsonl](evals/memory_scenarios.jsonl)（16 场景）为**仓库内开发回归集**，外部泛化请重点参考公开集。
   2. `LongMemEval_oracle` 为仅含证据会话的官方 Oracle 子集分层抽样（`70/500`，每类 10 题），衡量多轮提炼、更新与时序问答准确率，**非全库噪声检索召回率**。

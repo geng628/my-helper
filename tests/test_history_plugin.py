@@ -736,11 +736,9 @@ async def test_history_plugin_isolated_without_fts5_retriever(
     assert "9092" in raw_out
     assert "东京机房 Atlas 监听端口是 9092" in raw_out
 
-    # 2. 验证 HistorySearchConfig 共享阈值校验，且已彻底删除 _HistoryThresholdConfig 鸭子协议
-    import plugins.tools.history_tools as history_mod
+    # 2. 验证 HistorySearchConfig 共享阈值校验
     from plugins.tools.history_tools import HistorySearchConfig, execute_search_chat_history
 
-    assert not hasattr(history_mod, "_HistoryThresholdConfig")
     default_cfg = HistorySearchConfig.from_dict(None)
     assert default_cfg.min_term_coverage == 0.22
     assert default_cfg.min_bm25_score == 0.1

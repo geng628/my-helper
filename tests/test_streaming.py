@@ -772,7 +772,6 @@ class ClockProbePlugin(Plugin):
     )
     try:
         reg = app.tools
-        assert not hasattr(app, "build_tools")
         r1 = await reg.execute("peek_logical_today", '{"topic": "math"}', context={"today": app._today()})
         assert not r1.is_error and r1.content == "math@2026-05-01"
         r2 = await reg.execute("plain_echo", '{"text": "ok"}', context={"today": app._today()})

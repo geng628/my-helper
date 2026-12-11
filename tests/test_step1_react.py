@@ -257,12 +257,6 @@ async def test_tool_error_as_observation_self_healing() -> None:
 
 # 测试纯 ReAct 循环移除轮次上限，仅在无 toolUse 时自然终止且全程保持 tools 前缀恒定
 async def test_unbounded_react_loop_stops_only_when_no_tool_calls() -> None:
-    import personal_assistant.agent as agent_pkg
-    import personal_assistant.agent.react as react_mod
-
-    assert not hasattr(react_mod, "MAX_TOOL_ROUNDS")
-    assert not hasattr(agent_pkg, "MAX_TOOL_ROUNDS")
-
     steps: list[ToolStep] = []
     tools = ToolRegistry(
         Tool(

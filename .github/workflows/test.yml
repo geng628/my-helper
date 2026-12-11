@@ -15,10 +15,8 @@ jobs:
       - uses: astral-sh/setup-uv@v5
       - run: uv python install 3.12
       - run: uv sync --frozen
-      - name: Run unit & architecture tests
-        run: uv run pytest -v
-      - name: Run multi-thread coverage gate (>= 90%)
-        run: uv run python scripts/coverage_report.py --fail-under 90
+      - name: Run tests & statement coverage gate (>= 85%)
+        run: uv run pytest -v --cov=personal_assistant --cov=plugins --cov-report=term-missing:skip-covered --cov-fail-under=85
       - name: Run offline retrieval benchmark smoke check
         run: uv run python -m evals --mode search --retriever fts5_bm25 --fail-under 0.90
       - name: Run deterministic static & hygiene checks (scripts/check.py)

@@ -78,7 +78,6 @@ class ScriptedLLM:
 async def test_load_plugins_supports_decorator_and_plugin_class_and_allowlist(tmp_path: Path) -> None:
     import personal_assistant.agent.plugins as plugins_mod
 
-    assert not hasattr(plugins_mod, "_AutoScriptPlugin")
     assert not hasattr(plugins_mod, "_IMPORT_LOCK")
 
     plugins_dir = tmp_path / "plugins"
@@ -259,8 +258,6 @@ async def test_plugin_motherboard_abc_and_all_five_inner_protocols(tmp_path: Pat
     from plugins.models_dsl import ModelsDSLCompiler
 
     manager = PluginManager.from_entries(["plugins"], REPO_ROOT)
-    assert not hasattr(manager, "modules")
-    assert not hasattr(manager, "default_tools")
 
     # 1. 外层：主板加载仓库 plugins/ 下的 4 个同级 Plugin(ABC) 实例（tools 文件夹插件 + 3 个单文件插件）
     assert len(manager.plugins) == 4
@@ -358,15 +355,8 @@ async def test_plugin_motherboard_abc_and_all_five_inner_protocols(tmp_path: Pat
     await reg.aclose_all()
 
 
-# 测试所有已移除的历史兼容胶水、旧版全局变量写法与非法插槽对象均严格拒绝（统一 TypeError）
+# 测试旧版全局变量插件写法与非法插槽对象均严格拒绝（统一 TypeError）
 def test_legacy_compat_shims_removed_and_rejected(tmp_path: Path) -> None:
-    import personal_assistant.agent as agent_pkg
-    import personal_assistant.agent.plugins as plugins_mod
-    import personal_assistant.agent.tools as tools_mod
-    import personal_assistant.assistant as assistant_pkg
-    import personal_assistant.assistant.memory as memory_mod
-    from personal_assistant.assistant.memory import MemoryStore
-
     repo_root = Path(__file__).resolve().parent.parent
 
     # 1. 不再把 plugins/<x>.py 静默兜底解析为 plugins/tools/<x>.py
@@ -397,33 +387,7 @@ compile_config = lambda text, source="": {}
     assert legacy_mgr.providers == {}
     assert legacy_mgr.compilers == {}
 
-    # 3. 已清理的历史别名、薄壳、重复协议与死接口不再存在于公开包与底层模块
-    for sym in (
-        "load_plugins",
-        "load_plugin_tools",
-        "load_plugin_retrievers",
-        "load_plugin_providers",
-        "load_plugin_compilers",
-        "ConfigCompiler",
-        "LLMProviderProtocol",
-        "_AutoScriptPlugin",
-    ):
-        assert not hasattr(agent_pkg, sym), f"agent_pkg 仍残留 {sym}"
-        assert not hasattr(plugins_mod, sym), f"plugins_mod 仍残留 {sym}"
-
-    assert not hasattr(agent_pkg, "ToolDocument")
-    assert not hasattr(tools_mod, "ToolDocument")
-    assert not hasattr(agent_pkg, "build_dynamic_plugin_tool")
-    assert not hasattr(tools_mod, "build_dynamic_plugin_tool")
-
-    assert not hasattr(assistant_pkg, "memory_tools")
-    assert not hasattr(memory_mod, "memory_tools")
-    assert not hasattr(MemoryStore, "save_memory_entries")
-
-    for attr in ("command_tools", "plugin_tools", "plugin_retrievers", "plugin_compilers"):
-        assert not hasattr(ToolsConfig, attr), f"ToolsConfig 仍残留 {attr}"
-
-    # 4. 全部主板插槽注册非法对象统一抛出 TypeError
+    # 3. 全部主板插槽注册非法对象统一抛出 TypeError
     ctx = PluginContext(project_root=tmp_path)
     with pytest.raises(TypeError):
         ctx.register_compiler(lambda text, source="": {})  # type: ignore[arg-type]

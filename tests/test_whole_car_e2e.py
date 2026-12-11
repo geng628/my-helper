@@ -6,16 +6,14 @@ import contextlib
 import json
 import os
 import shlex
-import socket
 import sys
 import time
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Mapping
 from datetime import datetime, timedelta
 from pathlib import Path
 
 import httpx
 import pytest
-import uvicorn
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
@@ -28,7 +26,7 @@ from personal_assistant.assistant.channels.telegram_config import (
     TelegramStoredConfig,
     save_telegram_config,
 )
-from personal_assistant.assistant.channels.web import WebChannel, _EmbeddedUvicornServer
+from personal_assistant.assistant.channels.web import WebChannel
 from personal_assistant.assistant.events import (
     EventBus,
     InboundMessage,
@@ -39,246 +37,14 @@ from personal_assistant.assistant.runtime import AssistantRuntime
 from personal_assistant.assistant.watchman import WatchmanPolicy
 from personal_assistant.assistant.web_auth import WebAuthStore
 from personal_assistant.shared.primitives import REPO_ROOT, SHANGHAI_TZ
-
-
-# 异步有界等待断言条件成立（用于等待后台长轮询、调度或回调落定）
-async def _wait_until(predicate: Callable[[], bool], *, timeout: float = 8.0) -> bool:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if predicate():
-            return True
-        await asyncio.sleep(0.02)
-    return bool(predicate())
-
-
-# 在当前唯一单线程 asyncio 事件循环上托管本地回环 Starlette/Uvicorn 服务（零线程）
-class _LoopbackASGIHost:
-    # 初始化 Starlette 应用与监听资源句柄
-    def __init__(self, asgi_app: Starlette, *, name: str) -> None:
-        self._app = asgi_app
-        self._name = name
-        self._sock: socket.socket | None = None
-        self._server: _EmbeddedUvicornServer | None = None
-        self._task: asyncio.Task[None] | None = None
-        self.port: int = 0
-
-    # 启动回环监听并等待 Uvicorn 真正绑定就绪
-    async def start(self) -> str:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind(("127.0.0.1", 0))
-        sock.listen(128)
-        sock.setblocking(False)
-        self._sock = sock
-        self.port = int(sock.getsockname()[1])
-        config = uvicorn.Config(
-            app=self._app,
-            host="127.0.0.1",
-            port=self.port,
-            lifespan="off",
-            log_config=None,
-            access_log=False,
-            timeout_graceful_shutdown=1.0,
-        )
-        server = _EmbeddedUvicornServer(config)
-        self._server = server
-        self._task = asyncio.create_task(server.serve(sockets=[sock]), name=f"whole-car-{self._name}")
-        await asyncio.wait_for(server.started_event.wait(), timeout=5.0)
-        return f"http://127.0.0.1:{self.port}"
-
-    # 幂等停止回环服务并释放套接字
-    async def aclose(self) -> None:
-        if self._server is not None:
-            self._server.should_exit = True
-        if self._task is not None:
-            try:
-                await asyncio.wait_for(self._task, timeout=3.0)
-            except TimeoutError:
-                if self._server is not None:
-                    self._server.force_exit = True
-                self._task.cancel()
-                with contextlib.suppress(BaseException):
-                    await self._task
-        self._server = None
-        self._task = None
-        if self._sock is not None:
-            with contextlib.suppress(OSError):
-                self._sock.close()
-            self._sock = None
-
-
-# 构造 OpenAI 兼容 SSE 文本帧载荷
-def _openai_text_sse(text: str) -> bytes:
-    frames = [
-        {"choices": [{"index": 0, "delta": {"role": "assistant", "content": text}, "finish_reason": None}]},
-        {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
-        {"choices": [], "usage": {"prompt_tokens": 32, "completion_tokens": 12}},
-    ]
-    return ("".join(f"data: {json.dumps(f, ensure_ascii=False)}\n\n" for f in frames) + "data: [DONE]\n\n").encode(
-        "utf-8"
-    )
-
-
-# 构造 OpenAI 兼容 SSE 工具调用帧载荷（支持同时发出多条工具调用）
-def _openai_tool_calls_sse(calls: list[tuple[str, str, dict[str, object]]]) -> bytes:
-    deltas = []
-    for idx, (call_id, name, arguments) in enumerate(calls):
-        deltas.append(
-            {
-                "index": idx,
-                "id": call_id,
-                "type": "function",
-                "function": {"name": name, "arguments": json.dumps(arguments, ensure_ascii=False)},
-            }
-        )
-    frames = [
-        {"choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": deltas}, "finish_reason": None}]},
-        {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
-        {"choices": [], "usage": {"prompt_tokens": 48, "completion_tokens": 24}},
-    ]
-    return ("".join(f"data: {json.dumps(f, ensure_ascii=False)}\n\n" for f in frames) + "data: [DONE]\n\n").encode(
-        "utf-8"
-    )
-
-
-# 通用可编排本地回环 OpenAI SSE 模拟服务器（完整走真实 HTTP + OpenAI 翻译器路径）
-class _MockOpenAISSEServer:
-    # 绑定自定义请求响应处理器与鉴权令牌
-    def __init__(
-        self,
-        expected_api_key: str,
-        responder: Callable[[dict[str, object]], Response],
-    ) -> None:
-        self.expected_api_key = expected_api_key
-        self._responder = responder
-        self.requests: list[dict[str, object]] = []
-        self.base_url: str = ""
-        asgi = Starlette(routes=[Route("/v1/chat/completions", self._handle, methods=["POST"])])
-        self._host = _LoopbackASGIHost(asgi, name="mock-openai")
-
-    # 启动监听并返回 /v1 基地址
-    async def start(self) -> str:
-        origin = await self._host.start()
-        self.base_url = f"{origin}/v1"
-        return self.base_url
-
-    # 校验 Bearer 令牌后转交脚本化响应器
-    async def _handle(self, request: Request) -> Response:
-        if request.headers.get("authorization", "") != f"Bearer {self.expected_api_key}":
-            return JSONResponse({"error": {"message": "Unauthorized"}}, status_code=401)
-        payload = json.loads((await request.body()).decode("utf-8") or "{}")
-        self.requests.append(payload)
-        return self._responder(payload)
-
-    # 关闭模拟服务
-    async def aclose(self) -> None:
-        await self._host.aclose()
-
-
-# 通用本地回环 Telegram Bot API 模拟服务器：支持瞬态故障剧本（503/429 retry_after）、长轮询与出站记录
-class _MockTelegramServer:
-    # 初始化令牌、可选 getMe 故障队列与消息记录表
-    def __init__(
-        self,
-        expected_token: str,
-        *,
-        username: str = "whole_car_bot",
-        get_me_script: list[tuple[int, dict[str, object]]] | None = None,
-    ) -> None:
-        self.expected_token = expected_token
-        self.username = username
-        self.get_me_script: list[tuple[int, dict[str, object]]] = list(get_me_script or [])
-        self.get_me_timestamps: list[float] = []
-        self.updates: list[dict[str, object]] = []
-        self.sent_messages: list[dict[str, object]] = []
-        self._notify = asyncio.Event()
-        self._closed = False
-        self.base_url: str = ""
-        asgi = Starlette(routes=[Route("/bot{token}/{method}", self._handle_api, methods=["POST"])])
-        self._host = _LoopbackASGIHost(asgi, name="mock-telegram")
-
-    # 启动监听并返回基地址
-    async def start(self) -> str:
-        self.base_url = await self._host.start()
-        return self.base_url
-
-    # 处理 Telegram Bot API 调用并记录调用时刻与出站载荷
-    async def _handle_api(self, request: Request) -> Response:
-        if request.path_params.get("token") != self.expected_token:
-            return JSONResponse({"ok": False, "description": "Unauthorized"}, status_code=401)
-        method = str(request.path_params.get("method") or "")
-        payload = json.loads((await request.body()).decode("utf-8") or "{}")
-
-        if method == "getMe":
-            self.get_me_timestamps.append(time.monotonic())
-            if self.get_me_script:
-                status, body = self.get_me_script.pop(0)
-                return JSONResponse(body, status_code=status)
-            return JSONResponse(
-                {
-                    "ok": True,
-                    "result": {"id": 7701, "is_bot": True, "username": self.username, "first_name": "WholeCar"},
-                }
-            )
-
-        if method == "getUpdates":
-            raw_offset = payload.get("offset")
-            offset = int(raw_offset) if isinstance(raw_offset, int) else 0
-            raw_timeout = payload.get("timeout")
-            wait_sec = min(float(raw_timeout), 0.15) if isinstance(raw_timeout, (int, float)) and raw_timeout > 0 else 0.0
-            deadline = time.monotonic() + wait_sec
-            while True:
-                matched = [u for u in self.updates if int(str(u["update_id"])) >= offset]
-                if matched or self._closed or wait_sec <= 0.0 or await request.is_disconnected():
-                    break
-                remaining = deadline - time.monotonic()
-                if remaining <= 0.0:
-                    break
-                self._notify.clear()
-                notify_task = asyncio.create_task(self._notify.wait())
-                disconnect_task = asyncio.create_task(request.receive())
-                try:
-                    done, pending = await asyncio.wait(
-                        {notify_task, disconnect_task},
-                        timeout=remaining,
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
-                    for task in pending:
-                        task.cancel()
-                    if pending:
-                        await asyncio.gather(*pending, return_exceptions=True)
-                    if disconnect_task in done:
-                        with contextlib.suppress(BaseException):
-                            msg = disconnect_task.result()
-                            if isinstance(msg, dict) and msg.get("type") == "http.disconnect":
-                                break
-                finally:
-                    for task in (notify_task, disconnect_task):
-                        if not task.done():
-                            task.cancel()
-                            with contextlib.suppress(BaseException):
-                                await task
-            return JSONResponse({"ok": True, "result": matched})
-
-        if method == "sendMessage":
-            self.sent_messages.append(payload)
-            return JSONResponse({"ok": True, "result": {"message_id": len(self.sent_messages)}})
-
-        if method == "sendChatAction":
-            return JSONResponse({"ok": True, "result": True})
-
-        return JSONResponse({"ok": False, "description": f"Unknown method {method}"}, status_code=404)
-
-    # 向模拟队列注入新 Telegram Update 并立刻唤醒挂起的长轮询
-    def push_update(self, update: dict[str, object]) -> None:
-        self.updates.append(update)
-        self._notify.set()
-
-    # 优雅关闭模拟服务并唤醒所有等待中的轮询
-    async def aclose(self) -> None:
-        self._closed = True
-        self._notify.set()
-        await self._host.aclose()
+from tests._fakes import AsyncMockTelegramServer
+from tests._harness import (
+    LoopbackASGIHost as _LoopbackASGIHost,
+    MockOpenAISSEServer as _MockOpenAISSEServer,
+    openai_text_sse as _openai_text_sse,
+    openai_tool_calls_sse as _openai_tool_calls_sse,
+    wait_until as _wait_until,
+)
 
 
 # 写入最小 models.dsl 与 models.json 以绑定本地回环 OpenAI 模拟端
@@ -367,10 +133,11 @@ async def test_whole_car_scenario1_boot_transient_network_failure_and_auto_recov
         return Response(content=_openai_text_sse(f"整车已收到：{last_user[-20:]}"), media_type="text/event-stream")
 
     mock_llm = _MockOpenAISSEServer(api_key, _respond_llm)
-    mock_tg = _MockTelegramServer(
+    mock_tg = AsyncMockTelegramServer(
         tg_token,
         username="recover_bot",
-        get_me_script=[
+        long_poll_max_wait=0.15,
+        get_me_sequence=[
             (503, {"ok": False, "error_code": 503, "description": f"upstream down /bot{tg_token}/getMe"}),
             (429, {"ok": False, "error_code": 429, "description": "Too Many Requests", "parameters": {"retry_after": 0.0}}),
         ],
@@ -512,7 +279,7 @@ async def test_whole_car_scenario2_web_scheduled_reminder_syncs_web_and_telegram
         return Response(content=_openai_text_sse("好的，已为你定好 10:01 的提醒。"), media_type="text/event-stream")
 
     mock_llm = _MockOpenAISSEServer(api_key, _respond_llm)
-    mock_tg = _MockTelegramServer(tg_token, username="sync_bot")
+    mock_tg = AsyncMockTelegramServer(tg_token, username="sync_bot", long_poll_max_wait=0.15)
     await mock_llm.start()
     await mock_tg.start()
 
@@ -846,7 +613,7 @@ async def test_whole_car_scenario4_graceful_shutdown_and_full_restart_lossless_r
         return Response(content=_openai_text_sse("已记下你的周五复盘偏好。"), media_type="text/event-stream")
 
     mock_llm = _MockOpenAISSEServer(api_key, _respond_llm)
-    mock_tg = _MockTelegramServer(tg_token, username="restart_bot")
+    mock_tg = AsyncMockTelegramServer(tg_token, username="restart_bot", long_poll_max_wait=0.15)
     await mock_llm.start()
     await mock_tg.start()
 
@@ -921,7 +688,7 @@ async def test_whole_car_scenario4_graceful_shutdown_and_full_restart_lossless_r
             await asyncio.wait_for(sse_connected.wait(), timeout=2.0)
 
         # 触发优雅停机：必须在 < 0.5s 内完成，且活动 SSE 立即闭流、零运行时悬挂任务
-        baseline_tasks = {t for t in asyncio.all_tasks() if t is not sse_task and "whole-car-mock-" in t.get_name()}
+        baseline_tasks = {t for t in asyncio.all_tasks() if t is not sse_task and t.get_name().startswith("test-asgi-")}
         t_stop = time.monotonic()
         await rt1.aclose(timeout=5.0)
         stop_elapsed = time.monotonic() - t_stop
@@ -1069,7 +836,7 @@ async def test_whole_car_scenario5_end_to_end_hostile_attack_chain(
         return Response(content=_openai_text_sse("系统依然健康"), media_type="text/event-stream")
 
     mock_llm = _MockOpenAISSEServer(api_key, _respond_llm)
-    mock_tg = _MockTelegramServer(tg_token, username="defense_bot")
+    mock_tg = AsyncMockTelegramServer(tg_token, username="defense_bot", long_poll_max_wait=0.15)
     await mock_llm.start()
     await mock_tg.start()
 

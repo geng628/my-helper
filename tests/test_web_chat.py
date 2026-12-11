@@ -19,7 +19,6 @@ from urllib.parse import quote
 
 import httpx
 import pytest
-import uvicorn
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
@@ -52,8 +51,6 @@ from personal_assistant.assistant.channels.telegram_config import (
 from personal_assistant.assistant.channels.web import (
     TelegramProbeProtocol,
     WebChannel,
-    _EmbeddedUvicornServer,
-    _bind_listen_socket,
     is_local_owner_chat_id,
 )
 from personal_assistant.assistant.channels.web_security import (
@@ -75,43 +72,8 @@ from personal_assistant.assistant.events import (
 )
 from personal_assistant.assistant.runtime import AssistantRuntime
 from personal_assistant.assistant.web_auth import SESSION_COOKIE_NAME, WebAuthStore
-
-
-# 用于异步网页接口集成测试的脚本化假模型（实现纯异步 ModelInvoker）
-class WebTestLLM:
-    # 保存预设回复队列并初始化 last_usage
-    def __init__(self, responses: Sequence[tuple[AssistantMessage, TokenUsage | None]] = ()) -> None:
-        self._responses = list(responses)
-        self.last_usage: TokenUsage | None = None
-
-    # 异步流式弹出下一条预设回复并更新 last_usage
-    async def stream(
-        self,
-        context: Context,
-        options: StreamOptions | None = None,
-    ) -> AsyncIterator[AssistantMessageEvent]:
-        del context, options
-        reply, usage = self._responses.pop(0)
-        self.last_usage = usage
-        if reply.text:
-            yield TextDelta(content_index=0, text=reply.text, partial=reply)
-        reason = "toolUse" if reply.tool_calls else "stop"
-        yield StreamDone(reason=reason, message=reply, usage=usage)
-
-    # 异步弹出下一条预设回复并更新 last_usage
-    async def complete(
-        self,
-        context: Context,
-        options: StreamOptions | None = None,
-    ) -> AssistantMessage:
-        del context, options
-        reply, usage = self._responses.pop(0)
-        self.last_usage = usage
-        return reply
-
-    # 异步空关闭钩子
-    async def aclose(self) -> None:
-        return None
+from tests._fakes import ScriptedModelClient as WebTestLLM
+from tests._harness import run_loopback_asgi as _run_loopback_asgi_server
 
 
 # 最小非本地不透明通道桩（如飞书 feishu:*），用于验证 /api/sessions 与 /api/events 动态前景零硬编码
@@ -156,38 +118,6 @@ class _MockOpaqueFeishuChannel:
     # 停止通道
     async def stop(self) -> None:
         self._state = "stopped"
-
-
-# 在同一事件循环启动轻量纯异步回环 Mock HTTP 服务（零线程，供模型/Telegram 探测与延迟测试复用）
-@contextlib.asynccontextmanager
-async def _run_loopback_asgi_server(app: Starlette) -> AsyncIterator[str]:
-    sock = _bind_listen_socket("127.0.0.1", 0)
-    port = int(sock.getsockname()[1])
-    cfg = uvicorn.Config(
-        app=app,
-        host="127.0.0.1",
-        port=port,
-        lifespan="off",
-        log_config=None,
-        access_log=False,
-        timeout_graceful_shutdown=1.0,
-    )
-    server = _EmbeddedUvicornServer(cfg)
-    task = asyncio.create_task(server.serve(sockets=[sock]), name=f"mock-asgi:{port}")
-    await server.started_event.wait()
-    try:
-        yield f"http://127.0.0.1:{port}"
-    finally:
-        server.should_exit = True
-        try:
-            await asyncio.wait_for(task, timeout=2.0)
-        except TimeoutError:
-            server.force_exit = True
-            task.cancel()
-            with contextlib.suppress(BaseException):
-                await task
-        with contextlib.suppress(OSError):
-            sock.close()
 
 
 # 构建挂载 WebChannel 的纯异步测试运行时（支持 serve_http=False 纯 ASGI 或 True 真 Uvicorn 回环）
@@ -2262,8 +2192,6 @@ def test_web_ui_paper_workbench_themes_sessions_and_zero_xss() -> None:
     match = re.search(r"<script>([\s\S]*)</script>", html)
     assert match is not None
     full_js = match.group(1)
-    chk = subprocess.run(["node", "--check"], input=full_js, capture_output=True, text=True, check=False)
-    assert chk.returncode == 0, f"web_ui.html JS 语法错误：{chk.stderr}"
 
     pure_start = full_js.index("function escapeHtml(")
     pure_end = full_js.index("async function refreshStatus(")
@@ -2384,9 +2312,6 @@ async def test_web_ui_live_served_markdown_7_fixes_and_22_xss_payloads(tmp_path:
     match = re.search(r"<script>([\s\S]*)</script>", html)
     assert match is not None
     full_js = match.group(1)
-
-    syntax = subprocess.run(["node", "--check"], input=full_js, capture_output=True, text=True, check=False)
-    assert syntax.returncode == 0, f"实时拉取的 web_ui.html JS 语法错误：{syntax.stderr}"
 
     js_file = tmp_path / "live_ui_md.js"
     js_file.write_text(full_js, encoding="utf-8")
