@@ -25,10 +25,21 @@ def _is_repo_internal(name: str) -> bool:
     )
 
 
-# 提取指定 Python 文件内部对 personal_assistant.* 与 evals.* 的全部模块依赖
-def _internal_imports(py_file: Path) -> set[str]:
+# 提取指定 Python 文件内部对 personal_assistant.*、evals.*（以及可选 plugins.*）的全部模块依赖
+def _internal_imports(
+    py_file: Path,
+    *,
+    include_plugins: bool = False,
+    repo_root: Path = REPO_ROOT,
+) -> set[str]:
     tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
     deps: set[str] = set()
+
+    def _matches(name: str) -> bool:
+        if _is_repo_internal(name):
+            return True
+        return include_plugins and (name == "plugins" or name.startswith("plugins."))
+
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
             if node.level == 0:
@@ -37,20 +48,23 @@ def _internal_imports(py_file: Path) -> set[str]:
                 pkg_dir = py_file.parent
                 for _ in range(node.level - 1):
                     pkg_dir = pkg_dir.parent
-                rel_parts = pkg_dir.relative_to(REPO_ROOT).parts
+                try:
+                    rel_parts = pkg_dir.relative_to(repo_root).parts
+                except ValueError:
+                    continue
                 base = ".".join(rel_parts + ((node.module,) if node.module else ()))
-            if _is_repo_internal(base):
+            if _matches(base):
                 deps.add(base)
                 for alias in node.names:
                     if alias.name == "*":
                         continue
                     candidate = f"{base}.{alias.name}"
-                    candidate_path = REPO_ROOT.joinpath(*candidate.split("."))
+                    candidate_path = repo_root.joinpath(*candidate.split("."))
                     if candidate_path.with_suffix(".py").is_file() or candidate_path.is_dir():
                         deps.add(candidate)
         elif isinstance(node, ast.Import):
             for alias in node.names:
-                if _is_repo_internal(alias.name):
+                if _matches(alias.name):
                     deps.add(alias.name)
     return deps
 
@@ -75,10 +89,13 @@ def _iter_plugin_python_files() -> list[Path]:
     ]
 
 
-# 校验单个插件文件的仓库内部依赖是否遵守插件隔离边界，返回违规说明列表
+# 校验单个插件文件的仓库内部依赖是否遵守插件隔离与跨插件正交边界，返回违规说明列表
 def _plugin_import_violations(rel_posix: str, deps: set[str]) -> list[str]:
     violations: list[str] = []
     for dep in sorted(deps):
+        if dep == "plugins" or dep.startswith("plugins."):
+            violations.append(f"{rel_posix} 禁止跨插件互相导入：{dep}")
+            continue
         if dep == "evals" or dep.startswith("evals."):
             violations.append(f"{rel_posix} 禁止导入评测包 evals：{dep}")
             continue
@@ -133,13 +150,16 @@ def test_dependency_funnel_has_no_upward_or_cyclic_imports() -> None:
         if "__pycache__" in py_file.parts:
             continue
         mod = _module_name(py_file)
-        deps = _internal_imports(py_file)
+        deps = _internal_imports(py_file, include_plugins=True)
         graph[mod] = deps
 
-        # 产品包任何层级都绝对不能反向依赖顶层 evals/ 或残留 personal_assistant.eval
+        # 产品包任何层级都绝对不能反向依赖顶层 evals/、外部 plugins/ 或残留 personal_assistant.eval
         for dep in deps:
             assert dep != "evals" and not dep.startswith("evals."), (
                 f"产品包反向依赖顶层 evals/：{mod} -> {dep}"
+            )
+            assert dep != "plugins" and not dep.startswith("plugins."), (
+                f"产品包反向依赖外部 plugins/：{mod} -> {dep}"
             )
             assert dep != "personal_assistant.eval" and not dep.startswith("personal_assistant.eval."), (
                 f"产品包残留旧版 personal_assistant.eval 引用：{mod} -> {dep}"
@@ -243,6 +263,14 @@ def test_dependency_funnel_has_no_upward_or_cyclic_imports() -> None:
         assert required_mod in graph, f"缺少预期底座模块：{required_mod}"
     assert "personal_assistant.assistant.tool_definitions" in graph
     assert "personal_assistant.assistant.cli" not in graph["personal_assistant.assistant.tool_definitions"]
+    assert "personal_assistant.assistant.builtin_tools" in graph
+    builtin_deps = graph["personal_assistant.assistant.builtin_tools"]
+    assert "personal_assistant.assistant" not in builtin_deps, (
+        f"builtin_tools.py 禁止经包门面 personal_assistant.assistant 间接导入 memory：{builtin_deps}"
+    )
+    assert all("memory" not in dep for dep in builtin_deps), (
+        f"builtin_tools.py 不得反向依赖 memory：{builtin_deps}"
+    )
     assert "personal_assistant.assistant.consolidator" in graph
     assert "personal_assistant.assistant.compactor" in graph
     assert "personal_assistant.assistant.compactor" not in graph["personal_assistant.assistant.consolidator"]
@@ -587,6 +615,32 @@ def test_architecture_import_extractor_catches_evals_and_cli_backedges(tmp_path:
     eval_deps = _internal_imports(bad_eval)
     assert "personal_assistant.assistant.cli" in eval_deps
 
+    # 分别独立验证绝对导入与相对导入，避免同文件互相掩盖
+    fake_assistant = tmp_path / "personal_assistant" / "assistant"
+    fake_assistant.mkdir(parents=True)
+    (fake_assistant / "memory.py").write_text("", encoding="utf-8")
+    probe_abs = fake_assistant / "probe_abs.py"
+    probe_abs.write_text("from personal_assistant.assistant import memory\n", encoding="utf-8")
+    assert "personal_assistant.assistant.memory" in _internal_imports(probe_abs, repo_root=tmp_path)
+
+    probe_rel = fake_assistant / "probe_rel.py"
+    probe_rel.write_text("from . import memory as rel_mem\n", encoding="utf-8")
+    assert "personal_assistant.assistant.memory" in _internal_imports(probe_rel, repo_root=tmp_path)
+
+    probe_facade = fake_assistant / "probe_facade.py"
+    probe_facade.write_text("from personal_assistant.assistant import MemoryStore\n", encoding="utf-8")
+    assert "personal_assistant.assistant" in _internal_imports(probe_facade, repo_root=tmp_path)
+
+    probe_star = fake_assistant / "probe_star.py"
+    probe_star.write_text("from . import *\n", encoding="utf-8")
+    assert "personal_assistant.assistant" in _internal_imports(probe_star, repo_root=tmp_path)
+
+    probe_plugin_backedge = fake_assistant / "probe_plugin.py"
+    probe_plugin_backedge.write_text("import plugins.fts5_retriever\n", encoding="utf-8")
+    assert "plugins.fts5_retriever" in _internal_imports(
+        probe_plugin_backedge, include_plugins=True, repo_root=tmp_path
+    )
+
 
 # 方法 4：微内核纯净守卫——Layer 1/2 不含业务层路径/配置字面量，且彻底消除 object.__setattr__ 与动态 type() 造类
 def test_lower_layers_contain_zero_business_literals_or_monkeypatching() -> None:
@@ -692,7 +746,7 @@ def test_purified_plugin_context_and_lazy_imports() -> None:
     assert lazy_out["common_eager"] == []
 
 
-# 方法 6：plugins/ 全量 AST 依赖守卫——通用插件零依赖 assistant，记忆域白名单精确收敛，且严禁依赖 evals/cli
+# 方法 6：plugins/ 全量 AST 依赖守卫——通用插件零依赖 assistant、零豁免禁跨插件互导，记忆域白名单收敛，且严禁依赖 evals/cli
 def test_plugins_ast_dependency_boundaries(tmp_path: Path) -> None:
     plugin_files = _iter_plugin_python_files()
     rel_paths = {p.relative_to(REPO_ROOT).as_posix() for p in plugin_files}
@@ -711,23 +765,50 @@ def test_plugins_ast_dependency_boundaries(tmp_path: Path) -> None:
 
     for py_file in plugin_files:
         rel_posix = py_file.relative_to(REPO_ROOT).as_posix()
-        violations = _plugin_import_violations(rel_posix, _internal_imports(py_file))
+        violations = _plugin_import_violations(rel_posix, _internal_imports(py_file, include_plugins=True))
         assert not violations, f"插件 AST 依赖守卫失败：{violations}"
 
-    # 反向自测：确保守卫能稳定拦截通用插件越权依赖、白名单插件越界及任意插件导入 evals / cli
+    # 反向自测：确保守卫能稳定拦截通用插件越权依赖、绝对/相对跨插件互导、白名单插件越界及任意插件导入 evals / cli
     bad_generic = tmp_path / "bad_generic.py"
     bad_generic.write_text(
         "from personal_assistant import assistant\n"
         "from personal_assistant.assistant import common\n"
         "import personal_assistant.assistant.db\n"
-        "import evals\n",
+        "import evals\n"
+        "import plugins.fts5_retriever\n"
+        "from plugins.tools import web_tools\n",
         encoding="utf-8",
     )
-    generic_violations = _plugin_import_violations("plugins/tools/bad_generic.py", _internal_imports(bad_generic))
+    generic_violations = _plugin_import_violations(
+        "plugins/tools/bad_generic.py",
+        _internal_imports(bad_generic, include_plugins=True),
+    )
     assert any("personal_assistant.assistant" in item for item in generic_violations)
     assert any("personal_assistant.assistant.common" in item for item in generic_violations)
     assert any("personal_assistant.assistant.db" in item for item in generic_violations)
     assert any("evals" in item for item in generic_violations)
+    assert any("plugins.fts5_retriever" in item for item in generic_violations)
+    assert any("plugins.tools.web_tools" in item for item in generic_violations)
+
+    fake_plugins_tools = tmp_path / "plugins" / "tools"
+    fake_plugins_tools.mkdir(parents=True)
+    (tmp_path / "plugins" / "fts5_retriever.py").write_text("", encoding="utf-8")
+    (fake_plugins_tools / "web_tools.py").write_text("", encoding="utf-8")
+    bad_rel_plugin = fake_plugins_tools / "bad_rel.py"
+    bad_rel_plugin.write_text(
+        "from . import web_tools\n"
+        "from .. import fts5_retriever\n"
+        "from . import *\n"
+        "from plugins import tools\n",
+        encoding="utf-8",
+    )
+    rel_violations = _plugin_import_violations(
+        "plugins/tools/bad_rel.py",
+        _internal_imports(bad_rel_plugin, include_plugins=True, repo_root=tmp_path),
+    )
+    assert any("plugins.tools.web_tools" in item for item in rel_violations)
+    assert any("plugins.fts5_retriever" in item for item in rel_violations)
+    assert any(item.endswith("：plugins.tools") for item in rel_violations)
 
     bad_fts = tmp_path / "bad_fts.py"
     bad_fts.write_text(
@@ -735,16 +816,21 @@ def test_plugins_ast_dependency_boundaries(tmp_path: Path) -> None:
         "from personal_assistant.assistant.cli import main\n"
         "from personal_assistant.assistant.db import StateStore\n"
         "from personal_assistant.assistant.commands import ToolsConfig\n"
-        "from evals.common import load_cases\n",
+        "from evals.common import load_cases\n"
+        "import plugins.tools.history_tools\n",
         encoding="utf-8",
     )
-    fts_violations = _plugin_import_violations("plugins/fts5_retriever.py", _internal_imports(bad_fts))
+    fts_violations = _plugin_import_violations(
+        "plugins/fts5_retriever.py",
+        _internal_imports(bad_fts, include_plugins=True),
+    )
     for bad_mod in (
         "personal_assistant.assistant.app",
         "personal_assistant.assistant.cli",
         "personal_assistant.assistant.db",
         "personal_assistant.assistant.commands",
         "evals.common",
+        "plugins.tools.history_tools",
     ):
         assert any(bad_mod in item for item in fts_violations), f"白名单守卫漏检：{bad_mod}"
 
@@ -756,7 +842,13 @@ def test_plugins_ast_dependency_boundaries(tmp_path: Path) -> None:
         "from personal_assistant.assistant.memory_lifecycle import extract_until_date\n",
         encoding="utf-8",
     )
-    assert _plugin_import_violations("plugins/fts5_retriever.py", _internal_imports(good_fts)) == []
+    assert (
+        _plugin_import_violations(
+            "plugins/fts5_retriever.py",
+            _internal_imports(good_fts, include_plugins=True),
+        )
+        == []
+    )
 
 
 # 方法 7：子进程插件独立运行隔离测试——加载工具/编译/观测插件并纯异步实跑工具后，sys.modules 零加载 assistant 层

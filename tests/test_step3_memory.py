@@ -1,7 +1,6 @@
 """Step 3 单元测试：纯 Markdown 记忆、规则、工作区写入与路径安全边界。"""
 from __future__ import annotations
 
-import ast
 import os
 from datetime import date
 from pathlib import Path
@@ -11,7 +10,7 @@ import pytest
 from personal_assistant.assistant.builtin_tools import MemoryToolsetProvider
 from personal_assistant.assistant.commands import ToolsConfig
 from personal_assistant.assistant.schedule_store import ScheduleStore
-from personal_assistant.ai import AssistantMessage, Context, StreamDone, ToolCall, UserMessage
+from personal_assistant.ai import AssistantMessage, Context, ToolCall, UserMessage
 from personal_assistant.assistant.memory import MemoryStore
 from personal_assistant.shared.files_policy import FilesPolicy
 from personal_assistant.agent.react import run_react
@@ -314,34 +313,8 @@ async def test_turn_tag_fact_staging_finalize_and_rollback(tmp_path: Path) -> No
     memory.finalize_turn_fact("non-existent", message_id=99)
 
 
-# 提取模块内部对 personal_assistant / evals / plugins 的静态导入依赖（含 from pkg import submod 展开）
-def _collect_repo_deps(py_file: Path, repo_root: Path) -> set[str]:
-    tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
-    deps: set[str] = set()
-    prefixes = ("personal_assistant", "evals", "plugins")
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                if any(alias.name == p or alias.name.startswith(f"{p}.") for p in prefixes):
-                    deps.add(alias.name)
-        elif isinstance(node, ast.ImportFrom):
-            if node.level == 0:
-                base = node.module or ""
-            else:
-                pkg_dir = py_file.parent
-                for _ in range(node.level - 1):
-                    pkg_dir = pkg_dir.parent
-                rel_parts = pkg_dir.relative_to(repo_root).parts
-                base = ".".join(rel_parts + ((node.module,) if node.module else ()))
-            if any(base == p or base.startswith(f"{p}.") for p in prefixes):
-                deps.add(base)
-                for alias in node.names:
-                    deps.add(f"{base}.*" if alias.name == "*" else f"{base}.{alias.name}")
-    return deps
-
-
-# 架构拆分守卫：files_policy.py 与 text_search.py 零仓库内部依赖，builtin_tools.py 不反向依赖 memory
-def test_memory_split_modules_zero_deps_and_line_budget(tmp_path: Path) -> None:
+# 校验拆分后 shared/assistant 记忆与工具模块的公开符号重导出一致性（AST 依赖边界已统一收口至 tests/test_architecture.py）
+def test_memory_split_modules_public_exports() -> None:
     import personal_assistant.assistant.memory as memory_mod
     from personal_assistant.assistant import (
         LinearRetriever as ExportedLinearRetriever,
@@ -358,35 +331,6 @@ def test_memory_split_modules_zero_deps_and_line_budget(tmp_path: Path) -> None:
     )
     from personal_assistant.shared.files_policy import FilesPolicy as DirectFilesPolicy
     from personal_assistant.shared.text_search import tokenize_text as direct_tokenize
-
-    repo_root = Path(__file__).resolve().parent.parent
-    assistant_dir = repo_root / "personal_assistant" / "assistant"
-    shared_dir = repo_root / "personal_assistant" / "shared"
-
-    files_policy_path = shared_dir / "files_policy.py"
-    text_search_path = shared_dir / "text_search.py"
-    builtin_tools_path = assistant_dir / "builtin_tools.py"
-
-    assert files_policy_path.is_file()
-    assert text_search_path.is_file()
-    assert builtin_tools_path.is_file()
-
-    assert _collect_repo_deps(files_policy_path, repo_root) == set()
-    assert _collect_repo_deps(text_search_path, repo_root) == set()
-
-    builtin_deps = _collect_repo_deps(builtin_tools_path, repo_root)
-    assert all("memory" not in dep for dep in builtin_deps), f"builtin_tools 不得反向依赖 memory：{builtin_deps}"
-
-    # 验证 _collect_repo_deps 能抓出 `from personal_assistant.assistant import memory` 与相对 `from . import memory`
-    fake_pkg = tmp_path / "personal_assistant" / "assistant"
-    fake_pkg.mkdir(parents=True)
-    probe_file = fake_pkg / "probe.py"
-    probe_file.write_text(
-        "from personal_assistant.assistant import memory\nfrom . import memory as rel_mem\n",
-        encoding="utf-8",
-    )
-    probe_deps = _collect_repo_deps(probe_file, tmp_path)
-    assert "personal_assistant.assistant.memory" in probe_deps
 
     assert ExportedFilesPolicy is DirectFilesPolicy
     assert ExportedProvider is DirectProvider

@@ -178,8 +178,6 @@ _ALLOWED_NON_TEST_FILENAMES: frozenset[str] = frozenset({"__init__.py", "conftes
 # 生产源码文本读取豁免棘轮（文件 -> 允许的最大读取点数）：仅收纳既有架构元守卫，禁止新增且只减不增
 SOURCE_SCRAPING_TEST_RATCHET: dict[str, int] = {
     "tests/test_architecture.py": 7,
-    "tests/test_history_plugin.py": 1,
-    "tests/test_step3_memory.py": 3,
 }
 _URL_STRIP_RE = re.compile(r"""https?://[^\s)\]>'"`]+""")
 _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (

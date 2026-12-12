@@ -570,15 +570,29 @@ async def test_run_probe_process_kills_grandchild_fast_and_skips_post_reap_killp
         await asyncio.sleep(0.02)
     assert not still_alive, f"探针孙进程 PID={gc_pid} 泄漏存活"
 
-    # 正常快速退出并关闭管道后，严禁对已回收 PID 调用 os.killpg
+    # 正常快速退出并关闭管道后，严禁调用 os.killpg，更不得对已回收 PID 的 SubprocessTransport 触发 post-reap killpg
     killpg_calls: list[tuple[int, int]] = []
+    post_reap_killpg: list[tuple[int, int]] = []
     real_killpg = os.killpg
+    observed_transports: list[asyncio.SubprocessTransport] = []
+    loop = asyncio.get_running_loop()
+    real_subprocess_exec = loop.subprocess_exec
 
-    # 拦截并记录 os.killpg 调用
+    # 包装 loop.subprocess_exec 以捕获底层 SubprocessTransport 实例
+    async def _spy_subprocess_exec(*args: object, **kwargs: object) -> tuple[asyncio.SubprocessTransport, object]:
+        transport, protocol = await real_subprocess_exec(*args, **kwargs)
+        observed_transports.append(transport)
+        return transport, protocol
+
+    # 拦截并记录 os.killpg 调用，同时显式标记针对已回收 transport PID 的违规调用
     def _spy_killpg(pgid: int, sig: int) -> None:
         killpg_calls.append((pgid, sig))
+        for tr in observed_transports:
+            if tr.get_pid() == pgid and tr.get_returncode() is not None:
+                post_reap_killpg.append((pgid, sig))
         real_killpg(pgid, sig)
 
+    monkeypatch.setattr(loop, "subprocess_exec", _spy_subprocess_exec)
     monkeypatch.setattr(wc_mod.os, "killpg", _spy_killpg)
     rc2, out2, _err2, reason2 = await _run_probe_process(
         ["sh", "-c", "echo fast_done"],
@@ -586,6 +600,8 @@ async def test_run_probe_process_kills_grandchild_fast_and_skips_post_reap_killp
         timeout_seconds=3.0,
     )
     assert rc2 == 0 and reason2 == "" and b"fast_done" in out2
+    assert observed_transports, "应观测到底层 SubprocessTransport"
+    assert post_reap_killpg == [], f"检测到已回收 PID 后违规调用 killpg：{post_reap_killpg}"
     assert killpg_calls == [], f"正常退出且管道已 EOF 后不应调用 killpg：{killpg_calls}"
 
 

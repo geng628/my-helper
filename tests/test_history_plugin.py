@@ -1,29 +1,18 @@
 """只读增量 FTS5 历史对话检索插件（plugins/tools/history_tools.py）单元测试（TDD）。"""
 from __future__ import annotations
 
-import ast
 import asyncio
 import json
 import shutil
 import sqlite3
 import sys
-from collections.abc import AsyncIterator
 from pathlib import Path
 
 import pytest
 
 from personal_assistant.agent.plugins import Plugin, PluginManager
 from personal_assistant.agent.tools import ToolMetadata
-from personal_assistant.ai import (
-    AssistantMessage,
-    AssistantMessageEvent,
-    Context,
-    StreamDone,
-    StreamOptions,
-    TextDelta,
-    TokenUsage,
-    ToolCall,
-)
+from personal_assistant.ai import AssistantMessage, ToolCall
 from personal_assistant.assistant.commands import ToolsConfig
 from personal_assistant.shared.primitives import REPO_ROOT
 from personal_assistant.assistant.db import StateStore
@@ -591,54 +580,6 @@ async def test_history_prev_tokens_evidence_not_clipped_at_600(tmp_path: Path) -
 
     rendered = await execute_search_chat_history(db_path, query, limit=5)
     assert "NostalgiaStoreMarker is an online store based in India." in rendered
-
-
-# 提取插件 Python 文件中所有针对 plugins.* 的静态导入目标（含相对导入解析）
-def _plugin_imports(py_file: Path, plugins_root: Path) -> set[str]:
-    tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
-    deps: set[str] = set()
-    repo_root = plugins_root.parent
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                if alias.name == "plugins" or alias.name.startswith("plugins."):
-                    deps.add(alias.name)
-        elif isinstance(node, ast.ImportFrom):
-            if node.level == 0:
-                base = node.module or ""
-            else:
-                pkg_dir = py_file.parent
-                for _ in range(node.level - 1):
-                    pkg_dir = pkg_dir.parent
-                try:
-                    rel_parts = pkg_dir.relative_to(repo_root).parts
-                except ValueError:
-                    continue
-                base = ".".join(rel_parts + ((node.module,) if node.module else ()))
-            if base == "plugins" or base.startswith("plugins."):
-                deps.add(base)
-                for alias in node.names:
-                    if alias.name == "*":
-                        continue
-                    candidate = f"{base}.{alias.name}"
-                    candidate_path = repo_root.joinpath(*candidate.split("."))
-                    if candidate_path.with_suffix(".py").is_file() or candidate_path.is_dir():
-                        deps.add(candidate)
-    return deps
-
-
-# AST 正交守卫：plugins/ 下所有模块零豁免禁止导入兄弟插件
-def test_plugins_ast_orthogonal_no_cross_plugin_imports() -> None:
-    plugins_root = REPO_ROOT / "plugins"
-    violations: list[str] = []
-    for py_file in sorted(plugins_root.rglob("*.py")):
-        if "__pycache__" in py_file.parts:
-            continue
-        rel = py_file.relative_to(REPO_ROOT).as_posix()
-        deps = _plugin_imports(py_file, plugins_root)
-        if deps:
-            violations.append(f"{rel} -> {sorted(deps)}")
-    assert not violations, f"检测到跨插件耦合导入：{violations}"
 
 
 # 物理删除 fts5_retriever.py 的隔离测试：仅保留 plugins/tools/ 仍可正常加载并异步检索历史对话，且 HistorySearchConfig 校验生效
