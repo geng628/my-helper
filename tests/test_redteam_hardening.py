@@ -1,4 +1,4 @@
-"""红队安全与运行态加固回归测试（Issue #167 全异步迁移版）：完整保留全部 8 项实证漏洞与防御边界断言。"""
+"""红队安全与运行态加固回归测试（Issue #167 全异步迁移版；探针孙进程回收回归已合并至 tests/test_watch_collectors.py）。"""
 from __future__ import annotations
 
 import asyncio
@@ -501,7 +501,7 @@ async def test_commit1_open_http_request_redirect_and_auth_header_hardening() ->
 
 
 # =============================================================================
-# Commit 2: Watch 管道防挂死、探针孙进程与 PID 复用竞态修复、沙箱资源泄漏清理
+# Commit 2: Watch 管道防挂死、PID 复用竞态修复与沙箱资源泄漏清理（探针孙进程回归已并入 test_watch_collectors.py）
 # =============================================================================
 
 
@@ -524,70 +524,6 @@ async def test_commit2_collect_jsonl_sources_rejects_fifo_without_blocking(tmp_p
     assert isinstance(reports, list) and len(reports) == 1
     assert reports[0].status == "failed"
     assert "非普通文件" in reports[0].detail
-
-
-# 验证 _run_probe_process 在孙进程占用管道时毫秒级清理且不挂死，且绝不 post-reap 误杀 PID
-async def test_commit2_probe_process_kills_grandchild_fast_and_guards_post_reap_killpg(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from personal_assistant.assistant import watch_collectors as wc_mod
-
-    pid_file = tmp_path / "grandchild.pid"
-    script = f"sleep 6 >/dev/stdout 2>&1 & echo $! > {pid_file}; echo probe_ok; exit 0"
-    t0 = time.monotonic()
-    rc, out, _err, reason = await wc_mod._run_probe_process(
-        ["sh", "-c", script],
-        cwd=tmp_path,
-        timeout_seconds=4.0,
-    )
-    elapsed = time.monotonic() - t0
-    assert elapsed < 1.5, f"孙进程持有 stdout 时 _run_probe_process 挂起过久：{elapsed:.2f}s"
-    assert rc == 0
-    assert reason == ""
-    assert b"probe_ok" in out
-    gc_pid = int(pid_file.read_text(encoding="utf-8").strip())
-    # 等待内核完成孙进程 SIGKILL 回收后确认孙进程彻底消失
-    deadline = time.monotonic() + 1.5
-    still_alive = True
-    while time.monotonic() < deadline:
-        try:
-            os.kill(gc_pid, 0)
-        except (ProcessLookupError, PermissionError):
-            still_alive = False
-            break
-        await asyncio.sleep(0.02)
-    assert not still_alive, f"探针孙进程 PID={gc_pid} 泄漏存活"
-
-    # 验证探针进程已回收且管道已 EOF 后，绝不向已回收 PID 调用 os.killpg
-    post_reap_killpg: list[tuple[int, int]] = []
-    real_killpg = os.killpg
-    observed_transports: list[asyncio.SubprocessTransport] = []
-    loop = asyncio.get_running_loop()
-    real_subprocess_exec = loop.subprocess_exec
-
-    # 包装 loop.subprocess_exec 以捕获底层 SubprocessTransport 实例
-    async def _spy_subprocess_exec(*args: object, **kwargs: object) -> tuple[asyncio.SubprocessTransport, object]:
-        transport, protocol = await real_subprocess_exec(*args, **kwargs)
-        observed_transports.append(transport)
-        return transport, protocol
-
-    # 拦截 os.killpg，若目标 transport 已回收则记录违规
-    def _spy_killpg(pgid: int, sig: int) -> None:
-        for tr in observed_transports:
-            if tr.get_pid() == pgid and tr.get_returncode() is not None:
-                post_reap_killpg.append((pgid, sig))
-        real_killpg(pgid, sig)
-
-    monkeypatch.setattr(loop, "subprocess_exec", _spy_subprocess_exec)
-    monkeypatch.setattr(wc_mod.os, "killpg", _spy_killpg)
-    rc2, out2, _err2, _reason2 = await wc_mod._run_probe_process(
-        ["sh", "-c", "echo fast_done"],
-        cwd=tmp_path,
-        timeout_seconds=3.0,
-    )
-    assert rc2 == 0 and b"fast_done" in out2
-    assert post_reap_killpg == [], f"检测到已回收 PID 后违规调用 killpg：{post_reap_killpg}"
 
 
 # 验证 _kill_process_group 在 graceful_timeout > 0 时必须先钉住 PID 发送 SIGKILL 再回收，严禁先 reap 后 killpg

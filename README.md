@@ -165,7 +165,7 @@ uv run python -m evals --mode memory --model deepseek --workers 3 --output /tmp/
 
 ## 测试基线与评测结果
 
-- **当前质量基线**：确定性单测全套 **`578 passed`**（含 6 场全链路整车黑盒联合测试、4 条 Playwright 真实浏览器端到端旅程、10 条跨平台一键安装脚本行为校验、7 项系统压测回归、Telegram HTML/UTF-16 模糊分块、`/static/*` 安全边界回归与 Node 原生 ESM 前端单测），单遍 `pytest-cov` 语句覆盖率 **`92.15%`**（CI 门禁 `>= 85%`），4 生产树中文注释与 `0 # type: ignore`，离线检索 `fts5_bm25` 回归 **`38/40 (95.0%)`**，主动值班离线评测 **`18/18 (100.0%)`**，由 [scripts/check.py](scripts/check.py) 与 GitHub Actions Linux CI 全量同步守卫。
+- **当前质量基线**：确定性单测全套 **`575 passed`**（含 6 场全链路整车黑盒联合测试、4 条 Playwright 真实浏览器端到端旅程、10 条跨平台一键安装脚本行为校验、7 项系统压测回归、Telegram HTML/UTF-16 模糊分块、`/static/*` 安全边界回归与 Node 原生 ESM 前端单测），单遍 `pytest-cov` 语句覆盖率 **`92.17%`**（CI 门禁 `>= 85%`），4 生产树中文注释与 `0 # type: ignore`，离线检索 `fts5_bm25` 回归 **`38/40 (95.0%)`**，主动值班离线评测 **`18/18 (100.0%)`**，由 [scripts/check.py](scripts/check.py) 与 GitHub Actions Linux CI 全量同步守卫。
 - **评测方法与局限说明**（当前基线见 [docs/dev-log.md](docs/dev-log.md)，历史明细见 [docs/archive/dev-log-history.md](docs/archive/dev-log-history.md)）：
   1. [evals/sample_cases.jsonl](evals/sample_cases.jsonl)（40 题）与 [evals/memory_scenarios.jsonl](evals/memory_scenarios.jsonl)（16 场景）为**仓库内开发回归集**，外部泛化请重点参考公开集。
   2. `LongMemEval_oracle` 为仅含证据会话的官方 Oracle 子集分层抽样（`70/500`，每类 10 题），衡量多轮提炼、更新与时序问答准确率，**非全库噪声检索召回率**。
