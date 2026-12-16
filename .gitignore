@@ -1,6 +1,8 @@
 .env
 config/models.dsl
 config/models.json
+config/tools.local.json
+/plugins_local/
 .venv/
 .uv-cache/
 .pytest_cache/

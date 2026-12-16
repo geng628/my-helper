@@ -1092,6 +1092,24 @@ def check_oss_privacy(
                 )
             )
             continue
+        if rel_parts and rel_parts[0] == "plugins_local":
+            issues.append(
+                CheckIssue(
+                    location=rel,
+                    detail="检测到已跟踪的 plugins_local/ 本地私有热插拔插件文件，可能泄漏私有业务配置或域名",
+                    fix_hint=f"请执行 `git rm --cached {rel}` 移出版本控制并确认 /plugins_local/ 已在 .gitignore 中生效。",
+                )
+            )
+            continue
+        if name_lower == "tools.local.json":
+            issues.append(
+                CheckIssue(
+                    location=rel,
+                    detail="检测到已跟踪的 tools.local.json 本地工具叠加配置文件，可能泄漏私有插件或配置",
+                    fix_hint=f"请执行 `git rm --cached {rel}` 移出版本控制，本地叠加配置仅允许存放在未跟踪路径。",
+                )
+            )
+            continue
         if rel in _FORBIDDEN_TRACKED_FILES:
             issues.append(
                 CheckIssue(

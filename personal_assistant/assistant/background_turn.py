@@ -150,7 +150,7 @@ def build_background_registry(
 ) -> ToolRegistry:
     scoped = ToolRegistry()
     for item in base_registry:
-        if item.name in BLOCKED_BACKGROUND_TOOLS:
+        if item.name in BLOCKED_BACKGROUND_TOOLS or not item.metadata.allow_in_background:
             continue
         scoped.register(item)
     push_tool = build_tool(
@@ -338,7 +338,7 @@ def _make_background_before_tool_call(
 ) -> Callable[[ToolCallContext], BeforeToolCallDecision | None]:
     # 在后台 ReAct 每次工具调用前复核权限与写入路径（复用单源受保护值班路径守卫）
     def _before_tool_call(call_ctx: ToolCallContext) -> BeforeToolCallDecision | None:
-        if call_ctx.tool_name in BLOCKED_BACKGROUND_TOOLS:
+        if call_ctx.tool_name in BLOCKED_BACKGROUND_TOOLS or not call_ctx.metadata.allow_in_background:
             return BeforeToolCallDecision(
                 block=True,
                 reason=f"安全拦截：无人值守后台回合禁止调用工具 `{call_ctx.tool_name}`。",

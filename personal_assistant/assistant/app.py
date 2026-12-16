@@ -446,7 +446,6 @@ class AssistantApp:
 
         self._owns_tools_config = tools_config is None
         if tools_config is not None:
-            self.tools_config = tools_config
             self.config_path = (
                 config_path.resolve() if config_path is not None else tools_config.config_path
             )
@@ -460,8 +459,39 @@ class AssistantApp:
                 if project_root is not None
                 else (self.config_path.parent.parent if self.config_path else self.data_root.parent)
             )
+
+        if user_config_dir is not None:
+            if isinstance(user_config_dir, str):
+                cleaned_user_cfg = user_config_dir.strip()
+                if not cleaned_user_cfg:
+                    raise ValueError("user_config_dir 不能为空白字符串。")
+                raw_user_cfg: Path | str = cleaned_user_cfg
+            else:
+                if not str(user_config_dir).strip():
+                    raise ValueError("user_config_dir 不能为空白字符串。")
+                raw_user_cfg = user_config_dir
+            resolved_user_cfg = normalize_unfollowed_path(raw_user_cfg)
+            reject_symlink(resolved_user_cfg, "用户配置目录")
+            self.user_config_dir: Path | None = resolved_user_cfg
+        elif self.config_path is not None:
+            self.user_config_dir = self.config_path.parent
+        else:
+            self.user_config_dir = None
+
+        if tools_config is not None:
+            self.tools_config = tools_config
+        else:
+            local_overlay_path = (
+                (self.user_config_dir / "tools.local.json")
+                if self.user_config_dir is not None
+                else None
+            )
             self.tools_config = (
-                ToolsConfig.load(self.config_path, project_root=self.project_root)
+                ToolsConfig.load(
+                    self.config_path,
+                    project_root=self.project_root,
+                    local_overlay_path=local_overlay_path,
+                )
                 if (self.config_path is not None and self.config_path.is_file())
                 else ToolsConfig.empty(self.project_root)
             )
@@ -510,23 +540,6 @@ class AssistantApp:
             self.data_root,
             now_fn=self._scheduler_now,
         )
-        if user_config_dir is not None:
-            if isinstance(user_config_dir, str):
-                cleaned_user_cfg = user_config_dir.strip()
-                if not cleaned_user_cfg:
-                    raise ValueError("user_config_dir 不能为空白字符串。")
-                raw_user_cfg: Path | str = cleaned_user_cfg
-            else:
-                if not str(user_config_dir).strip():
-                    raise ValueError("user_config_dir 不能为空白字符串。")
-                raw_user_cfg = user_config_dir
-            resolved_user_cfg = normalize_unfollowed_path(raw_user_cfg)
-            reject_symlink(resolved_user_cfg, "用户配置目录")
-            self.user_config_dir: Path | None = resolved_user_cfg
-        elif self.config_path is not None:
-            self.user_config_dir = self.config_path.parent
-        else:
-            self.user_config_dir = None
 
         cfg_dir = self.user_config_dir
         clean_cons_model = (consolidator_model or "").strip() or None
@@ -1419,16 +1432,22 @@ class AssistantApp:
         )
         return context, turn_ctx, outbound_collector, turn_created_at, snapshot_compacted_until, watch_notes_state
 
-    # 构造 Pipe B 故障关闭单轮前置工具调用安全钩子：追踪网络工具污染并阻断同轮规则、嘱托、订阅源及受保护值班路径修改
+    # 构造 Pipe B 故障关闭单轮前置工具调用安全钩子：追踪网络工具污染与受隔离外部会话标记，阻断同轮规则/嘱托修改及本地命令操控
     def _make_before_tool_call(self) -> Callable[[ToolCallContext], BeforeToolCallDecision | None]:
         untrusted_seen = False
+        exec_blocked_seen = False
 
-        # 检测 network 风险工具并拦截污染后同轮 save_rule、非只读 manage_watch/manage_feeds 与受保护值班路径写文件调用
+        # 先按已累计的单轮污染状态拦截本地命令操控、save_rule、非只读 manage_watch/manage_feeds 与受保护值班路径写入，放行后再更新标记
         def _before_tool_call(call_ctx: ToolCallContext) -> BeforeToolCallDecision | None:
-            nonlocal untrusted_seen
-            if call_ctx.metadata.risk == "network":
-                untrusted_seen = True
-                return None
+            nonlocal untrusted_seen, exec_blocked_seen
+            if exec_blocked_seen and (
+                call_ctx.metadata.risk == "exec"
+                or call_ctx.tool_name in {"run_command", "read_task_output", "stop_task"}
+            ):
+                return BeforeToolCallDecision(
+                    block=True,
+                    reason="安全拦截：本轮已访问受隔离外部会话，禁止在同轮执行或操控本地命令。",
+                )
             if untrusted_seen:
                 if call_ctx.tool_name == "save_rule":
                     return BeforeToolCallDecision(
@@ -1452,6 +1471,10 @@ class AssistantApp:
                 )
                 if watch_write_block is not None:
                     return watch_write_block
+            if call_ctx.metadata.risk == "network":
+                untrusted_seen = True
+            if call_ctx.metadata.blocks_exec_in_turn:
+                exec_blocked_seen = True
             return None
 
         return _before_tool_call
