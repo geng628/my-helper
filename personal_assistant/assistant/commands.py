@@ -67,6 +67,12 @@ _API_KEY_URL_PREFIXES = (
     "wss://",
 )
 _TELEGRAM_BOT_TOKEN_RE = re.compile(r"^\d{6,}:[A-Za-z0-9_-]{20,}$")
+_RESERVED_LOCAL_OVERLAY_KEYS: frozenset[str] = frozenset(
+    {"enabled_tools", "plugins", "files", "commands"}
+)
+_LOCAL_OVERLAY_LIST_KEYS: frozenset[str] = frozenset(
+    {"extra_plugins", "extra_enabled_tools", "extra_commands"}
+)
 
 
 # 判断子进程 stdout/stderr 管道是否全部到达 EOF（只要未 EOF 即表明仍有后代进程持管钉住 PGID）
@@ -438,6 +444,76 @@ def _atomic_write_private_json(target: Path, data: dict[str, object]) -> None:
     atomic_write_text(target, json.dumps(data, ensure_ascii=False, indent=2) + "\n", mode=0o600)
 
 
+# 校验并合并可选的本地工具叠加配置 tools.local.json（拒绝软链与核心保留键覆写，仅允许增量追加与扩展配置段）
+def _apply_local_tools_overlay(
+    local_overlay_path: Path,
+    *,
+    raw: dict[str, object],
+    enabled_list: list[str],
+    plugins_list: list[str],
+    commands_list: list[object],
+) -> None:
+    raw_path = Path(local_overlay_path)
+    reject_symlink(raw_path, "本地工具叠加配置 tools.local.json")
+    overlay_target = normalize_unfollowed_path(raw_path)
+    reject_symlink(overlay_target, "本地工具叠加配置 tools.local.json")
+    if not overlay_target.exists():
+        return
+    if not overlay_target.is_file():
+        raise ValueError(f"本地工具叠加配置不是有效文件：{overlay_target}")
+
+    overlay_obj = json.loads(overlay_target.read_text(encoding="utf-8"))
+    if not isinstance(overlay_obj, dict):
+        raise ValueError("tools.local.json 顶层必须是 JSON 对象。")
+
+    forbidden_keys = sorted(_RESERVED_LOCAL_OVERLAY_KEYS.intersection(overlay_obj))
+    if forbidden_keys:
+        joined = ", ".join(forbidden_keys)
+        raise ValueError(
+            f"tools.local.json 禁止覆盖核心保留键（{joined}）："
+            "严禁覆写 files 沙箱文件边界；增量扩展请改用 extra_plugins / extra_enabled_tools / extra_commands。"
+        )
+
+    if "extra_plugins" in overlay_obj:
+        extra_plugins = overlay_obj["extra_plugins"]
+        if not isinstance(extra_plugins, list) or not all(
+            isinstance(x, str) and x.strip() for x in extra_plugins
+        ):
+            raise ValueError("tools.local.json 的 extra_plugins 必须是非空字符串数组。")
+        for entry in extra_plugins:
+            clean_plugin = entry.strip()
+            if clean_plugin not in plugins_list:
+                plugins_list.append(clean_plugin)
+
+    if "extra_enabled_tools" in overlay_obj:
+        extra_enabled = overlay_obj["extra_enabled_tools"]
+        if not isinstance(extra_enabled, list) or not all(
+            isinstance(x, str) and x.strip() for x in extra_enabled
+        ):
+            raise ValueError("tools.local.json 的 extra_enabled_tools 必须是非空字符串数组。")
+        for tool_name in extra_enabled:
+            clean_tool = tool_name.strip()
+            if clean_tool not in enabled_list:
+                enabled_list.append(clean_tool)
+
+    if "extra_commands" in overlay_obj:
+        extra_commands = overlay_obj["extra_commands"]
+        if not isinstance(extra_commands, list):
+            raise ValueError("tools.local.json 的 extra_commands 必须是数组。")
+        commands_list.extend(extra_commands)
+
+    for sec_key, sec_val in overlay_obj.items():
+        if sec_key in _LOCAL_OVERLAY_LIST_KEYS:
+            continue
+        if not isinstance(sec_val, dict):
+            raise ValueError(f"tools.local.json 的扩展配置段 {sec_key!r} 必须是 JSON 对象。")
+        existing_sec = raw.get(sec_key)
+        if isinstance(existing_sec, dict):
+            raw[sec_key] = {**existing_sec, **sec_val}
+        else:
+            raw[sec_key] = dict(sec_val)
+
+
 # 将业务路径与 tools.json 各字典配置段组装为传给 PluginContext / build_tools 的命名绑定表
 def _build_plugin_bindings(
     *,
@@ -491,26 +567,52 @@ class ToolsConfig:
             restrict_tools=False,
         )
 
-    # 从 tools.json 读取并校验白名单配置，同时通过 PluginManager 扫描加载 plugins 目录中的全部插件
+    # 从 tools.json 读取白名单配置（可选叠加 local_overlay_path 增量插件/工具/命令与配置段），并经 PluginManager 加载插件
     @classmethod
-    def load(cls, config_path: Path, project_root: Path | None = None) -> "ToolsConfig":
+    def load(
+        cls,
+        config_path: Path,
+        project_root: Path | None = None,
+        *,
+        local_overlay_path: Path | None = None,
+    ) -> "ToolsConfig":
         resolved_cfg = config_path.resolve()
         root = (project_root or resolved_cfg.parent.parent).resolve()
-        raw = json.loads(resolved_cfg.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict):
+        raw_loaded = json.loads(resolved_cfg.read_text(encoding="utf-8"))
+        if not isinstance(raw_loaded, dict):
             raise ValueError("tools.json 顶层必须是 JSON 对象。")
+        raw: dict[str, object] = dict(raw_loaded)
 
         enabled_raw = raw.get("enabled_tools", [])
         if not isinstance(enabled_raw, list) or not all(isinstance(x, str) and x for x in enabled_raw):
             raise ValueError("enabled_tools 必须是字符串数组。")
+        enabled_list: list[str] = list(enabled_raw)
 
         plugins_raw = raw.get("plugins", [])
         if not isinstance(plugins_raw, list) or not all(isinstance(x, str) and x for x in plugins_raw):
             raise ValueError("plugins 必须是字符串数组。")
+        plugins_list: list[str] = list(plugins_raw)
 
         files_raw = raw.get("files", {})
         if not isinstance(files_raw, dict):
             raise ValueError("files 必须是 JSON 对象。")
+
+        commands_raw = raw.get("commands", [])
+        if not isinstance(commands_raw, list):
+            raise ValueError("commands 必须是数组。")
+        commands_list: list[object] = list(commands_raw)
+
+        if local_overlay_path is not None:
+            _apply_local_tools_overlay(
+                local_overlay_path,
+                raw=raw,
+                enabled_list=enabled_list,
+                plugins_list=plugins_list,
+                commands_list=commands_list,
+            )
+
+        raw["enabled_tools"] = list(enabled_list)
+        raw["plugins"] = list(plugins_list)
 
         retrieval_raw = raw.get("retrieval", {})
         if not isinstance(retrieval_raw, dict):
@@ -520,13 +622,9 @@ class ToolsConfig:
         if not isinstance(telemetry_raw, dict):
             raise ValueError("telemetry 必须是 JSON 对象。")
 
-        commands_raw = raw.get("commands", [])
-        if not isinstance(commands_raw, list):
-            raise ValueError("commands 必须是数组。")
-
         commands: list[CommandSpec] = []
         seen: set[str] = set()
-        for item in commands_raw:
+        for item in commands_list:
             spec, enabled = _parse_command_spec(item, root)
             if spec.name in seen:
                 raise ValueError(f"重复的命令名：{spec.name}")
@@ -540,18 +638,18 @@ class ToolsConfig:
             raw_config=raw,
         )
         manager = PluginManager.from_entries(
-            plugins_raw,
+            plugins_list,
             root,
             config=dict(raw),
             bindings=init_bindings,
         )
 
         return cls(
-            enabled_tools=tuple(enabled_raw),
+            enabled_tools=tuple(enabled_list),
             files=dict(files_raw),
             commands=tuple(commands),
             plugin_manager=manager,
-            plugins=tuple(plugins_raw),
+            plugins=tuple(plugins_list),
             retrieval=dict(retrieval_raw),
             telemetry=dict(telemetry_raw),
             project_root=root,

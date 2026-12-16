@@ -11,12 +11,14 @@ from typing import Literal, TypeVar
 from personal_assistant.ai.protocol import ToolSchema
 
 
-# 工具治理元数据：记录风险级别（read / write / exec / network）、是否常驻激活（always_on）与是否允许同轮并发只读执行（parallel）
+# 工具治理元数据：记录风险级别（read / write / exec / network）、常驻激活（always_on）、同轮并发（parallel）、同轮禁命令执行（blocks_exec_in_turn）与后台可用性（allow_in_background）
 @dataclass(frozen=True)
 class ToolMetadata:
     risk: str = "read"
     always_on: bool = False
     parallel: bool = False
+    blocks_exec_in_turn: bool = False
+    allow_in_background: bool = True
 
 
 # 工具执行结构化结果：承载模型可读正文、显式错误标志及供 UI/观测消费的附加细节
@@ -149,6 +151,8 @@ def build_tool(
     risk: str = "read",
     always_on: bool = False,
     parallel: bool = False,
+    blocks_exec_in_turn: bool = False,
+    allow_in_background: bool = True,
     label: str = "",
     prepare_arguments: ArgumentPreparer | None = None,
     allow_empty_params: Iterable[str] = (),
@@ -205,7 +209,13 @@ def build_tool(
         handler=fn,
         param_enums=param_enums,
         required=resolved_required,
-        metadata=ToolMetadata(risk=risk, always_on=always_on, parallel=bool(parallel)),
+        metadata=ToolMetadata(
+            risk=risk,
+            always_on=bool(always_on),
+            parallel=bool(parallel),
+            blocks_exec_in_turn=bool(blocks_exec_in_turn),
+            allow_in_background=bool(allow_in_background),
+        ),
         bound_kwargs=bound_context,
         accepted_context_keys=accepted_keys,
         label=label,
@@ -258,6 +268,8 @@ def tool(
     risk: str = "read",
     always_on: bool = False,
     parallel: bool = False,
+    blocks_exec_in_turn: bool = False,
+    allow_in_background: bool = True,
     label: str = "",
     prepare_arguments: ArgumentPreparer | None = None,
     allow_empty_params: Iterable[str] = (),
@@ -274,6 +286,8 @@ def tool(
             risk=risk,
             always_on=always_on,
             parallel=parallel,
+            blocks_exec_in_turn=blocks_exec_in_turn,
+            allow_in_background=allow_in_background,
             label=label,
             prepare_arguments=prepare_arguments,
             allow_empty_params=allow_empty_params,
