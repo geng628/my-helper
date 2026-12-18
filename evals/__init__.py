@@ -2,6 +2,12 @@
 from evals.agent_eval import evaluate_agent
 from evals.cli import main
 from evals.common import current_git_commit, load_cases, safe_write_report
+from evals.harness_eval import (
+    HarnessScenario,
+    build_harness_scenarios,
+    evaluate_harness,
+    evaluate_harness_async,
+)
 from evals.memory_eval import evaluate_memory, judge_answer, load_scenarios
 from evals.proactive_eval import (
     ProactiveScenario,
@@ -28,17 +34,21 @@ from evals.system_bench import (
 )
 
 __all__ = [
+    "HarnessScenario",
     "ProactiveScenario",
     "benchmark_async_kernel",
     "benchmark_kv_prefix_ablation",
     "benchmark_retrieval_scaling",
     "benchmark_telegram_formatter",
+    "build_harness_scenarios",
     "build_proactive_scenarios",
     "convert_locomo_for_memory",
     "convert_longmemeval_dataset",
     "convert_longmemeval_item",
     "current_git_commit",
     "evaluate_agent",
+    "evaluate_harness",
+    "evaluate_harness_async",
     "evaluate_memory",
     "evaluate_proactive",
     "evaluate_proactive_async",

@@ -2422,6 +2422,14 @@ def run_checks(
                 )
             )
             results.append(CheckResult(name="离线检索基准 fts5_bm25 (>= 90%)", ok=True, summary="--quick 已跳过", skipped=True))
+            results.append(
+                CheckResult(
+                    name="离线 Harness 护栏与上下文韧性评测 (100%)",
+                    ok=True,
+                    summary="--quick 已跳过",
+                    skipped=True,
+                )
+            )
         else:
             results.append(
                 _run_subprocess_gate(
@@ -2461,6 +2469,24 @@ def run_checks(
                     ],
                     repo_root=repo_root,
                     fix_hint="请运行 `uv run python -m evals --mode search --retriever fts5_bm25` 排查检索退步原因。",
+                    summary_parser=_summarize_evals_output,
+                )
+            )
+            results.append(
+                _run_subprocess_gate(
+                    name="离线 Harness 护栏与上下文韧性评测 (100%)",
+                    cmd=[
+                        sys.executable,
+                        "-m",
+                        "evals",
+                        "--mode",
+                        "harness",
+                        "--offline",
+                        "--fail-under",
+                        "1.0",
+                    ],
+                    repo_root=repo_root,
+                    fix_hint="请运行 `uv run python -m evals --mode harness --offline --fail-under 1.0` 排查失败的护栏或上下文韧性场景。",
                     summary_parser=_summarize_evals_output,
                 )
             )

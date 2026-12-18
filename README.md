@@ -136,7 +136,7 @@ model claude_deep {
 ### 离线演示与评测命令
 
 ```bash
-# 一键全量确定性体检（单遍 pytest-cov >=85% + 离线检索 >=90% + 静态/配置/断链/安全门禁）
+# 一键全量确定性体检（单遍 pytest-cov >=85% + 离线检索 >=90% + Harness 护栏 100% + 静态/配置/断链/安全门禁）
 uv run python scripts/check.py
 
 # 零配置离线 ReAct 演示（无需 API Key）
@@ -150,6 +150,9 @@ uv run python -m evals --mode search --retriever fts5_bm25 --fail-under 0.90
 
 # 主动值班行为离线评测（18 题：9 主动召回 + 9 克制与防注入，零 API 调用）
 uv run python -m evals --mode proactive --offline
+
+# Harness 护栏与上下文韧性离线评测（4 大类 × 4 题 = 16 场景，零 API 调用）
+uv run python -m evals --mode harness --offline --fail-under 1.0
 
 # 系统工程与检索扩展量化压测（加 --live-kv-ablation 同步跑实模 KV 前缀冻结消融）
 uv run python -m evals --mode bench --output /tmp/bench-report.json
@@ -165,7 +168,7 @@ uv run python -m evals --mode memory --model deepseek --workers 3 --output /tmp/
 
 ## 测试基线与评测结果
 
-- **当前质量基线**：确定性单测全套 **`578 passed`**（含 6 场全链路整车黑盒联合测试、4 条 Playwright 真实浏览器端到端旅程、10 条跨平台一键安装脚本行为校验、7 项系统压测回归、Telegram HTML/UTF-16 模糊分块、`/static/*` 安全边界回归与 Node 原生 ESM 前端单测），单遍 `pytest-cov` 语句覆盖率 **`92.15%`**（CI 门禁 `>= 85%`），4 生产树中文注释与 `0 # type: ignore`，离线检索 `fts5_bm25` 回归 **`38/40 (95.0%)`**，主动值班离线评测 **`18/18 (100.0%)`**，由 [scripts/check.py](scripts/check.py) 与 GitHub Actions Linux CI 全量同步守卫。
+- **当前质量基线**：确定性单测全套 **`579 passed`**（含 6 场全链路整车黑盒联合测试、4 条 Playwright 真实浏览器端到端旅程、10 条跨平台一键安装脚本行为校验、7 项系统压测回归、Telegram HTML/UTF-16 模糊分块、`/static/*` 安全边界回归与 Node 原生 ESM 前端单测），单遍 `pytest-cov` 语句覆盖率 **`92.23%`**（CI 门禁 `>= 85%`），4 生产树中文注释与 `0 # type: ignore`，离线检索 `fts5_bm25` 回归 **`38/40 (95.0%)`**，主动值班离线评测 **`18/18 (100.0%)`**，Harness 护栏与上下文韧性离线评测 **`16/16 (100.0%)`**，由 [scripts/check.py](scripts/check.py) 与 GitHub Actions Linux CI 全量同步守卫。
 - **评测方法与局限说明**（当前基线见 [docs/dev-log.md](docs/dev-log.md)，历史明细见 [docs/archive/dev-log-history.md](docs/archive/dev-log-history.md)）：
   1. [evals/sample_cases.jsonl](evals/sample_cases.jsonl)（40 题）与 [evals/memory_scenarios.jsonl](evals/memory_scenarios.jsonl)（16 场景）为**仓库内开发回归集**，外部泛化请重点参考公开集。
   2. `LongMemEval_oracle` 为仅含证据会话的官方 Oracle 子集分层抽样（`70/500`，每类 10 题），衡量多轮提炼、更新与时序问答准确率，**非全库噪声检索召回率**。
@@ -178,6 +181,7 @@ uv run python -m evals --mode memory --model deepseek --workers 3 --output /tmp/
 | --- | --- | --- | --- |
 | [evals/sample_cases.jsonl](evals/sample_cases.jsonl) | 仓内离线检索（40 题） | `fts5_bm25` **`38/40`（`95.0%`）**，MRR `0.931` | `linear` 基线 `32/40`（`80.0%`）；负例干净度 `100%` |
 | `evals --mode proactive --offline` | 主动值班离线评测（18 题） | **`18/18`（`100.0%`）** | 9 题主动召回 `100%` + 9 题静默克制与防注入 `100%` |
+| `evals --mode harness --offline` | Harness 护栏与上下文韧性（16 场景） | **`16/16`（`100.0%`）** | 4 类×4 题：提示词注入/SSRF、权限与 Inode 隔离、上下文折叠/降级与 KV 冻结、错误自愈与取消脱敏 |
 | `LoCoMo Search`（ACL 2024） | 公开多对话检索（200 题 / 272 篇） | `fts5_bm25` **`121/200`（`60.5%`）**，Recall **`73.8%`**，MRR `0.690` | 经文档级+行级两层融合与单文件多段合并从 `52.5%` 提升 **+8.0 pp**（较 `linear` `28.5%` **+32.0 pp**）；`single-hop` / `temporal` 均达 **`94%`**，零词面重合多跳仍受词法上限约束 |
 | [evals/memory_scenarios.jsonl](evals/memory_scenarios.jsonl) | 仓内实模记忆（16 场景，`v2-neutral`） | 历史 `1b421d2` **`15/16`（`93.8%`）**；最新 `ca7fbd1` 严格文件断言 **`13/16`（`81.3%`）** | `ca7fbd1` 16/16 语义答对、142 次调用服务端缓存命中 `77.3%`（前缀复用 `93.4%`）；其中 2 例因 [ADR 0004](docs/decisions/0004-single-mode-sandbox-shell.md) 放开完整 Bash 后模型绕过 `edit_file` 直写 `projects.md` 保留旧串所致 |
 | `LoCoMo Memory`（`conv-26`） | 公开 19 会话长对话（100 QA，`v2-neutral`） | **`80/100`（`80.0%`）**，CI `[71.1%, 86.7%]` | 去泄漏后较旧 `v1` Judge（`84/100`）回落 4 题 |
@@ -214,7 +218,7 @@ my_helper_v2/
 ├── plugins/                   # 可插拔工具（plugins/tools/*.py）、FTS5 检索、DSL 编译与遥测插件
 ├── scripts/                   # 一键体检（check.py）、离线演示（demo.py）、零构建网页端（web_chat.py / web_ui/）、Telegram 守护（telegram_bot.py）与覆盖率脚本
 ├── deploy/                    # Linux systemd 托管服务模板（my-helper-telegram.service）
-├── evals/                     # 顶层离线与实模评测套件（search / agent / memory / proactive / bench / download）
+├── evals/                     # 顶层离线与实模评测套件（search / agent / memory / proactive / harness / bench / download）
 ├── tests/                     # 确定性单测、离线端到端用户旅程、Playwright 真实浏览器 E2E、Node 原生 ESM 单测、安装脚本校验与架构守卫
 ├── docs/
 │   ├── non-goals.md           # 产品定位与“明确不做”清单（防止演进失控膨胀）
