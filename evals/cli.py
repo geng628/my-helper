@@ -14,6 +14,7 @@ from personal_assistant.shared.primitives import REPO_ROOT, load_dotenv
 from personal_assistant.assistant.memory import MemoryStore
 from evals.agent_eval import evaluate_agent
 from evals.common import load_cases, resolve_eval_paths, safe_write_report
+from evals.harness_eval import evaluate_harness
 from evals.memory_eval import evaluate_memory, load_scenarios
 from evals.proactive_eval import evaluate_proactive
 from evals.public_benchmarks import prepare_public_datasets
@@ -121,11 +122,11 @@ def _resolve_bench_locomo_paths(
 def main(argv: list[str] | None = None) -> int:
     load_dotenv()
     parser = argparse.ArgumentParser(
-        description="My Helper 评测运行器（search 离线检索 / agent 单轮 / memory 多轮记忆 / proactive 主动行为 / download 下载公开基准 / bench 系统量化基准）"
+        description="My Helper 评测运行器（search 离线检索 / agent 单轮 / memory 多轮记忆 / proactive 主动行为 / harness 护栏与上下文韧性 / download 下载公开基准 / bench 系统量化基准）"
     )
     parser.add_argument(
         "--mode",
-        choices=["search", "agent", "memory", "proactive", "download", "bench"],
+        choices=["search", "agent", "memory", "proactive", "harness", "download", "bench"],
         default="search",
     )
     parser.add_argument("--data-dir", default="evals/sample_data", help="评测数据目录（含 memory/、workspace/）")
@@ -140,7 +141,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--category", default=None, help="仅运行指定 category 分类的案例/场景")
     parser.add_argument("--max-cases", type=int, default=None, help="最多运行的案例/场景条数（便于抽样快测）")
     parser.add_argument("--no-judge", action="store_true", help="memory 模式关闭 LLM-as-a-Judge，改用离线词面兜底评分")
-    parser.add_argument("--offline", action="store_true", help="proactive 模式启用零网络离线确定性评测（不调用真实模型）")
+    parser.add_argument("--offline", action="store_true", help="proactive/harness 模式启用零网络离线确定性评测（不调用真实模型）")
     parser.add_argument("--model", default=None, help="agent/memory/proactive 模式指定待测模型（models.dsl 档案名、预设名如 reasoner 或模型 ID）")
     parser.add_argument("--watch-model", default=None, help="proactive 模式指定值班模型（缺省按 models.dsl 的 watch 角色或复用待测模型）")
     parser.add_argument("--consolidator-model", default=None, help="memory 模式指定后台沉淀专用模型（缺省按 models.dsl 的 consolidator 或复用待测模型）")
@@ -148,7 +149,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--workers", type=int, default=1, help="memory 模式并发场景数（默认 1 串行；>1 并发执行各独立场景）")
     parser.add_argument("--config", default=None, help="tools.json 路径（默认 config/tools.json）")
     parser.add_argument("--output", default=None, help="保存完整 JSON 评测报告的路径")
-    parser.add_argument("--fail-under", type=float, default=None, help="search/memory/proactive 模式最低通过率阈值（0.0~1.0），低于则返回退出码 1")
+    parser.add_argument("--fail-under", type=float, default=None, help="search/memory/proactive/harness 模式最低通过率阈值（0.0~1.0），低于则返回退出码 1")
     # 以下参数专用于 --mode download 下载并转换公开学术基准（默认落盘到 evals/public）
     parser.add_argument("--dataset", choices=["longmemeval", "locomo", "all"], default="all", help="download 模式目标公开集")
     parser.add_argument("--out-dir", default="evals/public", help="download 模式输出目录（默认 evals/public，已由 .gitignore 忽略）")
@@ -269,6 +270,14 @@ def main(argv: list[str] | None = None) -> int:
                 kv_llm=kv_llm,
                 kv_turns=args.kv_turns,
                 kv_live=bool(args.live_kv_ablation),
+                config_path=cfg_path,
+                tools_config=loaded_cfg,
+            )
+        elif args.mode == "harness":
+            _, loaded_cfg = _load_tools_config(cfg_path)
+            report = evaluate_harness(
+                category=args.category,
+                max_cases=args.max_cases,
                 config_path=cfg_path,
                 tools_config=loaded_cfg,
             )
@@ -398,7 +407,7 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 1
-    if args.fail_under is not None and args.mode in {"search", "memory", "proactive"}:
+    if args.fail_under is not None and args.mode in {"search", "memory", "proactive", "harness"}:
         summary_obj = report.get("summary")
         pass_rate = summary_obj.get("pass_rate") if isinstance(summary_obj, dict) else None
         if not isinstance(pass_rate, (int, float)) or float(pass_rate) < args.fail_under:
