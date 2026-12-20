@@ -14,6 +14,8 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from personal_assistant.assistant.app import AssistantApp, build_app
+from personal_assistant.assistant.channels.feishu import FeishuChannel
+from personal_assistant.assistant.channels.feishu_config import load_feishu_config
 from personal_assistant.assistant.channels.telegram import TelegramChannel
 from personal_assistant.assistant.channels.telegram_config import load_telegram_config
 from personal_assistant.assistant.channels.web import WebChannel
@@ -37,6 +39,11 @@ from personal_assistant.shared.primitives import load_dotenv, require_positive_i
 # 按需装配真实单循环 TelegramChannel（自动读取并容错磁盘 telegram.json）
 def _build_telegram_channel(app: AssistantApp) -> TelegramChannel:
     return TelegramChannel.from_app(app)
+
+
+# 按需装配真实单循环 FeishuChannel（自动读取并容错磁盘 feishu.json）
+def _build_feishu_channel(app: AssistantApp) -> FeishuChannel:
+    return FeishuChannel.from_app(app)
 
 
 # 构造统一命令行参数解析器（完整兼容 Dockerfile ENTRYPOINT、--login-url、--allow-remote 与 --no-open）
@@ -68,7 +75,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--enable-proactive",
         action="store_true",
-        help="同时托管定时调度、值班巡检与可选 Telegram 双向通道（未配置时安全空闲待命）",
+        help="同时托管定时调度、值班巡检与可选 Telegram/飞书双向通道（未配置时安全空闲待命）",
     )
     parser.add_argument(
         "--login-url",
@@ -102,13 +109,20 @@ async def _serve_async(
     )
     app = await built if inspect.isawaitable(built) else built
     tg_channel = _build_telegram_channel(app) if args.enable_proactive else None
+    feishu_channel = _build_feishu_channel(app) if args.enable_proactive else None
     tg_cfg = tg_channel.config if tg_channel is not None else None
+    fs_cfg = feishu_channel.config if feishu_channel is not None else None
+    proactive_cfg = (
+        tg_cfg
+        if (tg_cfg is not None and tg_cfg.enabled)
+        else (fs_cfg if (fs_cfg is not None and fs_cfg.enabled) else (tg_cfg or fs_cfg))
+    )
     watch_policy = (
         WatchmanPolicy(
-            max_wakes_per_day=tg_cfg.watch_max_wakes,
-            daily_review_time=tg_cfg.daily_review_time,
+            max_wakes_per_day=proactive_cfg.watch_max_wakes,
+            daily_review_time=proactive_cfg.daily_review_time,
         )
-        if tg_cfg is not None
+        if proactive_cfg is not None
         else None
     )
     # 从持久化用户配置目录按需读取最新值班策略字典，供 ConfigReloadRequested(scope="watch") 真热重载使用
@@ -116,29 +130,37 @@ async def _serve_async(
         cfg_dir = app.user_config_dir
         if cfg_dir is None:
             return None
-        loaded = load_telegram_config(cfg_dir / "telegram.json")
-        if loaded is None:
-            return None
-        return {
-            "watch_interval": loaded.watch_interval,
-            "daily_review_time": loaded.daily_review_time,
-            "watch_max_wakes": loaded.watch_max_wakes,
-            "enable_watch_probes": loaded.enable_watch_probes,
-        }
+        loaded_tg = load_telegram_config(cfg_dir / "telegram.json")
+        if loaded_tg is not None and loaded_tg.enabled:
+            return {
+                "watch_interval": loaded_tg.watch_interval,
+                "daily_review_time": loaded_tg.daily_review_time,
+                "watch_max_wakes": loaded_tg.watch_max_wakes,
+                "enable_watch_probes": loaded_tg.enable_watch_probes,
+            }
+        loaded_fs = load_feishu_config(cfg_dir / "feishu.json")
+        if loaded_fs is not None and loaded_fs.enabled:
+            return {
+                "watch_interval": loaded_fs.watch_interval,
+                "daily_review_time": loaded_fs.daily_review_time,
+                "watch_max_wakes": loaded_fs.watch_max_wakes,
+                "enable_watch_probes": loaded_fs.enable_watch_probes,
+            }
+        return None
 
     runtime = AssistantRuntime(
         app,
         scheduler_interval=(
-            tg_cfg.scheduler_interval if tg_cfg is not None else DEFAULT_SCHEDULER_INTERVAL_SECONDS
+            proactive_cfg.scheduler_interval if proactive_cfg is not None else DEFAULT_SCHEDULER_INTERVAL_SECONDS
         ),
         watch_interval=(
-            tg_cfg.watch_interval if tg_cfg is not None else DEFAULT_WATCH_INTERVAL_SECONDS
+            proactive_cfg.watch_interval if proactive_cfg is not None else DEFAULT_WATCH_INTERVAL_SECONDS
         ),
         watch_policy=watch_policy,
-        enable_watch_probes=bool(tg_cfg.enable_watch_probes) if tg_cfg is not None else False,
+        enable_watch_probes=bool(proactive_cfg.enable_watch_probes) if proactive_cfg is not None else False,
         watch_config_loader=_load_watch_config if args.enable_proactive else None,
         start_scheduler=bool(args.enable_proactive),
-        start_watchman=bool(args.enable_proactive) and (tg_cfg is None or tg_cfg.watch_interval > 0.0),
+        start_watchman=bool(args.enable_proactive) and (proactive_cfg is None or proactive_cfg.watch_interval > 0.0),
     )
     auth_store = WebAuthStore(app.data_root, ticket_ttl_seconds=ticket_ttl) if args.require_auth else None
     web_channel = WebChannel(
@@ -153,6 +175,8 @@ async def _serve_async(
     runtime.register_channel(web_channel)
     if tg_channel is not None:
         runtime.register_channel(tg_channel)
+    if feishu_channel is not None:
+        runtime.register_channel(feishu_channel)
 
     try:
         await runtime.start(install_signals=True)

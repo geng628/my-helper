@@ -15,7 +15,7 @@ My Helper v2 是一个**单人自托管、轻量精简**的 Python 3.12+ 本地�
 | **多 Agent 编排网或双层插队编码代理** | Layer 2 刻意保持单层 ReAct 循环；多 Agent 状态机与长程抢占队列属于 IDE/编码代理赛道，会破坏个人伴读主路径的简洁可控与可预测性。 |
 | **内置插件市场、远程热拉代码或 LLM 自改源码** | 严禁运行期动态下载未审代码或允许 LLM 写入 `personal_assistant/` 与 `plugins/`，防止提示词注入升级为供应链/自我污染失控；扩展必须经代码评审显式合入。 |
 | **前端构建链与外部 CDN 依赖** | 网页端坚持零构建、零外部 CDN 的原生静态目录（`scripts/web_ui/`：CSS + ES Modules，见 [ADR 0005](decisions/0005-zero-build-modular-web-ui.md)），不引入 npm/React/Vite/Tailwind，降低审计与 XSS 暴露面。 |
-| **全通道 IM 大一统网关与托管云同步** | 仅维护本机 CLI、离线 Web 与单人 Telegram 双向守护；数据与 `0600` 密钥始终留在本地 `data/` 或 Docker 命名卷，跨机备份由用户自行用文件同步或加密备份解决。 |
+| **全通道 IM 大一统网关与托管云同步** | 仅维护本机 CLI、离线 Web、Telegram 与飞书长连接（见 [ADR 0006](decisions/0006-feishu-long-connection-channel.md)）单人守护；数据与 `0600` 密钥留在本地 `data/`，跨机备份由用户自行处理。 |
 | **在应用层维护命令白名单替代内核沙箱** | 淘汰脆弱的 `host-readonly` 参数白名单，统一单轨完整沙箱 Shell 并由只读内核 Docker 容器承担真实隔离（见 [ADR 0004](decisions/0004-single-mode-sandbox-shell.md)）。 |
 
 ## 需求准入自检
