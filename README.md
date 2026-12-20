@@ -101,7 +101,7 @@ uv run python -m personal_assistant setup && uv run python -m personal_assistant
 - **透明 Markdown 长期记忆与主动值班**
   长期记忆以纯文本存放在 `data/memory/`，随时可用任意编辑器直接查看或修改；空闲时自动沉淀新事实、更新冲突条目并归档过期日程，配合零依赖 SQLite FTS5 双语两层融合检索按需召回。主动值班工作区位于 `data/workspace/watch/`（`WATCH.md` 嘱托、`inbox.md` 待看、`notes.md` 便签、RSS/Atom 订阅与受控脚本探针），默认每日最多主动唤醒 5 次、23:00–08:00 静默时段自动转待看、每日 21:30 自动晚间复盘；纯网页用户无需配置 Telegram 也可独立保存并热重载值班策略。
 - **24 个开箱即用工具与 Telegram 双向守护**
-  [config/tools.json](config/tools.json) 默认启用 24 个工具与 2 个只读快捷命令，覆盖文件检索与精确局部编辑（`edit_file`）、向用户回传工作区文件（`send_file`）、长期记忆、持久化定时任务、值班管理、单轨沙箱 Shell 与后台长任务（`run_command`/`read_task_output`/`stop_task`）、联网搜索抓取、间隔复习卡片与跨会话历史检索。CLI、Web 与 Telegram 运行在同一单线程全异步事件微内核上，支持 Telegram 富文本分块、图片/文档双向收发与全端点跨通道隐私脱敏；Linux 常驻亦提供 [deploy/my-helper-telegram.service](deploy/my-helper-telegram.service)。
+  [config/tools.json](config/tools.json) 默认启用 24 个工具与 2 个只读快捷命令，覆盖文件检索与精确局部编辑（`edit_file`）、向用户回传工作区文件（`send_file`）、长期记忆、持久化定时任务、值班管理、单轨沙箱 Shell 与后台长任务（`run_command`/`read_task_output`/`stop_task`）、联网搜索抓取、间隔复习卡片与跨会话历史检索。CLI、Web、Telegram 与飞书长连接（零重型 SDK、免公网 IP，见 [ADR 0006](docs/decisions/0006-feishu-long-connection-channel.md)）运行在同一单线程全异步事件微内核上，支持富文本分块、图片/文档双向收发与跨通道隐私脱敏；Linux 常驻亦提供 [deploy/my-helper-telegram.service](deploy/my-helper-telegram.service) 与 [scripts/feishu_bot.py](scripts/feishu_bot.py)。
 - **默认开启的纵深安全与只读 Docker 沙箱**
   应用层文件写入严格限定在 `data/workspace/` 且改前自动备份；联网工具通过 DNS Pinning 防 SSRF 并在同轮联网后锁死全局规则写入；密钥以 `0600` 存放在 `data/config/` 并屏蔽于沙箱与 Git；网页端采用一次性 SHA-256 登录票据与 `HttpOnly; SameSite=Lax` Cookie 会话；[Dockerfile](Dockerfile) 与 [compose.yaml](compose.yaml) 默认落实非 root、`read_only: true`、`cap_drop: [ALL]`、`noexec /tmp` 与仅监听 `127.0.0.1` 的只读内核硬隔离（见 [ADR 0004](docs/decisions/0004-single-mode-sandbox-shell.md)）。
 
@@ -168,7 +168,7 @@ uv run python -m evals --mode memory --model deepseek --workers 3 --output /tmp/
 
 ## 测试基线与评测结果
 
-- **当前质量基线**：确定性单测全套 **`579 passed`**（含 6 场全链路整车黑盒联合测试、4 条 Playwright 真实浏览器端到端旅程、10 条跨平台一键安装脚本行为校验、7 项系统压测回归、Telegram HTML/UTF-16 模糊分块、`/static/*` 安全边界回归与 Node 原生 ESM 前端单测），单遍 `pytest-cov` 语句覆盖率 **`92.23%`**（CI 门禁 `>= 85%`），4 生产树中文注释与 `0 # type: ignore`，离线检索 `fts5_bm25` 回归 **`38/40 (95.0%)`**，主动值班离线评测 **`18/18 (100.0%)`**，Harness 护栏与上下文韧性离线评测 **`16/16 (100.0%)`**，由 [scripts/check.py](scripts/check.py) 与 GitHub Actions Linux CI 全量同步守卫。
+- **当前质量基线**：确定性单测全套 **`585 passed`**（含 6 场全链路整车黑盒联合测试、4 条 Playwright 真实浏览器端到端旅程、10 条跨平台一键安装脚本行为校验、7 项系统压测回归、Telegram HTML/UTF-16 模糊分块、`/static/*` 安全边界回归与 Node 原生 ESM 前端单测），单遍 `pytest-cov` 语句覆盖率 **`91.43%`**（CI 门禁 `>= 85%`），4 生产树中文注释与 `0 # type: ignore`，离线检索 `fts5_bm25` 回归 **`38/40 (95.0%)`**，主动值班离线评测 **`18/18 (100.0%)`**，Harness 护栏与上下文韧性离线评测 **`16/16 (100.0%)`**，由 [scripts/check.py](scripts/check.py) 与 GitHub Actions Linux CI 全量同步守卫。
 - **评测方法与局限说明**（当前基线见 [docs/dev-log.md](docs/dev-log.md)，历史明细见 [docs/archive/dev-log-history.md](docs/archive/dev-log-history.md)）：
   1. [evals/sample_cases.jsonl](evals/sample_cases.jsonl)（40 题）与 [evals/memory_scenarios.jsonl](evals/memory_scenarios.jsonl)（16 场景）为**仓库内开发回归集**，外部泛化请重点参考公开集。
   2. `LongMemEval_oracle` 为仅含证据会话的官方 Oracle 子集分层抽样（`70/500`，每类 10 题），衡量多轮提炼、更新与时序问答准确率，**非全库噪声检索召回率**。

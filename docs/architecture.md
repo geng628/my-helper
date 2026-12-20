@@ -11,7 +11,7 @@ My Helper v2 遵循 [ADR 0003](decisions/0003-single-thread-async-event-driven-a
 
 ```mermaid
 flowchart TD
-    Entry["接入层: CLIChannel / WebChannel(Starlette+Uvicorn) / TelegramChannel"] --> L3
+    Entry["接入层: CLI / Web / Telegram / 飞书长连接"] --> L3
     subgraph L3["Layer 3: personal_assistant/assistant/（单线程事件驱动个人助手层）"]
         App["AssistantRuntime + EventBus + ChannelRegistry + SessionMailbox"]
         Ctx["AssistantApp + ContextAssembler + TurnContextProjector"]
@@ -86,7 +86,7 @@ flowchart TD
 - **顺序无关不变量**：`[compact → consolidate]` 与 `[consolidate → compact]` 严格等价。
 
 ### 4. 主动值班、多通道自注册与单线程事件驱动内核
-- `CLIChannel`、`WebChannel`（Starlette + 裸 Uvicorn + `/api/events` 实时 SSE + 零死锁停机）与 `TelegramChannel`（纯异步 `httpx` 长轮询与指数退避重连）共享唯一单线程 `asyncio` 主循环上的 `AssistantRuntime`、`EventBus`、`SessionMailbox` 与自注册 `ChannelRegistry`（零核心通道路由硬编码、零内部线程锁与停机死锁，新增通道 0 改动核心代码）。
+- `CLIChannel`、`WebChannel`（Starlette+Uvicorn+SSE）、`TelegramChannel` 与零 SDK `FeishuChannel`（WebSocket `pbbp2` 长连接，[ADR 0006](decisions/0006-feishu-long-connection-channel.md)）共享唯一 `asyncio` 循环上的 `AssistantRuntime`、`EventBus`、`SessionMailbox` 与自注册 `ChannelRegistry`（零核心硬编码，新增通道 0 改动核心）。
 - **事件驱动三红线（ADR 0003）**：① **双通道物理隔离**——`EventBus` 仅做消息路由与只读广播（fail-open、慢订阅者丢旧保新、异常隔离），安全钩子（`before_tool_call`/`after_tool_call`/Pipe B 入站鉴权/HTTP 鉴权与跨源边界）走独立门禁（同步等待、异常一律 fail-closed）；② **轻主循环 + 受控重体力隔离 + 同会话排队**——网络/路由/调度/子进程全走单线程主循环，重索引检索交受控后台执行器隔离防冻主循环，同会话经 `SessionMailbox` 串行、跨会话并发互不阻塞；③ **单次 DNS 钉死**——`PinnedSSRFBackend` 仅解析校验一次公网 IP 即直连并保留逻辑 Host/SNI，绝不二次解析。
 - 后台定时（`SchedulerService`）与值班（`WatchmanService`）均与主对话隔离：无人值守回合禁止写规则/长期记忆/值班配置与 Shell 工具，仅经 `push_message` 先送达后投影；值班员 `tools=()` 严格只读，对不可信事件消毒并受静默时段与每日唤醒上限硬门禁约束。
 

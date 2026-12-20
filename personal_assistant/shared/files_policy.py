@@ -15,6 +15,7 @@ DEFAULT_REJECT_SEGMENTS = (
     "models.dsl",
     "models.json",
     "telegram.json",
+    "feishu.json",
     "web_auth.token",
     "web_tickets.json",
 )
