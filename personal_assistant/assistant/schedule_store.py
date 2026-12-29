@@ -18,11 +18,11 @@ from personal_assistant.shared.primitives import (
     require_positive_int,
 )
 
-JobKind = Literal["notify", "run"]
+JobKind = Literal["notify", "run", "brief"]
 ScheduleType = Literal["once", "daily", "weekly", "interval"]
 JobStatus = Literal["active", "completed", "cancelled"]
 
-VALID_JOB_KINDS = frozenset({"notify", "run"})
+VALID_JOB_KINDS = frozenset({"notify", "run", "brief"})
 VALID_SCHEDULE_TYPES = frozenset({"once", "daily", "weekly", "interval"})
 VALID_JOB_STATUSES = frozenset({"active", "completed", "cancelled"})
 MIN_INTERVAL_MINUTES = 5
@@ -167,6 +167,8 @@ def _narrow_job_kind(val: str) -> JobKind:
         return "notify"
     if val == "run":
         return "run"
+    if val == "brief":
+        return "brief"
     raise ValueError(f"非法 kind={val!r}，仅允许 {sorted(VALID_JOB_KINDS)}。")
 
 
@@ -259,6 +261,16 @@ def normalize_schedule_spec(schedule_type: str, spec: str, *, now: datetime) -> 
     return canonical, compute_next_run_at("interval", canonical, after=ref)
 
 
+# 约束新建及重启加载两条路径，防止异常周期造成频繁联网
+def _validate_brief(schedule_type: str, spec: str, payload: str) -> None:
+    hour, _, _ = _parse_hhmm(spec)
+    if schedule_type != "daily" or not 8 <= hour < 12:
+        raise ValueError("早报时间须为北京时间每天 08:00 至 11:59。")
+    topics = payload.split(",")
+    if len(topics) > 3 or any(not 1 <= len(t.strip()) <= 60 or not t.isprintable() for t in topics):
+        raise ValueError("请用逗号分隔 1 至 3 个公开主题，每个最多 60 字。")
+
+
 # 将一组定时任务格式化为清晰可读的中文列表（供 list_jobs 工具与 Telegram /jobs 命令共用）
 def format_jobs_list(jobs: list[ScheduledJob], *, include_inactive: bool = False) -> str:
     filtered = list(jobs) if include_inactive else [j for j in jobs if j.status == "active"]
@@ -266,7 +278,7 @@ def format_jobs_list(jobs: list[ScheduledJob], *, include_inactive: bool = False
         return "当前没有生效中的定时任务。" if not include_inactive else "暂无任何定时任务记录。"
     lines: list[str] = []
     for job in sorted(filtered, key=lambda j: (j.status != "active", j.next_run_at, j.job_id)):
-        kind_label = "提醒(notify)" if job.kind == "notify" else "后台任务(run)"
+        kind_label = {"notify": "提醒(notify)", "run": "后台任务(run)", "brief": "个性化早报"}[job.kind]
         status_tag = "" if job.status == "active" else f" [{job.status}]"
         preview = " ".join(job.payload.split())
         if len(preview) > 80:
@@ -332,6 +344,8 @@ class ScheduleStore:
                 if fired_at_raw
                 else ""
             )
+            if typed_kind == "brief":
+                _validate_brief(typed_stype, spec_raw, payload)
             if typed_stype == "once":
                 canonical_spec = parse_shanghai_datetime(spec_raw, field_name="spec").isoformat()
             elif typed_stype == "daily":
@@ -458,6 +472,16 @@ class ScheduleStore:
         ref_now = to_shanghai_datetime(now if now is not None else self._now_fn())
         canonical_spec, next_dt = normalize_schedule_spec(clean_type, spec, now=ref_now)
 
+        if clean_kind == "brief":
+            _validate_brief(clean_type, canonical_spec, clean_payload)
+            for old in self.list_jobs(chat_id=clean_chat, active_only=True):
+                if old.kind == "brief":
+                    if (old.spec, old.payload) == (canonical_spec, clean_payload):
+                        return old
+                    # 一次提交更新偏好，避免先取消再创建时写失败丢失订阅
+                    return self._update_job(old.job_id, lambda j: replace(
+                        j, spec=canonical_spec, payload=clean_payload, next_run_at=next_dt.isoformat(), last_error="",
+                    ))
         if sum(1 for j in self._jobs if j.status == "active") >= self._max_active_jobs:
             raise ValueError(f"活跃定时任务数量已达上限（{self._max_active_jobs}），请先取消过期或无用任务。")
         existing_ids = {j.job_id for j in self._jobs}
@@ -518,7 +542,7 @@ class ScheduleStore:
 
         return self._update_job(job_id, _mark)
 
-    # 记录最近一次触发失败的脱敏错误原因（绝不推进 next_run_at 或 last_fired_key）
-    def record_error(self, job_id: str, error_text: str) -> ScheduledJob:
+    # 可选地跳过耗尽重试预算的批次，保留最近一次失败供用户查询，不冒充成功投递
+    def record_error(self, job_id: str, error_text: str, *, retry_at: str | None = None) -> ScheduledJob:
         clean_err = redact_error_tokens(str(error_text or "").strip())[:300]
-        return self._update_job(job_id, lambda job: replace(job, last_error=clean_err))
+        return self._update_job(job_id, lambda job: replace(job, last_error=clean_err, next_run_at=retry_at or job.next_run_at))

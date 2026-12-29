@@ -82,6 +82,7 @@ _HELP_TEXT = (
     "可用命令：\n"
     "/help - 查看命令说明\n"
     "/stop - 立即中止当前正在生成的回复并清空排队消息\n"
+    "/brief [on [时间] [主题] | off] - 查看、开启或关闭个性化早报\n"
     "/status - 查看当前模型、记忆、定时任务、值班与缓存状态\n"
     "/jobs [all | cancel <job_id>] - 查看或取消当前会话的定时任务\n"
     "/inbox - 查看值班员整理的待看列表（inbox.md）\n"
@@ -1444,6 +1445,8 @@ class TelegramChannel:
             return "当前没有正在进行的回复。"
         if cmd_raw == "/status":
             return await self._format_status(cfg)
+        if cmd_raw == "/brief":
+            return await self.app.brief_command(cfg.chat_id, arg)
         if cmd_raw == "/jobs":
             return await self._handle_jobs_command(cfg, arg)
         if cmd_raw in {"/inbox", "/watch", "/watches", "/log"}:

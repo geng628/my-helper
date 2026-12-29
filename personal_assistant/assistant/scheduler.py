@@ -31,6 +31,7 @@ DEFAULT_RETRY_BASE_SECONDS = 10.0
 DEFAULT_RETRY_MAX_SECONDS = 300.0
 DELAYED_NOTIFY_THRESHOLD = timedelta(minutes=15)
 _MAX_BACKOFF_EXP = 30
+_MAX_BRIEF_ATTEMPTS = 3
 
 DeliverJobFn = Callable[[str, str], None | Awaitable[None]]
 AppendProactiveFn = Callable[[ScheduledJob, str, str], int | Awaitable[int]]
@@ -99,6 +100,7 @@ class SchedulerEngine:
         append_proactive: AppendProactiveFn,
         projection_time: Callable[[str, str], Awaitable[datetime | None]],
         run_background_turn: RunBackgroundTurnFn,
+        build_brief: Callable[[ScheduledJob, datetime], Awaitable[str]] | None = None,
         chat_id: str | None = None,
         chat_filter: Callable[[str], bool] | None = None,
         now_fn: Callable[[], datetime] | None = None,
@@ -113,6 +115,7 @@ class SchedulerEngine:
         self._append_proactive = append_proactive
         self._projection_time = projection_time
         self._run_background_turn = run_background_turn
+        self._build_brief = build_brief
         self._chat_id = (chat_id.strip() or None) if chat_id is not None else None
         self._chat_filter = chat_filter
         self._now_fn = now_fn if now_fn is not None else store.now
@@ -143,6 +146,13 @@ class SchedulerEngine:
         for jid in stale_slots:
             del self._delivered_slots[jid]
 
+    # 联网、筛选和外发都可能跨过改订时刻，旧任务不得覆盖新时间或复用旧失败预算
+    def _superseded_brief(self, job: ScheduledJob) -> SchedulerTickOutcome | None:
+        if job.kind != "brief" or self.store.get_job(job.job_id) == job:
+            return None
+        self._clear_backoff(job.job_id)
+        return SchedulerTickOutcome(job.job_id, job.chat_id, job.kind, "aborted", "订阅已变更")
+
     # 统一失败收口：先写内存退避（绝不被满盘阻断），再尽力落盘脱敏错误信息并可选记脱敏日志
     def _handle_job_failure(
         self,
@@ -152,6 +162,8 @@ class SchedulerEngine:
         ref_now: datetime,
         log_context: str = "",
     ) -> SchedulerTickOutcome:
+        if stale := self._superseded_brief(job):
+            return stale
         self._record_backoff(job.job_id, ref_now)
         err_msg = redact_error_tokens(f"{type(exc).__name__}: {exc}")
         if log_context:
@@ -161,7 +173,14 @@ class SchedulerEngine:
                 flush=True,
             )
         try:
-            self.store.record_error(job.job_id, err_msg)
+            # 付费筛选避免整上午反复执行。已投递的补写仍保留原槽位
+            if (job.kind == "brief" and job.job_id not in self._delivered_slots
+                    and self._retry_state[job.job_id][0] >= _MAX_BRIEF_ATTEMPTS):
+                retry_at = compute_next_run_at("daily", job.spec, after=ref_now)
+                self.store.record_error(job.job_id, err_msg, retry_at=retry_at.isoformat())
+                self._clear_backoff(job.job_id)
+            else:
+                self.store.record_error(job.job_id, err_msg)
         except (OSError, ScheduleStoreError):
             pass
         return SchedulerTickOutcome(
@@ -256,7 +275,7 @@ class SchedulerEngine:
                     continue
                 if self._in_backoff(current.job_id, ref_now):
                     continue
-                if current.kind == "notify":
+                if current.kind in {"notify", "brief"}:
                     try:
                         recorded = await self._recover_notification(current)
                     except Exception as exc:
@@ -311,7 +330,7 @@ class SchedulerEngine:
             next_run_at=next_dt.isoformat() if next_dt else None, completed=once,
         )
 
-    # 执行单条已到期任务：notify 先送达后投影再提交，run 走隔离后台回合；投递后若异常/取消则记住槽位防重推刷屏
+    # 执行单条已到期任务：提醒与早报共用送达回执，run 走隔离后台回合；投递后若异常/取消则记住槽位防重推刷屏
     async def _execute_due_job(
         self,
         job: ScheduledJob,
@@ -327,23 +346,42 @@ class SchedulerEngine:
             return max(ref_now, to_shanghai_datetime(self._now_fn())) if wall_clock else ref_now
 
         projected_at = None
-        if job.kind == "notify":
+        if job.kind in {"notify", "brief"}:
             due_dt = parse_shanghai_datetime(job.next_run_at, field_name="next_run_at")
-            notify_text = format_notify_payload(job.payload, due_dt=due_dt, ref_now=ref_now)
-            try:
-                await _call_maybe_async(self._deliver, job.chat_id, notify_text)
-            except Exception as exc:  # noqa: BLE001
-                return self._handle_job_failure(job, exc, ref_now=ref_now)
-            projected_at = completion_time()
-            try:
-                await self._project_notification(job, notify_text, projected_at)
-            except Exception as exc:  # noqa: BLE001
-                return self._handle_job_failure(
-                    job,
-                    exc,
-                    ref_now=ref_now,
-                    log_context="外部投递成功后写入主动消息失败（后续仅重试落库，绝不重复推送）",
-                )
+            if job.kind == "brief":
+                notify_text = ""
+                # 跨日重启需等到今天的订阅时刻，中午后不补发。
+                if job.spec <= ref_now.strftime("%H:%M") < "12:00":
+                    try:
+                        if self._build_brief is None:
+                            raise RuntimeError("当前调度器未配置早报服务")
+                        async with asyncio.timeout(60):
+                            notify_text = await self._build_brief(job, ref_now)
+                    except Exception as exc:
+                        return self._handle_job_failure(job, exc, ref_now=ref_now)
+                    if stale := self._superseded_brief(job):
+                        return stale
+                    if wall_clock and to_shanghai_datetime(self._now_fn()) >= ref_now.replace(hour=12, minute=0, second=0):
+                        notify_text = ""
+                    if notify_text and self._is_busy(job.chat_id):
+                        return SchedulerTickOutcome(job.job_id, job.chat_id, job.kind, "deferred_busy")
+            else:
+                notify_text = format_notify_payload(job.payload, due_dt=due_dt, ref_now=ref_now)
+            if notify_text:
+                try:
+                    await _call_maybe_async(self._deliver, job.chat_id, notify_text)
+                except Exception as exc:  # noqa: BLE001
+                    return self._handle_job_failure(job, exc, ref_now=ref_now)
+                projected_at = completion_time()
+                try:
+                    await self._project_notification(job, notify_text, projected_at)
+                except Exception as exc:  # noqa: BLE001
+                    return self._handle_job_failure(
+                        job,
+                        exc,
+                        ref_now=ref_now,
+                        log_context="外部投递成功后写入主动消息失败（后续仅重试落库，绝不重复推送）",
+                    )
         elif delivered_slot is None or delivered_slot.due_key != due_key:
             delivered_in_run = 0
 
@@ -401,6 +439,8 @@ class SchedulerEngine:
                     )
                 self._delivered_slots[job.job_id] = _DeliveredSlot(due_key, ref_now)
 
+        if stale := self._superseded_brief(job):
+            return stale
         completion_now = projected_at or completion_time()
         now_iso = completion_now.isoformat()
         try:
