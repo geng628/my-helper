@@ -35,6 +35,8 @@
 5. **零构建模块化 Web UI（[ADR 0005](decisions/0005-zero-build-modular-web-ui.md)）**：
    - 拆分为 [scripts/web_ui/](../scripts/web_ui/)（1 HTML + 9 CSS + 18 ESM，0 CDN）与受限 `/static/*`。
 
+- 后台推送按通道确认次数限额，避免历史写入失败后超额发送（#226）。
+
 ## 四、已知边界与下一步
 
 - 定时通知用到期键去重，补记历史时保留首次送达时间，避免漏掉下一周期（#225）。

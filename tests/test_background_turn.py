@@ -518,3 +518,16 @@ async def test_background_turn_default_clock_blocked_tools_midturn_busy_and_boun
         assert await app.state.count_messages("tg:99") == 0
     finally:
         await app.aclose()
+
+
+async def test_push_budget_counts_delivery_even_if_projection_fails(tmp_path: Path) -> None:
+    calls = [ToolCall(id=str(i), name="push_message", arguments='{"text":"提醒"}') for i in range(2)]
+    sent: list[str] = []
+    async with await AssistantApp.create(data_root=tmp_path, llm=_ScriptedLLM([("", calls)])) as app:
+        await app.state.conn.execute(
+            "CREATE TRIGGER fail_push BEFORE INSERT ON messages WHEN NEW.source='proactive' "
+            "BEGIN SELECT RAISE(ABORT,'projection failed'); END"
+        )
+        result = await app.run_background_turn("提醒", target_chat_id="s", deliver=sent.append, max_pushes=1)
+        assert sent == ["提醒"]
+        assert not result.pushed_messages and await app.state.count_messages("s") == 0
