@@ -32,7 +32,7 @@ from personal_assistant.assistant.events import (
     TurnError,
     TurnFinished,
 )
-from personal_assistant.assistant.mailbox import SessionMailboxManager
+from personal_assistant.assistant.mailbox import MailboxFullError, SessionMailboxManager
 from personal_assistant.assistant.scheduler import SchedulerEngine, SchedulerService
 from personal_assistant.assistant.watch_collectors import FeedFetchFn
 from personal_assistant.assistant.watchman import (
@@ -546,7 +546,19 @@ class AssistantRuntime:
                     )
                 )
             return
-        fut = self.mailboxes.dispatch(event)
+        # 总线只能记录普通订阅异常，入队失败还需要唤醒等待该请求的通道。
+        try:
+            fut = self.mailboxes.dispatch(event)
+        except MailboxFullError:
+            await self.bus.publish(
+                TurnError(
+                    chat_id=event.chat_id,
+                    error="当前会话排队已满，请稍后重试。",
+                    error_kind="overloaded",
+                    correlation_id=event.correlation_id,
+                )
+            )
+            return
         key = event.correlation_id or event.event_id
         self._pending_inbound_futures[key] = fut
         fut.add_done_callback(lambda f, k=key: self._consume_inbound_future(k, f))
