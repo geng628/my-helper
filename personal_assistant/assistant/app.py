@@ -104,6 +104,7 @@ from personal_assistant.assistant.events import (
     TurnFinished,
     TurnStarted,
 )
+from personal_assistant.assistant.gmail import GmailAlerts
 from personal_assistant.assistant.mailbox import (
     DEFAULT_MAX_MAILBOXES,
     SessionMailboxManager,
@@ -532,6 +533,7 @@ class AssistantApp:
         ] = {}
         self._schedule_change_hook: Callable[[str, str], None | Awaitable[None]] | None = None
 
+        self.gmail = GmailAlerts(self.data_root, now_fn=self.now)
         self.schedule_store = ScheduleStore(
             self.data_root / "state" / "schedules.json",
             now_fn=self._scheduler_now,

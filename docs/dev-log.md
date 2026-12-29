@@ -33,6 +33,10 @@
 5. **零构建模块化 Web UI（[ADR 0005](decisions/0005-zero-build-modular-web-ui.md)）**：
    - 拆分为 [scripts/web_ui/](../scripts/web_ui/)（1 HTML + 9 CSS + 18 ESM，0 CDN）与受限 `/static/*`。
 
+### Gmail 只读接入（#223）
+
+- [授权与部署](gmail.md)。只读邮件头，按 Gmail 重要未读标签在一个私聊中提醒。复用值班时间及授权通道，不写共享记忆。通过本地回环授权与模拟 API 验证，未访问真实用户邮箱。
+
 ## 四、已知边界与下一步
 
 - **边界**：纯词法 BM25 对零词面重合改写与 4+ 跳推理仍有词面天花板（可经 `RetrieverProtocol` 外挂 Hybrid 插件）；`run_command` 绕过 `edit_file` 直写 `data/memory/` 待按需收口；自定义藏书票存 `localStorage` 不跨设备同步；`install.ps1` 待在真实 Windows 环境实机验证。

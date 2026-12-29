@@ -1263,9 +1263,11 @@ class WatchmanService(AsyncPeriodicLoop):
         fetch_fn: FeedFetchFn | None = None,
         http_client: AsyncSafeHttpClient | None = None,
         deadline_lookahead_days: int = DEFAULT_DEADLINE_LOOKAHEAD_DAYS,
+        private_poll: Callable[[datetime], Awaitable[None]] | None = None,
         log_stream: TextIO | None = None,
     ) -> None:
         self.engine = engine
+        self._private_poll = private_poll
         self._enable_probes = bool(enable_probes)
         self._fetch_fn = fetch_fn
         self._http_client = http_client
@@ -1302,6 +1304,8 @@ class WatchmanService(AsyncPeriodicLoop):
             self.engine._safe_append_log("\n".join(lines), now=ref_now)
         tick_res = await self.engine.tick(now=ref_now)
         review_res = await self.engine.maybe_run_daily_review(now=ref_now)
+        if self._private_poll is not None:
+            await self._private_poll(ref_now)
         return tick_res, review_res
 
     # 单轮周期服务循环入口：转发至完整采源 + 值班 + 复盘流水线

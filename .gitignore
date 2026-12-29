@@ -13,3 +13,7 @@ __pycache__/
 data/
 evals/public/
 .DS_Store
+**/client_secret*.json
+**/gmail-desktop.json
+**/gmail.json
+**/gmail-alerts.json
