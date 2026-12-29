@@ -5,8 +5,10 @@ import asyncio
 import contextlib
 import inspect
 import json
+import logging
 import math
 import os
+import sqlite3
 import time
 import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Mapping, Sequence
@@ -711,7 +713,7 @@ class AssistantApp:
             else await StateStore.open(resolved_root / "state" / "chat_history.sqlite3")
         )
         try:
-            return cls(
+            app = cls(
                 resolved_root,
                 state=active_state,
                 config_path=config_path,
@@ -745,6 +747,9 @@ class AssistantApp:
                 max_session_mailboxes=max_session_mailboxes,
                 clock=clock,
             )
+            for message_id, tag in await active_state.pending_facts():
+                await app._commit_fact(tag, message_id)
+            return app
         except BaseException:
             if opened_state:
                 with contextlib.suppress(Exception):
@@ -1585,6 +1590,14 @@ class AssistantApp:
                 )
             )
 
+    # 问答已经提交，文件故障不能把成功回合报成失败并诱导用户重发。
+    async def _commit_fact(self, tag: str, message_id: int) -> None:
+        try:
+            self.memory.finalize_turn_fact(tag, message_id=message_id)
+            await self.state.acknowledge_fact(message_id)
+        except (OSError, UnicodeError, sqlite3.Error):
+            logging.getLogger(__name__).warning("事实 msg#%d 定稿待重试，将在重启后恢复", message_id)
+
     # 完成已落库回合的事实标签绑定、异步双后台调度、观测汇总与 done 事件帧拼装
     async def _finalize_persisted_turn(
         self,
@@ -1603,7 +1616,7 @@ class AssistantApp:
         turn_cache: Mapping[str, object],
     ) -> dict[str, object]:
         if fact_used:
-            self.memory.finalize_turn_fact(turn_tag, message_id=user_msg_id)
+            await self._commit_fact(turn_tag, user_msg_id)
         self.background_consolidator.touch_session(chat_id)
         scheduled = (
             await self.background_consolidator.maybe_schedule(
@@ -1646,7 +1659,7 @@ class AssistantApp:
             done_payload["telemetry"] = telemetry
         return done_payload
 
-    # 不可半途取消的落库与收尾临界区：保证 SQLite 消息与轨迹同事务写入、facts 定稿、后台触发与 done 帧严格同生共死
+    # 不可半途取消的落库与收尾临界区：消息、轨迹与待定稿标记先同事务写入，再处理可重试的文件写入
     async def _commit_and_finalize_turn(
         self,
         *,
@@ -1674,6 +1687,7 @@ class AssistantApp:
             reply,
             created_at=turn_created_at,
             trace=turn_trace,
+            fact_tag=turn_tag if fact_used else None,
         )
         persisted_flag[0] = True
         if watch_notes_state[1]:
@@ -1742,6 +1756,7 @@ class AssistantApp:
         frame_queue = sink[1] if sink is not None else None
 
         turn_persisted = [False]
+        commit_task: asyncio.Task[TurnExecutionOutcome] | None = None
         turn_ended = False
         fact_used = False
         turn_tag = uuid.uuid4().hex[:12]
@@ -1927,7 +1942,15 @@ class AssistantApp:
                     TaskEvent(kind="turn_aborted", duration_ms=0.0, error="turn_interrupted"),
                 )
             if not turn_persisted[0] and fact_used:
-                self.memory.finalize_turn_fact(turn_tag, message_id=None)
+                # append_turn 的提交后通知也可能被取消，不能仅凭协程未返回就删掉正文。
+                # 尚未进入提交时须同步清理，避免流消费者收到 aborted 后取消本任务。
+                pending = await self.state.pending_facts() if commit_task is not None else ()
+                for message_id, pending_tag in pending:
+                    if pending_tag == turn_tag:
+                        await self._commit_fact(turn_tag, message_id)
+                        break
+                else:
+                    self.memory.finalize_turn_fact(turn_tag, message_id=None)
 
     # 纯异步流式对话入口：先同步校验输入与模型就绪状态，再经 SessionMailboxManager 同会话有序排程并逐帧产出事件
     def stream_chat(
@@ -2181,7 +2204,7 @@ class AssistantApp:
     def memory_overview(self) -> str:
         index = self.memory.read_memory_index() or "（暂无记忆索引）"
         rules = self.memory.read_rules_summary() or "（暂无行为规则）"
-        facts = self.memory.read_recent_facts() or "（暂无事实备忘）"
+        facts = self.memory.read_recent_facts(committed_only=True) or "（暂无事实备忘）"
         return (
             f"【记忆索引 (MEMORY.md)】\n{index}\n\n"
             f"【行为规则 (rules/)】\n{rules}\n\n"

@@ -148,9 +148,10 @@ class MemoryToolsetProvider(ToolsetProvider):
             root: str = "data/memory",
             *,
             today: date | str | None = None,
+            turn_tag: str | None = None,
             ctx: ToolExtensionContext,
         ) -> str:
-            return ctx.memory.search_markdown(query, root=root, today=parse_iso_date(today))
+            return ctx.memory.search_markdown(query, root=root, today=parse_iso_date(today), turn_tag=turn_tag)
 
         # 适配 read_markdown 工具：支持 start_line/end_line（1-based）与 offset/limit（0-based + N→ 行号）两种分页模式
         def read_markdown(
@@ -160,6 +161,7 @@ class MemoryToolsetProvider(ToolsetProvider):
             offset: str | None = None,
             limit: str | None = None,
             *,
+            turn_tag: str | None = None,
             ctx: ToolExtensionContext,
         ) -> str | ToolExecutionResult:
             start = _parse_optional_int(start_line, "start_line 和 end_line")
@@ -167,7 +169,7 @@ class MemoryToolsetProvider(ToolsetProvider):
             off = _parse_optional_int(offset, "offset")
             lim = _parse_optional_int(limit, "limit")
             try:
-                return ctx.memory.read_markdown(path, start, end, offset=off, limit=lim)
+                return ctx.memory.read_markdown(path, start, end, offset=off, limit=lim, turn_tag=turn_tag)
             except ValueError as error:
                 return ToolExecutionResult(content=f"错误：{error}", is_error=True)
 

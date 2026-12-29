@@ -449,6 +449,11 @@ async def init_schema(conn: aiosqlite.Connection) -> None:
             """
         ):
             pass
+        # 标记只关联暂存行和已提交消息，不在两处保存用户正文。
+        async with conn.execute(
+            "CREATE TABLE IF NOT EXISTS pending_facts (message_id INTEGER PRIMARY KEY, turn_tag TEXT NOT NULL)"
+        ):
+            pass
         trace_cols = await _table_columns(conn, "turn_traces")
         if "outbound_files_json" not in trace_cols:
             async with conn.execute(
@@ -693,6 +698,7 @@ class StateStore:
         *,
         created_at: str | None = None,
         trace: Mapping[str, object] | None = None,
+        fact_tag: str | None = None,
     ) -> tuple[int, int]:
         stamp = created_at or datetime.now(UTC).isoformat()
         async with self._write_transaction():
@@ -702,8 +708,26 @@ class StateStore:
             )
             if trace is not None:
                 await self._insert_turn_trace_locked(assistant_id, chat_id, stamp, trace)
+            if fact_tag:
+                async with self.conn.execute(
+                    "INSERT INTO pending_facts VALUES (?, ?)", (user_id, fact_tag)
+                ):
+                    pass
         await self._notify_change("messages", chat_id, "append_turn")
         return user_id, assistant_id
+
+    # 重启时仅重放有提交凭据的事实，未提交的旧暂存行不能猜测归属。
+    async def pending_facts(self) -> list[tuple[int, str]]:
+        async with self._tx_lock:
+            self._ensure_open_locked()
+            async with self.conn.execute("SELECT message_id, turn_tag FROM pending_facts") as cursor:
+                return [(int(row[0]), str(row[1])) for row in await cursor.fetchall()]
+
+    # Markdown 幂等定稿成功后再删除待办，允许两次落盘间退出。
+    async def acknowledge_fact(self, message_id: int) -> None:
+        async with self._write_transaction():
+            async with self.conn.execute("DELETE FROM pending_facts WHERE message_id=?", (message_id,)):
+                pass
 
     # 返回当前 messages 表的最大自增编号（空表返回 0），供流前锁定历史检索快照边界
     async def max_message_id(self) -> int:
