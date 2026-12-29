@@ -294,3 +294,28 @@ async def test_gmail_list_ignores_concurrent_cursor_progress(inbox, gmail):
 
     app.gmail.transport = httpx.MockTransport(advance)
     assert "面试时间ab" in await app.gmail.command(CHAT, "list")
+
+
+async def test_gmail_proxy_is_explicit_and_rejects_unsafe_configuration(monkeypatch):
+    import asyncio
+    from personal_assistant.assistant.gmail import GmailError, gmail_client
+
+    tunnels = []
+
+    async def reject(reader, writer):
+        headers = await reader.readuntil(b"\r\n\r\n")
+        tunnels.append(headers.splitlines()[0])
+        writer.write(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+        await writer.drain()
+        writer.close()
+
+    async with await asyncio.start_server(reject, "127.0.0.1", 0) as server:
+        monkeypatch.setenv("MY_HELPER_GMAIL_PROXY", f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}")
+        async with gmail_client() as client:
+            with pytest.raises(httpx.ProxyError):
+                await client.get("profile")
+    assert tunnels == [b"CONNECT gmail.googleapis.com:443 HTTP/1.1"]
+    monkeypatch.setenv("MY_HELPER_GMAIL_PROXY", "socks5://user:private@localhost:9999")
+    with pytest.raises(GmailError) as err:
+        gmail_client()
+    assert "private" not in str(err.value)

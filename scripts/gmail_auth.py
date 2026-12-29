@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from personal_assistant.assistant.gmail import SCOPE, GmailError, exchange, save_grant
+from personal_assistant.assistant.gmail import SCOPE, GmailError, exchange, gmail_client, save_grant
 
 _AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 
@@ -73,7 +73,7 @@ async def authorize(
             code = await result
     if not code:
         raise GmailError("未完成授权。")
-    async with httpx.AsyncClient(transport=transport, trust_env=False, timeout=20) as client:
+    async with gmail_client(transport) as client:
         data = await exchange(client, {"grant_type": "authorization_code", "client_id": client_id,
                                        "client_secret": secret, "code": code, "redirect_uri": redirect,
                                        "code_verifier": verifier})

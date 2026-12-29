@@ -18,6 +18,8 @@
 
 Google 外部测试状态下，该权限的刷新令牌通常 [7 天后过期](https://developers.google.com/identity/protocols/oauth2#expiration)。遇到授权失败请在本机重新授权，再发 `/gmail on`。助手需要能访问 Google OAuth 和 Gmail API。
 
+默认直连 Google。如需代理，请在授权脚本与运行助手的进程中分别设置 `MY_HELPER_GMAIL_PROXY`，例如 `http://127.0.0.1:7890`。仅支持不带账号密码的 HTTP(S) 代理。容器内的回环地址指向容器自身，请使用容器可达的代理地址。此设置不影响其他工具。
+
 ### Docker 命名卷
 
 先在浏览器所在的宿主机完成授权。在运行此版本的 Compose 项目目录，使用下列命令通过标准输入把授权写入正在运行的容器。绑定宿主机同一数据目录时可跳过此步。
