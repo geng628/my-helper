@@ -33,7 +33,7 @@ DELAYED_NOTIFY_THRESHOLD = timedelta(minutes=15)
 _MAX_BACKOFF_EXP = 30
 
 DeliverJobFn = Callable[[str, str], None | Awaitable[None]]
-AppendProactiveFn = Callable[[str, str, str], int | Awaitable[int]]
+AppendProactiveFn = Callable[[ScheduledJob, str, str], int | Awaitable[int]]
 RunBackgroundTurnFn = Callable[..., BackgroundTurnResult | Awaitable[BackgroundTurnResult]]
 
 __all__ = [
@@ -89,6 +89,7 @@ class SchedulerEngine:
         is_busy: Callable[[str], bool],
         deliver: DeliverJobFn,
         append_proactive: AppendProactiveFn,
+        projection_time: Callable[[str, str], Awaitable[datetime | None]],
         run_background_turn: RunBackgroundTurnFn,
         chat_id: str | None = None,
         chat_filter: Callable[[str], bool] | None = None,
@@ -102,6 +103,7 @@ class SchedulerEngine:
         self._is_busy = is_busy
         self._deliver = deliver
         self._append_proactive = append_proactive
+        self._projection_time = projection_time
         self._run_background_turn = run_background_turn
         self._chat_id = (chat_id.strip() or None) if chat_id is not None else None
         self._chat_filter = chat_filter
@@ -249,6 +251,32 @@ class SchedulerEngine:
                     continue
                 if self._in_backoff(current.job_id, ref_now):
                     continue
+                if current.kind == "notify":
+                    try:
+                        recorded = await self._projection_time(current.job_id, current.next_run_at)
+                    except Exception as exc:
+                        outcomes.append(self._handle_job_failure(current, exc, ref_now=ref_now))
+                        continue
+                    # 查库期间订阅和通道状态可能改变，取消的任务不能继续外发。
+                    if self.store.get_job(current.job_id) != current:
+                        continue
+                    if self._chat_filter is not None and not self._chat_filter(current.chat_id):
+                        continue
+                    if recorded is not None:
+                        # 按原投影时间补记，避免跨日恢复把今天也当作已经发送。
+                        try:
+                            recovered = self._mark_fired(current, recorded)
+                        except Exception as exc:
+                            outcomes.append(self._handle_job_failure(current, exc, ref_now=ref_now))
+                            continue
+                        self._clear_backoff(current.job_id)
+                        if recovered.status != "active" or parse_shanghai_datetime(
+                            recovered.next_run_at, field_name="next_run_at"
+                        ) > ref_now:
+                            await self._publish_fired_events(current, due_key=current.next_run_at, fired_at=recorded.isoformat())
+                            outcomes.append(SchedulerTickOutcome(current.job_id, current.chat_id, current.kind, "fired"))
+                            continue
+                        current = recovered
                 if self._is_busy(current.chat_id):
                     outcomes.append(
                         SchedulerTickOutcome(
@@ -269,6 +297,15 @@ class SchedulerEngine:
                 )
             return outcomes
 
+    # 正常发送与重启补记采用同一周期计算，停机多天仍只补发一次。
+    def _mark_fired(self, job: ScheduledJob, stamp: datetime) -> ScheduledJob:
+        once = job.schedule_type == "once"
+        next_dt = None if once else compute_next_run_at(job.schedule_type, job.spec, after=stamp)
+        return self.store.mark_fired(
+            job.job_id, fired_key=job.next_run_at, fired_at=stamp.isoformat(),
+            next_run_at=next_dt.isoformat() if next_dt else None, completed=once,
+        )
+
     # 执行单条已到期任务：notify 先送达后投影再提交，run 走隔离后台回合；投递后若异常/取消则记住槽位防重推刷屏
     async def _execute_due_job(
         self,
@@ -280,12 +317,18 @@ class SchedulerEngine:
         due_key = job.next_run_at
         delivered_slot = self._get_delivered_slot(job.job_id, due_key)
 
+        # 投影和下次触发共用一个时间戳，避免慢投递跨过下个到期点时重启重发。
+        def completion_time() -> datetime:
+            return max(ref_now, to_shanghai_datetime(self._now_fn())) if wall_clock else ref_now
+
+        projected_at = None
         if delivered_slot is not None:
             pending_text, needs_proactive = delivered_slot
             if needs_proactive:
                 try:
+                    projected_at = completion_time()
                     await _call_maybe_async(
-                        self._append_proactive, job.chat_id, pending_text, ref_now.isoformat()
+                        self._append_proactive, job, pending_text, projected_at.isoformat()
                     )
                 except Exception as exc:  # noqa: BLE001
                     return self._handle_job_failure(
@@ -308,8 +351,9 @@ class SchedulerEngine:
                 job.job_id, due_key, pending_text=notify_text, needs_proactive=True
             )
             try:
+                projected_at = completion_time()
                 await _call_maybe_async(
-                    self._append_proactive, job.chat_id, notify_text, ref_now.isoformat()
+                    self._append_proactive, job, notify_text, projected_at.isoformat()
                 )
             except Exception as exc:  # noqa: BLE001
                 return self._handle_job_failure(
@@ -384,20 +428,10 @@ class SchedulerEngine:
                     job.job_id, due_key, pending_text="", needs_proactive=False
                 )
 
-        completion_now = max(ref_now, to_shanghai_datetime(self._now_fn())) if wall_clock else ref_now
+        completion_now = projected_at or completion_time()
         now_iso = completion_now.isoformat()
         try:
-            if job.schedule_type == "once":
-                self.store.mark_fired(job.job_id, fired_key=due_key, fired_at=now_iso, completed=True)
-            else:
-                next_dt = compute_next_run_at(job.schedule_type, job.spec, after=completion_now)
-                self.store.mark_fired(
-                    job.job_id,
-                    fired_key=due_key,
-                    fired_at=now_iso,
-                    next_run_at=next_dt.isoformat(),
-                    completed=False,
-                )
+            self._mark_fired(job, completion_now)
         except Exception as exc:  # noqa: BLE001
             return self._handle_job_failure(
                 job,
