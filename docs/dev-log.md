@@ -22,6 +22,8 @@
 | KV 前缀冻结消融（实模） | `deepseek-chat` 8 轮、23 工具、首轮 `4,895` tok、`tool_calls=0` | 命中率 **`20.2% → 86.5%`**（热轮 T2–T8 **`96.2%`**），断档 `7 → 0`，未命中输入 **-82.8%**，费用 **-72.5%**，均值 TTFT **-108ms** |
 | 实模多轮记忆（`v2-neutral`） | 仓内 16 场景 + 公开 `LoCoMo` / `LongMemEval` | `LoCoMo conv-26` `80/100`、`LongMemEval_oracle` `63/70 (90.0%)`；`ca7fbd1` 16 场景严格文件断言 `13/16`（语义 `16/16`，缓存命中 `77.3%`） |
 
+- 唤醒后中断仍需保留同批待看，补写成功前暂停新巡检（#224）。
+
 ## 三、近 5 个里程碑
 
 1. **零 SDK 原生飞书 WebSocket 长连接通道（[ADR 0006](decisions/0006-feishu-long-connection-channel.md)）**：

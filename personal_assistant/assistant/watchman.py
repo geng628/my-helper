@@ -549,7 +549,7 @@ class WatchmanEngine:
         self._log_stream = log_stream if log_stream is not None else sys.stderr
         self._tick_lock = asyncio.Lock()
         # 投递后落盘失败的内存保底待提交态，防止磁盘恢复前无限重试刷屏目标通道
-        self._pending_wake_commit: tuple[int, date, int] | None = None
+        self._pending_wake_commit: tuple[int, datetime, tuple[InboxItemDraft, ...]] | None = None
         self._pending_once_archive_keys: tuple[str, ...] = ()
         self._pending_review_day: date | None = None
 
@@ -812,34 +812,25 @@ class WatchmanEngine:
 
     # 尝试补提交上轮唤醒已外发但状态盘落盘失败的游标与唤醒配额；若仍失败则返回 failed 阻断重复唤醒
     def _flush_pending_wake_commit(self, *, ref_now: datetime) -> WatchTickOutcome | None:
-        pending = self._pending_wake_commit
-        if pending is None:
-            return None
-        cursor_seq, wake_day, wake_inc = pending
-        if self.store.event_cursor >= cursor_seq:
-            pending_keys = self._pending_once_archive_keys
-            self._pending_wake_commit = None
-            self._pending_once_archive_keys = ()
-            if pending_keys:
-                self._safe_archive_once_watches(pending_keys, ref_day=wake_day, ref_now=ref_now)
-            return None
         try:
-            self.store.commit_watch_batch(
-                cursor_seq=cursor_seq,
-                wake_day=wake_day,
-                wake_increment=wake_inc,
-                now=ref_now,
-            )
-            pending_keys = self._pending_once_archive_keys
-            self._pending_wake_commit = None
-            self._pending_once_archive_keys = ()
-            if pending_keys:
-                self._safe_archive_once_watches(pending_keys, ref_day=wake_day, ref_now=ref_now)
+            if self._pending_wake_commit is not None:
+                cursor_seq, stamp, drafts = self._pending_wake_commit
+                if self.store.event_cursor < cursor_seq:
+                    self.store.commit_watch_batch(
+                        cursor_seq=cursor_seq, wake_day=stamp.date(), wake_increment=1,
+                        now=stamp, inbox_items=drafts, defer_inbox=True,
+                    )
+                keys = self._pending_once_archive_keys
+                self._pending_wake_commit = None
+                self._pending_once_archive_keys = ()
+                if keys:
+                    self._safe_archive_once_watches(keys, ref_day=stamp.date(), ref_now=ref_now)
+            self.store.flush_pending_inbox()
             return None
         except (OSError, WatchStoreError) as exc:
             safe_err = redact_error_tokens(f"{type(exc).__name__}: {exc}")
             print(
-                f"[watch] 补提交上次唤醒游标（seq={cursor_seq}）仍失败，已暂停新轮唤醒防刷屏：{safe_err}",
+                f"[watch] 补提交上次唤醒游标或待看仍失败，已暂停新轮唤醒防刷屏：{safe_err}",
                 file=self._log_stream,
                 flush=True,
             )
@@ -955,6 +946,10 @@ class WatchmanEngine:
                     log_count += 1
 
             # 若同时存在 wake 与 inbox 项，唤醒前先校验 inbox.md 路径安全性，防止先外发推送再因软链接写待看失败
+            inbox_drafts = tuple(
+                InboxItemDraft(title=ev.title, detail=dec.reason, source=ev.source, url=ev.url)
+                for ev, dec in inbox_pairs
+            )
             if wake_pairs and inbox_pairs:
                 self.store.validate_inbox_writable()
 
@@ -988,8 +983,9 @@ class WatchmanEngine:
                     bg_res = raw_bg_res
                 except asyncio.CancelledError:
                     if delivered_during_wake > 0:
-                        self._pending_wake_commit = (batch[-1].seq, ref_day, 1)
+                        self._pending_wake_commit = (batch[-1].seq, ref_now, inbox_drafts)
                         self._pending_once_archive_keys = due_watch_keys
+                        self._flush_pending_wake_commit(ref_now=ref_now)
                     raise
                 except Exception as exc:  # noqa: BLE001
                     safe_err = redact_error_tokens(f"{type(exc).__name__}: {exc}")
@@ -1029,10 +1025,6 @@ class WatchmanEngine:
                     )
 
             # 单锁批量写入待看条目并原子提交游标与今日唤醒次数（状态落盘失败在存储锁内自动回滚 inbox.md）
-            inbox_drafts = [
-                InboxItemDraft(title=ev.title, detail=dec.reason, source=ev.source, url=ev.url)
-                for ev, dec in inbox_pairs
-            ]
             try:
                 self.store.commit_watch_batch(
                     cursor_seq=batch[-1].seq,
@@ -1045,35 +1037,9 @@ class WatchmanEngine:
                 # 若唤醒已真实外发但待看文件/状态盘写入失败，立即兜底提交或记内存游标防无限重推刷屏
                 if wake_increment > 0:
                     safe_err = redact_error_tokens(f"{type(exc).__name__}: {exc}")
-                    committed_fallback = False
-                    if inbox_drafts:
-                        try:
-                            self.store.commit_watch_batch(
-                                cursor_seq=batch[-1].seq,
-                                wake_day=ref_day,
-                                wake_increment=wake_increment,
-                                now=ref_now,
-                            )
-                            committed_fallback = True
-                        except (WatchStoreError, OSError) as fallback_exc:
-                            fallback_err = redact_error_tokens(
-                                f"{type(fallback_exc).__name__}: {fallback_exc}"
-                            )
-                            print(
-                                f"[watch] 唤醒后保底提交游标亦失败（已启用内存游标防重推）：{fallback_err}",
-                                file=self._log_stream,
-                                flush=True,
-                            )
-                    if not committed_fallback:
-                        self._pending_wake_commit = (batch[-1].seq, ref_day, wake_increment)
-                        self._pending_once_archive_keys = due_watch_keys
-                        print(
-                            f"[watch] 唤醒后提交状态盘失败（已启用内存游标 seq={batch[-1].seq} 防重推）：{safe_err}",
-                            file=self._log_stream,
-                            flush=True,
-                        )
-                    else:
-                        self._safe_archive_once_watches(due_watch_keys, ref_day=ref_day, ref_now=ref_now)
+                    self._pending_wake_commit = (batch[-1].seq, ref_now, inbox_drafts)
+                    self._pending_once_archive_keys = due_watch_keys
+                    self._flush_pending_wake_commit(ref_now=ref_now)
                     self._safe_append_log(
                         f"- 值班唤醒已送达但状态/待看落盘失败（已防重复推送）：{safe_err}",
                         now=ref_now,
