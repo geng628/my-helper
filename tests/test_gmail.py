@@ -319,3 +319,103 @@ async def test_gmail_proxy_is_explicit_and_rejects_unsafe_configuration(monkeypa
     with pytest.raises(GmailError) as err:
         gmail_client()
     assert "private" not in str(err.value)
+
+
+async def test_gmail_status_tracks_live_service_and_success_across_restart(inbox, gmail):
+    from personal_assistant.assistant.gmail import GmailAlerts
+    from tests._harness import wait_until
+
+    app, rt, target, _ = inbox
+    calls, routes = gmail
+    await rt.start()
+    await rt.reconfigure_watchman(watch_interval=0)
+    reply = await app.gmail.command(CHAT, "on")
+    assert "已开启" in reply and "巡检已关闭" in reply
+    assert "尚无成功记录" in await app.gmail.command(CHAT, "")
+    assert len(calls) == 2
+    routes["history"] = {"historyId": "100"}
+    await rt.reconfigure_watchman(watch_interval=600)
+    await wait_until(lambda: "last_success" in json.loads((app.data_root / "config/gmail-alerts.json").read_text()))
+    running = await app.gmail.command(CHAT, "")
+    assert "巡检运行中" in running and "600 秒" in running
+    assert "2026-12-08 10:00" in running and not target.delivered
+    await rt.reconfigure_watchman(watch_interval=0)
+    assert "巡检已关闭" in await app.gmail.command(CHAT, "")
+    restarted = GmailAlerts(app.data_root, now_fn=app.now)
+    assert "2026-12-08 10:00" in await restarted.command(CHAT, "")
+
+
+async def test_gmail_check_probes_only_profile_without_mutating_subscription(inbox, gmail):
+    app, rt, target, _ = inbox
+    calls, routes = gmail
+    path = app.data_root / "config/gmail-alerts.json"
+    initial = await app.gmail.command(CHAT, "check")
+    assert "未开启" in initial and "授权验证通过" in initial
+    assert not path.exists()
+    await app.gmail.command(CHAT, "on")
+    routes["profile"] = {"historyId": "998", "emailAddress": "private@example.org"}
+    before = path.read_bytes()
+    calls.clear()
+    assert "其他私聊" in await app.gmail.command("telegram:1", "check")
+    assert not calls
+    result = await app.gmail.command(CHAT, "check")
+    assert "授权验证通过" in result and "巡检未运行" in result and "尚无成功记录" in result
+    assert all(x not in result for x in ("private", "998", "example-access"))
+    assert [r.url.path.rsplit("/", 1)[-1] for r in calls] == ["token", "profile"]
+    assert calls[-1].url.params["fields"] == "historyId"
+    assert path.read_bytes() == before and not target.delivered and not app.llm.calls
+
+
+@pytest.mark.parametrize(("case", "expected"), [("denied", "403"), ("timeout", "超时"), ("invalid", "格式异常")])
+async def test_gmail_check_failure_is_actionable_and_private(inbox, gmail, case, expected):
+    app, rt, target, _ = inbox
+    await app.gmail.command(CHAT, "on")
+    original = app.gmail.transport
+
+    async def handle(request):
+        if request.url.path.endswith("/token"):
+            return await original.handle_async_request(request)
+        if case == "timeout":
+            raise httpx.ConnectTimeout("private response data")
+        return httpx.Response(403 if case == "denied" else 200, json={"detail": "private response data"})
+
+    app.gmail.transport = httpx.MockTransport(handle)
+    result = await app.gmail.command(CHAT, "check")
+    assert expected in result and "private" not in result and "授权验证通过" not in result
+    assert "巡检未运行" in result and not target.delivered
+
+
+async def test_gmail_self_check_distinguishes_missing_grant_and_replaced_grant(inbox):
+    from personal_assistant.assistant.gmail import save_grant
+
+    app, _, _, _ = inbox
+    missing = await app.gmail.command(CHAT, "check")
+    assert "未授权" in missing and "gmail_auth" in missing and "巡检未运行" in missing
+    save_grant(app.data_root, "desktop", "secret", "original")
+
+    async def replace_grant(request):
+        if request.url.path.endswith("/token"):
+            return httpx.Response(200, json={"access_token": "example", "scope": SCOPE})
+        save_grant(app.data_root, "desktop", "secret", "replacement")
+        return httpx.Response(200, json={"historyId": "222"})
+
+    app.gmail.transport = httpx.MockTransport(replace_grant)
+    result = await app.gmail.command(CHAT, "check")
+    assert "重新自检" in result and "通过" not in result
+
+
+async def test_gmail_failed_poll_does_not_advance_success_or_leak_details(inbox, gmail):
+    app, rt, _, _ = inbox
+    _, routes = gmail
+    await app.gmail.command(CHAT, "on")
+    await rt.watchman_service.run_once(now=NOW)
+    from personal_assistant.assistant.gmail import GmailAlerts
+    app.gmail = GmailAlerts(app.data_root, now_fn=lambda: NOW + timedelta(minutes=10), transport=app.gmail.transport)
+    routes["history"] = 403
+    await rt.watchman_service.run_once(now=NOW + timedelta(minutes=10))
+    result = await app.gmail.command(CHAT, "check")
+    assert "授权验证通过" in result and "上次巡检失败" in result and "403" in result
+    assert "2026-12-08 10:00" in result and "面试" not in result
+    routes["history"] = {"historyId": "106"}
+    await rt.watchman_service.run_once(now=NOW + timedelta(minutes=20))
+    assert "上次巡检失败" not in await app.gmail.command(CHAT, "")

@@ -6,7 +6,7 @@ import json
 import os
 import re
 import secrets
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from datetime import datetime
 from email.errors import HeaderParseError
@@ -19,14 +19,14 @@ import httpx
 
 from personal_assistant.assistant.channels import ChannelRegistry
 from personal_assistant.assistant.events import OutboundMessage
-from personal_assistant.shared.primitives import atomic_write_text, ensure_private_dir, reject_symlink
+from personal_assistant.shared.primitives import SHANGHAI_TZ, atomic_write_text, ensure_private_dir, reject_symlink
 
 SCOPE = "https://www.googleapis.com/auth/gmail.metadata"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 _API = "https://gmail.googleapis.com/gmail/v1/users/me/"
 _LABELS = ("INBOX", "IMPORTANT", "UNREAD")
-_USAGE = "/gmail on 开启提醒，/gmail list 查看重要未读，/gmail off 关闭。"
-_SETUP = "请先在本机运行 scripts/gmail_auth.py 完成 Google 授权。"
+_USAGE = "/gmail check 验证授权，/gmail on 开启，/gmail list 查看重要未读，/gmail off 关闭。"
+_SETUP = "Gmail 未授权。请先运行 scripts/gmail_auth.py 完成 Google 授权。"
 _MAX_ALERTS = 5
 _BATCH_SIZE = 25
 _SEEN_LIMIT = 1000
@@ -117,6 +117,15 @@ async def _get(client: httpx.AsyncClient, path: str, **params: Any) -> dict[str,
     return data
 
 
+# 只要求同步起点，避免把地址或邮箱统计带入自检；缺少起点不能判为成功
+async def _profile_cursor(client: httpx.AsyncClient) -> str:
+    profile = await _get(client, "profile", fields="historyId")
+    cursor = profile.get("historyId")
+    if not isinstance(cursor, str) or not cursor.isascii() or not cursor.isdecimal():
+        raise GmailError("Gmail 账户响应格式异常。")
+    return cursor
+
+
 # 列表只取三类标签的交集，游标失效时也不请求正文
 async def _important_ids(client: httpx.AsyncClient, *, preview: bool = False) -> list[str]:
     ids = []
@@ -137,8 +146,7 @@ async def _changes(client: httpx.AsyncClient, cursor: str) -> tuple[str, list[st
         try:
             page = await _get(client, "history", **params)
         except FileNotFoundError:
-            profile = await _get(client, "profile")
-            return profile["historyId"], await _important_ids(client)
+            return await _profile_cursor(client), await _important_ids(client)
         for event in page.get("history", []):
             for item in event.get("messagesAdded", []) + event.get("labelsAdded", []):
                 if "labelIds" not in item or set(item["labelIds"]).intersection(_LABELS):
@@ -189,6 +197,7 @@ class GmailAlerts:
         self.transport = transport
         self._checkpoint: tuple[dict[str, Any], dict[str, Any]] | None = None
         self._polling = False
+        self.watch_status: Callable[[], Mapping[str, object]] | None = None
         self._revision = 0
         self._error = ""
 
@@ -197,6 +206,39 @@ class GmailAlerts:
         grant = _load(self._grant)
         state = _load(self._alerts)
         return grant, state if grant.get("grant") and state.get("grant") == grant["grant"] else {}
+
+    # 订阅是持久化偏好，当前是否能巡检必须现查运行时，避免热重载后继续声称在检查
+    def _status(self, state: dict[str, Any], auth: str) -> str:
+        watch = self.watch_status() if self.watch_status else {}
+        if watch.get("running"):
+            service = f"巡检运行中，间隔 {watch['watch_interval']:g} 秒。"
+        elif watch.get("enabled") is False:
+            service = "巡检已关闭，请将值班间隔设为正数。"
+        else:
+            service = "巡检未运行，请检查值班服务。"
+        lines = [auth, "本会话订阅已开启。" if state else "本会话订阅未开启。", service]
+        if state:
+            stamp = state.get("last_success")
+            last = datetime.fromtimestamp(stamp, SHANGHAI_TZ).strftime("%Y-%m-%d %H:%M") if stamp else "尚无成功记录"
+            lines.append(f"最近成功巡检（北京时间） {last}")
+            if self._error:
+                lines.append(f"上次巡检失败。{self._error}")
+        return "\n".join([*lines, _USAGE])
+
+    # 主动验证仅刷新访问令牌并读账户资料，错误不包含网络响应、凭据或邮箱地址
+    async def _check(self, grant: dict[str, Any]) -> str:
+        try:
+            async with asyncio.timeout(20), _session(grant, self.transport) as client:
+                await _profile_cursor(client)
+        except GmailError as exc:
+            return f"自检未通过。{exc}"
+        except (TimeoutError, httpx.TimeoutException):
+            return "自检超时，请检查 Google 网络连接和 Gmail 代理。"
+        except httpx.HTTPError:
+            return "自检连接失败，请检查 Google 网络连接和 Gmail 代理。"
+        except (ValueError, TypeError, KeyError):
+            return "自检未通过，请检查本机授权文件和 Google 响应格式。"
+        return "Google 授权验证通过。"
 
     # 命令仅由已校验身份的私聊入口调用，不把邮件交给模型或聊天历史
     async def command(self, chat_id: str, arg: str) -> str:
@@ -212,9 +254,16 @@ class GmailAlerts:
     async def _command(self, chat_id: str, action: str) -> str:
         grant, state = self._read()
         if not grant:
-            return _SETUP
+            return self._status({}, _SETUP)
         if state and state["chat"] != chat_id:
             return "已绑定其他私聊，请先从原会话关闭。"
+        if action == "check":
+            revision = self._revision
+            auth = await self._check(grant)
+            current, latest = self._read()
+            if revision != self._revision or current != grant or latest.get("chat") != state.get("chat"):
+                return "Gmail 授权或订阅已变化，请重新自检。"
+            return self._status(latest, auth)
         if action == "off":
             self._revision += 1
             _save(self._alerts, {})
@@ -224,14 +273,14 @@ class GmailAlerts:
             revision = self._revision
             start = int(self._now().timestamp() * 1000)
             async with _session(grant, self.transport) as client:
-                profile = await _get(client, "profile", fields="historyId")
+                cursor = await _profile_cursor(client)
             if revision != self._revision or self._read() != (grant, state):
                 return "Gmail 订阅已变化，请重新查询。"
             self._revision += 1
-            _save(self._alerts, {"grant": grant["grant"], "chat": chat_id, "cursor": profile["historyId"],
-                                 "since": start, "seen": []})
+            state = {"grant": grant["grant"], "chat": chat_id, "cursor": cursor, "since": start, "seen": []}
+            _save(self._alerts, state)
             self._error = ""
-            return "Gmail 提醒已开启，仅推送此后收到的重要未读邮件的发件人和主题。"
+            return self._status(state, "Google 授权验证通过。仅提醒此后收到的重要未读邮件。")
         if action == "list" and state:
             revision = self._revision
             async with _session(grant, self.transport) as client:
@@ -242,8 +291,7 @@ class GmailAlerts:
             if self._revision != revision or current != grant or latest.get("chat") != chat_id:
                 return "Gmail 订阅已变化。"
             return "\n".join(filter(None, lines)) or "暂无重要未读邮件。"
-        status = "已开启" if state else "未开启"
-        return f"Gmail 提醒{status}。{self._error if state else ''}\n{_USAGE}"
+        return self._status(state, "本机已有授权文件，未联网验证。")
 
     # 网络与外发故障均不推进游标，错误不含邮件或网络响应
     async def poll(self, channels: ChannelRegistry, available: Callable[[str], bool]) -> None:
@@ -255,8 +303,12 @@ class GmailAlerts:
                 await self._poll(channels, available)
         except GmailError as exc:
             self._error = str(exc)
+        except (TimeoutError, httpx.TimeoutException):
+            self._error = "请求超时，请检查 Google 网络连接和 Gmail 代理。"
+        except httpx.HTTPError:
+            self._error = "网络请求失败，请检查代理和网络连接。"
         except Exception:
-            self._error = "上次巡检或投递失败，将在下次值班重试。"
+            self._error = "未能完成检查或投递，将在下次值班重试。"
         finally:
             self._polling = False
 
@@ -297,7 +349,8 @@ class GmailAlerts:
             if len(items) > _MAX_ALERTS:
                 text += "\n其余请在 Gmail 收件箱查看。"
             await channels.deliver_outbound(OutboundMessage(chat_id=chat, text=text, source="proactive"))
-        updated = dict(state, cursor=cursor, seen=list(seen)[-_SEEN_LIMIT:], pending=ids[_BATCH_SIZE:])
+        updated = dict(state, cursor=cursor, seen=list(seen)[-_SEEN_LIMIT:], pending=ids[_BATCH_SIZE:],
+                       last_success=int(self._now().timestamp()))
         if items:
             self._checkpoint = (state, updated)
         if updated != state and self._read() == (grant, state):

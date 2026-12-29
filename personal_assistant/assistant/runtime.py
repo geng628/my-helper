@@ -155,6 +155,7 @@ class AssistantRuntime:
         # 接入 Pipe B 故障关闭入站鉴权守卫、全部核心总线事件处理器与定时任务变更唤醒钩子
         self._wire_bus_handlers()
         self.app.set_schedule_change_hook(self._on_schedule_changed)
+        self.app.gmail.watch_status = self.watchman_status_snapshot
 
     # 私信复用值班生命周期和静默设置，但不经过会广播和持久化内容的通用推送
     async def _poll_gmail(self, now: datetime) -> None:
@@ -900,6 +901,7 @@ class AssistantRuntime:
 
         await self.channels.stop_all()
 
+        self.app.gmail.watch_status = None
         self.app.set_schedule_change_hook(None)
         for unsub in reversed(self._unsubscribers):
             with contextlib.suppress(Exception):
