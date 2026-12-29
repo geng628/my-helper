@@ -29,13 +29,15 @@ MAX_SEARCH_FILE_BYTES = 1024 * 1024
 __all__ = ["LinearRetriever", "MAX_SEARCH_FILE_BYTES", "MemoryStore", "SearchHit"]
 
 
-_STAGED = re.compile(r"^- \[[^\]]+\] \(turn#([^)]+)\) ")
+_FACT_TAG = re.compile(r"^- \[[^\]]+\] (\((?:turn|msg)#[^)]+\)) (?=\S)")
 
 
 # 只认条目开头的暂存字段，正文中的普通引用仍可检索。
 def _visible_line(line: str, turn_tag: str | None = None) -> str:
-    match = _STAGED.match(line)
-    return "" if match and match[1] != turn_tag else line
+    match = _FACT_TAG.match(line)
+    if match and match[1].startswith("(turn#") and (not turn_tag or match[1] != f"(turn#{turn_tag})"):
+        return ""
+    return line
 
 
 # 保留空行以稳定检索引用的行号，共享索引绝不能缓存某个回合的暂存正文。
@@ -501,12 +503,11 @@ class MemoryStore:
             raise ValueError("要记住的内容不能为空。")
         self.memory_dir.mkdir(parents=True, exist_ok=True)
         existing = self._read_or_default(self.facts_file, "# 事实备忘 (facts.md)\n\n")
-        if message_id is not None and f"(msg#{message_id})" in existing:
-            return "data/memory/facts.md"
-        if message_id is None and turn_tag and f"(turn#{turn_tag})" in existing:
+        marker = f"(msg#{message_id})" if message_id is not None else (f"(turn#{turn_tag})" if turn_tag else "")
+        if marker and any((m := _FACT_TAG.match(line)) and m[1] == marker for line in existing.splitlines()):
             return "data/memory/facts.md"
         stamp = now_shanghai().strftime("%Y-%m-%d %H:%M")
-        tag = f" (msg#{message_id})" if message_id is not None else (f" (turn#{turn_tag})" if turn_tag else "")
+        tag = f" {marker}" if marker else ""
         sep = "" if not existing or existing.endswith("\n") else "\n"
         atomic_write_text(self.facts_file, f"{existing}{sep}- [{stamp}]{tag} {clean}\n")
         if turn_tag and message_id is None:
@@ -518,22 +519,29 @@ class MemoryStore:
         self.record_audit(action="remember_fact", actor="user", target="data/memory/facts.md", old_value=None, new_value=clean)
         return "data/memory/facts.md"
 
-    # 提交或回滚流内暂存的 (turn#...) 事实标记：成功时绑定正式 (msg#<id>)，失败中断时移除未提交行
-    def finalize_turn_fact(self, turn_tag: str, *, message_id: int | None) -> None:
-        if not turn_tag:
-            return
+    # 工具启动不保证暂存写入成功，只有实际写过的事实才需要提交凭据。
+    def has_staged_fact(self, turn_tag: str) -> bool:
+        return turn_tag in self._inflight_facts
+
+    # 文件可能暂时未恢复；只有本次写入成功或正式条目已存在，才能确认提交。
+    def finalize_turn_fact(self, turn_tag: str, *, message_id: int | None) -> bool:
         self._inflight_facts.pop(turn_tag, None)
-        marker = f"(turn#{turn_tag})"
-        if not self.facts_file.is_file():
-            return
-        content = self.facts_file.read_text(encoding="utf-8")
-        if marker not in content:
-            return
-        if message_id is not None:
-            atomic_write_text(self.facts_file, content.replace(marker, f"(msg#{message_id})"))
-            return
-        rebuilt = "\n".join(line for line in content.splitlines() if marker not in line).rstrip()
-        atomic_write_text(self.facts_file, f"{rebuilt}\n" if rebuilt else "")
+        if not turn_tag or not self.facts_file.is_file():
+            return False
+        staged = f"(turn#{turn_tag})"
+        committed = f"(msg#{message_id})" if message_id is not None else None
+        lines = self.facts_file.read_text(encoding="utf-8").splitlines(keepends=True)
+        for index, line in enumerate(lines):
+            match = _FACT_TAG.match(line)
+            if not match:
+                continue
+            if match[1] == committed:
+                return True
+            if match[1] == staged:
+                lines[index] = line.replace(staged, committed, 1) if committed else ""
+                atomic_write_text(self.facts_file, "".join(lines))
+                return True
+        return False
 
     # 对指定主题记忆文件执行 add / merge / replace / remove 操作，写入期直接消解冲突、软退休旧事实并登记 MEMORY.md 索引
     def apply_memory_operations(
