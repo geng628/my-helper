@@ -919,8 +919,9 @@ class WatchStore:
             return
         self._assert_safe_watch_path(self.inbox_file)
         previous = self.inbox_file.read_text(encoding="utf-8") if self.inbox_file.exists() else _INBOX_STARTER
-        suffix = "\n".join(pending) + "\n"
-        if not previous.endswith(suffix):
+        marker = f"<!-- watch-inbox:{self.event_cursor} -->"
+        suffix = "\n".join((marker, *pending)) + "\n"
+        if marker not in previous.splitlines():
             atomic_write_text(self.inbox_file, previous.rstrip("\n") + "\n" + suffix)
         self._commit_state_locked(replace(self._state, pending_inbox=()))
 
@@ -942,6 +943,7 @@ class WatchStore:
         ref_now = to_shanghai_datetime(now if now is not None else self._now_fn())
         ref_day = _coerce_day(wake_day, lambda: ref_now)
         day_str = ref_day.isoformat()
+        self.flush_pending_inbox()
         formatted_lines = [_format_inbox_line(item, ref_now=ref_now) for item in inbox_items]
         if cursor_seq < self._state.event_cursor:
             raise ValueError(f"event_cursor 不允许回退：{cursor_seq} < {self._state.event_cursor}")
@@ -958,7 +960,7 @@ class WatchStore:
         if defer_inbox:
             self._commit_state_locked(replace(
                 self._state, event_cursor=cursor_seq, daily_wakes=pruned_wakes,
-                pending_inbox=self._state.pending_inbox + tuple(formatted_lines),
+                pending_inbox=tuple(formatted_lines),
             ))
             return cursor_seq, new_count
 
