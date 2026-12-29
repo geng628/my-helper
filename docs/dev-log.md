@@ -33,6 +33,8 @@
 5. **零构建模块化 Web UI（[ADR 0005](decisions/0005-zero-build-modular-web-ui.md)）**：
    - 拆分为 [scripts/web_ui/](../scripts/web_ui/)（1 HTML + 9 CSS + 18 ESM，0 CDN）与受限 `/static/*`。
 
+- 后台推送按通道确认次数限额，避免历史写入失败后超额发送（#226）。
+
 ## 四、已知边界与下一步
 
 - **边界**：纯词法 BM25 对零词面重合改写与 4+ 跳推理仍有词面天花板（可经 `RetrieverProtocol` 外挂 Hybrid 插件）；`run_command` 绕过 `edit_file` 直写 `data/memory/` 待按需收口；自定义藏书票存 `localStorage` 不跨设备同步；`install.ps1` 待在真实 Windows 环境实机验证。

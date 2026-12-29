@@ -463,14 +463,15 @@ async def run_isolated_background_turn(
     internal_reply = ""
     aborted_reason: str | None = None
     busy_deferred_push = False
+    delivered_count = 0
 
     # 显式异步推送工具实现：先复核主对话空闲并真正送达外部通道，成功后再向主会话投影 source='proactive' 消息
     async def _push_message(text: str) -> str | ToolExecutionResult:
-        nonlocal busy_deferred_push
+        nonlocal busy_deferred_push, delivered_count
         clean_text = text.strip()
         if not clean_text:
             return ToolExecutionResult(content="错误：推送消息正文不能为空。", is_error=True)
-        if len(pushed) >= push_limit:
+        if delivered_count >= push_limit:
             return ToolExecutionResult(
                 content=f"错误：本轮主动推送已达上限（{push_limit} 条），禁止继续发送。",
                 is_error=True,
@@ -490,6 +491,8 @@ async def run_isolated_background_turn(
                 content=f"错误：消息送达失败（{type(exc).__name__}: {exc}），未写入对话历史。",
                 is_error=True,
             )
+        # 通道已确认后即占用配额，历史投影失败也不能让下一次调用重复打扰用户。
+        delivered_count += 1
         msg_id = await state.append_proactive_message(
             target_chat_id,
             clean_text,
@@ -588,5 +591,5 @@ async def run_isolated_background_turn(
             guarded_llm.breach.reason if guarded_llm.breach is not None else ""
         ),
         busy_skipped=False,
-        busy_deferred_push=busy_deferred_push and not pushed,
+        busy_deferred_push=busy_deferred_push and delivered_count == 0,
     )
