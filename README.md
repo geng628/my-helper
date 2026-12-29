@@ -107,6 +107,10 @@ uv run python -m personal_assistant setup && uv run python -m personal_assistant
 
 ---
 
+## QQ 邮箱重要未读提醒
+
+[一次性设置与停用](docs/qqmail.md)。通过独立的只读 IMAP 巡检，将新到的未读星标邮件和主题匹配的未读邮件合并提醒到绑定的飞书私聊，默认关闭。
+
 ## 在飞书或 Telegram 订阅个性化早报
 
 在已绑定的机器人私聊里发送 `/brief on`，默认每天北京时间 08:30 关注 AI Agent、开源项目和 Rust。早报默认关闭，两个会话各自订阅。需要已配置模型、允许后台使用 `web_search` 和 `fetch_webpage`，并保持机器人服务运行。独立机器人脚本和 Docker 默认启动调度器，本机网页托管机器人时加 `--enable-proactive`。
