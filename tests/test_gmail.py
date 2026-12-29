@@ -265,3 +265,32 @@ async def test_gmail_quiet_period_begins_while_fetching(inbox, gmail, monkeypatc
     app.gmail.transport = httpx.MockTransport(get)
     await rt.watchman_service.run_once(now=NOW.replace(hour=22, minute=59))
     assert not target.delivered
+
+
+async def test_gmail_malformed_subject_does_not_block_other_messages(inbox, gmail):
+    app, rt, target, _ = inbox
+    _, routes = gmail
+    routes["messages/cd"] = dict(routes["messages/ab"], id="cd",
+                                  payload={"headers": [{"name": "Subject", "value": "=?UTF-8?B?A?="}]})
+    routes["messages"] = {"messages": [{"id": "cd"}, {"id": "ab"}]}
+    await app.gmail.command(CHAT, "on")
+    await rt.watchman_service.run_once(now=NOW)
+    assert len(target.delivered) == 1 and "面试时间ab" in target.delivered[0].text
+    assert "面试时间ab" in await app.gmail.command(CHAT, "list")
+    assert json.loads((app.data_root / "config/gmail-alerts.json").read_text())["cursor"] == "105"
+
+
+async def test_gmail_list_ignores_concurrent_cursor_progress(inbox, gmail):
+    app, rt, _, _ = inbox
+    _, routes = gmail
+    routes["messages"] = {"messages": [{"id": "ab"}]}
+    await app.gmail.command(CHAT, "on")
+    original = app.gmail.transport
+
+    async def advance(request):
+        if request.url.path.endswith("/messages"):
+            await rt.watchman_service.run_once(now=NOW)
+        return await original.handle_async_request(request)
+
+    app.gmail.transport = httpx.MockTransport(advance)
+    assert "面试时间ab" in await app.gmail.command(CHAT, "list")
