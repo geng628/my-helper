@@ -496,6 +496,7 @@ class _WatchState:
     jsonl_offsets: dict[str, tuple[int, int]] = field(default_factory=dict)
     daily_wakes: dict[str, int] = field(default_factory=dict)
     last_daily_review_date: str = ""
+    pending_inbox: tuple[str, ...] = ()
 
 
 # 按纯 LF（\n）切分 JSONL 文本，避免 str.splitlines() 将合法 JSON 字符串内的 \u2028/\u2029/\x85 撕断
@@ -743,6 +744,13 @@ class WatchStore:
                 raise WatchStoreError(f"观察状态文件损坏（{ctx}）：daily_wakes[{day_k!r}] 必须为非负整数：{cnt!r}。")
             wakes[day_k] = cnt
 
+        pending = decoded.get("pending_inbox", [])
+        if not isinstance(pending, list) or any(
+            not isinstance(line, str) or not line.startswith("- [") or line.splitlines() != [line]
+            for line in pending
+        ):
+            raise WatchStoreError(f"观察状态文件损坏（{ctx}）：pending_inbox 必须为单行待看列表。")
+
         raw_review_day = decoded.get("last_daily_review_date", "")
         if not isinstance(raw_review_day, str):
             raise WatchStoreError(f"观察状态文件损坏（{ctx}）：last_daily_review_date 必须为字符串。")
@@ -758,6 +766,7 @@ class WatchStore:
             jsonl_offsets=offsets,
             daily_wakes=wakes,
             last_daily_review_date=clean_review_day,
+            pending_inbox=tuple(pending),
         )
 
     # 读取并严格校验单个 events/YYYY-MM-DD.jsonl 文件内的全部事件记录（防软链与损坏 JSON）
@@ -864,6 +873,7 @@ class WatchStore:
             },
             "daily_wakes": dict(sorted(candidate.daily_wakes.items())),
             "last_daily_review_date": candidate.last_daily_review_date,
+            "pending_inbox": candidate.pending_inbox,
         }
         atomic_write_text(self.state_path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
         self._state = candidate
@@ -902,6 +912,18 @@ class WatchStore:
     def validate_inbox_writable(self) -> None:
         self._assert_safe_watch_path(self.inbox_file)
 
+    # 外发不可回滚；若上次补写后清标记失败，重试时不重复追加同一批。
+    def flush_pending_inbox(self) -> None:
+        pending = self._state.pending_inbox
+        if not pending:
+            return
+        self._assert_safe_watch_path(self.inbox_file)
+        previous = self.inbox_file.read_text(encoding="utf-8") if self.inbox_file.exists() else _INBOX_STARTER
+        suffix = "\n".join(pending) + "\n"
+        if not previous.endswith(suffix):
+            atomic_write_text(self.inbox_file, previous.rstrip("\n") + "\n" + suffix)
+        self._commit_state_locked(replace(self._state, pending_inbox=()))
+
     # 原子提交单批值班结算：同步批量追加 inbox.md、推进 event_cursor 与当日唤醒计数，状态提交失败自动回滚 inbox.md
     def commit_watch_batch(
         self,
@@ -910,6 +932,7 @@ class WatchStore:
         wake_day: date | None = None,
         wake_increment: int = 0,
         inbox_items: Sequence[InboxItemDraft] = (),
+        defer_inbox: bool = False,
         now: datetime | None = None,
     ) -> tuple[int, int]:
         if isinstance(cursor_seq, bool) or not isinstance(cursor_seq, int) or cursor_seq < 0:
@@ -930,6 +953,13 @@ class WatchStore:
             pruned_wakes[day_str] = new_count
         state_changed = cursor_seq != self._state.event_cursor or pruned_wakes != self._state.daily_wakes
         if not formatted_lines and not state_changed:
+            return cursor_seq, new_count
+
+        if defer_inbox:
+            self._commit_state_locked(replace(
+                self._state, event_cursor=cursor_seq, daily_wakes=pruned_wakes,
+                pending_inbox=self._state.pending_inbox + tuple(formatted_lines),
+            ))
             return cursor_seq, new_count
 
         had_inbox = False

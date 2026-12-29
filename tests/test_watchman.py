@@ -637,6 +637,10 @@ async def test_watchman_post_delivery_oserror_and_daily_review_idempotency(
         assert delivered_msgs == ["紧急告警推送"]
         # 恢复 inbox.md 后再次 tick：事件已消费，绝不重复推送
         shutil.rmtree(store.inbox_file)
+        engine.store = WatchStore(store.data_root)
+        assert (await engine.tick(now=clock["now"])).status == "empty"
+        assert store.read_inbox().count("次要待看") == 1
+        engine.store = store = WatchStore(store.data_root)
         assert (await engine.tick(now=clock["now"])).status == "empty"
         assert delivered_msgs == ["紧急告警推送"]
         assert wake_calls == 1
@@ -789,3 +793,29 @@ async def test_watchman_post_delivery_oserror_and_daily_review_idempotency(
         assert busy_rev_pushes == ["次日晚间复盘已送达"]
     finally:
         await app.aclose()
+
+
+async def test_cancel_after_wake_keeps_inbox_across_restart(tmp_path: Path) -> None:
+    now = _sh(2026, 12, 6, 10, 0)
+    sent: list[str] = []
+    choices = [{"id": f"evt-{i:06}", "action": action, "reason": action}
+               for i, action in enumerate(("wake", "inbox"), 1)]
+    llm = _watch_llm([("", [ToolCall(id="p", name="push_message", arguments='{"text":"提醒"}')])])
+    async with await AssistantApp.create(
+        data_root=tmp_path, llm=llm, watch_llm=_watch_llm([json.dumps(choices)])
+    ) as app:
+        app.watch_store.emit_many([WatchEventDraft(source="rss:test", title=t) for t in ("急事", "待阅")], now=now)
+
+        def interrupt(scope: str, cid: str, detail: str) -> None:
+            if detail == "append_proactive_message":
+                raise asyncio.CancelledError
+
+        app.state.set_on_change(interrupt)
+        engine = WatchmanEngine.for_app(app, deliver=lambda cid, text: sent.append(text))
+        with pytest.raises(asyncio.CancelledError):
+            await engine.tick(now=now)
+        engine.store = WatchStore(tmp_path)
+        assert (await engine.tick(now=now)).status == "empty"
+        assert engine.store.read_inbox().count("待阅") == 1
+        assert engine.store.get_daily_wake_count(now.date()) == 1
+        assert sent == ["提醒"]
