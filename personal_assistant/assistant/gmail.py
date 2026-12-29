@@ -67,6 +67,20 @@ def _load(path: Path) -> dict[str, Any]:
     return raw
 
 
+# 授权和巡检使用同一条显式代理路径，不继承系统的 SOCKS 或替换测试传输
+def gmail_client(transport: httpx.AsyncBaseTransport | None = None) -> httpx.AsyncClient:
+    proxy = os.getenv("MY_HELPER_GMAIL_PROXY", "").strip() if transport is None else ""
+    try:
+        if proxy:
+            url = httpx.URL(proxy)
+            if url.scheme not in ("http", "https") or not url.host or url.userinfo or url.query or url.fragment or url.path != "/":
+                raise ValueError
+        return httpx.AsyncClient(base_url=_API, transport=transport, proxy=proxy or None, trust_env=False,
+                                 follow_redirects=False, timeout=10)
+    except (httpx.InvalidURL, ValueError):
+        raise GmailError("请将 MY_HELPER_GMAIL_PROXY 设为不含账号、路径和参数的 HTTP(S) 代理。") from None
+
+
 # 固定 Google 令牌端点，拒绝重定向及额外授权
 async def exchange(client: httpx.AsyncClient, form: dict[str, str]) -> dict[str, str]:
     response = await client.post(TOKEN_URL, data=form, follow_redirects=False)
@@ -81,7 +95,7 @@ async def exchange(client: httpx.AsyncClient, form: dict[str, str]) -> dict[str,
 # 每次巡检只刷新一次，访问令牌只保留在本轮内存
 @asynccontextmanager
 async def _session(grant: dict[str, Any], transport: httpx.AsyncBaseTransport | None) -> AsyncIterator[httpx.AsyncClient]:
-    async with httpx.AsyncClient(base_url=_API, transport=transport, trust_env=False, timeout=10) as client:
+    async with gmail_client(transport) as client:
         data = await exchange(client, {
             "grant_type": "refresh_token", "client_id": grant["client_id"],
             "client_secret": grant["client_secret"], "refresh_token": grant["refresh_token"],
