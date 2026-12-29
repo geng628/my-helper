@@ -386,6 +386,14 @@ def _format_search_results(query: str, provider: str, items: list[dict[str, str]
     return truncate_utf8("\n".join(lines), max_bytes)
 
 
+# 给后台采集提供结构化来源，避免反解析被截断或含换行的展示文本
+def _search_result(query: str, provider: str, items: list[dict[str, str]], max_bytes: int) -> ToolExecutionResult:
+    return ToolExecutionResult(
+        content=_format_search_results(query, provider, items, max_bytes),
+        details={"provider": provider, "count": len(items), "urls": [r["url"] for r in items if r.get("url")]},
+    )
+
+
 # 从 JSON 搜索结果字典列表提取统一结构化条目
 def _extract_json_items(records: object, snippet_key: str, limit: int) -> list[dict[str, str]]:
     if not isinstance(records, list):
@@ -433,11 +441,7 @@ async def execute_web_search(
             if not isinstance(data, dict):
                 raise ValueError("Tavily 搜索响应格式异常（预期 JSON 对象）。")
             items = _extract_json_items(data.get("results"), "content", policy.max_results)
-            return ToolExecutionResult(
-                content=_format_search_results(clean_query, "tavily", items, policy.max_output_bytes),
-                is_error=False,
-                details={"provider": "tavily", "count": len(items)},
-            )
+            return _search_result(clean_query, "tavily", items, policy.max_output_bytes)
 
         if brave_key:
             url = f"https://api.search.brave.com/res/v1/web/search?q={quote(clean_query)}&count={policy.max_results}"
@@ -459,11 +463,7 @@ async def execute_web_search(
                 raise ValueError("Brave 搜索响应 web 字段格式异常（预期 JSON 对象）。")
             results_node = web_section.get("results") if isinstance(web_section, dict) else None
             items = _extract_json_items(results_node, "description", policy.max_results)
-            return ToolExecutionResult(
-                content=_format_search_results(clean_query, "brave", items, policy.max_output_bytes),
-                is_error=False,
-                details={"provider": "brave", "count": len(items)},
-            )
+            return _search_result(clean_query, "brave", items, policy.max_output_bytes)
 
         # DuckDuckGo -> Bing RSS 降级：只捕获常规网络/协议 Exception，asyncio.CancelledError 作为 BaseException 原样穿透绝不回退 Bing
         try:
@@ -480,11 +480,7 @@ async def execute_web_search(
             )
             ddg_items = parse_duckduckgo_html(ddg_raw.decode("utf-8", errors="replace"), limit=policy.max_results)
             if ddg_items:
-                return ToolExecutionResult(
-                    content=_format_search_results(clean_query, "duckduckgo", ddg_items, policy.max_output_bytes),
-                    is_error=False,
-                    details={"provider": "duckduckgo", "count": len(ddg_items)},
-                )
+                return _search_result(clean_query, "duckduckgo", ddg_items, policy.max_output_bytes)
         except (SafeHttpStatusError, httpx.HTTPError, TimeoutError, OSError, ValueError):
             pass
 
@@ -500,11 +496,7 @@ async def execute_web_search(
             http_get=http_get,
         )
         items = parse_bing_rss(raw.decode("utf-8", errors="replace"), limit=policy.max_results)
-        return ToolExecutionResult(
-            content=_format_search_results(clean_query, "bing_rss", items, policy.max_output_bytes),
-            is_error=False,
-            details={"provider": "bing_rss", "count": len(items)},
-        )
+        return _search_result(clean_query, "bing_rss", items, policy.max_output_bytes)
     except SafeHttpStatusError as error:
         reason_suffix = f" {error.reason}" if error.reason else ""
         return ToolExecutionResult(

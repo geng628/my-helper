@@ -395,7 +395,7 @@ async def test_structured_is_error_eliminates_prefix_heuristic_and_sets_plugin_d
 
     ok_search = await execute_web_search("python", web_policy, http_get=_ddg_ok)
     assert ok_search.is_error is False
-    assert ok_search.details == {"provider": "duckduckgo", "count": 1}
+    assert ok_search.details == {"provider": "duckduckgo", "count": 1, "urls": ["https://example.com/a"]}
 
     # fetch_webpage：SSRF 拒绝与 HTTP 错误标 is_error=True，成功附带 url/mime details
     ssrf_res = await execute_fetch_webpage(

@@ -28,16 +28,16 @@
 
 ## 三、近 5 个里程碑
 
-1. **零 SDK 原生飞书 WebSocket 长连接通道（[ADR 0006](decisions/0006-feishu-long-connection-channel.md)）**：
+1. **个性化早报（#221）**
+   - 飞书、Telegram 私聊用 `/brief on` 订阅、`/brief` 查询、`/brief off` 关闭。仅按公开主题搜索，与定时提醒共用持久回执，提交后取消也不重复写入历史，[无工具筛选](../personal_assistant/assistant/morning_brief.py)限制到已抓取的原文。默认关闭，未做真人推送验证。
+2. **零 SDK 原生飞书 WebSocket 长连接通道（[ADR 0006](decisions/0006-feishu-long-connection-channel.md)）**：
    - 新增 `feishu_{config,pbbp2,ws,client,events}.py` 与 `FeishuChannel` / [feishu_bot.py](../scripts/feishu_bot.py)（零新增运行依赖），纯标准库实现 RFC 6455 与 `pbbp2` 帧、极速 ACK、`allowed_open_id` 白名单与附件收发，接入 `web_chat.py`、`files_policy.py` 与回环测试。
-2. **离线确定性 Harness 护栏评测（`evals --mode harness --offline`）**：
+3. **离线确定性 Harness 护栏评测（`evals --mode harness --offline`）**：
    - 新增 [evals/harness_eval.py](../evals/harness_eval.py) 覆盖 4 类 16 场景（`16/16 = 100.0%`）并接入 `check.py` 门禁。
-3. **启动期本地插件叠加（`tools.local.json`）与隔离元数据**：
+4. **启动期本地插件叠加（`tools.local.json`）与隔离元数据**：
    - `ToolMetadata` 新增 `blocks_exec_in_turn` / `allow_in_background`；`ToolsConfig.load` 启动期单次叠加（拒软链/越界/保留键）。
-4. **时钟注入接缝、值班工厂与测试瘦身（`tests/` 净减 `3,501` 行）**：
+5. **时钟注入接缝、值班工厂与测试瘦身（`tests/` 净减 `3,501` 行）**：
    - `now_fn` 与 `WatchmanEngine.for_app` 清零时间补丁；拆分 [tests/_fakes_llm.py](../tests/_fakes_llm.py) 与 [tests/_fakes_telegram.py](../tests/_fakes_telegram.py)。
-5. **零构建模块化 Web UI（[ADR 0005](decisions/0005-zero-build-modular-web-ui.md)）**：
-   - 拆分为 [scripts/web_ui/](../scripts/web_ui/)（1 HTML + 9 CSS + 18 ESM，0 CDN）与受限 `/static/*`。
 
 - 后台推送按通道确认次数限额，避免历史写入失败后超额发送（#226）。
 

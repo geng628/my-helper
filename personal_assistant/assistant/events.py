@@ -15,13 +15,13 @@ from urllib.parse import quote, unquote, urlparse
 
 from personal_assistant.ai.providers.http import redact_error_tokens
 from personal_assistant.assistant.attachments import AttachmentMeta, OutboundFile
+from personal_assistant.assistant.schedule_store import JobKind
 from personal_assistant.shared.primitives import (
     now_shanghai,
     require_non_negative_float,
     require_positive_int,
 )
 
-JobKind = Literal["notify", "run"]
 WatchAction = Literal["wake", "inbox", "log"]
 ChannelState = Literal["not_configured", "disabled", "starting", "running", "error", "stopped"]
 ConfigReloadScope = Literal["models", "channels", "watch"]

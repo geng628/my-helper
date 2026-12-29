@@ -112,6 +112,7 @@ from personal_assistant.assistant.mailbox import (
     TurnAbortedError,
 )
 from personal_assistant.assistant.memory import MemoryStore
+from personal_assistant.assistant.morning_brief import build_brief, configure_brief
 from personal_assistant.assistant.schedule_store import ScheduleStore, ScheduledJob, to_shanghai_datetime
 from personal_assistant.assistant.tool_definitions import ToolPresentationCatalog
 from personal_assistant.assistant.turn_guard import GuardedTurnLLM
@@ -2122,6 +2123,26 @@ class AssistantApp:
             on_watch_changed=self._on_watch_changed if scoped_watch_store is not None else None,
         )
 
+    # 订阅变更沿用任务失效通知，纯查询不唤醒调度器
+    async def brief_command(self, chat_id: str, arg: str) -> str:
+        try:
+            text, changed = configure_brief(self.schedule_store, chat_id, arg)
+        except ValueError as exc:
+            return f"错误：{exc}"
+        if changed:
+            await self._on_jobs_changed(chat_id, "brief")
+        return text
+
+    # 每次触发读取当前模型及偏好，避免切模型后继续使用旧实例
+    async def _build_brief(self, job: ScheduledJob, now: datetime) -> str:
+        if isinstance(unwrap_invoker(self.llm), NoopModelClient):
+            raise LLMNotConfigured("早报需要先配置模型。")
+        return await build_brief(
+            job, now, state=self.state, tools=self._tool_registry,
+            llm=self.cache_monitor.wrap(self.llm, session_key="bg:brief"),
+            interests=self.memory.read_memory_index(),
+        )
+
     # 构造绑定当前应用存储、无锁忙态检查、异步主动投影与后台回合能力的定时调度引擎
     def create_scheduler_engine(
         self,
@@ -2157,6 +2178,7 @@ class AssistantApp:
             append_proactive=_append_proactive,
             projection_time=self.state.scheduled_projection_time,
             run_background_turn=self.run_background_turn,
+            build_brief=self._build_brief,
             chat_id=chat_id,
             chat_filter=chat_filter,
             now_fn=now_fn if now_fn is not None else self._scheduler_now,
