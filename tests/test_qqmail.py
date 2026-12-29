@@ -46,6 +46,10 @@ async def mailbox(monkeypatch, messages, *, validity=8):
                     letter["From"] = "Alice <alice@example.org>"
                     letter["Subject"] = subject
                     body = letter.as_bytes().replace(b"\n", b"\r\n")
+                    if current.get("unsolicited"):
+                        writer.write(f"* 3 FETCH (FLAGS ({current['unsolicited']}))\r\n".encode())
+                    if "<0.65536>" in cmd:
+                        body = body[:65536]
                     writer.write(f"* 1 FETCH (FLAGS ({flags}) BODY[HEADER.FIELDS (FROM SUBJECT)] {{{len(body)}}}\r\n".encode()
                                  + body + f" UID {mid})\r\n".encode())
                 elif cmd != "LOGOUT":
@@ -182,3 +186,23 @@ async def test_qqmail_bound_per_notice_and_recheck_after_pause(tmp_path, monkeyp
         assert await box.poll(send) == 2
         assert await box.poll(send) == 0
         assert len(sent) == 2 and sum(s.count("简讯") for s in sent) == 7
+
+
+@pytest.mark.parametrize(("notice", "subject", "n"), [
+    (r"\Seen", "Deadline", 1), (r"\Flagged", "普通简讯", 0),
+    ("", "请确认" + "X" * 70000, 1),
+])
+async def test_qqmail_only_uses_flags_from_requested_header(monkeypatch, tmp_path, notice, subject, n):
+    from personal_assistant.assistant.qqmail import QQMail
+
+    messages = {}
+    results = []
+    async def deliver(text):
+        results.append(text)
+    async with mailbox(monkeypatch, messages) as (server, _):
+        box = QQMail(tmp_path, OWNER, now_fn=lambda: DAY)
+        await box.setup("reader@qq.com", CODE)
+        messages[1] = ("", subject)
+        server["unsolicited"] = notice
+        assert await box.poll(deliver) == n
+        assert len(results) == n
