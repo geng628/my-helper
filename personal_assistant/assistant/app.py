@@ -1593,8 +1593,10 @@ class AssistantApp:
     # 问答已经提交，文件故障不能把成功回合报成失败并诱导用户重发。
     async def _commit_fact(self, tag: str, message_id: int) -> None:
         try:
-            self.memory.finalize_turn_fact(tag, message_id=message_id)
-            await self.state.acknowledge_fact(message_id)
+            if self.memory.finalize_turn_fact(tag, message_id=message_id):
+                await self.state.acknowledge_fact(message_id)
+            else:
+                logging.getLogger(__name__).warning("事实 msg#%d 尚未找到，保留定稿记录", message_id)
         except (OSError, UnicodeError, sqlite3.Error):
             logging.getLogger(__name__).warning("事实 msg#%d 定稿待重试，将在重启后恢复", message_id)
 
@@ -1758,7 +1760,6 @@ class AssistantApp:
         turn_persisted = [False]
         commit_task: asyncio.Task[TurnExecutionOutcome] | None = None
         turn_ended = False
-        fact_used = False
         turn_tag = uuid.uuid4().hex[:12]
 
         try:
@@ -1810,8 +1811,6 @@ class AssistantApp:
             async with contextlib.aclosing(react_events):
                 async for event in react_events:
                     if isinstance(event, AgentToolStart):
-                        if event.tool == "remember_fact":
-                            fact_used = True
                         guarded_llm.observe_tool_call(event.tool, event.arguments)
                     self._emit_event(chat_id, event)
                     if on_event is not None:
@@ -1902,7 +1901,7 @@ class AssistantApp:
                     reply=reply,
                     turn_created_at=turn_created_at,
                     turn_tag=turn_tag,
-                    fact_used=fact_used,
+                    fact_used=self.memory.has_staged_fact(turn_tag),
                     snapshot_compacted_until=snapshot_compacted_until,
                     guarded_llm=guarded_llm,
                     thinking_parts=thinking_parts,
@@ -1941,7 +1940,7 @@ class AssistantApp:
                     chat_id,
                     TaskEvent(kind="turn_aborted", duration_ms=0.0, error="turn_interrupted"),
                 )
-            if not turn_persisted[0] and fact_used:
+            if not turn_persisted[0] and self.memory.has_staged_fact(turn_tag):
                 # append_turn 的提交后通知也可能被取消，不能仅凭协程未返回就删掉正文。
                 # 尚未进入提交时须同步清理，避免流消费者收到 aborted 后取消本任务。
                 pending = await self.state.pending_facts() if commit_task is not None else ()

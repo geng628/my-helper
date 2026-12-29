@@ -1489,3 +1489,24 @@ async def test_committed_fact_survives_interruption(tmp_path: Path, monkeypatch,
             assert fresh.memory.read_recent_facts().count("(msg#1) remember cobalt") == 1
             assert "(turn#" not in fresh.memory.read_recent_facts()
             assert not await fresh.state.pending_facts()
+
+
+@pytest.mark.parametrize("missing", ["file", "entry"])
+async def test_fact_recovery_waits_for_staged_entry(tmp_path: Path, missing: str) -> None:
+    async with await AssistantApp.create(data_root=tmp_path) as app:
+        tag = "pending"
+        app.memory.remember_user_statement("cobaltUnicorn", turn_tag=tag)
+        mid, _ = await app.state.append_turn("a", "cobaltUnicorn", "ok", fact_tag=tag)
+        path = app.memory.facts_file
+        backup = path.rename(tmp_path / "backup.md")
+    if missing == "entry":
+        path.write_text(f"- [2026-12-06 10:00] (msg#77) 引用 (msg#{mid}) 和 (turn#{tag})\n", encoding="utf-8")
+    async with await AssistantApp.create(data_root=tmp_path) as interrupted:
+        assert await interrupted.state.pending_facts() == [(mid, tag)]
+        if missing == "entry":
+            assert f"(turn#{tag})" in path.read_text(encoding="utf-8")
+    backup.replace(path)
+    async with await AssistantApp.create(data_root=tmp_path) as recovered:
+        assert not await recovered.state.pending_facts()
+        assert recovered.memory.read_recent_facts().count(f"(msg#{mid}) cobaltUnicorn") == 1
+        assert len(await recovered.memory.async_search_hits("cobaltUnicorn")) == 1

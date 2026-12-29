@@ -285,7 +285,9 @@ async def test_turn_tag_fact_staging_finalize_and_rollback(tmp_path: Path) -> No
     assert "我偏好深色主题" in staged
 
     # 2. finalize_turn_fact(message_id=42) 将 (turn#...) 精确升级为 (msg#42)
-    memory.finalize_turn_fact("t-commit", message_id=42)
+    assert memory.finalize_turn_fact("t-commit", message_id=42)
+    # 若上一次只写成了 Markdown，重开后必须能确认已经完成。
+    assert MemoryStore(memory.data_root).finalize_turn_fact("t-commit", message_id=42)
     committed = memory.read_recent_facts()
     assert "(turn#t-commit)" not in committed
     assert "(msg#42) 我偏好深色主题" in committed
