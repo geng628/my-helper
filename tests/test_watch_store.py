@@ -431,3 +431,22 @@ def test_watch_store_200_step_shadow_oracle_difftest(
     assert total_advances >= 5
     assert total_prunes >= 1
     assert total_reloads >= 5
+
+
+@pytest.mark.parametrize("prior_identical", [True, False])
+def test_wake_recovery_identifies_batch_not_inbox_text(tmp_path: Path, monkeypatch, prior_identical: bool) -> None:
+    now = _sh(2026, 12, 5, 10, 30)
+    store = WatchStore(tmp_path)
+    store.emit_many([WatchEventDraft(source="rss:test", title=t) for t in ("A", "B")], now=now)
+    items = [InboxItemDraft(title="同文")]
+    if prior_identical:
+        store.commit_watch_batch(cursor_seq=1, inbox_items=items, now=now)
+    store.commit_watch_batch(cursor_seq=2, inbox_items=items, now=now, defer_inbox=True)
+    with monkeypatch.context() as mp:
+        mp.setattr(store, "_commit_state_locked", lambda _: (_ for _ in ()).throw(OSError("full")))
+        with pytest.raises(OSError):
+            store.flush_pending_inbox()
+    assert store.read_inbox().count("同文") == 1 + prior_identical
+    store.append_inbox("另一来源")
+    WatchStore(tmp_path).flush_pending_inbox()
+    assert store.read_inbox().count("同文") == 1 + prior_identical
