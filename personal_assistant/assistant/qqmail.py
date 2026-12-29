@@ -46,19 +46,25 @@ class _Inbox:
         await self.writer.drain()
         lines = bytearray()
         literal = b""
+        fetch_record = b""
         while len(lines) < 512 * 1024:
             line = await self.reader.readuntil(b"\r\n")
             if line.startswith(tag + b" "):
                 if line.split()[1:2] != [b"OK"]:
                     raise MailError("QQ 邮箱拒绝请求，请检查 IMAP 服务与授权码。")
-                return bytes(lines), literal
+                return fetch_record or bytes(lines), literal
             lines.extend(line)
             match = re.search(rb"\{(\d+)\}\r\n$", line)
             if match:
                 size = int(match[1])
-                if literal or size > _MAX_HEADER:
+                if fetch_record or size > _MAX_HEADER or not re.match(rb"^\* \d+ FETCH \(", line, re.I):
                     raise MailError("邮件头超出读取范围。")
                 literal = await self.reader.readexactly(size)
+                # 只配对字面量所属的 FETCH，其他邮件异步上报的 FLAGS 不参与本封判断
+                tail = await self.reader.readuntil(b"\r\n")
+                if not tail.endswith(b")\r\n"):
+                    raise MailError("邮件头响应不完整。")
+                fetch_record = line + tail
         raise MailError("IMAP 响应过长。")
 
     # EXAMINE 使服务器以只读方式打开收件箱；UIDVALIDITY 变化后旧序号不能再用于去重
@@ -83,7 +89,7 @@ class _Inbox:
 
     # 只取两个邮件头，投递前复核已读标志；星标与主题匹配按或关系合并
     async def item(self, uid: int) -> str:
-        raw, data = await self.request(f"UID FETCH {uid} (UID FLAGS BODY.PEEK[HEADER.FIELDS (FROM SUBJECT)])")
+        raw, data = await self.request(f"UID FETCH {uid} (UID FLAGS BODY.PEEK[HEADER.FIELDS (FROM SUBJECT)]<0.{_MAX_HEADER}>)")
         if not raw and not data:
             return ""
         found = re.search(rb"\bUID (\d+)\b", raw, re.I)
