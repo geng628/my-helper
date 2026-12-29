@@ -298,19 +298,24 @@ class GmailAlerts:
         if self._polling or not self._alerts.exists():
             return
         self._polling = True
+        revision = self._revision
+        failure = ""
         try:
             async with asyncio.timeout(45):
                 await self._poll(channels, available)
         except GmailError as exc:
-            self._error = str(exc)
+            failure = str(exc)
         except (TimeoutError, httpx.TimeoutException):
-            self._error = "请求超时，请检查 Google 网络连接和 Gmail 代理。"
+            failure = "请求超时，请检查 Google 网络连接和 Gmail 代理。"
         except httpx.HTTPError:
-            self._error = "网络请求失败，请检查代理和网络连接。"
+            failure = "网络请求失败，请检查代理和网络连接。"
         except Exception:
-            self._error = "未能完成检查或投递，将在下次值班重试。"
+            failure = "未能完成检查或投递，将在下次值班重试。"
         finally:
             self._polling = False
+            # 等待 Gmail 返回期间用户可能已换绑，旧巡检结果不属于新订阅
+            if failure and revision == self._revision:
+                self._error = failure
 
     # 邮件仅投递直达属主，不走镜像、事件广播、共享待看或记忆沉淀
     async def _poll(self, channels: ChannelRegistry, available: Callable[[str], bool]) -> None:

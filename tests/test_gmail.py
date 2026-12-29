@@ -419,3 +419,22 @@ async def test_gmail_failed_poll_does_not_advance_success_or_leak_details(inbox,
     routes["history"] = {"historyId": "106"}
     await rt.watchman_service.run_once(now=NOW + timedelta(minutes=20))
     assert "上次巡检失败" not in await app.gmail.command(CHAT, "")
+
+
+async def test_gmail_late_poll_error_stays_with_original_subscription(inbox, gmail):
+    app, rt, target, other = inbox
+    await app.gmail.command(CHAT, "on")
+    original = app.gmail.transport
+
+    async def switch_chat(request):
+        if request.url.path.endswith("/history"):
+            await app.gmail.command(CHAT, "off")
+            await app.gmail.command("telegram:1", "on")
+            return httpx.Response(403)
+        return await original.handle_async_request(request)
+
+    app.gmail.transport = httpx.MockTransport(switch_chat)
+    await rt.watchman_service.run_once(now=NOW)
+    reply = await app.gmail.command("telegram:1", "check")
+    assert "已开启" in reply and "上次巡检失败" not in reply
+    assert not target.delivered and not other.delivered
