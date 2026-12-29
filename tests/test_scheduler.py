@@ -1171,3 +1171,28 @@ async def test_notify_recovers_exact_due_slot(tmp_path: Path, monkeypatch, inter
             assert fresh.schedule_store.get_job(job.job_id).last_fired_key == job.next_run_at
         await engine.tick(now=now + timedelta(days=1))
         assert len(sent) == await fresh.state.count_messages("s") == 2
+
+
+@pytest.mark.parametrize("days_late", [1, 5])
+async def test_retry_projection_keeps_delivery_time_and_fires_current_slot(tmp_path: Path, days_late: int) -> None:
+    first = _sh(2026, 12, 5, 10, 0)
+    later = first + timedelta(days=days_late, minutes=1)
+    sent: list[str] = []
+    async with await AssistantApp.create(data_root=tmp_path) as app:
+        job = app.schedule_store.add_job(
+            chat_id="s", kind="notify", schedule_type="daily", spec="10:00", payload="喝水",
+            now=first - timedelta(minutes=1),
+        )
+        engine = app.create_scheduler_engine(deliver=lambda cid, text: sent.append(text))
+        await app.state.conn.execute(
+            "CREATE TRIGGER full BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT,'disk full'); END"
+        )
+        assert (await engine.tick(now=first))[0].action == "failed"
+        assert len(sent) == 1 and await app.state.count_messages("s") == 0
+        await app.state.conn.execute("DROP TRIGGER full")
+        assert (await engine.tick(now=later))[0].action == "fired"
+        assert len(sent) == 2
+        history = await app.state.active_messages("s")
+        assert [row["created_at"] for row in history] == [first.isoformat(), later.isoformat()]
+        assert app.schedule_store.get_job(job.job_id).next_run_at == (first + timedelta(days=days_late + 1)).isoformat()
+        assert await engine.tick(now=later) == []

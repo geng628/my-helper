@@ -79,6 +79,14 @@ class SchedulerTickOutcome:
     detail: str = ""
 
 
+# 真实送达时刻决定下一周期，延迟补写历史不能移动它。
+@dataclass(frozen=True)
+class _DeliveredSlot:
+    due_key: str
+    delivered_at: datetime
+    pending_text: str | None = None
+
+
 # 纯异步单线程定时调度执行引擎：按时刻推进到期任务、主对话忙时让位、投递后幂等防刷屏、失败指数退避与事件广播
 class SchedulerEngine:
     # 绑定存储、忙态检查、通道送达、主动投影、隔离后台回合、可选事件总线与逻辑时钟（零线程锁、零硬编码通道名）
@@ -116,8 +124,7 @@ class SchedulerEngine:
         self._log_stream = log_stream if log_stream is not None else sys.stderr
         self._tick_lock = asyncio.Lock()
         self._retry_state: dict[str, tuple[int, datetime]] = {}
-        # 记录已成功外发但尚未完成落库/标记的槽位：job_id -> (due_key, pending_proactive_text, needs_proactive)
-        self._delivered_slots: dict[str, tuple[str, str, bool]] = {}
+        self._delivered_slots: dict[str, _DeliveredSlot] = {}
 
     # 失败时记录退避截止时刻与连续失败次数（指数位封顶防溢出，防止瞬态故障紧循环猛撞接口）
     def _record_backoff(self, job_id: str, ref_now: datetime) -> None:
@@ -170,23 +177,21 @@ class SchedulerEngine:
         self._retry_state.pop(job_id, None)
         self._delivered_slots.pop(job_id, None)
 
-    # 记录已成功外发的槽位状态，防止投递后 SQLite/磁盘故障重试时重复推送刷屏
-    def _record_delivered_slot(
-        self,
-        job_id: str,
-        due_key: str,
-        *,
-        pending_text: str,
-        needs_proactive: bool,
-    ) -> None:
-        self._delivered_slots[job_id] = (due_key, pending_text, needs_proactive)
+    # 投影已提交但通知被取消时，优先采用数据库回执，避免补写两次。
+    async def _recover_notification(self, job: ScheduledJob) -> datetime | None:
+        recorded = await self._projection_time(job.job_id, job.next_run_at)
+        slot = self._delivered_slots.get(job.job_id)
+        if recorded is not None or slot is None or slot.due_key != job.next_run_at:
+            return recorded
+        if slot.pending_text is not None:
+            await self._project_notification(job, slot.pending_text, slot.delivered_at)
+        return slot.delivered_at
 
-    # 读取指定任务在当前 due_key 槽位是否已完成外部投递，返回 (pending_text, needs_proactive) 或 None
-    def _get_delivered_slot(self, job_id: str, due_key: str) -> tuple[str, bool] | None:
-        entry = self._delivered_slots.get(job_id)
-        if entry is not None and entry[0] == due_key:
-            return entry[1], entry[2]
-        return None
+    # 先保留待补正文，只有投影成功才能丢弃它。
+    async def _project_notification(self, job: ScheduledJob, text: str, stamp: datetime) -> None:
+        self._delivered_slots[job.job_id] = _DeliveredSlot(job.next_run_at, stamp, text)
+        await _call_maybe_async(self._append_proactive, job, text, stamp.isoformat())
+        self._delivered_slots[job.job_id] = _DeliveredSlot(job.next_run_at, stamp)
 
     # 判断任务当前是否处于失败退避冷却期内
     def _in_backoff(self, job_id: str, ref_now: datetime) -> bool:
@@ -253,7 +258,7 @@ class SchedulerEngine:
                     continue
                 if current.kind == "notify":
                     try:
-                        recorded = await self._projection_time(current.job_id, current.next_run_at)
+                        recorded = await self._recover_notification(current)
                     except Exception as exc:
                         outcomes.append(self._handle_job_failure(current, exc, ref_now=ref_now))
                         continue
@@ -315,46 +320,23 @@ class SchedulerEngine:
         wall_clock: bool,
     ) -> SchedulerTickOutcome:
         due_key = job.next_run_at
-        delivered_slot = self._get_delivered_slot(job.job_id, due_key)
+        delivered_slot = self._delivered_slots.get(job.job_id)
 
         # 投影和下次触发共用一个时间戳，避免慢投递跨过下个到期点时重启重发。
         def completion_time() -> datetime:
             return max(ref_now, to_shanghai_datetime(self._now_fn())) if wall_clock else ref_now
 
         projected_at = None
-        if delivered_slot is not None:
-            pending_text, needs_proactive = delivered_slot
-            if needs_proactive:
-                try:
-                    projected_at = completion_time()
-                    await _call_maybe_async(
-                        self._append_proactive, job, pending_text, projected_at.isoformat()
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    return self._handle_job_failure(
-                        job,
-                        exc,
-                        ref_now=ref_now,
-                        log_context="投递后补写主动消息落库仍失败（已跳过重复外发）",
-                    )
-                self._record_delivered_slot(
-                    job.job_id, due_key, pending_text="", needs_proactive=False
-                )
-        elif job.kind == "notify":
+        if job.kind == "notify":
             due_dt = parse_shanghai_datetime(job.next_run_at, field_name="next_run_at")
             notify_text = format_notify_payload(job.payload, due_dt=due_dt, ref_now=ref_now)
             try:
                 await _call_maybe_async(self._deliver, job.chat_id, notify_text)
             except Exception as exc:  # noqa: BLE001
                 return self._handle_job_failure(job, exc, ref_now=ref_now)
-            self._record_delivered_slot(
-                job.job_id, due_key, pending_text=notify_text, needs_proactive=True
-            )
+            projected_at = completion_time()
             try:
-                projected_at = completion_time()
-                await _call_maybe_async(
-                    self._append_proactive, job, notify_text, projected_at.isoformat()
-                )
+                await self._project_notification(job, notify_text, projected_at)
             except Exception as exc:  # noqa: BLE001
                 return self._handle_job_failure(
                     job,
@@ -362,10 +344,7 @@ class SchedulerEngine:
                     ref_now=ref_now,
                     log_context="外部投递成功后写入主动消息失败（后续仅重试落库，绝不重复推送）",
                 )
-            self._record_delivered_slot(
-                job.job_id, due_key, pending_text="", needs_proactive=False
-            )
-        else:
+        elif delivered_slot is None or delivered_slot.due_key != due_key:
             delivered_in_run = 0
 
             # 追踪后台 run 回合真实外发次数，首条送达后立刻登记槽位，防止收尾异常或取消触发重跑重推
@@ -373,9 +352,7 @@ class SchedulerEngine:
                 nonlocal delivered_in_run
                 await _call_maybe_async(self._deliver, cid, text)
                 delivered_in_run += 1
-                self._record_delivered_slot(
-                    job.job_id, due_key, pending_text="", needs_proactive=False
-                )
+                self._delivered_slots[job.job_id] = _DeliveredSlot(due_key, ref_now)
 
             try:
                 raw_res = await _call_maybe_async(
@@ -398,9 +375,7 @@ class SchedulerEngine:
                         file=self._log_stream,
                         flush=True,
                     )
-                    self._record_delivered_slot(
-                        job.job_id, due_key, pending_text="", needs_proactive=False
-                    )
+                    self._delivered_slots[job.job_id] = _DeliveredSlot(due_key, ref_now)
                 else:
                     return self._handle_job_failure(job, exc, ref_now=ref_now)
             else:
@@ -424,9 +399,7 @@ class SchedulerEngine:
                         action="aborted",
                         detail=res.abort_reason or "调度任务已中止",
                     )
-                self._record_delivered_slot(
-                    job.job_id, due_key, pending_text="", needs_proactive=False
-                )
+                self._delivered_slots[job.job_id] = _DeliveredSlot(due_key, ref_now)
 
         completion_now = projected_at or completion_time()
         now_iso = completion_now.isoformat()
