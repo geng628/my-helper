@@ -1024,37 +1024,25 @@ class WatchmanEngine:
                         ref_now=ref_now,
                     )
 
-            # 单锁批量写入待看条目并原子提交游标与今日唤醒次数（状态落盘失败在存储锁内自动回滚 inbox.md）
-            try:
-                self.store.commit_watch_batch(
-                    cursor_seq=batch[-1].seq,
-                    wake_day=ref_day,
-                    wake_increment=wake_increment,
-                    inbox_items=inbox_drafts,
-                    now=ref_now,
-                )
-            except (WatchStoreError, OSError) as exc:
-                # 若唤醒已真实外发但待看文件/状态盘写入失败，立即兜底提交或记内存游标防无限重推刷屏
-                if wake_increment > 0:
-                    safe_err = redact_error_tokens(f"{type(exc).__name__}: {exc}")
-                    self._pending_wake_commit = (batch[-1].seq, ref_now, inbox_drafts)
-                    self._pending_once_archive_keys = due_watch_keys
-                    self._flush_pending_wake_commit(ref_now=ref_now)
+            if wake_increment:
+                # 外发不可撤销。先持久化游标、配额和待看，再由同一批次标记保护首次写入与重试。
+                self._pending_wake_commit = (batch[-1].seq, ref_now, inbox_drafts)
+                self._pending_once_archive_keys = due_watch_keys
+                failure = self._flush_pending_wake_commit(ref_now=ref_now)
+                if failure is not None:
                     self._safe_append_log(
-                        f"- 值班唤醒已送达但状态/待看落盘失败（已防重复推送）：{safe_err}",
+                        f"- 值班唤醒后状态或待看落盘失败，待恢复：{failure.detail}",
                         now=ref_now,
                     )
                     return WatchTickOutcome(
-                        status="failed",
-                        processed=len(batch),
-                        waked=len(wake_pairs),
-                        pushed=pushed_count,
-                        detail=safe_err,
+                        status="failed", processed=len(batch), waked=len(wake_pairs),
+                        pushed=pushed_count, detail=failure.detail,
                     )
-                raise
-
-            # 仅在 commit_watch_batch 原子提交成功后归档本批已消费的 (once) 嘱托，确保失败或中止绝不丢单
-            self._safe_archive_once_watches(due_watch_keys, ref_day=ref_day, ref_now=ref_now)
+            else:
+                self.store.commit_watch_batch(
+                    cursor_seq=batch[-1].seq, wake_day=ref_day, inbox_items=inbox_drafts, now=ref_now,
+                )
+                self._safe_archive_once_watches(due_watch_keys, ref_day=ref_day, ref_now=ref_now)
 
             self._safe_append_log(
                 self._format_ledger(model_name=model_name, decisions=final_pairs, wake_summary=wake_summary),

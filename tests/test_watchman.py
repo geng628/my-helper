@@ -795,7 +795,10 @@ async def test_watchman_post_delivery_oserror_and_daily_review_idempotency(
         await app.aclose()
 
 
-async def test_cancel_after_wake_keeps_inbox_across_restart(tmp_path: Path) -> None:
+@pytest.mark.parametrize("failure", ["cancel", "disk_full"])
+async def test_wake_keeps_inbox_across_restart(tmp_path: Path, monkeypatch, failure: str) -> None:
+    from personal_assistant.assistant import watch_store
+
     now = _sh(2026, 12, 6, 10, 0)
     sent: list[str] = []
     choices = [{"id": f"evt-{i:06}", "action": action, "reason": action}
@@ -810,10 +813,26 @@ async def test_cancel_after_wake_keeps_inbox_across_restart(tmp_path: Path) -> N
             if detail == "append_proactive_message":
                 raise asyncio.CancelledError
 
-        app.state.set_on_change(interrupt)
         engine = WatchmanEngine.for_app(app, deliver=lambda cid, text: sent.append(text))
-        with pytest.raises(asyncio.CancelledError):
-            await engine.tick(now=now)
+        if failure == "cancel":
+            app.state.set_on_change(interrupt)
+            with pytest.raises(asyncio.CancelledError):
+                await engine.tick(now=now)
+        else:
+            original = watch_store.atomic_write_text
+            store = engine.store
+            store.ensure_workspace()
+
+            def fill_after_inbox(path, text, **kwargs):
+                if path in (store.inbox_file, store.state_path) and store.pending_inbox_count():
+                    raise OSError(28, "disk full")
+                return original(path, text, **kwargs)
+
+            with monkeypatch.context() as mp:
+                mp.setattr(watch_store, "atomic_write_text", fill_after_inbox)
+                assert (await engine.tick(now=now)).status == "failed"
+            assert store.pending_inbox_count() == 1
+            assert (await engine.tick(now=now)).status == "empty"
         engine.store = WatchStore(tmp_path)
         assert (await engine.tick(now=now)).status == "empty"
         assert engine.store.read_inbox().count("待阅") == 1
