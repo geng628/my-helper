@@ -9,6 +9,7 @@ import secrets
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import datetime
+from email.errors import HeaderParseError
 from email.header import decode_header, make_header
 from email.utils import parseaddr
 from pathlib import Path
@@ -137,8 +138,8 @@ async def _changes(client: httpx.AsyncClient, cursor: str) -> tuple[str, list[st
 def _plain(value: str, limit: int) -> str:
     try:
         value = str(make_header(decode_header(value)))
-    except (LookupError, UnicodeError, ValueError):
-        pass
+    except (HeaderParseError, LookupError, ValueError):
+        return ""
     value = re.sub(r"(?i)(?:https?://|www\.)\S+", "（链接已隐藏）", value)
     return " ".join(re.sub(r"[^\w\s，。？！、：；（）-]", " ", value).split())[:limit]
 
@@ -218,10 +219,13 @@ class GmailAlerts:
             self._error = ""
             return "Gmail 提醒已开启，仅推送此后收到的重要未读邮件的发件人和主题。"
         if action == "list" and state:
+            revision = self._revision
             async with _session(grant, self.transport) as client:
                 ids = await _important_ids(client, preview=True)
                 lines = [await _header(client, mid, 0) for mid in ids]
-            if self._read() != (grant, state):
+            # 巡检更新游标不会改变授权与投递目标
+            current, latest = self._read()
+            if self._revision != revision or current != grant or latest.get("chat") != chat_id:
                 return "Gmail 订阅已变化。"
             return "\n".join(filter(None, lines)) or "暂无重要未读邮件。"
         status = "已开启" if state else "未开启"
