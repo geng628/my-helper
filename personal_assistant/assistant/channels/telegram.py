@@ -88,7 +88,7 @@ _HELP_TEXT = (
     "/inbox - 查看值班员整理的待看列表（inbox.md）\n"
     "/watch（或 /watches） - 查看当前嘱托清单（WATCH.md）\n"
     "/log [YYYY-MM-DD] - 查看今日或指定日期的值班决策流水\n"
-    "/gmail [on | list | off] - 重要未读邮件提醒\n"
+    "/gmail [check | on | list | off] - 自检与重要未读邮件提醒\n"
     "/model [名称] - 查看或热切换已配置模型\n"
     "/memory - 查看 MEMORY.md 索引、规则与最近备忘\n"
     "/new - 开启全新空白对话（不带入历史上下文，旧记录仍保留可检索）\n"

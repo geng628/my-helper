@@ -103,7 +103,7 @@ uv run python -m personal_assistant setup && uv run python -m personal_assistant
 - **24 个开箱即用工具与 Telegram 双向守护**
   [config/tools.json](config/tools.json) 默认启用 24 个工具与 2 个只读快捷命令，覆盖文件检索与精确局部编辑（`edit_file`）、向用户回传工作区文件（`send_file`）、长期记忆、持久化定时任务、值班管理、单轨沙箱 Shell 与后台长任务（`run_command`/`read_task_output`/`stop_task`）、联网搜索抓取、间隔复习卡片与跨会话历史检索。CLI、Web、Telegram 与飞书长连接（零重型 SDK、免公网 IP，见 [ADR 0006](docs/decisions/0006-feishu-long-connection-channel.md)）运行在同一单线程全异步事件微内核上，支持富文本分块、图片/文档双向收发与跨通道隐私脱敏；Linux 常驻亦提供 [deploy/my-helper-telegram.service](deploy/my-helper-telegram.service) 与 [scripts/feishu_bot.py](scripts/feishu_bot.py)。
 - **Gmail 重要未读邮件提醒**
-  完成[本机只读授权](docs/gmail.md)后，在已绑定的飞书或 Telegram 私聊里发送 `/gmail on`，通过 `/gmail list` 查看发件人和主题，`/gmail off` 停用。邮件不进入模型，默认关闭。
+  完成[本机只读授权](docs/gmail.md)后，在已绑定的飞书或 Telegram 私聊里先用 `/gmail check` 验证授权，发送 `/gmail on` 开启订阅。`/gmail` 可查看巡检状态和最近成功时间，通过 `/gmail list` 查看发件人和主题，`/gmail off` 停用。邮件不进入模型，默认关闭。
 - **默认开启的纵深安全与只读 Docker 沙箱**
   应用层文件写入严格限定在 `data/workspace/` 且改前自动备份；联网工具通过 DNS Pinning 防 SSRF 并在同轮联网后锁死全局规则写入；密钥以 `0600` 存放在 `data/config/` 并屏蔽于沙箱与 Git；网页端采用一次性 SHA-256 登录票据与 `HttpOnly; SameSite=Lax` Cookie 会话；[Dockerfile](Dockerfile) 与 [compose.yaml](compose.yaml) 默认落实非 root、`read_only: true`、`cap_drop: [ALL]`、`noexec /tmp` 与仅监听 `127.0.0.1` 的只读内核硬隔离（见 [ADR 0004](docs/decisions/0004-single-mode-sandbox-shell.md)）。
 
