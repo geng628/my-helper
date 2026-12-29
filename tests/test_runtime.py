@@ -48,6 +48,7 @@ from personal_assistant.assistant.events import (
     TurnStarted,
     WatchSignal,
 )
+from personal_assistant.assistant.mailbox import DEFAULT_MAX_QUEUE_SIZE, MailboxFullError
 from personal_assistant.assistant.runtime import AssistantRuntime
 from personal_assistant.assistant.watch_store import WatchEventDraft
 from personal_assistant.assistant.watchman import WatchmanPolicy
@@ -550,3 +551,28 @@ async def test_runtime_watchman_mid_turn_readiness_flip_zero_split_brain_and_zer
             assert [m["content"] for m in await app.state.active_messages("feishu:42") if m["source"] == "proactive"] == []
     finally:
         release_local.set()
+
+
+async def test_bus_reports_queue_overflow_without_displacing_accepted_turns(tmp_path: Path) -> None:
+    llm = _BlockingThenFastLLM()
+    app = await AssistantApp.create(data_root=tmp_path, llm=llm, auto_compact=False, auto_consolidate=False)
+    runtime = AssistantRuntime(app, start_scheduler=False, start_watchman=False, start_idle_consolidator=False)
+    runtime.register_channel(MockChannel.local())
+    errors: list[TurnError] = []
+    runtime.bus.subscribe(TurnError, errors.append)
+
+    def msg(key: str) -> InboundMessage:
+        return InboundMessage(chat_id="local:main", channel_id="local", text="排队", correlation_id=key)
+
+    async with runtime:
+        await runtime.dispatch_inbound(msg("active"))
+        await asyncio.wait_for(llm.first_started.wait(), timeout=2)
+        queued = [await runtime.dispatch_inbound(msg(str(i))) for i in range(DEFAULT_MAX_QUEUE_SIZE)]
+        with pytest.raises(MailboxFullError):
+            await runtime.dispatch_inbound(msg("direct"))
+        await runtime.bus.publish(msg("overflow"))
+        assert [(e.correlation_id, e.error_kind) for e in errors] == [("overflow", "overloaded")]
+        assert all(not fut.done() for fut in queued)
+        runtime.mailboxes.cancel_active("local:main", "active")
+        await asyncio.gather(*queued)
+        assert await app.state.count_messages("local:main") == 2 * DEFAULT_MAX_QUEUE_SIZE
