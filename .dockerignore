@@ -23,3 +23,7 @@ __pycache__/
 evals/
 tests/
 deploy/
+**/client_secret*.json
+**/gmail-desktop.json
+**/gmail.json
+**/gmail-alerts.json

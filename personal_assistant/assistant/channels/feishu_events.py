@@ -28,6 +28,7 @@ _HELP_TEXT = (
     "可用命令：\n/help - 查看命令说明\n/stop - 中止当前回复并清空排队消息\n"
     "/brief [on [时间] [主题] | off] - 查看、开启或关闭个性化早报\n"
     "/status - 查看当前状态与用量\n/jobs [all | cancel <id>] - 查看或取消定时任务\n"
+    "/gmail [on | list | off] - 重要未读邮件提醒\n"
     "/model [名称] - 查看或热切换模型\n/memory - 查看记忆索引\n"
     "/new - 开启新对话（旧记录保留可检索）\n/refresh - 刷新系统提示词并重置压缩状态"
 )
@@ -181,6 +182,8 @@ async def dispatch_feishu_slash_command(
                 await bus.publish(StateChanged(scope="jobs", chat_id=cfg.chat_id, detail=detail))
             return f"已取消定时任务 `{cancelled_job.job_id}`。"
         return "用法：/jobs [all | cancel <job_id>]"
+    if cmd == "/gmail":
+        return await app.gmail.command(cfg.chat_id, arg)
     if cmd == "/model":
         raw_cfg = app.models_overview().get("configured")
         configured = raw_cfg if isinstance(raw_cfg, dict) else None

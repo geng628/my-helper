@@ -1,0 +1,267 @@
+import base64
+import hashlib
+import json
+import stat
+from datetime import timedelta
+from urllib.parse import parse_qs, urlsplit
+
+import httpx
+import pytest
+
+from personal_assistant.assistant.app import AssistantApp
+from personal_assistant.assistant.runtime import AssistantRuntime
+from tests._fakes import MockChannel, ScriptedModelClient
+from tests._harness import shanghai_dt
+
+NOW = shanghai_dt(2026, 12, 8, 10, 0)
+CHAT = "feishu:1001"
+SCOPE = "https://www.googleapis.com/auth/gmail.metadata"
+
+
+async def test_gmail_desktop_authorization(tmp_path):
+    from scripts.gmail_auth import authorize
+
+    client = tmp_path / "desktop.json"
+    client.write_text(json.dumps({"installed": {"client_id": "desktop", "client_secret": "secret"}}))
+    observed = {}
+
+    async def consent(url):
+        parsed = urlsplit(url)
+        assert parsed.hostname == "accounts.google.com"
+        query = parse_qs(parsed.query)
+        assert query["scope"] == [SCOPE] and query["code_challenge_method"] == ["S256"]
+        assert query["access_type"] == ["offline"]
+        observed.update(query)
+        async with httpx.AsyncClient(trust_env=False) as browser:
+            callback = query["redirect_uri"][0]
+            assert callback.startswith("http://127.0.0.1:")
+            bad = await browser.get(callback, params={"state": "stale", "code": "bad"})
+            assert bad.status_code == 400
+            good = await browser.get(callback, params={"state": query["state"][0], "code": "example"})
+            assert good.status_code == 200
+
+    def exchange(request):
+        assert str(request.url) == "https://oauth2.googleapis.com/token"
+        form = parse_qs(request.content.decode())
+        assert form["code"] == ["example"] and form["redirect_uri"] == observed["redirect_uri"]
+        challenge = base64.urlsafe_b64encode(hashlib.sha256(form["code_verifier"][0].encode()).digest())
+        assert observed["code_challenge"] == [challenge.decode().rstrip("=")]
+        return httpx.Response(200, json={"scope": SCOPE, "refresh_token": "example-refresh", "access_token": "transient"})
+
+    await authorize(client, tmp_path, consent, transport=httpx.MockTransport(exchange))
+    path = tmp_path / "config/gmail.json"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+    assert json.loads(path.read_text())["refresh_token"] == "example-refresh"
+    assert "transient" not in path.read_text()
+
+
+@pytest.fixture
+async def inbox(tmp_path):
+    data = tmp_path / "data"
+    app = await AssistantApp.create(data_root=data, llm=ScriptedModelClient([]), now_fn=lambda: NOW)
+    runtime = AssistantRuntime(app, start_watchman=False, start_scheduler=False, start_idle_consolidator=False)
+    target = MockChannel.opaque()
+    other = MockChannel.opaque("telegram", allowed_chat_id="telegram:1", receives_proactive_mirror=True)
+    runtime.register_channel(target)
+    runtime.register_channel(other)
+    try:
+        yield app, runtime, target, other
+    finally:
+        await runtime.aclose()
+
+
+async def test_gmail_opt_in_requires_local_grant(inbox):
+    app, _, target, _ = inbox
+    assert "gmail_auth" in await app.gmail.command(CHAT, "on")
+    assert not target.delivered and not (app.data_root / "config/gmail.json").exists()
+
+
+@pytest.fixture
+def gmail(inbox):
+    from personal_assistant.assistant.gmail import save_grant
+
+    app, _, _, _ = inbox
+    save_grant(app.data_root, "desktop", "secret", "example-refresh")
+    calls = []
+    routes = {
+        "profile": {"historyId": "100"},
+        "history": {"historyId": "105", "history": [
+            {"id": "101", "messagesAdded": [{"message": {"id": m}} for m in ("ab", "cd", "ef", "aa")]},
+            {"id": "104", "labelsAdded": [{"labelIds": ["IMPORTANT"], "message": {"id": "ab"}}]},
+        ]},
+    }
+    for mid, labels in [("ab", ["INBOX", "IMPORTANT", "UNREAD"]), ("cd", ["INBOX", "UNREAD"]),
+                        ("ef", ["INBOX", "IMPORTANT"]), ("aa", ["IMPORTANT", "UNREAD"])]:
+        routes[f"messages/{mid}"] = {
+            "id": mid, "labelIds": labels, "internalDate": str(int(NOW.timestamp() + 10) * 1000),
+            "payload": {"headers": [{"name": "Subject", "value": f"面试时间{mid}\n[通知](https://example.org)"},
+                                    {"name": "From", "value": "Alice <a@example.org>"}]},
+        }
+
+    def handle(request):
+        calls.append(request)
+        if request.url.host == "oauth2.googleapis.com":
+            return httpx.Response(200, json={"access_token": "example-access", "scope": SCOPE})
+        key = request.url.path.split("/me/")[1]
+        result = routes[key]
+        return httpx.Response(result) if isinstance(result, int) else httpx.Response(200, json=result)
+
+    app.gmail.transport = httpx.MockTransport(handle)
+    return calls, routes
+
+
+async def test_gmail_real_watch_tick_private_unread_only_and_restart(inbox, gmail):
+    app, rt, target, other = inbox
+    calls, routes = gmail
+    assert "已开启" in await app.gmail.command(CHAT, "on")
+    assert [r.url.path.rsplit("/", 1)[-1] for r in calls] == ["token", "profile"]
+    assert not target.delivered
+    assert "已开启" in await app.gmail.command(CHAT, "on")
+    assert "面试" not in await app.gmail.command("telegram:1", "list")
+    await rt.watchman_service.run_once(now=NOW + timedelta(minutes=10))
+    notice, = target.delivered
+    assert "面试时间ab" in notice.text and "Alice" in notice.text
+    assert all(s not in notice.text for s in ("https://example.org", "面试时间cd", "面试时间ef", "面试时间aa"))
+    assert not other.delivered and not app.llm.calls and not await app.state.recent_proactive_messages(CHAT)
+    assert all(r.method == "GET" and r.url.host == "gmail.googleapis.com" and
+               r.headers["authorization"] == "Bearer example-access" for r in calls if r.url.path != "/token")
+    reads = [r for r in calls if "/messages/" in r.url.path]
+    assert reads and all(r.url.params["format"] == "metadata" for r in reads)
+    assert all("面试" not in p.read_text() for p in (app.data_root / "config").glob("*.json"))
+    from personal_assistant.assistant.gmail import GmailAlerts
+    app.gmail = GmailAlerts(app.data_root, now_fn=app.now, transport=app.gmail.transport)
+    await rt.watchman_service.run_once(now=NOW + timedelta(minutes=20))
+    assert [r.url.params["startHistoryId"] for r in calls if r.url.path.endswith("/history")] == ["100", "105"]
+    assert len(target.delivered) == 1
+
+
+@pytest.mark.parametrize("case", ["quiet", "offline", "failed", "expired", "disabled"])
+async def test_gmail_progress_only_after_delivery(inbox, gmail, case):
+    app, rt, target, _ = inbox
+    calls, routes = gmail
+    await app.gmail.command(CHAT, "on")
+    if case == "quiet":
+        await rt.watchman_service.run_once(now=NOW.replace(hour=23))
+    elif case == "disabled":
+        assert "已关闭" in await app.gmail.command(CHAT, "off")
+        await rt.watchman_service.run_once(now=NOW)
+        assert len(calls) == 2 and not target.delivered
+        return
+    elif case == "expired":
+        routes["history"] = 404
+        routes["profile"] = {"historyId": "110"}
+        routes["messages"] = {"messages": [{"id": "ab"}, {"id": "bb"}]}
+        routes["messages/bb"] = dict(routes["messages/ab"], id="bb", internalDate="123")
+    else:
+        target.ready = case != "offline"
+        target.fail_deliver = case == "failed"
+        await rt.watchman_service.run_once(now=NOW + timedelta(minutes=1))
+        assert not target.delivered
+        target.ready = True
+        target.fail_deliver = False
+    await rt.watchman_service.run_once(now=NOW + timedelta(days=1))
+    assert len(target.delivered) == 1
+    if case == "expired":
+        assert target.delivered[0].text.count("面试时间") == 1
+        assert any(set(r.url.params.get_list("labelIds")) == {"IMPORTANT","INBOX","UNREAD"} for r in calls)
+    if case == "failed":
+        assert [r.url.params["startHistoryId"] for r in calls if r.url.path.endswith("/history")] == ["100","100"]
+
+
+async def test_gmail_slash_commands_and_reauthorization(inbox, gmail):
+    from personal_assistant.assistant.channels.feishu_config import FeishuStoredConfig
+    from personal_assistant.assistant.channels.feishu_events import dispatch_feishu_slash_command
+    from personal_assistant.assistant.channels.telegram import TelegramChannel
+    from personal_assistant.assistant.channels.telegram_config import TelegramStoredConfig
+    from personal_assistant.assistant.gmail import save_grant
+
+    app, _, _, _ = inbox
+    calls, routes = gmail
+    routes["messages"] = {"messages": [{"id": "ab"}]}
+    tg = TelegramStoredConfig(bot_token="test", allowed_chat_id="123")
+    channel = TelegramChannel(app=app, config=tg)
+    group = TelegramStoredConfig(bot_token="test", allowed_chat_id="-123")
+    assert "仅支持私聊" in await channel._handle_slash_command(group, "/gmail on")
+    assert not calls
+    assert "已开启" in await channel._handle_slash_command(tg, "/gmail on")
+    assert "面试时间ab" in await channel._handle_slash_command(tg, "/gmail list")
+    fs = FeishuStoredConfig(app_id="cli_test", app_secret="test", allowed_open_id="ou_user")
+    save_grant(app.data_root, "desktop", "secret", "new-grant")
+    assert "未开启" in await app.gmail.command(tg.chat_id, "")
+    assert "已开启" in await dispatch_feishu_slash_command(
+        app, app.bus, fs, "/gmail on", channel._cancel_and_wait_inbound_tasks,
+    )
+    assert "其他私聊" in await app.gmail.command(tg.chat_id, "off")
+
+
+async def test_gmail_large_changes_resume_in_bounded_batches(inbox, gmail):
+    app, runtime, target, _ = inbox
+    calls, routes = gmail
+    await app.gmail.command(CHAT, "on")
+    messages = [{"message": {"id": str(n)}} for n in range(51)]
+    routes["history"] = {"historyId": "300", "history": [{"messagesAdded": messages}]}
+    for n in range(51):
+        routes[f"messages/{n}"] = dict(routes["messages/ab" if n in (0, 50) else "messages/cd"], id=str(n))
+    await runtime.watchman_service.run_once(now=NOW)
+    assert len([r for r in calls if "/messages/" in r.url.path]) <= 25
+    for n in (1, 2):
+        await runtime.watchman_service.run_once(now=NOW + timedelta(minutes=n * 10))
+    assert len(target.delivered) == 2
+    assert len([r for r in calls if "/messages/" in r.url.path]) == 51
+
+
+@pytest.mark.parametrize("case", ["bad_scope", "revoke", "stop"])
+async def test_gmail_unavailable_and_cancelled_inflight(inbox, gmail, case):
+    app, runtime, target, _ = inbox
+    await app.gmail.command(CHAT, "on")
+
+    original = app.gmail.transport
+
+    async def handle(request):
+        if case == "stop":
+            if request.url.path.endswith("/messages/ab"):
+                await app.gmail.command(CHAT, "off")
+            return await original.handle_async_request(request)
+        return httpx.Response(400 if case == "revoke" else 200,
+                              json={"scope": "gmail.modify", "access_token": "do-not-show"})
+
+    app.gmail.transport = httpx.MockTransport(handle)
+    await runtime.watchman_service.run_once(now=NOW)
+    status = await app.gmail.command(CHAT, "")
+    assert not target.delivered and "do-not-show" not in status
+    assert ("未开启" if case == "stop" else "Google") in status
+
+
+async def test_gmail_sent_before_checkpoint_failure_is_not_resent(inbox, gmail, monkeypatch):
+    from personal_assistant.assistant import gmail as module
+
+    app, rt, target, _ = inbox
+    await app.gmail.command(CHAT, "on")
+    original = module.atomic_write_text
+
+    def full_disk(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(module, "atomic_write_text", full_disk)
+    await rt.watchman_service.run_once(now=NOW)
+    assert len(target.delivered) == 1
+    monkeypatch.setattr(module, "atomic_write_text", original)
+    await rt.watchman_service.run_once(now=NOW + timedelta(minutes=10))
+    assert len(target.delivered) == 1
+    assert json.loads((app.data_root / "config/gmail-alerts.json").read_text())["cursor"] == "105"
+
+
+async def test_gmail_quiet_period_begins_while_fetching(inbox, gmail, monkeypatch):
+    app, rt, target, _ = inbox
+    await app.gmail.command(CHAT, "on")
+    original = app.gmail.transport
+
+    async def get(request):
+        if request.url.path.endswith("/messages/ab"):
+            monkeypatch.setattr(app, "now", lambda: NOW.replace(hour=23))
+        return await original.handle_async_request(request)
+
+    app.gmail.transport = httpx.MockTransport(get)
+    await rt.watchman_service.run_once(now=NOW.replace(hour=22, minute=59))
+    assert not target.delivered

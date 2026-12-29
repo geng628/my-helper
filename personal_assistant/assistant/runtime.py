@@ -7,6 +7,7 @@ import signal
 import sys
 import time
 from collections.abc import Callable, Mapping
+from datetime import datetime
 from typing import TextIO
 
 from personal_assistant.assistant.app import AssistantApp
@@ -40,6 +41,7 @@ from personal_assistant.assistant.watchman import (
     WatchmanEngine,
     WatchmanPolicy,
     WatchmanService,
+    is_quiet_hour,
 )
 from personal_assistant.shared.net_http import AsyncSafeHttpClient
 from personal_assistant.shared.primitives import require_non_negative_float
@@ -154,6 +156,21 @@ class AssistantRuntime:
         self._wire_bus_handlers()
         self.app.set_schedule_change_hook(self._on_schedule_changed)
 
+    # 私信复用值班生命周期和静默设置，但不经过会广播和持久化内容的通用推送
+    async def _poll_gmail(self, now: datetime) -> None:
+        policy = self.watchman_engine.policy
+        if is_quiet_hour(now, quiet_start_hour=policy.quiet_start_hour, quiet_end_hour=policy.quiet_end_hour):
+            return
+
+        # OAuth 请求期间通道可能离线、换绑或进入主对话，送达前再次检查
+        def available(chat_id: str) -> bool:
+            if is_quiet_hour(self.app.now(), quiet_start_hour=policy.quiet_start_hour, quiet_end_hour=policy.quiet_end_hour):
+                return False
+            owner = self.channels.owner_for(chat_id)
+            return bool(not self._closed and owner and owner.is_ready() and not self.app.is_session_busy(chat_id))
+
+        await self.app.gmail.poll(self.channels, available)
+
     # 构造绑定共享 WatchmanEngine 的值班周期巡检服务实例（供初始化、启动回滚与热重载单源复用）
     def _build_watchman_service(
         self,
@@ -167,6 +184,7 @@ class AssistantRuntime:
             enable_probes=enable_probes,
             fetch_fn=self._watch_fetch_fn,
             http_client=self._watch_http_client,
+            private_poll=self._poll_gmail,
             log_stream=self._log_stream,
         )
 
