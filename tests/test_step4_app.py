@@ -1286,6 +1286,7 @@ async def test_start_new_session_shielded_commit_boundary_and_auto_compact_conso
             *,
             created_at: str | None = None,
             trace: object = None,
+            fact_tag: str | None = None,
         ) -> tuple[int, int]:
             if not gated_once[0] and chat_id == "chat-shield":
                 gated_once[0] = True
@@ -1297,6 +1298,7 @@ async def test_start_new_session_shielded_commit_boundary_and_auto_compact_conso
                 assistant_content,
                 created_at=created_at,
                 trace=trace,
+                fact_tag=fact_tag,
             )
 
         with monkeypatch.context() as mp:
@@ -1435,3 +1437,55 @@ async def test_start_new_session_shielded_commit_boundary_and_auto_compact_conso
         assert "OldSecret77" in pref_file.read_text(encoding="utf-8")
     finally:
         await app_auto.aclose()
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+async def test_pending_fact_is_private_to_its_turn(tmp_path: Path, indexed: bool) -> None:
+    config = REPO_ROOT / "config" / "tools.json" if indexed else None
+    async with await AssistantApp.create(data_root=tmp_path, config_path=config, project_root=REPO_ROOT) as app:
+        memory = app.memory
+        memory.remember_user_statement("privateCobalt", turn_tag="active")
+        memory.remember_user_statement("publicAmber", message_id=8)
+        assert "privateCobalt" not in app.memory_overview()
+        assert "privateCobalt" not in memory.read_markdown("data/memory/facts.md")
+        assert not await memory.async_search_hits("privateCobalt")
+        assert "privateCobalt" not in app.search("publicAmber")
+        assert "本轮暂存" in memory.search_markdown("privateCobalt", turn_tag="active")
+        assert "privateCobalt" not in memory.search_markdown("publicAmber", turn_tag="other")
+    async with await AssistantApp.create(data_root=tmp_path, config_path=config, project_root=REPO_ROOT) as fresh:
+        assert not await fresh.memory.async_search_hits("privateCobalt")
+        assert await fresh.memory.async_search_hits("publicAmber")
+
+
+@pytest.mark.parametrize("failure", ["file", "notify"])
+async def test_committed_fact_survives_interruption(tmp_path: Path, monkeypatch, failure: str) -> None:
+    from personal_assistant.assistant.mailbox import TurnAbortedError
+    from personal_assistant.assistant import memory
+    original = memory.atomic_write_text
+
+    def fail_finalize(path, text, **kwargs):
+        if path.name == "facts.md" and "(msg#" in text:
+            raise OSError("disk full")
+        return original(path, text, **kwargs)
+
+    llm = RecordingLLM([("", [ToolCall(id="f", name="remember_fact", arguments="{}")]), "ok"])
+    async with await AssistantApp.create(data_root=tmp_path, llm=llm) as app:
+        if failure == "notify":
+            def cancel_after_commit(scope: str, cid: str, detail: str) -> None:
+                if detail == "append_turn":
+                    raise asyncio.CancelledError
+
+            app.state.set_on_change(cancel_after_commit)
+            with pytest.raises(TurnAbortedError):
+                await app.chat("remember cobalt", chat_id="a")
+        else:
+            with monkeypatch.context() as mp:
+                mp.setattr(memory, "atomic_write_text", fail_finalize)
+                assert (await app.chat("remember cobalt", chat_id="a"))["reply"] == "ok"
+            assert "(turn#" in app.memory.facts_file.read_text()
+        assert await app.state.count_messages("a") == 2
+    for _ in range(2):
+        async with await AssistantApp.create(data_root=tmp_path) as fresh:
+            assert fresh.memory.read_recent_facts().count("(msg#1) remember cobalt") == 1
+            assert "(turn#" not in fresh.memory.read_recent_facts()
+            assert not await fresh.state.pending_facts()

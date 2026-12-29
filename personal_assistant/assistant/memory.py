@@ -29,6 +29,23 @@ MAX_SEARCH_FILE_BYTES = 1024 * 1024
 __all__ = ["LinearRetriever", "MAX_SEARCH_FILE_BYTES", "MemoryStore", "SearchHit"]
 
 
+_STAGED = re.compile(r"^- \[[^\]]+\] \(turn#([^)]+)\) ")
+
+
+# 只认条目开头的暂存字段，正文中的普通引用仍可检索。
+def _visible_line(line: str, turn_tag: str | None = None) -> str:
+    match = _STAGED.match(line)
+    return "" if match and match[1] != turn_tag else line
+
+
+# 保留空行以稳定检索引用的行号，共享索引绝不能缓存某个回合的暂存正文。
+def searchable_text(path: Path) -> str:
+    text = path.read_text(encoding="utf-8")
+    if path.name != "facts.md" or "(turn#" not in text:
+        return text
+    return "\n".join(_visible_line(line) for line in text.split("\n"))
+
+
 # 单条 Markdown 搜索命中结果（路径、行号、所属章节、上下文片段与得分）
 @dataclass(frozen=True)
 class SearchHit:
@@ -55,7 +72,7 @@ class LinearRetriever:
         candidates: list[tuple[float, str, int, str, str]] = []
         for resolved, display_path, is_memory in searchable:
             try:
-                text = resolved.read_text(encoding="utf-8")
+                text = searchable_text(resolved) if is_memory else resolved.read_text(encoding="utf-8")
             except (OSError, UnicodeDecodeError):
                 continue
             candidates.extend(
@@ -113,6 +130,7 @@ class MemoryStore:
             ):
                 directory.mkdir(parents=True, exist_ok=True)
         self._roots = self.policy.build_roots(self.data_root)
+        self._inflight_facts: dict[str, str] = {}
 
     # 将磁盘绝对路径按允许根目录转换为统一的相对展示路径
     def display_path(self, resolved: Path) -> str:
@@ -166,10 +184,11 @@ class MemoryStore:
         return body
 
     # 读取 data/memory/facts.md 中最近 limit 条事实记录（仅供 /memory 展示，不注入系统提示词）
-    def read_recent_facts(self, limit: int = 20) -> str:
+    def read_recent_facts(self, limit: int = 20, *, committed_only: bool = False) -> str:
         if not self.facts_file.is_file() or limit <= 0:
             return ""
-        items = [ln for ln in self.facts_file.read_text(encoding="utf-8").splitlines() if ln.strip().startswith("- ")]
+        text = searchable_text(self.facts_file) if committed_only else self.facts_file.read_text(encoding="utf-8")
+        items = [ln for ln in text.splitlines() if ln.strip().startswith("- ")]
         if not items:
             return ""
         shown = items[-limit:]
@@ -334,9 +353,20 @@ class MemoryStore:
 
     # 对外搜索接口：将 search_hits 命中结果格式化为带路径、行号与章节的文本片段
     def search_markdown(
-        self, query: str, root: str = "data/memory", limit: int = 10, *, today: date | None = None
+        self, query: str, root: str = "data/memory", limit: int = 10, *, today: date | None = None,
+        turn_tag: str | None = None,
     ) -> str:
-        return self._format_search_hits(self.search_hits(query, root=root, limit=limit, today=today), query, root)
+        hits = self.search_hits(query, root=root, limit=limit, today=today)
+        # 同轮可读回自己的暂存正文，不给其他回合共享索引或伪造磁盘行号。
+        staged = self._inflight_facts.get(turn_tag or "")
+        if staged and limit > 0 and self.facts_file.is_relative_to(self.resolve_path(root)):
+            matches = score_markdown_file("", staged, *extract_linear_terms(query), skip_expired_today=today)
+            if matches:
+                preview = "【本轮暂存】" + matches[0][-1]
+                if not hits or limit == 1:
+                    return preview
+                return preview + "\n\n" + self._format_search_hits(hits[:limit-1], query, root)
+        return self._format_search_hits(hits, query, root)
 
     # 异步检索接口（遵循 ADR 0003 红线 #3）：优先调用检索器的 async_search_hits 将重索引移出事件循环，否则回退至 to_thread
     async def async_search_hits(
@@ -365,12 +395,14 @@ class MemoryStore:
         *,
         offset: int | None = None,
         limit: int | None = None,
+        turn_tag: str | None = None,
     ) -> str:
         target = self.resolve_path(path, write=False)
         if not target.is_file():
             raise ValueError(f"文件不存在：{path}")
         return read_text_file_page(
             target, display_path=self.display_path(target), start_line=start_line, end_line=end_line,
+            line_filter=(lambda line: _visible_line(line, turn_tag)) if target == self.facts_file else None,
             offset=offset, limit=limit, max_lines=self.policy.max_lines, max_bytes=self.policy.max_read_bytes,
         )
 
@@ -477,6 +509,8 @@ class MemoryStore:
         tag = f" (msg#{message_id})" if message_id is not None else (f" (turn#{turn_tag})" if turn_tag else "")
         sep = "" if not existing or existing.endswith("\n") else "\n"
         atomic_write_text(self.facts_file, f"{existing}{sep}- [{stamp}]{tag} {clean}\n")
+        if turn_tag and message_id is None:
+            self._inflight_facts[turn_tag] = clean
         self._ensure_index_entry(
             "data/memory/facts.md",
             "- [事实备忘](data/memory/facts.md) — 通过 remember_fact 记录的长期事实，需要时请按需检索",
@@ -488,6 +522,7 @@ class MemoryStore:
     def finalize_turn_fact(self, turn_tag: str, *, message_id: int | None) -> None:
         if not turn_tag:
             return
+        self._inflight_facts.pop(turn_tag, None)
         marker = f"(turn#{turn_tag})"
         if not self.facts_file.is_file():
             return

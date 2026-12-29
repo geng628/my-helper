@@ -6,6 +6,7 @@ import os
 import re
 import stat
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -442,6 +443,7 @@ def read_text_file_page(
     max_lines: int = 400,
     max_bytes: int = 65536,
     max_line_bytes: int = 256 * 1024,
+    line_filter: Callable[[str], str] | None = None,
 ) -> str:
     if isinstance(max_line_bytes, bool) or not isinstance(max_line_bytes, int) or max_line_bytes < 1:
         raise ValueError("max_line_bytes 必须是正整数。")
@@ -500,6 +502,8 @@ def read_text_file_page(
                     chunk = nxt
                 if in_page:
                     clean_line = kept.rstrip("\r\n")
+                    if line_filter is not None:
+                        clean_line = line_filter(clean_line)
                     if line_truncated:
                         truncated_lines.append(total)
                         clean_line = f"{clean_line} …[单行超过安全读取上限，已截断]"
