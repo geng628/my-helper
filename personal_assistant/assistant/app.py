@@ -110,7 +110,7 @@ from personal_assistant.assistant.mailbox import (
     TurnAbortedError,
 )
 from personal_assistant.assistant.memory import MemoryStore
-from personal_assistant.assistant.schedule_store import ScheduleStore, to_shanghai_datetime
+from personal_assistant.assistant.schedule_store import ScheduleStore, ScheduledJob, to_shanghai_datetime
 from personal_assistant.assistant.tool_definitions import ToolPresentationCatalog
 from personal_assistant.assistant.turn_guard import GuardedTurnLLM
 from personal_assistant.assistant.watch_store import WatchStore, WatchStoreError
@@ -2113,8 +2113,11 @@ class AssistantApp:
         from personal_assistant.assistant.scheduler import SchedulerEngine
 
         # 异步向 StateStore 投影主动送达消息并返回自增编号，落库后再发 messages 失效防浏览器读旧历史
-        async def _append_proactive(cid: str, text: str, ts: str) -> int:
-            msg_id = await self.state.append_proactive_message(cid, text, created_at=ts)
+        async def _append_proactive(job: ScheduledJob, text: str, ts: str) -> int:
+            cid = job.chat_id
+            msg_id = await self.state.append_proactive_message(
+                cid, text, created_at=ts, schedule_slot=(job.job_id, job.next_run_at)
+            )
             if not self.bus.closed:
                 await self.bus.publish(
                     StateChanged(
@@ -2130,6 +2133,7 @@ class AssistantApp:
             is_busy=is_busy if is_busy is not None else self.is_session_busy,
             deliver=deliver,
             append_proactive=_append_proactive,
+            projection_time=self.state.scheduled_projection_time,
             run_background_turn=self.run_background_turn,
             chat_id=chat_id,
             chat_filter=chat_filter,

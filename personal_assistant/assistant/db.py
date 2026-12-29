@@ -377,6 +377,11 @@ async def init_schema(conn: aiosqlite.Connection) -> None:
             """
         ):
             pass
+        # 只保留各任务最近投影的到期键，避免周期任务的回执无限增长。
+        async with conn.execute(
+            "CREATE TABLE IF NOT EXISTS scheduled_receipts (job_id TEXT PRIMARY KEY, due_key TEXT NOT NULL, projected_at TEXT NOT NULL)"
+        ):
+            pass
         msg_cols = await _table_columns(conn, "messages")
         if "source" not in msg_cols:
             async with conn.execute(
@@ -618,6 +623,7 @@ class StateStore:
         created_at: str | None,
         source: str,
         detail: str,
+        schedule_slot: tuple[str, str] | None = None,
     ) -> int:
         valid_source = _validate_message_source(source)
         stamp = created_at or datetime.now(UTC).isoformat()
@@ -625,8 +631,25 @@ class StateStore:
             msg_id = await self._insert_message_locked(
                 chat_id, role, content, stamp, source=valid_source
             )
+            if schedule_slot is not None:
+                async with self.conn.execute(
+                    "INSERT INTO scheduled_receipts(job_id, due_key, projected_at) VALUES (?, ?, ?) "
+                    "ON CONFLICT(job_id) DO UPDATE SET due_key=excluded.due_key, projected_at=excluded.projected_at",
+                    (*schedule_slot, stamp),
+                ):
+                    pass
         await self._notify_change("messages", chat_id, detail)
         return msg_id
+
+    # 通知回调可能在提交后被取消，恢复时仅信任与消息同事务的回执。
+    async def scheduled_projection_time(self, job_id: str, due_key: str) -> datetime | None:
+        async with self._tx_lock:
+            self._ensure_open_locked()
+            async with self.conn.execute(
+                "SELECT projected_at FROM scheduled_receipts WHERE job_id=? AND due_key=?", (job_id, due_key)
+            ) as cursor:
+                row = await cursor.fetchone()
+                return datetime.fromisoformat(row[0]) if row else None
 
     # 在真实通道送达后向目标会话投影一条主动助手消息（source='proactive'），返回自增编号
     async def append_proactive_message(
@@ -635,6 +658,7 @@ class StateStore:
         content: str,
         *,
         created_at: str | None = None,
+        schedule_slot: tuple[str, str] | None = None,
     ) -> int:
         clean = content.strip()
         if not clean:
@@ -646,6 +670,7 @@ class StateStore:
             created_at=created_at,
             source="proactive",
             detail="append_proactive_message",
+            schedule_slot=schedule_slot,
         )
 
     # 在已持有写事务的临界区内插入单条回合轨迹记录（与 assistant 消息同事务同生共死）

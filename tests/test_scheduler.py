@@ -18,6 +18,7 @@ from personal_assistant.assistant.app import AssistantApp
 from personal_assistant.assistant.background_turn import BackgroundTurnResult, PushedMessage
 from personal_assistant.assistant.events import EventBus, ScheduleFired, StateChanged
 from personal_assistant.assistant.schedule_store import (
+    ScheduledJob,
     ScheduleStore,
     ScheduleStoreError,
     compute_next_run_at,
@@ -58,7 +59,7 @@ def _make_engine(
     *,
     is_busy: Callable[[str], bool] = lambda _cid: False,
     deliver: Callable[[str, str], object] = lambda _cid, _text: None,
-    append_proactive: Callable[[str, str, str], object] = lambda _c, _t, _ts: 1,
+    append_proactive: Callable[[ScheduledJob, str, str], object] = lambda _c, _t, _ts: 1,
     run_background_turn: Callable[..., object] | None = None,
     chat_id: str | None = None,
     chat_filter: Callable[[str], bool] | None = None,
@@ -74,11 +75,15 @@ def _make_engine(
             internal_reply="",
         )
     )
+    async def no_receipt(job_id: str, due_key: str) -> datetime | None:
+        return None
+
     return SchedulerEngine(
         store=store,
         is_busy=is_busy,
         deliver=deliver,
         append_proactive=append_proactive,
+        projection_time=no_receipt,
         run_background_turn=bg_fn,
         chat_id=chat_id,
         chat_filter=chat_filter,
@@ -256,8 +261,8 @@ async def test_scheduler_engine_notify_run_busy_defer_failure_backoff_and_toolse
         delivered.append((chat_id, text))
 
     # 模拟主会话异步主动消息投影
-    async def _project(chat_id: str, text: str, created_at: str) -> int:
-        projected.append((chat_id, text, created_at))
+    async def _project(job: ScheduledJob, text: str, created_at: str) -> int:
+        projected.append((job.chat_id, text, created_at))
         return len(projected)
 
     # 模拟异步隔离后台回合执行
@@ -948,7 +953,7 @@ async def test_scheduler_delayed_notify_annotation_boundary_and_chat_filter(tmp_
     engine = _make_engine(
         store,
         deliver=lambda cid, text: delivered.append((cid, text)),
-        append_proactive=lambda cid, text, _ts: projected.append((cid, text)) or len(projected),
+        append_proactive=lambda job, text, _ts: projected.append((job.chat_id, text)) or len(projected),
         chat_filter=lambda cid: cid in {"web", "default"} or cid.startswith("web-"),
     )
 
@@ -990,10 +995,10 @@ async def test_scheduler_post_delivery_append_proactive_and_mark_fired_idempoten
     fail_mark = {"on": False}
 
     # 模拟偶发 SQLite 锁失败的主动消息落库
-    def _append_proactive(cid: str, text: str, _ts: str) -> int:
+    def _append_proactive(job: ScheduledJob, text: str, _ts: str) -> int:
         if fail_db["on"]:
             raise sqlite3.OperationalError("database is locked sk-secret-db")
-        projections.append((cid, text))
+        projections.append((job.chat_id, text))
         return len(projections)
 
     real_mark_fired = store.mark_fired
@@ -1119,3 +1124,50 @@ async def test_scheduler_post_delivery_append_proactive_and_mark_fired_idempoten
     assert store.get_job(job_busy_after_push.job_id).status == "completed"
     assert await engine_d.tick() == []
     assert run_deliveries == ["首次真实外发内容"]
+
+
+@pytest.mark.parametrize("interrupt", ["after_commit", "restart", "next_day", "cross_due"])
+async def test_notify_recovers_exact_due_slot(tmp_path: Path, monkeypatch, interrupt: str) -> None:
+    now = _sh(2026, 12, 5, 10, 0)
+    clock = now + timedelta(days=1, seconds=-1) if interrupt == "cross_due" else now
+    sent: list[str] = []
+
+    def deliver(cid: str, text: str) -> None:
+        nonlocal clock
+        sent.append(text)
+        clock += timedelta(seconds=2)
+
+    async with await AssistantApp.create(data_root=tmp_path) as app:
+        job = app.schedule_store.add_job(chat_id="s", kind="notify", schedule_type="daily",
+                                         spec="10:00", payload="喝水", now=now - timedelta(minutes=1))
+        engine = app.create_scheduler_engine(deliver=deliver, now_fn=lambda: clock)
+        if interrupt != "after_commit":
+            def fail_mark(*args, **kwargs):
+                raise OSError("disk full")
+
+            monkeypatch.setattr(app.schedule_store, "mark_fired", fail_mark)
+            assert (await engine.tick())[0].action == "failed"
+        else:
+            def cancel(scope: str, cid: str, detail: str) -> None:
+                if detail == "append_proactive_message":
+                    raise asyncio.CancelledError
+
+            app.state.set_on_change(cancel)
+            with pytest.raises(asyncio.CancelledError):
+                await engine.tick(now=now)
+            app.state.set_on_change(None)
+            await engine.tick(now=now)
+        assert len(sent) == await app.state.count_messages("s") == 1
+
+    async with await AssistantApp.create(data_root=tmp_path) as fresh:
+        engine = fresh.create_scheduler_engine(deliver=deliver)
+        if interrupt == "cross_due":
+            await engine.tick(now=clock)
+            assert len(sent) == await fresh.state.count_messages("s") == 1
+            return
+        if interrupt != "next_day":
+            await engine.tick(now=now + timedelta(minutes=1))
+            assert len(sent) == await fresh.state.count_messages("s") == 1
+            assert fresh.schedule_store.get_job(job.job_id).last_fired_key == job.next_run_at
+        await engine.tick(now=now + timedelta(days=1))
+        assert len(sent) == await fresh.state.count_messages("s") == 2
