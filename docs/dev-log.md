@@ -33,9 +33,7 @@
 5. **零构建模块化 Web UI（[ADR 0005](decisions/0005-zero-build-modular-web-ui.md)）**：
    - 拆分为 [scripts/web_ui/](../scripts/web_ui/)（1 HTML + 9 CSS + 18 ESM，0 CDN）与受限 `/static/*`。
 
-### Gmail 只读接入（#223）
-
-- [授权与部署](gmail.md)。只读邮件头，按 Gmail 重要未读标签在一个私聊中提醒。复用值班时间及授权通道，不写共享记忆。`/gmail` 区分订阅和实际巡检状态，记录最近成功时间。`/gmail check` 仅验证授权，不读邮件或推进进度。已验证本地回环授权与模拟 API，未访问真实用户邮箱。
+- [Gmail 只读提醒（#223）](gmail.md) 仅发往绑定私聊，邮件不进入模型。用 `/gmail check` 验证授权。
 
 ## 四、已知边界与下一步
 
