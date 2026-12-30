@@ -30,24 +30,25 @@ from personal_assistant.shared.primitives import (
 MAX_TRACKED_SESSIONS = 256
 
 CONSOLIDATION_SYSTEM_PROMPT = (
-    "你是个人助手的后台记忆整理器。你会收到当前日期、已有主题记忆内容、MEMORY.md 索引，以及一段待沉淀的原始历史对话。\n"
-    "请严格输出一个合法 JSON 对象（不要输出任何额外解释），结构如下：\n"
+    "你是个人助手的后台记忆整理器。\n"
+    "仅输出 JSON 对象：\n"
     "{\n"
     '  "memories": [\n'
     "    {\n"
-    '      "topic": "仅含小写字母/数字/连字符的主题文件名，例如 preferences、projects、facts",\n'
-    '      "title": "简短中文标题，如 个人偏好、项目备忘",\n'
+    '      "topic": "小写英文、数字、连字符",\n'
+    '      "title": "中文标题",\n'
     '      "index_summary": "一句简短索引说明（20字以内）",\n'
     '      "operations": [\n'
     '        {"op": "add", "text": "新增的明确事实/偏好/决定（可选填 until: YYYY-MM-DD）"},\n'
     '        {"op": "merge", "old": "已有记忆中需补充维度的旧句关键词", "text": "追加合并的互补细节（程序保留旧正文，不覆盖）"},\n'
     '        {"op": "replace", "old": "已有记忆中被更新的旧句关键词", "new": "更新后的完整陈述"},\n'
-    '        {"op": "remove", "old": "已作废或用户明确要求忘掉的旧句关键词"}\n'
+    '        {"op": "remove", "old": "普通取消的旧句关键词"},\n'
+    '        {"op": "forget", "old": "只在用户明确要求忘记时逐字复制快照完整正文，不带标记", "evidence": "完整用户原话"}\n'
     "      ]\n"
     "    }\n"
     "  ]\n"
     "}\n"
-    "严格要求：\n"
+    "明确忘记用 forget，不用 remove。禁止恢复已遗忘内容。\n"
     "1. 严禁编造对话中未明确出现的信息；纯寒暄不要写入 memories（返回空数组 []）；优先完整记录用户自身的事实、决策、偏好及具体专有名词（人名、书名、作品、地点、数值）；助手给出的具体推荐或结论仅用一句话提炼关键实体与结论，不抄录长段通用科普或教程。\n"
     "2. 仅当同一属性/决策的旧值被新值推翻时（如修改端口、更换方案），用 op=replace 替换旧条目，且 new 只写当前最新有效状态，严禁括号附带或复述“从旧值改为/原方案已放弃”等废弃信息；同一活动/主题补充互补细节（如目标值与实际值、进球与助攻）优先用 op=merge 追加保留旧维度；新增的独立事件或累加记录一律用 op=add 保留；op=remove 直接删除作废条目，不另写“已取消”冗余句。\n"
     "3. 若 data/memory/facts.md 中已有带 (msg#...) 标记的原始记录对应本次整理内容，必须用 op=replace 原地规范化（或迁至其他主题后对 facts.md 执行 op=remove），绝不同时保留原始裸句与规范化副本。\n"
@@ -104,6 +105,7 @@ class MemoryConsolidator:
     ) -> None:
         self.state = state
         self.memory = memory
+        self.state.project_text = memory.forgotten.mask
         self.llm = llm
         self.policy = policy or ConsolidationPolicy()
         self._today_fn = today_fn
@@ -188,6 +190,32 @@ class MemoryConsolidator:
             return None
         return final_batch
 
+    # 先校验全部目标再写文件。末条用户消息已有变化时，旧授权不能自动沿用。
+    def _forget_targets(
+        self, entries: list[object], batch: list[dict[str, object]], visible: set[tuple[str, str]],
+    ) -> list[tuple[str, str, str]]:
+        users = [str(msg["content"]).strip() for msg in batch if msg.get("role") == "user"]
+        last = users[-1] if users else ""
+        targets = []
+        for entry in entries:
+            if not isinstance(entry, dict) or not isinstance(entry.get("operations"), list):
+                continue
+            for op in entry["operations"]:
+                if not isinstance(op, dict):
+                    continue
+                if str(op.get("op", "")).strip().lower() == "remove" and self.memory.is_forget_request(last):
+                    op["op"] = "forget"
+                    op["evidence"] = last
+                if op.get("op") != "forget":
+                    continue
+                old = op.get("old")
+                if not last or op.get("evidence") != last or not isinstance(old, str):
+                    raise ValueError("遗忘需要最新用户明确要求的完整原话")
+                target = self.memory.prepare_forget(str(entry.get("topic") or ""), old, visible, last)
+                if target not in targets:
+                    targets.append(target)
+        return targets
+
     # 异步对指定会话执行一次完整沉淀：归档过期记忆、通过异步 stream() 读旧改旧消冲突并落盘，最后单调推进沉淀游标
     async def consolidate_once(
         self,
@@ -214,7 +242,8 @@ class MemoryConsolidator:
         self.memory.archive_expired_memories(today=ref_day)
 
         index_text = self.memory.read_memory_index() or "（暂无记忆索引）"
-        topic_snapshots = self.memory.read_topic_snapshots() or "（暂无已有主题记忆）"
+        visible: set[tuple[str, str]] = set()
+        topic_snapshots = self.memory.read_topic_snapshots(visible=visible) or "（暂无已有主题记忆）"
         transcript = format_message_transcript(batch)
         user_payload = (
             f"【当前日期】{format_date_with_weekday(ref_day)}\n\n"
@@ -243,6 +272,11 @@ class MemoryConsolidator:
         source_raw_ids = tuple(batch_ids)
         saved_files: list[str] = []
         applied_texts: list[str] = []
+        targets = self._forget_targets(raw_memories, batch, visible)
+        for target in targets:
+            path = self.memory.forget(*target)
+            if path not in saved_files:
+                saved_files.append(path)
         for entry in raw_memories:
             if not isinstance(entry, dict):
                 continue
@@ -255,7 +289,7 @@ class MemoryConsolidator:
             raw_ops = entry.get("operations")
             if not isinstance(raw_ops, list):
                 continue
-            ops = [op for op in raw_ops if isinstance(op, dict)]
+            ops = [op for op in raw_ops if isinstance(op, dict) and op.get("op") != "forget"]
             if not ops:
                 continue
             try:

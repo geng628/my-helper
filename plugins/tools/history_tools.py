@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from personal_assistant.agent.tools import tool
+from personal_assistant.shared.forgetting import ForgottenFacts
 from personal_assistant.shared.output_truncation import truncate_utf8
 from personal_assistant.shared.text_search import (
     parse_retrieval_thresholds,
@@ -59,6 +60,7 @@ class HistoryHit:
 class _HistoryFTSIndex:
     # 初始化跨线程安全内存 SQLite FTS5 表结构、协程串行锁、连接线程锁与增量同步游标
     def __init__(self) -> None:
+        self.forgotten: ForgottenFacts | None = None
         self._lock: asyncio.Lock | None = None
         self._lock_loop: asyncio.AbstractEventLoop | None = None
         self._conn_lock = threading.Lock()
@@ -199,6 +201,8 @@ class _HistoryFTSIndex:
                 mid = int(msg_id)
                 cid = str(chat_id)
                 text = str(content)
+                if self.forgotten is not None:
+                    text = self.forgotten.mask(text)
                 body_tok = " ".join(tokenize_text(text, for_query=False))
                 # prev_tokens 仅引用同一会话前一条消息，严格保证单向追加与 before_msg_id 隔离
                 prev_tok = pending_tokens.get(cid, "")
@@ -460,14 +464,23 @@ _HISTORY_INDICES: OrderedDict[Path, _HistoryFTSIndex] = OrderedDict()
 
 
 # 借出并钉住指定数据库路径对应的有界 LRU 增量索引（事件循环单线程原子操作，淘汰项延迟至租约归零再关闭）
-def _checkout_history_index(db_path: Path) -> _HistoryFTSIndex:
+def _checkout_history_index(db_path: Path, forgotten: ForgottenFacts | None = None) -> _HistoryFTSIndex:
     key = db_path.resolve()
     to_close: list[_HistoryFTSIndex] = []
     index = _HISTORY_INDICES.get(key)
+    # 遗忘不改写数据库原件，重新建立索引才能同时清掉正文与相邻轮次的旧分词。
+    revision = forgotten.revision if forgotten else frozenset()
+    if index is not None and (index.forgotten.revision if index.forgotten else frozenset()) != revision:
+        _HISTORY_INDICES.pop(key)
+        index._retired = True
+        if not index._active_users:
+            to_close.append(index)
+        index = None
     if index is not None:
         _HISTORY_INDICES.move_to_end(key)
     else:
         index = _HistoryFTSIndex()
+        index.forgotten = forgotten
         _HISTORY_INDICES[key] = index
     index._active_users += 1
     while len(_HISTORY_INDICES) > MAX_CACHED_DBS:
@@ -514,6 +527,7 @@ def _mask_history_chat_id(chat_id: str, opaque_chat_prefixes: Iterable[str] = ()
 def format_history_hits(
     hits: list[HistoryHit],
     *,
+    forgotten: ForgottenFacts | None = None,
     opaque_chat_prefixes: Iterable[str] = (),
 ) -> str:
     if not hits:
@@ -528,6 +542,8 @@ def format_history_hits(
             -1,
         )
         for pos, (cid, role, content, created_at) in enumerate(hit.context_messages):
+            if forgotten is not None:
+                content = forgotten.mask(content)
             is_matched = cid == hit.msg_id
             # 当命中用户提问时保留紧随其后的助手答复完整长度；当命中依赖 prev_tokens 跨轮证据时亦保留前一条消息完整长度
             is_paired_reply = (
@@ -559,11 +575,13 @@ async def execute_search_chat_history(
     limit: int = DEFAULT_HISTORY_LIMIT,
     context_window: int = DEFAULT_CONTEXT_WINDOW,
     config: HistorySearchConfig | None = None,
+    data_root: Path | None = None,
     opaque_chat_prefixes: Iterable[str] = (),
 ) -> str:
     if not isinstance(query, str) or not query.strip():
         raise ValueError("搜索关键词不能为空。")
-    index = _checkout_history_index(db_path)
+    policy = ForgottenFacts(data_root) if data_root is not None else None
+    index = _checkout_history_index(db_path, policy)
     try:
         hits = await index.search(
             db_path,
@@ -576,7 +594,9 @@ async def execute_search_chat_history(
         )
     finally:
         _release_history_index(index)
-    return format_history_hits(hits, opaque_chat_prefixes=opaque_chat_prefixes)
+    # 先过滤整条消息及邻居，再裁剪，不能只过滤被截断的片段。
+    forgotten = ForgottenFacts(data_root) if data_root is not None else None
+    return format_history_hits(hits, forgotten=forgotten, opaque_chat_prefixes=opaque_chat_prefixes)
 
 
 # 插件工具入口：异步只读检索当前轮之前的历史对话原文（默认隔离当前会话，支持显式 scope='all' 与外部不透明 chat_id 脱敏）
@@ -635,5 +655,6 @@ async def search_chat_history(
         chat_id=target_chat,
         before_msg_id=before_msg_id,
         config=cfg,
+        data_root=data_root,
         opaque_chat_prefixes=prefixes,
     )

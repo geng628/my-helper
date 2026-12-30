@@ -491,6 +491,13 @@ class StateStore:
         self._tx_lock = asyncio.Lock()
         self._on_change: StateChangeCallback | None = on_change
         self._closed = False
+        self.project_text: Callable[[str], str] = str
+
+    # 只变换供助手消费的副本，用户翻页查看的原始对话与数据库记录保持不变。
+    def _assistant_message(self, row: sqlite3.Row) -> dict[str, object]:
+        item = self._row_to_message(row)
+        item["content"] = self.project_text(str(item["content"]))
+        return item
 
     # 异步打开 SQLite 连接并幂等建表，返回就绪的 StateStore 实例（失败自动关闭连接防资源泄漏）
     @classmethod
@@ -968,7 +975,7 @@ class StateStore:
                 (chat_id, after_id),
             ) as cursor:
                 rows = await cursor.fetchall()
-            return [self._row_to_message(row) for row in rows]
+            return [self._assistant_message(row) for row in rows]
         if limit <= 0:
             return []
         async with self.conn.execute(
@@ -982,7 +989,7 @@ class StateStore:
             (chat_id, after_id, limit),
         ) as cursor:
             rows = await cursor.fetchall()
-        return [self._row_to_message(row) for row in reversed(list(rows))]
+        return [self._assistant_message(row) for row in reversed(list(rows))]
 
     # 按时间正序现查指定会话最近的普通被动对话（source='chat'，排除主动推送消息）
     async def recent_passive_messages(
@@ -1006,7 +1013,7 @@ class StateStore:
                 (chat_id, int(limit)),
             ) as cursor:
                 rows = await cursor.fetchall()
-        return [self._row_to_message(row) for row in reversed(list(rows))]
+        return [self._assistant_message(row) for row in reversed(list(rows))]
 
     # 按时间正序现查近期已送达的主动助手消息，并附带之后同一会话用户是否接话（user_replied）
     async def recent_proactive_messages(
@@ -1056,7 +1063,7 @@ class StateStore:
                 rows = await cursor.fetchall()
         result: list[dict[str, object]] = []
         for row in reversed(list(rows)):
-            item = self._row_to_message(row)
+            item = self._assistant_message(row)
             item["user_replied"] = bool(row["user_replied"])
             result.append(item)
         return result
@@ -1148,6 +1155,7 @@ class StateStore:
         async with self._tx_lock:
             self._ensure_open_locked()
             compaction = await self._get_compaction_locked(chat_id)
+            compaction["summary"] = self.project_text(str(compaction["summary"]))
             compacted_until = int(str(compaction["compacted_until_id"]))
             messages = await self._messages_after_locked(chat_id, compacted_until, limit=limit)
             return compaction, messages

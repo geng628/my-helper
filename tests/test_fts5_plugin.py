@@ -334,7 +334,7 @@ async def test_fts5_retriever_cancel_mid_sync_and_deferred_close_no_corruption(t
         _RootFTSIndex._index_file = _fail_third  # type: ignore[method-assign]
         try:
             with pytest.raises(RuntimeError, match="injected sync boom"):
-                idx_obj.sync(searchable, is_archive_root=False)
+                idx_obj.sync(searchable, is_archive_root=False, memory=memory)
         finally:
             _RootFTSIndex._index_file = orig_index_file  # type: ignore[method-assign]
 

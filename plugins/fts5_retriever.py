@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING
 
 from personal_assistant.agent.plugins import Plugin
 from personal_assistant.shared.primitives import require_positive_int, today_shanghai
-from personal_assistant.assistant.memory import SearchHit, searchable_text
+from personal_assistant.assistant.memory import SearchHit
 from personal_assistant.assistant.memory_lifecycle import extract_until_date
 from personal_assistant.shared.text_search import (
     parse_retrieval_thresholds,
@@ -55,6 +55,7 @@ class _DocIndexEntry:
 class _RootFTSIndex:
     # 初始化内存 SQLite FTS5 表结构、文件指纹缓存与过期安全文档级倒排表
     def __init__(self) -> None:
+        self.revision = frozenset()
         self.conn = sqlite3.connect(":memory:", check_same_thread=False)
         self.conn.execute(
             "CREATE TABLE chunks_meta ("
@@ -124,7 +125,7 @@ class _RootFTSIndex:
         return stats
 
     # 增量同步目录中的 Markdown/文本文件，仅重建新增、变更或被删除的文件索引（含目录清空时彻底清理孤儿条目）
-    def sync(self, searchable: list[tuple[Path, str, bool]], *, is_archive_root: bool) -> None:
+    def sync(self, searchable: list[tuple[Path, str, bool]], *, is_archive_root: bool, memory: "MemoryStore") -> None:
         current_paths: set[str] = set()
         to_reindex: list[tuple[Path, str, bool, tuple[int, int, int]]] = []
         for resolved, display_path, is_memory in searchable:
@@ -160,7 +161,7 @@ class _RootFTSIndex:
                 _drop_pending(old_path)
             for resolved, display_path, is_memory, fp in to_reindex:
                 try:
-                    text = searchable_text(resolved) if is_memory else resolved.read_text(encoding="utf-8")
+                    text = memory.search_text(resolved)
                 except (OSError, UnicodeDecodeError):
                     _drop_pending(display_path)
                     continue
@@ -665,7 +666,7 @@ class FTS5Retriever:
         if not searchable:
             # 目录被删空时仍须触发空 sync，彻底回收已缓存的 SQLite 与内存倒排孤儿条目
             if (cached_index := self._indices.get(cache_key)) is not None:
-                cached_index.sync([], is_archive_root=searching_archive)
+                cached_index.sync([], is_archive_root=searching_archive, memory=memory)
             return []
 
         query_set = set(query_terms)
@@ -673,10 +674,14 @@ class FTS5Retriever:
         min_matched = 2 if len(query_set) >= 4 else 1
 
         index = self._indices.get(cache_key)
-        if index is None:
+        # 归档与原话保留原文件时，文件指纹不能反映助手可见性变化。
+        if index is None or index.revision != memory.forgotten.revision:
+            if index is not None:
+                index.close()
             index = _RootFTSIndex()
+            index.revision = memory.forgotten.revision
             self._indices[cache_key] = index
-        index.sync(searchable, is_archive_root=searching_archive)
+        index.sync(searchable, is_archive_root=searching_archive, memory=memory)
 
         # 1. 文档级过期安全召回：捕捉实体/主题/时间跨行分散的正主文档
         doc_scores, term_idf, total_q_idf, top_doc_paths, active_chunks = self._collect_doc_matches(

@@ -16,12 +16,14 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from personal_assistant.agent.plugins import RetrieverProtocol
+from personal_assistant.shared.forgetting import ForgottenFacts, REDACTED
 from personal_assistant.shared.output_truncation import read_bounded_utf8_file, read_text_file_page
-from personal_assistant.shared.primitives import atomic_write_text, now_shanghai, today_shanghai
+from personal_assistant.shared.primitives import atomic_write_text, now_shanghai, reject_symlink, today_shanghai
 from personal_assistant.shared.files_policy import FilesPolicy, is_sensitive_segment
 from personal_assistant.assistant.linear_search import extract_linear_terms, score_markdown_file
 from personal_assistant.assistant.memory_lifecycle import (
-    apply_topic_operations, archive_expired_topics, delete_rule_file, extract_rule_statement,
+    RESERVED_MEMORY_TOPICS, apply_topic_operations, archive_expired_topics, parse_memory_bullet,
+    delete_rule_file, extract_rule_statement,
     prune_raw_facts_for_batch, read_topic_snapshots as _read_topic_snapshots, save_rule_file,
 )
 
@@ -29,6 +31,9 @@ MAX_SEARCH_FILE_BYTES = 1024 * 1024
 __all__ = ["LinearRetriever", "MAX_SEARCH_FILE_BYTES", "MemoryStore", "SearchHit"]
 
 
+_FORGET = re.compile(r"^(?:请(?:你)?|麻烦你|帮我)?(?:忘掉|忘记|遗忘|从记忆中删除|forget\s+)", re.I)
+# 多个指令或转折不能清楚界定遗忘范围，要求用户单独说明。
+_TARGET = re.compile(r"([^，,；;。！？?!\n]+?)(?:[，,]\s*保留([^，,；;。！？?!\n]+))?[。.!！]?")
 _FACT_TAG = re.compile(r"^- \[[^\]]+\] (\((?:turn|msg)#[^)]+\)) (?=\S)")
 
 
@@ -74,7 +79,7 @@ class LinearRetriever:
         candidates: list[tuple[float, str, int, str, str]] = []
         for resolved, display_path, is_memory in searchable:
             try:
-                text = searchable_text(resolved) if is_memory else resolved.read_text(encoding="utf-8")
+                text = memory.search_text(resolved)
             except (OSError, UnicodeDecodeError):
                 continue
             candidates.extend(
@@ -116,6 +121,7 @@ class MemoryStore:
         else:
             self.policy = policy
         self.project_root = self.policy.project_root.resolve()
+        self.forgotten = ForgottenFacts(self.data_root)
         self.memory_dir = self.data_root / "memory"
         self.memory_file = self.memory_dir / "MEMORY.md"
         self.facts_file = self.memory_dir / "facts.md"
@@ -170,7 +176,7 @@ class MemoryStore:
     def read_memory_index(self, max_lines: int = 100, max_chars: int = 4000) -> str:
         if not self.memory_file.is_file():
             return ""
-        text = self.memory_file.read_text(encoding="utf-8").strip()
+        text = self.forgotten.mask(self.memory_file.read_text(encoding="utf-8")).strip()
         if not text:
             return ""
         lines = text.splitlines()
@@ -195,7 +201,7 @@ class MemoryStore:
             return ""
         shown = items[-limit:]
         prefix = f"（仅展示最近 {len(shown)}/{len(items)} 条）\n" if len(items) > limit else ""
-        return prefix + "\n".join(shown)
+        return prefix + self.forgotten.mask("\n".join(shown))
 
     # 倒序读取 data/memory/rules/*.md，提取所有行为规则摘要列表
     def read_rules_summary(self, limit: int = 30) -> str:
@@ -207,7 +213,7 @@ class MemoryStore:
         lines = [f"- data/memory/rules/{r.name} — {self._rule_statement(r)}" for r in rules[:limit]]
         if len(rules) > limit:
             lines.append(f"- 另有 {len(rules) - limit} 条较早规则，可用 search_markdown 查看 data/memory/rules。")
-        return "\n".join(lines)
+        return self.forgotten.mask("\n".join(lines))
 
     # 从单篇规则 Markdown 文件中提取 Statement 或首行标题
     @staticmethod
@@ -215,8 +221,76 @@ class MemoryStore:
         return extract_rule_statement(rule)
 
     # 读取全部活跃主题记忆文件快照（排除 MEMORY.md 与 archive/），供沉淀器读旧改旧消冲突
-    def read_topic_snapshots(self, max_total_chars: int = 6000) -> str:
-        return _read_topic_snapshots(self.memory_dir, max_total_chars=max_total_chars)
+    def read_topic_snapshots(
+        self, max_total_chars: int = 6000, *, visible: set[tuple[str, str]] | None = None
+    ) -> str:
+        return _read_topic_snapshots(self.memory_dir, max_total_chars=max_total_chars,
+                                     forgotten=self.forgotten, visible=visible)
+
+    # 用户明确要求遗忘时，即使模型误选普通移除也不能把原文写进历史归档。
+    @staticmethod
+    def is_forget_request(text: str) -> bool:
+        return _FORGET.match(text) is not None
+
+    # 按完整行核对提案前后的目标。旧条目不走普通退休流程，避免重新复制到归档和审计。
+    def prepare_forget(
+        self, topic: str, old: str, visible: set[tuple[str, str]], quote: str,
+    ) -> tuple[str, str, str]:
+        if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,39}", topic) or topic in RESERVED_MEMORY_TOPICS or not old:
+            raise ValueError("遗忘需要主题和完整原句")
+        # 只接受肯定指令，不能把后半句要求保留的对象或助手推测当作授权。
+        command = _FORGET.match(quote)
+        request = _TARGET.fullmatch(quote[command.end():].strip()) if command else None
+        if not request:
+            raise ValueError("未找到明确的遗忘指令")
+        phrase = request[1].strip().rstrip(".")
+        subject, _, attribute = phrase.partition("的")
+        if attribute.endswith(("设置", "配置")) and len(attribute) > 2:
+            attribute = attribute[:-2]
+        exact = phrase == old.rstrip("。.!！?？")
+        if not exact and (not subject or not attribute or re.search(r"[，,；;。！？?!]", old.rstrip("。.!！?？"))):
+            raise ValueError("请指定单一事实的主体和属性，或提供完整事实")
+        if request[2] and request[2].strip() in old:
+            raise ValueError("保留项和遗忘目标冲突")
+        # 只有完整的主体和赋值属性才能对应简写，不能把“青石湾”当“青石”、把备用项当主项。
+        assignment = re.compile(
+            rf"{re.escape(subject)}(?:服务|项目)?的{re.escape(attribute)}(?=为|是|设为|[:：=]|[。.!！]?$)"
+        )
+        path = self.memory_dir / f"{topic}.md"
+        reject_symlink(path)
+        matches = []
+        lines = path.read_text(encoding="utf-8").splitlines() if path.is_file() else []
+        for line in lines:
+            env = parse_memory_bullet(line)
+            if env and "(turn#" not in line.lower():
+                body = _FACT_TAG.sub("", line) if _FACT_TAG.match(line) else env.body
+                authorized = body == old if exact else assignment.match(body) is not None
+                if authorized:
+                    matches.append((line, body))
+        if (len(matches) != 1 or matches[0][1] != old or (topic, matches[0][0]) not in visible
+                or self.forgotten.mask(old) != old):
+            raise ValueError("遗忘目标不可见、不唯一或已变化")
+        return topic, matches[0][0], old
+
+    # 写入私有指纹后再去掉当前行，中断时即使旧文件尚在也不能再次提供给助手。
+    def forget(self, topic: str, line: str, old: str) -> str:
+        path = self.memory_dir / f"{topic}.md"
+        reject_symlink(path)
+        lines = path.read_text(encoding="utf-8").splitlines()
+        if lines.count(line) != 1:
+            raise ValueError("遗忘目标已变化")
+        self.forgotten.remember_removal(old)
+        lines.remove(line)
+        atomic_write_text(path, "\n".join(lines).rstrip() + "\n")
+        rel = f"data/memory/{topic}.md"
+        self.record_audit(action="forget", actor="consolidator", target=rel, old_value=None, new_value=None)
+        return rel
+
+    # 两种检索器在分词或截取片段前共用同一个可见性规则。
+    def search_text(self, path: Path) -> str:
+        if path.is_relative_to(self.memory_dir):
+            return self.forgotten.mask(searchable_text(path))
+        return path.read_text(encoding="utf-8")
 
     # 判断指定路径（及其软链接自身与目标）是否命中受保护 Inode 集合
     @staticmethod
@@ -360,7 +434,7 @@ class MemoryStore:
     ) -> str:
         hits = self.search_hits(query, root=root, limit=limit, today=today)
         # 同轮可读回自己的暂存正文，不给其他回合共享索引或伪造磁盘行号。
-        staged = self._inflight_facts.get(turn_tag or "")
+        staged = self.forgotten.mask(self._inflight_facts.get(turn_tag or "", ""))
         if staged and limit > 0 and self.facts_file.is_relative_to(self.resolve_path(root)):
             matches = score_markdown_file("", staged, *extract_linear_terms(query), skip_expired_today=today)
             if matches:
@@ -402,9 +476,15 @@ class MemoryStore:
         target = self.resolve_path(path, write=False)
         if not target.is_file():
             raise ValueError(f"文件不存在：{path}")
+        # 审计值先解码再过滤，避免引号转义把完整事实拆散。
+        def visible_line(line: str) -> str:
+            if target == self.audit_path and self.forgotten.revision and line.strip():
+                return json.dumps(self._audit_view(line), ensure_ascii=False)
+            return self.forgotten.mask(_visible_line(line, turn_tag) if target == self.facts_file else line)
+
         return read_text_file_page(
             target, display_path=self.display_path(target), start_line=start_line, end_line=end_line,
-            line_filter=(lambda line: _visible_line(line, turn_tag)) if target == self.facts_file else None,
+            line_filter=visible_line if target.is_relative_to(self.memory_dir) else None,
             offset=offset, limit=limit, max_lines=self.policy.max_lines, max_bytes=self.policy.max_read_bytes,
         )
 
@@ -555,6 +635,11 @@ class MemoryStore:
         applied_texts: list[str] | None = None,
         source_raw_ids: Iterable[int] = (),
     ) -> str | None:
+        if self.forgotten.revision:
+            operations = [op for op in operations if not any(
+                isinstance(value, str) and (REDACTED in value or self.forgotten.mask(value) != value)
+                for value in op.values()
+            )]
         return apply_topic_operations(
             self.memory_dir,
             topic=topic,
@@ -609,9 +694,14 @@ class MemoryStore:
             stream.write(json.dumps(entry, ensure_ascii=False) + "\n")
         return entry
 
+    # 用户原始审计日志保留，面向助手展示时包含历史写入事件在内都按同一规则过滤。
+    def _audit_view(self, line: str) -> dict[str, object]:
+        event = json.loads(line)
+        return {k: self.forgotten.mask(v) if isinstance(v, str) else v for k, v in event.items()}
+
     # 读取最近 limit 条记忆与文件操作审计记录
     def audit_entries(self, limit: int = 50) -> list[dict[str, object]]:
         if not self.audit_path.is_file():
             return []
         lines = [line for line in self.audit_path.read_text(encoding="utf-8").splitlines() if line.strip()]
-        return [json.loads(line) for line in lines[-limit:]]
+        return [self._audit_view(line) for line in lines[-limit:]]
