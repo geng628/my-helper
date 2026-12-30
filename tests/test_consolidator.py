@@ -9,6 +9,8 @@ from pathlib import Path
 
 import pytest
 
+from tests._harness import memory_target
+
 from personal_assistant.ai import (
     AssistantMessage,
     AssistantMessageEvent,
@@ -130,12 +132,6 @@ async def test_consolidator_distills_memories_deduplicates_and_compacts_context(
                                     {"op": "add", "text": "采用索引式 Markdown 记忆"},
                                 ],
                             },
-                            {
-                                "topic": "memory",  # 保留字主题名应被安全跳过，绝不覆盖 MEMORY.md
-                                "title": "非法主题",
-                                "index_summary": "应被拦截",
-                                "operations": [{"op": "add", "text": "不应写入"}],
-                            },
                         ],
                     },
                     ensure_ascii=False,
@@ -170,6 +166,12 @@ async def test_consolidator_distills_memories_deduplicates_and_compacts_context(
         await state.append_message("s1", "user", "最近提问")
         await state.append_message("s1", "assistant", "最近回答")
 
+        rejected = ControlledLLM([json.dumps({"memories": [
+            {"topic": "memory", "operations": [{"op": "add", "text": "不应写入"}]},
+        ]})])
+        with pytest.raises(ValueError, match="无效的记忆主题"):
+            await MemoryConsolidator(state, memory, rejected, policy=policy).consolidate_once("s1")
+        assert not memory.memory_file.exists()
         res1 = await consolidator.consolidate_once("s1")
         assert res1 is not None
         assert res1.consolidated_messages == 4
@@ -429,7 +431,7 @@ async def test_consolidator_executes_op_merge_end_to_end_and_prompt_declares_mer
                                 "operations": [
                                     {
                                         "op": "merge",
-                                        "old": "4:22:00",
+                                        "target": memory_target(memory.read_topic_snapshots(), "4:22:00"),
                                         "text": "Target time was 4:10:00.",
                                     }
                                 ],
@@ -484,7 +486,7 @@ async def test_consolidator_op_merge_prunes_consolidated_raw_facts_ghost(tmp_pat
                                 "operations": [
                                     {
                                         "op": "merge",
-                                        "old": "marathon",
+                                        "target": memory_target(memory.read_topic_snapshots(), "marathon"),
                                         "text": "马拉松目标成绩是 4:10:00。",
                                         "new": "不应优先使用的备用字段。",
                                     }
@@ -536,9 +538,9 @@ async def test_consolidator_ignores_legacy_items_format(tmp_path: Path) -> None:
         )
         policy = ConsolidationPolicy(max_unconsolidated_messages=2, keep_recent_messages=0, min_batch_messages=2)
         runner = MemoryConsolidator(state, memory, llm, policy=policy)
-        result = await runner.consolidate_once("legacy-items", today=date(2026, 11, 20))
-        assert result is not None
-        assert result.saved_files == ()
+        with pytest.raises(ValueError, match="缺少操作列表"):
+            await runner.consolidate_once("legacy-items", today=date(2026, 11, 20))
+        assert (await state.get_consolidation_cursor("legacy-items"))["consolidated_until_id"] == 0
         assert not (memory.memory_dir / "preferences.md").exists()
     finally:
         await state.close()
@@ -618,6 +620,14 @@ async def test_consolidator_batch_cap_today_fn_turn_tag_protection_and_backoff(t
             policy=ConsolidationPolicy(max_unconsolidated_messages=4, keep_recent_messages=0, min_batch_messages=4),
             today_fn=lambda: logical_day,
         )
+        with pytest.raises(ValueError, match="无效操作"):
+            await cons_day.consolidate_once("s-turn-protect")
+        assert "2025-03-14 买了新键盘。" not in memory.facts_file.read_text()
+        cons_day.llm = ControlledLLM([json.dumps({"memories": [{"topic": "facts", "operations": [
+            {"op": "add", "text": "前天买过旧鼠标（已过期被拒，不应删 msg）", "until": "2025-03-01"},
+            {"op": "add", "text": "尚未落库的在途事实"},
+            {"op": "add", "text": "2025-03-14 买了新键盘。"},
+        ]}]})])
         res_day = await cons_day.consolidate_once("s-turn-protect")
         assert res_day is not None
         first_msg = cons_llm.requests[0].messages[0]

@@ -12,6 +12,8 @@ from urllib.error import URLError
 
 import pytest
 
+from tests._harness import memory_target
+
 from evals import evaluate_memory, judge_answer, load_scenarios, main, write_scenarios_jsonl
 from evals.memory_eval import JUDGE_SYSTEM_PROMPT
 from personal_assistant.ai import (
@@ -114,14 +116,15 @@ def test_evaluate_memory_runs_lifecycle_scenario_and_checks_assertions() -> None
         }
     ]
 
-    llm = ScriptedMemoryEvalLLM(
+    from tests._fakes import ScriptedModelClient
+    llm = ScriptedModelClient(
         [
             # chat 1
             (AssistantMessage.from_text("明白，端口 9092，明天演练会。", stop_reason="stop"), TokenUsage(1000, 0, 20)),
             # chat 2
             (AssistantMessage.from_text("好的。", stop_reason="stop"), TokenUsage(1100, 960, 10)),
             # consolidate
-            (
+            lambda ctx: (
                 AssistantMessage.from_text(
                     json.dumps(
                         {
@@ -131,7 +134,7 @@ def test_evaluate_memory_runs_lifecycle_scenario_and_checks_assertions() -> None
                                     "title": "项目备忘",
                                     "index_summary": "项目端口与日程",
                                     "operations": [
-                                        {"op": "replace", "old": "9091", "new": "北极星端口改为 9092。"},
+                                        {"op": "replace", "target": memory_target(ctx.messages[0].content, "9091"), "new": "北极星端口改为 9092。"},
                                         {"op": "add", "text": "2026-11-20 召开演练会。", "until": "2026-11-20"},
                                     ],
                                 }

@@ -14,6 +14,7 @@ from pathlib import Path
 
 import aiosqlite
 
+_PLAN_ATTEMPTS = 3
 VALID_MESSAGE_SOURCES = frozenset({"chat", "proactive"})
 _MAX_PERSISTED_OUTBOUND_FILES = 16
 _SQLITE_MAX_INT64 = (1 << 63) - 1
@@ -428,6 +429,18 @@ async def init_schema(conn: aiosqlite.Connection) -> None:
                 updated_at TEXT NOT NULL
             )
             """
+        ):
+            pass
+        # 仅保留原始对话的范围，不重复持久化消息或模型输出
+        async with conn.execute("""
+            CREATE TABLE IF NOT EXISTS memory_failures (
+                first_id INTEGER PRIMARY KEY, last_id INTEGER NOT NULL, chat_id TEXT NOT NULL,
+                attempts INTEGER NOT NULL, reason TEXT NOT NULL, review INTEGER NOT NULL
+            )
+        """):
+            pass
+        async with conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS retry_chat ON memory_failures(chat_id) WHERE review=0"
         ):
             pass
         async with conn.execute(
@@ -925,29 +938,88 @@ class StateStore:
             self._ensure_open_locked()
             return await self._get_consolidation_cursor_locked(chat_id)
 
-    # 单调推进指定会话的记忆沉淀游标（不回退，也不触碰 session_compactions 表）
+    # 成功和转待核对共用同一事务边界，不能出现游标已推进但错误记录丢失
+    async def _advance_memory_locked(self, chat_id: str, end: int) -> None:
+        await self.conn.execute(
+            """INSERT INTO session_consolidations (chat_id, consolidated_until_id, updated_at)
+               VALUES (?, ?, ?) ON CONFLICT(chat_id) DO UPDATE SET
+               consolidated_until_id = excluded.consolidated_until_id, updated_at = excluded.updated_at
+               WHERE excluded.consolidated_until_id > session_consolidations.consolidated_until_id""",
+            (chat_id, end, datetime.now(UTC).isoformat()),
+        )
+        await self.conn.execute(
+            "DELETE FROM memory_failures WHERE chat_id=? AND review=0 AND last_id<=?", (chat_id, end)
+        )
+
+    # 只有实际消费过的批次才清理相应的重试记录，不影响压缩游标
     async def advance_consolidation_cursor(self, chat_id: str, consolidated_until_id: int) -> None:
-        target_id = int(consolidated_until_id)
-        updated_at = datetime.now(UTC).isoformat()
-        committed = False
         async with self._write_transaction():
             current = await self._get_consolidation_cursor_locked(chat_id)
-            if target_id <= int(str(current["consolidated_until_id"])):
+            if consolidated_until_id <= int(str(current["consolidated_until_id"])):
                 return
+            await self._advance_memory_locked(chat_id, consolidated_until_id)
+        await self._notify_change("sessions", chat_id, "advance_consolidation_cursor")
+
+    # 原始消息不可变，按会话和两端 ID 固定重试范围，避免新消息被上一批一起隔离
+    async def record_memory_failure(self, chat_id: str, first: int, last: int, reason: str) -> bool:
+        async with self._write_transaction():
+            current = await self._get_consolidation_cursor_locked(chat_id)
+            if first <= int(str(current["consolidated_until_id"])):
+                return False
             async with self.conn.execute(
-                """
-                INSERT INTO session_consolidations (chat_id, consolidated_until_id, updated_at)
-                VALUES (?, ?, ?)
-                ON CONFLICT(chat_id) DO UPDATE SET
-                    consolidated_until_id = excluded.consolidated_until_id,
-                    updated_at = excluded.updated_at
-                """,
-                (chat_id, target_id, updated_at),
-            ):
-                pass
-            committed = True
-        if committed:
-            await self._notify_change("sessions", chat_id, "advance_consolidation_cursor")
+                "SELECT attempts FROM memory_failures WHERE first_id=?", (first,)
+            ) as cur:
+                row = await cur.fetchone()
+            attempts = (row[0] if row else 0) + 1
+            review = attempts >= _PLAN_ATTEMPTS
+            await self.conn.execute(
+                """INSERT INTO memory_failures(first_id,last_id,chat_id,attempts,reason,review)
+                   VALUES (?,?,?,?,?,?) ON CONFLICT(first_id) DO UPDATE SET
+                   attempts=excluded.attempts, reason=excluded.reason, review=excluded.review""",
+                (first, last, chat_id, attempts, reason, int(review)),
+            )
+            if review:
+                await self._advance_memory_locked(chat_id, last)
+        await self._notify_change("sessions", chat_id, "memory_review" if review else "memory_retry")
+        return review
+
+    # 重启后不依赖内存中的活跃会话表找回尚有预算的失败批次
+    async def memory_retry_chats(self) -> list[str]:
+        async with self._tx_lock:
+            self._ensure_open_locked()
+            async with self.conn.execute("SELECT chat_id FROM memory_failures WHERE review=0") as cur:
+                return [row[0] for row in await cur.fetchall()]
+
+    # 后台重试与本机人工核对均限定原会话，不能串入同一 ID 区间的并行对话
+    async def memory_failed_messages(self, *, chat_id: str | None = None, review_id: int | None = None) -> list[dict[str, object]]:
+        if (chat_id is None) == (review_id is None):
+            raise ValueError("需要指定重试会话或待核对编号")
+        async with self._tx_lock:
+            self._ensure_open_locked()
+            async with self.conn.execute(
+                """SELECT m.* FROM memory_failures f JOIN messages m
+                   ON m.chat_id=f.chat_id AND m.id BETWEEN f.first_id AND f.last_id
+                   WHERE (f.review=0 AND f.chat_id=?) OR (f.review=1 AND f.first_id=?) ORDER BY m.id""",
+                (chat_id, review_id),
+            ) as cur:
+                return [self._row_to_message(row) for row in await cur.fetchall()]
+
+    # 用户主动查看的清单不包含消息正文或外部会话标识
+    async def memory_reviews(self) -> list[dict[str, object]]:
+        async with self._tx_lock:
+            self._ensure_open_locked()
+            async with self.conn.execute(
+                "SELECT first_id,last_id,attempts,reason FROM memory_failures WHERE review=1 ORDER BY first_id"
+            ) as cur:
+                return [dict(row) for row in await cur.fetchall()]
+
+    # 人工确认只移除待办，既不重放可能失效的旧指令，也不删除历史
+    async def resolve_memory_review(self, first_id: int) -> bool:
+        async with self._write_transaction():
+            async with self.conn.execute(
+                "DELETE FROM memory_failures WHERE review=1 AND first_id=?", (first_id,)
+            ) as cur:
+                return cur.rowcount == 1
 
     # 在已持有锁的临界区内按游标下界正序查询会话消息，可选截取尾部 limit 条
     async def _messages_after_locked(

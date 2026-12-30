@@ -2329,7 +2329,11 @@ class AssistantApp:
                 "today": usage_today,
                 "all_time": usage_all,
             },
-            "consolidation": self.background_consolidator.status(),
+            "consolidation": {
+                **self.background_consolidator.status(),
+                "retrying_sessions": len(await self.state.memory_retry_chats()),
+                "pending_reviews": len(await self.state.memory_reviews()),
+            },
             "compaction": {
                 **self.background_compactor.status(),
                 **degraded_stats,

@@ -324,3 +324,9 @@ class MockOpenAISSEServer:
 
     async def aclose(self) -> None:
         await self._host.aclose()
+
+
+def memory_target(snapshot: str, text: str) -> str:
+    """脚本模型和写入测试都必须从真实快照选择唯一条目。"""
+    line, = [line for line in snapshot.splitlines() if line.startswith("target=") and text in line]
+    return line.split()[0].removeprefix("target=")

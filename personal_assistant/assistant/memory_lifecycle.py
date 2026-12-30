@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+import uuid
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
@@ -12,9 +13,11 @@ from personal_assistant.shared.text_search import tokenize_text
 
 UNTIL_PATTERN = re.compile(r"\(until:\s*(\d{4}-\d{2}-\d{2})\)")
 _TRAILING_UNTIL_PATTERN = re.compile(r"\(until:\s*(\d{4}-\d{2}-\d{2})\)\s*$")
+_ID_SUFFIX = re.compile(r" \(id: ([a-p]{20})\)$")
 VERSION_PATTERN = re.compile(r"\[v(\d+)\]")
 SUPERSEDES_PATTERN = re.compile(r"\(supersedes:\s*([^)]+)\)")
 SRC_PATTERN = re.compile(r"\(src:\s*([^)]+)\)")
+_RAW_FACT = re.compile(r"^- \[[^\]]+\] \(msg#\d+\) ")
 MSG_TAG_PATTERN = re.compile(r"\(msg#(\d+)\)")
 _DATE_PREFIX_PATTERN = re.compile(r"\[(\d{4}-\d{2}-\d{2})(?:\s+\d{2}:\d{2})?\]")
 ECHOED_PREFIX_PATTERN = re.compile(
@@ -42,6 +45,24 @@ class MemoryEnvelope:
     until: str | None = None
     supersedes: str | None = None
     source_raw_ids: tuple[int, ...] = ()
+    entry_id: str | None = None
+
+
+# 模型提案错误与磁盘、网络等运行故障需要不同的恢复路径
+class MemoryPlanError(ValueError):
+    pass
+
+
+# 有来源时按原始批次生成可重放的标识；全字母避免误中端口、日期等数字检索
+def _entry_id(topic: str, seed: str | None) -> str:
+    uid = uuid.uuid5(uuid.NAMESPACE_URL, f"{topic}\n{seed}") if seed is not None else uuid.uuid4()
+    return uid.hex[:20].translate(str.maketrans("0123456789abcdef", "abcdefghijklmnop"))
+
+
+# 旧文件只在编辑时写入 ID，按整行派生使换行排序不会改变身份，重复行拒绝猜测
+def _reference(topic: str, line: str, env: MemoryEnvelope) -> str:
+    identity = env.entry_id or _entry_id(topic, line)
+    return f"{topic}.md@v{env.version}#{identity}"
 
 
 # 将正整数原始消息编号集合去重排序并压缩为连续区间文本（如 [1,2,3,5,6] -> "raw#1-3,5-6"）
@@ -121,7 +142,7 @@ def is_line_expired(line: str, today: date | None = None) -> bool:
 # 清洗模型输出或旧行中的列表符、日期、版本号、[until/supersedes/src] 等元数据前缀，提取纯正文
 def clean_memory_body(text: str) -> str:
     collapsed = " ".join(text.split())
-    return ECHOED_PREFIX_PATTERN.sub("", collapsed).strip()
+    return _ID_SUFFIX.sub("", ECHOED_PREFIX_PATTERN.sub("", collapsed)).strip()
 
 
 # 格式化单条主题记忆行（统一写入 [YYYY-MM-DD] [vN] 及可选 until / supersedes / src 元数据标签）
@@ -131,6 +152,7 @@ def format_memory_bullet(
     until_day: date | None = None,
     *,
     version: int = 1,
+    entry_id: str | None = None,
     supersedes: str | None = None,
     source_raw_ids: Iterable[int] = (),
 ) -> str:
@@ -145,6 +167,8 @@ def format_memory_bullet(
         parts.append(f"(src: {raw_span})")
     if body:
         parts.append(body)
+    if entry_id:
+        parts.append(f"(id: {entry_id})")
     return " ".join(parts)
 
 
@@ -164,7 +188,9 @@ def parse_memory_bullet(line: str) -> MemoryEnvelope | None:
     supersedes = sup_match.group(1).strip() if sup_match else None
     src_match = SRC_PATTERN.search(prefix)
     source_raw_ids = parse_raw_id_span(src_match.group(1)) if src_match else ()
+    identity = _ID_SUFFIX.search(stripped) if ver_match else None
     return MemoryEnvelope(
+        entry_id=identity[1] if identity else None,
         effective_at=effective_at,
         version=version,
         body=clean_memory_body(stripped),
@@ -179,28 +205,18 @@ def _is_inflight_turn_line(line: str) -> bool:
     return "(turn#" in line.lower()
 
 
-# 按关键词定位主题文件中匹配的已提交列表条目行号（跳过在途未提交的 turn# 暂存行）
-def _find_matching_indices(lines: list[str], old_key: str) -> list[int]:
-    if not old_key or _is_inflight_turn_line(old_key):
-        return []
-    lowered = old_key.lower()
-    return [
-        idx
-        for idx, line in enumerate(lines)
-        if line.lstrip().startswith("- ") and not _is_inflight_turn_line(line) and lowered in line.lower()
-    ]
-
-
-# 判断操作关键词是否命中尚未提交的 (turn#...) 暂存行，避免后台沉淀误改或触发回退新增
-def _targets_inflight_turn(lines: list[str], old_key: str) -> bool:
-    lowered = old_key.lower()
-    return bool(lowered) and (
-        _is_inflight_turn_line(lowered)
-        or any(
-            line.lstrip().startswith("- ") and _is_inflight_turn_line(line) and lowered in line.lower()
-            for line in lines
-        )
-    )
+# 只把已提交的真实行作为写目标，不能通过模型拼出的引用改写未提供的上下文
+def _targets(topic: str, lines: list[str]) -> dict[str, list[int]]:
+    by_id: dict[str, list[int]] = {}
+    found: dict[str, list[int]] = {}
+    for i, line in enumerate(lines):
+        if not _is_inflight_turn_line(line) and (env := parse_memory_bullet(line)):
+            ref = _reference(topic, line, env)
+            # 两个活跃版本共享同一个 ID 时也不能任选一个
+            indices = by_id.setdefault(ref.split("#")[1], [])
+            indices.append(i)
+            found[ref] = indices
+    return found
 
 
 # 判断已有记忆行正文是否已包含目标补充子句（兼容多次 merge 剥离尾部标点，同时避免子串边界误判）
@@ -218,6 +234,7 @@ def _merge_memory_bullet(
     existing_line: str,
     addition: str,
     *,
+    entry_id: str,
     stamp_day: date,
     until_day: date | None = None,
     source_raw_ids: Iterable[int] = (),
@@ -242,37 +259,38 @@ def _merge_memory_bullet(
         effective_day,
         merged_until,
         version=new_version,
+        entry_id=entry_id,
         supersedes=merged_supersedes,
         source_raw_ids=merged_raw_ids,
     )
 
 
-# 读取全部活跃主题记忆文件快照（排除 MEMORY.md、archive/ 与未提交的 turn# 暂存行），供沉淀器读旧改旧消冲突
-def read_topic_snapshots(memory_dir: Path, max_total_chars: int = 6000) -> str:
-    if not memory_dir.is_dir():
-        return ""
+# 只让模型引用完整展示过的条目；保留原行供跨 await 后校验手工编辑和并发变动
+def read_topic_snapshots(memory_dir: Path, max_total_chars: int = 6000, *, visible: dict[str, str] | None = None) -> str:
     chunks: list[str] = []
     used = 0
     for path in sorted(memory_dir.glob("*.md")):
-        if path.name == "MEMORY.md" or path.name.startswith(".") or not path.is_file():
+        if path.name == "MEMORY.md" or path.name.startswith(".") or path.is_symlink() or not path.is_file():
             continue
-        try:
-            raw_text = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
+        raw = path.read_text(encoding="utf-8").splitlines()
+        targets = _targets(path.stem, raw)
+        if not targets:
             continue
-        visible_lines = [ln for ln in raw_text.splitlines() if not _is_inflight_turn_line(ln)]
-        if not any(ln.strip() and not ln.lstrip().startswith("#") for ln in visible_lines):
-            continue
-        content = "\n".join(visible_lines).strip()
-        block = f"### data/memory/{path.name}\n{content}"
-        if used + len(block) > max_total_chars:
-            remain = max_total_chars - used
-            if remain > 120:
-                chunks.append(block[:remain] + "\n…（已截断）")
-            break
-        chunks.append(block)
-        used += len(block) + 2
-    return "\n\n".join(chunks)
+        header = f"### data/memory/{path.name}"
+        used += len(header) + 2
+        chunks.append(header)
+        for ref, indices in targets.items():
+            if len(indices) != 1:
+                continue
+            line = raw[indices[0]]
+            rendered = f"target={ref} {_ID_SUFFIX.sub('', line)}"
+            if used + len(rendered) + 1 > max_total_chars:
+                return "\n".join(chunks + ["…（已截断）"])[:max_total_chars]
+            if visible is not None:
+                visible[ref] = line
+            chunks.append(rendered)
+            used += len(rendered) + 1
+    return "\n".join(chunks)
 
 
 # 将一批归档或软退休记录以统一表头单次追加写入 archive/YYYY-MM.md，返回规范相对路径
@@ -295,7 +313,11 @@ def _append_to_monthly_archive(
         else f"# 记忆归档与历史变更账本 ({month_key})\n\n"
     )
     sep = "" if not existing or existing.endswith("\n") else "\n"
-    moved = "".join(f"{line}\n" for line in entries)
+    # 归档可能先于源文件写入成功，重放时不要重复同一条退休记录
+    present = set(existing.splitlines())
+    moved = "".join(f"{line}\n" for line in entries if line not in present)
+    if not moved:
+        return f"data/memory/archive/{archive_name}"
     write_fn(archive_path, f"{existing}{sep}{moved}")
     return f"data/memory/archive/{archive_name}"
 
@@ -311,13 +333,13 @@ def _append_superseded_records(
     entries = [
         f"- [superseded {ref_day.isoformat()} | from: {from_ver}] {old_line} -> superseded_by: {to_ver}"
         for from_ver, old_line, to_ver in retired
-        if not MSG_TAG_PATTERN.search(old_line)
+        if not _RAW_FACT.match(old_line)
     ]
     return _append_to_monthly_archive(archive_dir, ref_day, entries, write_fn=write_fn)
 
 
-# 对指定主题记忆文件执行 add / merge / replace / remove 操作，写入期消解冲突并将退场旧事实软退休进 archive 账本
-def apply_topic_operations(
+# 先在内存完成整批校验，所有主题计划都有效后才按顺序提交
+def prepare_topic_operations(
     memory_dir: Path,
     *,
     topic: str,
@@ -331,13 +353,13 @@ def apply_topic_operations(
     today: date | None = None,
     applied_texts: list[str] | None = None,
     source_raw_ids: Iterable[int] = (),
-) -> str | None:
-    slug = re.sub(r"[^a-z0-9_-]+", "-", topic.strip().lower()).strip("-_")[:40]
-    if not slug or slug in RESERVED_MEMORY_TOPICS:
-        raise ValueError(f"无效的记忆主题名：{topic}")
+    visible: dict[str, str] | None = None,
+) -> Callable[[], str | None]:
+    slug = topic
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,39}", slug) or slug in RESERVED_MEMORY_TOPICS:
+        raise MemoryPlanError("无效的记忆主题名")
     if not operations:
-        return None
-
+        raise MemoryPlanError("缺少记忆操作")
     ref_day = today or today_shanghai()
     raw_ids = tuple(
         sorted(
@@ -346,6 +368,7 @@ def apply_topic_operations(
     )
     memory_dir.mkdir(parents=True, exist_ok=True)
     target = memory_dir / f"{slug}.md"
+    reject_symlink(target)
     rel_path = f"data/memory/{slug}.md"
     clean_title = " ".join(title.split()) or slug
     lines = (
@@ -359,157 +382,106 @@ def apply_topic_operations(
     added_log: list[str] = []
     superseded_records: list[tuple[str, str, str]] = []
 
-    for op_entry in operations:
-        if not isinstance(op_entry, dict):
+    targets = _targets(slug, lines)
+    identities = {ref.split("#")[1] for ref in targets}
+    touched: set[str] = set()
+    for item in operations:
+        if not isinstance(item, dict) or "old" in item:
+            raise MemoryPlanError("无效操作，请使用快照中的 target")
+        op = item.get("op")
+        if op == "unresolved":
+            raise MemoryPlanError("需要核对旧事实")
+        if op not in ("add", "merge", "replace", "remove"):
+            raise MemoryPlanError("未知记忆操作")
+        until_day = parse_iso_date(item.get("until"))
+        if item.get("until") not in (None, "") and until_day is None:
+            raise MemoryPlanError("无效截止日期")
+        value = item.get("new" if op == "replace" else "text", "")
+        body = clean_memory_body(value) if isinstance(value, str) else ""
+        if op != "remove" and (not body or _is_inflight_turn_line(body)):
+            raise MemoryPlanError("缺少有效记忆正文")
+        if until_day and until_day < ref_day:
             continue
-        op = str(op_entry.get("op") or "add").strip().lower()
-        until_day = parse_iso_date(op_entry.get("until"))
-
         if op == "add":
-            body = clean_memory_body(str(op_entry.get("text") or op_entry.get("new") or ""))
-            if not body or _is_inflight_turn_line(body):
+            if "target" in item:
+                raise MemoryPlanError("新增不能指定更新目标")
+            if any(not _is_inflight_turn_line(ln) and (env := parse_memory_bullet(ln))
+                   and env.body == body and env.until == (until_day.isoformat() if until_day else None)
+                   for ln in lines):
                 continue
-            if until_day is not None and until_day < ref_day:
+            seed = f"{raw_ids}:{body}:{until_day}" if raw_ids else None
+            identity = _entry_id(slug, seed)
+            if identity in identities:
                 continue
-            if any(not _is_inflight_turn_line(existing_line) and body in existing_line for existing_line in lines):
-                continue
-            lines.append(
-                format_memory_bullet(body, ref_day, until_day, version=1, source_raw_ids=raw_ids)
-            )
-            added_log.append(body)
-            changed = True
-
-        elif op == "merge":
-            old_key = clean_memory_body(str(op_entry.get("old") or ""))
-            addition = clean_memory_body(str(op_entry.get("text") or op_entry.get("new") or ""))
-            if not addition or _is_inflight_turn_line(addition):
-                continue
-            if until_day is not None and until_day < ref_day:
-                continue
-            matched_indices = _find_matching_indices(lines, old_key)
-            if matched_indices:
-                idx = matched_indices[0]
-                existing_line = lines[idx]
-                if _bullet_contains_clause(existing_line, addition):
+            identities.add(identity)
+            lines.append(format_memory_bullet(
+                body, ref_day, until_day, entry_id=identity, source_raw_ids=raw_ids,
+            ))
+        else:
+            ref = item.get("target")
+            if not isinstance(ref, str) or len(targets.get(ref, [])) != 1 or ref in touched:
+                raise MemoryPlanError("目标不存在、重复或版本已变化")
+            idx = targets[ref][0]
+            original = lines[idx]
+            if visible is not None and visible.get(ref) != original:
+                raise MemoryPlanError("目标不在本次快照中或已被修改")
+            touched.add(ref)
+            old = parse_memory_bullet(original)
+            assert old is not None
+            identity = ref.split("#")[1]
+            if op == "merge":
+                if _bullet_contains_clause(original, body):
                     continue
-                lines[idx] = _merge_memory_bullet(
-                    existing_line,
-                    addition,
-                    stamp_day=ref_day,
-                    until_day=until_day,
-                    source_raw_ids=raw_ids,
-                )
-                added_log.append(addition)
-                changed = True
-            elif _targets_inflight_turn(lines, old_key):
-                continue
-            elif not any(
-                existing_line.lstrip().startswith("- ")
-                and not _is_inflight_turn_line(existing_line)
-                and _bullet_contains_clause(existing_line, addition)
-                for existing_line in lines
-            ):
-                lines.append(
-                    format_memory_bullet(
-                        addition, ref_day, until_day, version=1, source_raw_ids=raw_ids
-                    )
-                )
-                added_log.append(addition)
-                changed = True
-
-        elif op == "replace":
-            old_key = clean_memory_body(str(op_entry.get("old") or ""))
-            new_body = clean_memory_body(str(op_entry.get("new") or op_entry.get("text") or ""))
-            if not new_body or _is_inflight_turn_line(new_body):
-                continue
-            if until_day is not None and until_day < ref_day:
-                continue
-            matched_indices = _find_matching_indices(lines, old_key)
-            if matched_indices:
-                first_idx = matched_indices[0]
-                old_env = parse_memory_bullet(lines[first_idx])
-                old_ver = old_env.version if old_env else 1
-                new_ver = old_ver + 1
-                sup_ref = f"{slug}.md@v{old_ver}"
-                formatted = format_memory_bullet(
-                    new_body,
-                    ref_day,
-                    until_day,
-                    version=new_ver,
-                    supersedes=sup_ref,
-                    source_raw_ids=raw_ids,
-                )
-                to_ver = f"{slug}.md@v{new_ver}"
-                for idx in matched_indices:
-                    line_env = parse_memory_bullet(lines[idx])
-                    from_ver = f"{slug}.md@v{line_env.version if line_env else 1}"
-                    removed_log.append(lines[idx])
-                    superseded_records.append((from_ver, lines[idx], to_ver))
-                lines[first_idx] = formatted
-                for idx in reversed(matched_indices[1:]):
-                    lines.pop(idx)
-                added_log.append(new_body)
-                changed = True
-            elif _targets_inflight_turn(lines, old_key):
-                continue
-            elif not any(
-                not _is_inflight_turn_line(existing_line) and new_body in existing_line
-                for existing_line in lines
-            ):
-                lines.append(
-                    format_memory_bullet(
-                        new_body, ref_day, until_day, version=1, source_raw_ids=raw_ids
-                    )
-                )
-                added_log.append(new_body)
-                changed = True
-
-        elif op == "remove":
-            old_key = clean_memory_body(str(op_entry.get("old") or op_entry.get("text") or ""))
-            matched_set = set(_find_matching_indices(lines, old_key))
-            if not matched_set:
-                continue
-            kept: list[str] = []
-            for idx, line in enumerate(lines):
-                if idx in matched_set:
-                    line_env = parse_memory_bullet(line)
-                    from_ver = f"{slug}.md@v{line_env.version if line_env else 1}"
-                    removed_log.append(line)
-                    superseded_records.append((from_ver, line, "(removed)"))
-                    changed = True
+                lines[idx] = _merge_memory_bullet(original, body, entry_id=identity, stamp_day=ref_day,
+                                                  until_day=until_day, source_raw_ids=raw_ids)
+            else:
+                successor = "(removed)"
+                if op == "replace":
+                    if old.body == body and old.until == (until_day.isoformat() if until_day else None):
+                        continue
+                    lines[idx] = format_memory_bullet(body, ref_day, until_day, version=old.version + 1,
+                                                      entry_id=identity, supersedes=ref, source_raw_ids=raw_ids)
+                    successor = f"{slug}.md@v{old.version + 1}#{identity}"
                 else:
-                    kept.append(line)
-            lines = kept
+                    lines[idx] = ""
+                removed_log.append(original)
+                superseded_records.append((ref, original, successor))
+        if op != "remove":
+            added_log.append(body)
+        changed = True
 
     summary_line = " ".join(index_summary.split()) or f"自动沉淀的 {clean_title} 记录，请按需检索"
-    if not changed:
-        if target.is_file() and any(
-            ln.lstrip().startswith("- ") and not _is_inflight_turn_line(ln) for ln in lines
-        ):
-            ensure_index_fn(rel_path, f"- [{clean_title}]({rel_path}) — {summary_line}")
-        return None
+    # 校验与提交之间保持同步，归档先落盘以保全被替换的原文
+    def commit() -> str | None:
+        if not changed:
+            if target.is_file() and any(
+                ln.lstrip().startswith("- ") and not _is_inflight_turn_line(ln) for ln in lines
+            ):
+                ensure_index_fn(rel_path, f"- [{clean_title}]({rel_path}) — {summary_line}")
+            return None
 
-    write_fn(target, "\n".join(lines).rstrip() + "\n")
-    if applied_texts is not None:
-        applied_texts.extend(added_log)
-    ensure_index_fn(rel_path, f"- [{clean_title}]({rel_path}) — {summary_line}")
-    if archive_dir is not None and superseded_records:
-        archive_rel = _append_superseded_records(
-            archive_dir,
-            superseded_records,
-            write_fn=write_fn,
-            ref_day=ref_day,
+        if archive_dir is not None and superseded_records:
+            archive_rel = _append_superseded_records(
+                archive_dir,
+                superseded_records,
+                write_fn=write_fn,
+                ref_day=ref_day,
+            )
+            if archive_rel:
+                ensure_index_fn(ARCHIVE_INDEX_PATH, ARCHIVE_INDEX_LINE)
+        write_fn(target, "\n".join(lines).rstrip() + "\n")
+        if applied_texts is not None:
+            applied_texts.extend(added_log)
+        ensure_index_fn(rel_path, f"- [{clean_title}]({rel_path}) — {summary_line}")
+        audit_fn(
+            action="consolidate_memory",
+            actor="consolidator",
+            target=rel_path,
+            old_value="; ".join(removed_log) if removed_log else None,
+            new_value="; ".join(added_log) if added_log else None,
         )
-        if archive_rel:
-            ensure_index_fn(ARCHIVE_INDEX_PATH, ARCHIVE_INDEX_LINE)
-    audit_fn(
-        action="consolidate_memory",
-        actor="consolidator",
-        target=rel_path,
-        old_value="; ".join(removed_log) if removed_log else None,
-        new_value="; ".join(added_log) if added_log else None,
-    )
-    return rel_path
+        return rel_path
+    return commit
 
 
 # 扫描活跃主题记忆文件，将已过期的 (until: YYYY-MM-DD) 条目收集后单次归档至 archive/YYYY-MM.md

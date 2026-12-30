@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import AsyncIterator
 from datetime import date
 from pathlib import Path
 
 import pytest
+
+from tests._harness import memory_target
 
 from personal_assistant.ai import (
     AssistantMessage,
@@ -46,7 +49,8 @@ def test_memory_upsert_replace_remove_and_reserved_topics(tmp_path: Path) -> Non
     )
     assert saved == "data/memory/projects.md"
     content1 = (memory.memory_dir / "projects.md").read_text(encoding="utf-8")
-    lines1 = content1.splitlines()
+    assert len(set(re.findall(r" \(id: ([a-p]{20})\)$", content1, re.M))) == 3
+    lines1 = re.sub(r" \(id: [a-p]{20}\)$", "", content1, flags=re.M).splitlines()
     assert "- [2026-11-19] [v1] 极光后端端口定为 9091。" in lines1
     assert "- [2026-11-19] [v1] 极光日志采用标准库 logging。" in lines1
     assert "- [2026-11-19] [v1] (until: 2026-11-26) 2026-11-25 下午三点评审极光架构。" in lines1
@@ -58,8 +62,8 @@ def test_memory_upsert_replace_remove_and_reserved_topics(tmp_path: Path) -> Non
         "项目备忘",
         "极光项目配置与进展",
         [
-            {"op": "replace", "old": "端口定为 9091", "new": "极光后端端口改为 9092。"},
-            {"op": "replace", "old": "不存在的旧描述", "new": "极光前端暂定命令行交互。"},
+            {"op": "replace", "target": memory_target(memory.read_topic_snapshots(), "端口定为 9091"), "new": "极光后端端口改为 9092。"},
+            {"op": "add", "text": "极光前端暂定命令行交互。"},
         ],
         today=day2,
     )
@@ -73,7 +77,7 @@ def test_memory_upsert_replace_remove_and_reserved_topics(tmp_path: Path) -> Non
         "projects",
         "项目备忘",
         "极光项目配置与进展",
-        [{"op": "remove", "old": "极光前端暂定命令行交互"}],
+        [{"op": "remove", "target": memory_target(memory.read_topic_snapshots(), "极光前端暂定命令行交互")}],
         today=day2,
     )
     content3 = (memory.memory_dir / "projects.md").read_text(encoding="utf-8")
@@ -164,6 +168,7 @@ async def test_consolidator_reads_existing_topics_resolves_conflicts_and_sets_ex
             await state.append_message("life-1", "user", u)
             await state.append_message("life-1", "assistant", a)
 
+        port_ref = memory_target(memory.read_topic_snapshots(), "极光后端端口定为 9091")
         llm = CapturingLLM(
             [
                 json.dumps(
@@ -176,7 +181,7 @@ async def test_consolidator_reads_existing_topics_resolves_conflicts_and_sets_ex
                                 "operations": [
                                     {
                                         "op": "replace",
-                                        "old": "极光后端端口定为 9091",
+                                        "target": port_ref,
                                         "new": "极光后端端口改为 9092。",
                                     },
                                     {
@@ -206,7 +211,7 @@ async def test_consolidator_reads_existing_topics_resolves_conflicts_and_sets_ex
 
         projects_text = (memory.memory_dir / "projects.md").read_text(encoding="utf-8")
         assert "9091" not in projects_text
-        assert "[v2] (supersedes: projects.md@v1) (src: raw#1-4) 极光后端端口改为 9092。" in projects_text
+        assert f"[v2] (supersedes: {port_ref}) (src: raw#1-4) 极光后端端口改为 9092。" in projects_text
         assert "[v1] (until: 2026-11-26) (src: raw#1-4) 2026-11-25 下午三点极光架构评审会。" in projects_text
     finally:
         await state.close()
@@ -327,7 +332,7 @@ def test_replace_and_remove_soft_retire_with_superseded_chain_and_fts5_traceabil
         [
             {
                 "op": "replace",
-                "old": "带领 37 名工程师",
+                "target": memory_target(memory.read_topic_snapshots(), "带领 37 名工程师"),
                 "new": "担任架构师，目前带领 52 名工程师。",
             }
         ],
@@ -341,9 +346,10 @@ def test_replace_and_remove_soft_retire_with_superseded_chain_and_fts5_traceabil
     archive_file = memory.memory_dir / "archive" / "2023-10.md"
     assert archive_file.is_file()
     archive_text_1 = archive_file.read_text(encoding="utf-8")
-    assert "[superseded 2023-10-24 | from: work.md@v1]" in archive_text_1
+    work_id = memory_target(memory.read_topic_snapshots(), "带领 52 名").split("#")[1]
+    assert f"[superseded 2023-10-24 | from: work.md@v1#{work_id}]" in archive_text_1
     assert "带领 37 名工程师" in archive_text_1
-    assert "-> superseded_by: work.md@v2" in archive_text_1
+    assert f"-> superseded_by: work.md@v2#{work_id}" in archive_text_1
 
     # MEMORY.md 登记一次 archive 入口指针，且再次软退休时字节级不变（不破坏 KV Cache）
     index_after_replace = memory.memory_file.read_text(encoding="utf-8")
@@ -354,7 +360,7 @@ def test_replace_and_remove_soft_retire_with_superseded_chain_and_fts5_traceabil
         "work",
         "工作备忘",
         "团队规模与职责",
-        [{"op": "remove", "old": "季度招聘接口人"}],
+        [{"op": "remove", "target": memory_target(memory.read_topic_snapshots(), "季度招聘接口人")}],
         today=day2,
     )
     archive_text_2 = archive_file.read_text(encoding="utf-8")
@@ -384,7 +390,7 @@ def test_replace_and_remove_soft_retire_with_superseded_chain_and_fts5_traceabil
         "facts",
         "事实备忘",
         "通用事实",
-        [{"op": "remove", "old": "(msg#42)"}],
+        [{"op": "remove", "target": memory_target(memory.read_topic_snapshots(), "(msg#42)")}],
         today=day2,
     )
     assert "(msg#42)" not in archive_file.read_text(encoding="utf-8")
@@ -410,7 +416,7 @@ def test_merge_operation_enriches_existing_line_without_losing_old_facts_or_reti
         "fitness",
         "运动健康",
         "马拉松与训练目标",
-        [{"op": "merge", "old": "marathon", "text": "Target time was 4:10:00."}],
+        [{"op": "merge", "target": memory_target(memory.read_topic_snapshots(), "marathon"), "text": "Target time was 4:10:00."}],
         today=day2,
     )
     fitness_lines = [
@@ -429,7 +435,7 @@ def test_merge_operation_enriches_existing_line_without_losing_old_facts_or_reti
         "fitness",
         "运动健康",
         "马拉松与训练目标",
-        [{"op": "merge", "old": "marathon", "text": "Target time was 4:10:00."}],
+        [{"op": "merge", "target": memory_target(memory.read_topic_snapshots(), "marathon"), "text": "Target time was 4:10:00."}],
         today=day2,
     )
     assert changed is None
@@ -450,10 +456,16 @@ def test_merge_operation_enriches_existing_line_without_losing_old_facts_or_reti
         "项目备忘",
         "极光项目配置",
         [
-            {"op": "merge", "old": "极光后端", "text": "日志采用标准库 logging。"},
-            {"op": "merge", "old": "架构评审", "text": "参会人员包括架构组。"},
-            {"op": "merge", "old": "极光后端", "text": "周六前提交压测报告。", "until": "2023-05-27"},
-            {"op": "merge", "old": "不存在的旧条目", "text": "极光数据库采用 SQLite。"},
+            {"op": "merge", "target": memory_target(memory.read_topic_snapshots(), "极光后端"), "text": "日志采用标准库 logging。"},
+            {"op": "merge", "target": memory_target(memory.read_topic_snapshots(), "架构评审"), "text": "参会人员包括架构组。"},
+        ],
+        today=day2,
+    )
+    memory.apply_memory_operations(
+        "projects", "项目备忘", "极光项目配置与进展",
+        [
+            {"op": "merge", "target": memory_target(memory.read_topic_snapshots(), "极光后端"), "text": "周六前提交压测报告。", "until": "2023-05-27"},
+            {"op": "add", "text": "极光数据库采用 SQLite。"},
         ],
         today=day2,
     )
@@ -464,7 +476,7 @@ def test_merge_operation_enriches_existing_line_without_losing_old_facts_or_reti
     assert not (memory.memory_dir / "archive").exists()
 
 
-# 测试多次 merge 剥离尾部标点后的幂等去重、子句边界保护、HH:MM 与无日期行回退，以及多命中首条与过期跳过
+# 测试多次 merge 剥离尾部标点后的幂等去重、子句边界保护、HH:MM 与无日期行回退，以及同主题指定对象与过期跳过
 def test_merge_multi_merge_idempotency_and_edge_cases(tmp_path: Path) -> None:
     memory = MemoryStore(tmp_path / "data")
     day1 = date(2023, 5, 21)
@@ -483,14 +495,14 @@ def test_merge_multi_merge_idempotency_and_edge_cases(tmp_path: Path) -> None:
         "fitness",
         "运动健康",
         "马拉松训练",
-        [{"op": "merge", "old": "marathon", "text": "Target time was 4:10:00."}],
+        [{"op": "merge", "target": memory_target(memory.read_topic_snapshots(), "marathon"), "text": "Target time was 4:10:00."}],
         today=day2,
     )
     memory.apply_memory_operations(
         "fitness",
         "运动健康",
         "马拉松训练",
-        [{"op": "merge", "old": "marathon", "text": "Average pace was 6:12/km."}],
+        [{"op": "merge", "target": memory_target(memory.read_topic_snapshots(), "marathon"), "text": "Average pace was 6:12/km."}],
         today=day3,
     )
     fitness_lines = [
@@ -508,7 +520,7 @@ def test_merge_multi_merge_idempotency_and_edge_cases(tmp_path: Path) -> None:
             "fitness",
             "运动健康",
             "马拉松训练",
-            [{"op": "merge", "old": "marathon", "text": "Target time was 4:10:00."}],
+            [{"op": "merge", "target": memory_target(memory.read_topic_snapshots(), "marathon"), "text": "Target time was 4:10:00."}],
             today=day3,
         )
         is None
@@ -518,7 +530,7 @@ def test_merge_multi_merge_idempotency_and_edge_cases(tmp_path: Path) -> None:
             "fitness",
             "运动健康",
             "马拉松训练",
-            [{"op": "merge", "old": "marathon", "text": "Completed first full marathon in 4:22:00."}],
+            [{"op": "merge", "target": memory_target(memory.read_topic_snapshots(), "marathon"), "text": "Completed first full marathon in 4:22:00."}],
             today=day3,
         )
         is None
@@ -536,14 +548,14 @@ def test_merge_multi_merge_idempotency_and_edge_cases(tmp_path: Path) -> None:
         "projects",
         "项目备忘",
         "极光项目",
-        [{"op": "merge", "old": "极光后端", "text": "日志采用标准库 logging。"}],
+        [{"op": "merge", "target": memory_target(memory.read_topic_snapshots(), "极光后端"), "text": "日志采用标准库 logging。"}],
         today=day2,
     )
     memory.apply_memory_operations(
         "projects",
         "项目备忘",
         "极光项目",
-        [{"op": "merge", "old": "极光后端", "text": "周六前提交压测报告。"}],
+        [{"op": "merge", "target": memory_target(memory.read_topic_snapshots(), "极光后端"), "text": "周六前提交压测报告。"}],
         today=day3,
     )
     assert (
@@ -551,7 +563,7 @@ def test_merge_multi_merge_idempotency_and_edge_cases(tmp_path: Path) -> None:
             "projects",
             "项目备忘",
             "极光项目",
-            [{"op": "merge", "old": "极光后端", "text": "日志采用标准库 logging。"}],
+            [{"op": "merge", "target": memory_target(memory.read_topic_snapshots(), "极光后端"), "text": "日志采用标准库 logging。"}],
             today=day3,
         )
         is None
@@ -573,7 +585,7 @@ def test_merge_multi_merge_idempotency_and_edge_cases(tmp_path: Path) -> None:
             "runs",
             "跑步记录",
             "距离与端口测试",
-            [{"op": "merge", "old": "Distance", "text": "12."}],
+            [{"op": "merge", "target": memory_target(memory.read_topic_snapshots(), "Distance"), "text": "12."}],
             today=day2,
         )
         == "data/memory/runs.md"
@@ -583,7 +595,7 @@ def test_merge_multi_merge_idempotency_and_edge_cases(tmp_path: Path) -> None:
             "runs",
             "跑步记录",
             "距离与端口测试",
-            [{"op": "merge", "old": "Port", "text": "Port 9091."}],
+            [{"op": "merge", "target": memory_target(memory.read_topic_snapshots(), "Port"), "text": "Port 9091."}],
             today=day2,
         )
         == "data/memory/runs.md"
@@ -603,16 +615,18 @@ def test_merge_multi_merge_idempotency_and_edge_cases(tmp_path: Path) -> None:
         "活动",
         "活动日程",
         [
-            {"op": "merge", "old": "技术分享", "text": "地点在 3 楼。", "until": "2023-05-27"},
-            {"op": "merge", "old": "临时备忘", "text": "补充细节。", "until": "2023-05-27"},
+            {"op": "merge", "target": memory_target(memory.read_topic_snapshots(), "技术分享"), "text": "地点在 3 楼。", "until": "2023-05-27"},
+            {"op": "merge", "target": memory_target(memory.read_topic_snapshots(), "临时备忘"), "text": "补充细节。", "until": "2023-05-27"},
         ],
         today=day2,
     )
-    events_lines = events_path.read_text(encoding="utf-8").splitlines()
+    events_text = events_path.read_text(encoding="utf-8")
+    assert len(set(re.findall(r" \(id: ([a-p]{20})\)$", events_text, re.M))) == 2
+    events_lines = re.sub(r" \(id: [a-p]{20}\)$", "", events_text, flags=re.M).splitlines()
     assert "- [2023-05-21] [v2] (until: 2023-05-27) 参加技术分享；地点在 3 楼。" in events_lines
     assert "- [2023-05-24] [v2] (until: 2023-05-27) 临时备忘；补充细节。" in events_lines
 
-    # 4. 多条命中时只丰富首条 matched_indices[0]，以及已过期 until < ref_day 时跳过 merge
+    # 4. 同主题多个训练条目只改选中的晨跑，过期补充不改版本
     memory.apply_memory_operations(
         "training",
         "训练记录",
@@ -627,7 +641,7 @@ def test_merge_multi_merge_idempotency_and_edge_cases(tmp_path: Path) -> None:
         "training",
         "训练记录",
         "日常训练",
-        [{"op": "merge", "old": "训练", "text": "配速 5 分 30 秒。"}],
+        [{"op": "merge", "target": memory_target(memory.read_topic_snapshots(), "晨跑训练"), "text": "配速 5 分 30 秒。"}],
         today=day2,
     )
     training_text = (memory.memory_dir / "training.md").read_text(encoding="utf-8")
@@ -639,7 +653,7 @@ def test_merge_multi_merge_idempotency_and_edge_cases(tmp_path: Path) -> None:
             "training",
             "训练记录",
             "日常训练",
-            [{"op": "merge", "old": "训练", "text": "过期补充。", "until": "2023-05-20"}],
+            [{"op": "merge", "target": memory_target(memory.read_topic_snapshots(), "晨跑训练"), "text": "过期补充。", "until": "2023-05-20"}],
             today=day2,
         )
         is None

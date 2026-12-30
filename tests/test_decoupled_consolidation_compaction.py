@@ -7,6 +7,8 @@ from collections.abc import AsyncIterator
 from datetime import date
 from pathlib import Path
 
+from tests._harness import memory_target
+
 from personal_assistant.agent import TaskEvent
 from personal_assistant.ai import (
     AssistantMessage,
@@ -528,13 +530,14 @@ def test_unified_memory_envelope_and_raw_span_roundtrip(tmp_path: Path) -> None:
     line_v1 = [
         ln for ln in (memory.memory_dir / "projects.md").read_text(encoding="utf-8").splitlines() if ln.startswith("- ")
     ][0]
-    assert "- [2026-11-20] [v1] (src: raw#1-3) 核心网关端口定为 8080。" == line_v1
+    port_id = memory_target(memory.read_topic_snapshots(), "8080").split("#")[1]
+    assert f"- [2026-11-20] [v1] (src: raw#1-3) 核心网关端口定为 8080。 (id: {port_id})" == line_v1
 
     memory.apply_memory_operations(
         "projects",
         "项目配置",
         "核心服务端口",
-        [{"op": "merge", "old": "8080", "text": "启用 HTTP/2。"}],
+        [{"op": "merge", "target": memory_target(memory.read_topic_snapshots(), "8080"), "text": "启用 HTTP/2。"}],
         today=day2,
         source_raw_ids=[5, 6],
     )
@@ -549,7 +552,7 @@ def test_unified_memory_envelope_and_raw_span_roundtrip(tmp_path: Path) -> None:
         "projects",
         "项目配置",
         "核心服务端口",
-        [{"op": "replace", "old": "8080", "new": "核心网关端口升级为 9443。"}],
+        [{"op": "replace", "target": memory_target(memory.read_topic_snapshots(), "8080"), "new": "核心网关端口升级为 9443。"}],
         today=day3,
         source_raw_ids=[7, 8],
     )
@@ -557,7 +560,7 @@ def test_unified_memory_envelope_and_raw_span_roundtrip(tmp_path: Path) -> None:
     assert "8080" not in active_text
     assert "启用 HTTP/2" not in active_text
     assert "[v3]" in active_text
-    assert "(supersedes: projects.md@v2)" in active_text
+    assert f"(supersedes: projects.md@v2#{port_id})" in active_text
     assert "(src: raw#7-8)" in active_text
 
     archive_text = (memory.memory_dir / "archive" / "2026-11.md").read_text(encoding="utf-8")
@@ -578,14 +581,15 @@ def test_unified_memory_envelope_and_raw_span_roundtrip(tmp_path: Path) -> None:
         "work",
         "工作记录",
         "团队人数",
-        [{"op": "replace", "old": "12 名工程师", "new": "带领 20 名工程师。"}],
+        [{"op": "replace", "target": memory_target(memory.read_topic_snapshots(), "12 名工程师"), "new": "带领 20 名工程师。"}],
         today=day2,
         source_raw_ids=[10],
     )
     work_active = (memory.memory_dir / "work.md").read_text(encoding="utf-8")
     assert "12 名工程师" not in work_active
     assert "[v2]" in work_active
-    assert "(supersedes: work.md@v1)" in work_active
+    work_id = memory_target(memory.read_topic_snapshots(), "20 名工程师").split("#")[1]
+    assert f"(supersedes: work.md@v1#{work_id})" in work_active
     archive_work = (memory.memory_dir / "archive" / "2026-11.md").read_text(encoding="utf-8")
     assert "from: work.md@v1" in archive_work
     assert "-> superseded_by: work.md@v2" in archive_work

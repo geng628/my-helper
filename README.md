@@ -109,6 +109,10 @@ uv run python -m personal_assistant setup && uv run python -m personal_assistant
 
 ---
 
+## 记忆更正与恢复
+
+后台整理按条目 ID、版本和原行核对更新目标。连续三次无效的提案会保留在[本机待核对清单](docs/memory-reliability.md)，可用 `uv run python -m personal_assistant memory-review` 查看。
+
 ## QQ 邮箱重要未读提醒
 
 [一次性设置与停用](docs/qqmail.md)。通过独立的只读 IMAP 巡检，将新到的未读星标邮件和主题匹配的未读邮件合并提醒到绑定的飞书私聊，默认关闭。

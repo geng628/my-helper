@@ -19,6 +19,7 @@ from personal_assistant.ai import (
 from personal_assistant.assistant.app import AssistantApp, build_app
 from personal_assistant.assistant.channels.cli import CLIChannel
 from personal_assistant.assistant.commands import ToolsConfig
+from personal_assistant.assistant.db import StateStore
 from personal_assistant.assistant.runtime import AssistantRuntime
 from personal_assistant.shared.primitives import REPO_ROOT, load_dotenv
 
@@ -216,6 +217,31 @@ async def _run_chat_command(args: argparse.Namespace, cfg_dir: Path) -> None:
         await app.aclose()
 
 
+# 待核对的原始对话只允许本机显式查看，不经模型、消息总线或外部通道
+async def _review_memory(args: argparse.Namespace) -> None:
+    root = Path(args.data or os.getenv("MY_HELPER_DATA", "data"))
+    path = root / "state/chat_history.sqlite3"
+    if not path.is_file():
+        raise SystemExit("未找到本机对话数据库，请检查 --data。")
+    state = await StateStore.open(path)
+    try:
+        if args.show is not None:
+            rows = await state.memory_failed_messages(review_id=args.show)
+            if not rows:
+                raise SystemExit("未找到该待核对批次。")
+            result = [{k: row[k] for k in ("id", "role", "created_at", "content")} for row in rows]
+        elif args.resolve is not None:
+            if not await state.resolve_memory_review(args.resolve):
+                raise SystemExit("未找到该待核对批次。")
+            print("已移除待核对标记，原始对话和记忆未改动。")
+            return
+        else:
+            result = await state.memory_reviews()
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    finally:
+        await state.close()
+
+
 # 命令行总入口：加载 .env 并解析子命令（支持 setup 一键向导、chat 异步对话与 compile-config 编译）
 def main(argv: list[str] | None = None) -> None:
     load_dotenv()
@@ -228,7 +254,14 @@ def main(argv: list[str] | None = None) -> None:
     subparsers.add_parser("chat", help="在终端运行纯异步 EventBus 对话循环")
     subparsers.add_parser("setup", help="10 秒零代码交互式向导：选厂商 + 贴密钥，自动生成模型配置")
     subparsers.add_parser("compile-config", help="将 config/models.dsl 编译为 0600 权限的标准 config/models.json")
+    review = subparsers.add_parser("memory-review", help="列出自动整理失败、需要人工核对的批次")
+    actions = review.add_mutually_exclusive_group()
+    actions.add_argument("--show", type=int, metavar="FIRST_ID", help="查看指定批次的原始对话")
+    actions.add_argument("--resolve", type=int, metavar="FIRST_ID", help="确认已人工处理，仅清除待办")
     args = parser.parse_args(argv)
+    if args.command == "memory-review":
+        asyncio.run(_review_memory(args))
+        return
     cfg_dir = (Path(args.config) if args.config else Path(os.getenv("MY_HELPER_CONFIG", "config"))).resolve()
     if args.command == "setup":
         run_setup_wizard(cfg_dir, project_root=cfg_dir.parent if (cfg_dir / "tools.json").is_file() else REPO_ROOT)

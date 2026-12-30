@@ -21,7 +21,7 @@ from personal_assistant.shared.primitives import atomic_write_text, now_shanghai
 from personal_assistant.shared.files_policy import FilesPolicy, is_sensitive_segment
 from personal_assistant.assistant.linear_search import extract_linear_terms, score_markdown_file
 from personal_assistant.assistant.memory_lifecycle import (
-    apply_topic_operations, archive_expired_topics, delete_rule_file, extract_rule_statement,
+    MemoryPlanError, prepare_topic_operations, archive_expired_topics, delete_rule_file, extract_rule_statement,
     prune_raw_facts_for_batch, read_topic_snapshots as _read_topic_snapshots, save_rule_file,
 )
 
@@ -215,8 +215,8 @@ class MemoryStore:
         return extract_rule_statement(rule)
 
     # 读取全部活跃主题记忆文件快照（排除 MEMORY.md 与 archive/），供沉淀器读旧改旧消冲突
-    def read_topic_snapshots(self, max_total_chars: int = 6000) -> str:
-        return _read_topic_snapshots(self.memory_dir, max_total_chars=max_total_chars)
+    def read_topic_snapshots(self, max_total_chars: int = 6000, *, visible: dict[str, str] | None = None) -> str:
+        return _read_topic_snapshots(self.memory_dir, max_total_chars=max_total_chars, visible=visible)
 
     # 判断指定路径（及其软链接自身与目标）是否命中受保护 Inode 集合
     @staticmethod
@@ -555,20 +555,35 @@ class MemoryStore:
         applied_texts: list[str] | None = None,
         source_raw_ids: Iterable[int] = (),
     ) -> str | None:
-        return apply_topic_operations(
-            self.memory_dir,
-            topic=topic,
-            title=title,
-            index_summary=index_summary,
-            operations=operations,
-            write_fn=atomic_write_text,
-            ensure_index_fn=self._ensure_index_entry,
-            audit_fn=self.record_audit,
-            archive_dir=self.archive_dir,
-            today=today,
-            applied_texts=applied_texts,
-            source_raw_ids=source_raw_ids,
+        saved = self.apply_memory_batch(
+            [{"topic": topic, "title": title, "index_summary": index_summary, "operations": operations}],
+            today=today, applied_texts=applied_texts, source_raw_ids=source_raw_ids,
         )
+        return saved[0] if saved else None
+
+    # 每个主题只接收一个提案，防止两份基于同一旧文件的提交互相覆盖
+    def apply_memory_batch(
+        self, entries: list[object], *, today: date | None = None, applied_texts: list[str] | None = None,
+        source_raw_ids: Iterable[int] = (), visible: dict[str, str] | None = None,
+    ) -> list[str]:
+        commits = {}
+        ids = tuple(source_raw_ids)
+        for entry in entries:
+            if not isinstance(entry, dict):
+                raise MemoryPlanError("主题提案格式错误")
+            topic, operations = entry.get("topic"), entry.get("operations")
+            if not isinstance(topic, str) or topic in commits or not isinstance(operations, list):
+                raise MemoryPlanError("主题缺失、重复或缺少操作列表")
+            title, summary = entry.get("title", topic), entry.get("index_summary", "")
+            if not isinstance(title, str) or not isinstance(summary, str):
+                raise MemoryPlanError("无效主题标题或摘要")
+            commits[topic] = prepare_topic_operations(
+                self.memory_dir, topic=topic, title=title, index_summary=summary, operations=operations,
+                write_fn=atomic_write_text, ensure_index_fn=self._ensure_index_entry, audit_fn=self.record_audit,
+                archive_dir=self.archive_dir, today=today, applied_texts=applied_texts,
+                source_raw_ids=ids, visible=visible,
+            )
+        return [path for commit in commits.values() if (path := commit())]
 
     # 扫描活跃主题记忆文件，将 (until: YYYY-MM-DD) 已过期的条目原子归档至 data/memory/archive/YYYY-MM.md
     def archive_expired_memories(self, today: date | None = None) -> dict[str, int]:

@@ -12,6 +12,8 @@ from pathlib import Path
 import httpx
 import pytest
 
+from tests._harness import memory_target
+
 from personal_assistant.ai import (
     AnthropicMessagesProvider,
     AssistantMessage,
@@ -684,11 +686,11 @@ async def test_real_user_cross_restart_e2e_journey(tmp_path: Path) -> None:
         prompt_text = str(ctx.messages[0].content) if isinstance(ctx.messages[0], UserMessage) else ""
         batch_text = prompt_text.split("【待沉淀的原始对话")[-1]
         op_add_9091 = {"op": "add", "text": "极光端口为 9091，使用 PostgreSQL 存储。"}
-        op_rep_9092 = {"op": "replace", "old": "9091", "new": "极光端口为 9092，使用 PostgreSQL 存储，并保留只读查询路由。"}
-        if "9092" in batch_text and "9091" in batch_text:
-            payload = _mem_payload("projects", "项目配置", "极光服务与存储配置", [op_add_9091, op_rep_9092])
-        elif "9092" in batch_text:
-            payload = _mem_payload("projects", "项目配置", "极光服务与存储配置", [op_rep_9092])
+        if "9092" in batch_text:
+            new = "极光端口为 9092，使用 PostgreSQL 存储，并保留只读查询路由。"
+            op = ({"op": "add", "text": new} if "9091" in batch_text else
+                  {"op": "replace", "target": memory_target(prompt_text, "9091"), "new": new})
+            payload = _mem_payload("projects", "项目配置", "极光服务与存储配置", [op])
         elif "9091" in batch_text:
             payload = _mem_payload("projects", "项目配置", "极光服务与存储配置", [op_add_9091])
         elif "18080" in batch_text:
@@ -876,7 +878,8 @@ async def test_real_user_cross_restart_e2e_journey(tmp_path: Path) -> None:
 
         projects_active = (data_root / "memory" / "projects.md").read_text(encoding="utf-8")
         assert "[v2]" in projects_active
-        assert "(supersedes: projects.md@v1)" in projects_active
+        port_id = memory_target(app2.memory.read_topic_snapshots(), "9092").split("#")[1]
+        assert f"(supersedes: projects.md@v1#{port_id})" in projects_active
         assert "9092" in projects_active
         assert "9091" not in projects_active
 

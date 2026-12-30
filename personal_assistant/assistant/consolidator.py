@@ -21,6 +21,7 @@ from personal_assistant.assistant.common import (
 )
 from personal_assistant.assistant.db import StateStore
 from personal_assistant.assistant.memory import MemoryStore
+from personal_assistant.assistant.memory_lifecycle import MemoryPlanError
 from personal_assistant.shared.primitives import (
     format_date_with_weekday,
     require_positive_int,
@@ -30,28 +31,31 @@ from personal_assistant.shared.primitives import (
 MAX_TRACKED_SESSIONS = 256
 
 CONSOLIDATION_SYSTEM_PROMPT = (
-    "你是个人助手的后台记忆整理器。你会收到当前日期、已有主题记忆内容、MEMORY.md 索引，以及一段待沉淀的原始历史对话。\n"
-    "请严格输出一个合法 JSON 对象（不要输出任何额外解释），结构如下：\n"
+    "你是个人助手的后台记忆整理器。根据快照和原始对话整理。\n"
+    "只输出 JSON 对象：\n"
     "{\n"
     '  "memories": [\n'
     "    {\n"
-    '      "topic": "仅含小写字母/数字/连字符的主题文件名，例如 preferences、projects、facts",\n'
+    '      "topic": "主题名，如 projects",\n'
     '      "title": "简短中文标题，如 个人偏好、项目备忘",\n'
     '      "index_summary": "一句简短索引说明（20字以内）",\n'
     '      "operations": [\n'
-    '        {"op": "add", "text": "新增的明确事实/偏好/决定（可选填 until: YYYY-MM-DD）"},\n'
-    '        {"op": "merge", "old": "已有记忆中需补充维度的旧句关键词", "text": "追加合并的互补细节（程序保留旧正文，不覆盖）"},\n'
-    '        {"op": "replace", "old": "已有记忆中被更新的旧句关键词", "new": "更新后的完整陈述"},\n'
-    '        {"op": "remove", "old": "已作废或用户明确要求忘掉的旧句关键词"}\n'
+    '        {"op": "add", "text": "明确的新事实"},\n'
+    '        {"op": "merge", "target": "原样复制", "text": "互补细节"},\n'
+    '        {"op": "replace", "target": "原样复制", "new": "更新后的完整陈述"},\n'
+    '        {"op": "remove", "target": "原样复制"}\n'
     "      ]\n"
     "    }\n"
     "  ]\n"
     "}\n"
+    "主题名用小写英文、数字、连字符，每个只出现一次。修改必须复制同主题 target= 后完整引用，含版本和 ID。每个目标只操作一次。"
+    "禁止按关键词改写或把找不到的纠错目标当新增。找不到目标用 {\"op\":\"unresolved\"} 标记待核对。"
+    "同批首次提及后又修正时，仅添加最新值。\n"
     "严格要求：\n"
     "1. 严禁编造对话中未明确出现的信息；纯寒暄不要写入 memories（返回空数组 []）；优先完整记录用户自身的事实、决策、偏好及具体专有名词（人名、书名、作品、地点、数值）；助手给出的具体推荐或结论仅用一句话提炼关键实体与结论，不抄录长段通用科普或教程。\n"
     "2. 仅当同一属性/决策的旧值被新值推翻时（如修改端口、更换方案），用 op=replace 替换旧条目，且 new 只写当前最新有效状态，严禁括号附带或复述“从旧值改为/原方案已放弃”等废弃信息；同一活动/主题补充互补细节（如目标值与实际值、进球与助攻）优先用 op=merge 追加保留旧维度；新增的独立事件或累加记录一律用 op=add 保留；op=remove 直接删除作废条目，不另写“已取消”冗余句。\n"
     "3. 若 data/memory/facts.md 中已有带 (msg#...) 标记的原始记录对应本次整理内容，必须用 op=replace 原地规范化（或迁至其他主题后对 facts.md 执行 op=remove），绝不同时保留原始裸句与规范化副本。\n"
-    "4. 条目开头的 [YYYY-MM-DD] 仅为记录日期；凡对话提及相对时间（如昨天、上周六、明天、下周三），均须结合【当前日期】换算为精确绝对日期（YYYY-MM-DD）写入正文，不要模糊成“某月初/某月”；仅对有明确未来截止日的临时日程/待办填写 until（YYYY-MM-DD），过往事件与永久偏好不要填 until。\n"
+    "4. 条目开头的 [YYYY-MM-DD] 仅为记录日期；相对时间，均须结合【当前日期】换算为精确绝对日期（YYYY-MM-DD）写入正文，不要模糊成“某月初/某月”；仅对有明确未来截止日的临时日程/待办填写 until（YYYY-MM-DD），过往事件与永久偏好不要填 until。\n"
     "5. 严禁把助手自身当前的权限限制、命令白名单、工具缺失或拒绝对抗经历（如“坚持只叫某称呼/拒绝用户要求”）写入记忆；此类动态状态或旧自限/拒绝条目用 op=remove 清理。"
 )
 
@@ -137,6 +141,9 @@ class MemoryConsolidator:
         force: bool = False,
         is_idle: bool = False,
     ) -> list[dict[str, object]] | None:
+        retry = await self.state.memory_failed_messages(chat_id=chat_id)
+        if retry:
+            return retry
         raw_messages = await self.state.unconsolidated_messages(chat_id)
         if not raw_messages:
             return None
@@ -214,7 +221,8 @@ class MemoryConsolidator:
         self.memory.archive_expired_memories(today=ref_day)
 
         index_text = self.memory.read_memory_index() or "（暂无记忆索引）"
-        topic_snapshots = self.memory.read_topic_snapshots() or "（暂无已有主题记忆）"
+        visible: dict[str, str] = {}
+        topic_snapshots = self.memory.read_topic_snapshots(visible=visible) or "（暂无已有主题记忆）"
         transcript = format_message_transcript(batch)
         user_payload = (
             f"【当前日期】{format_date_with_weekday(ref_day)}\n\n"
@@ -229,49 +237,25 @@ class MemoryConsolidator:
 
         reply_msg, usage = await complete_via_stream(llm, context)
         self._usage_var.set(usage)
-        parsed = parse_json_object(reply_msg.text)
-
-        raw_memories = parsed.get("memories")
-        if not isinstance(raw_memories, list):
-            raise ValueError("模型未返回有效的 memories 列表，取消推进沉淀游标。")
-
-        batch_ids = sorted(
-            msg["id"]
-            for msg in batch
-            if isinstance(msg.get("id"), int) and not isinstance(msg.get("id"), bool)
-        )
+        batch_ids = [int(str(msg["id"])) for msg in batch]
         source_raw_ids = tuple(batch_ids)
-        saved_files: list[str] = []
         applied_texts: list[str] = []
-        for entry in raw_memories:
-            if not isinstance(entry, dict):
-                continue
-            topic = str(entry.get("topic") or "").strip()
-            title = str(entry.get("title") or topic).strip()
-            index_summary = str(entry.get("index_summary") or "").strip()
-            if not topic:
-                continue
-
-            raw_ops = entry.get("operations")
-            if not isinstance(raw_ops, list):
-                continue
-            ops = [op for op in raw_ops if isinstance(op, dict)]
-            if not ops:
-                continue
+        try:
             try:
-                saved = self.memory.apply_memory_operations(
-                    topic,
-                    title,
-                    index_summary,
-                    ops,
-                    today=ref_day,
-                    applied_texts=applied_texts,
-                    source_raw_ids=source_raw_ids,
-                )
+                parsed = parse_json_object(reply_msg.text)
             except ValueError:
-                continue
-            if saved and saved not in saved_files:
-                saved_files.append(saved)
+                raise MemoryPlanError("模型输出不是有效 JSON") from None
+            raw_memories = parsed.get("memories")
+            if not isinstance(raw_memories, list):
+                raise MemoryPlanError("模型未返回有效的 memories 列表")
+            saved_files = self.memory.apply_memory_batch(
+                raw_memories, today=ref_day, applied_texts=applied_texts,
+                source_raw_ids=source_raw_ids, visible=visible,
+            )
+        except MemoryPlanError as exc:
+            review = await self.state.record_memory_failure(chat_id, batch_ids[0], batch_ids[-1], str(exc))
+            status = "已转入待核对" if review else "保留原批次等待重试"
+            raise MemoryPlanError(f"{exc}，{status}") from None
 
         # 兜底清理 facts.md 中已被本次沉淀实际落盘吸收的原始 (msg#...) 幽灵行，避免临时事实漏过期
         if applied_texts:
@@ -396,11 +380,15 @@ class BackgroundConsolidator:
             for cid, last_ts in list(self._last_activity.items())
             if (now - last_ts) >= idle_seconds
         ]
+        # 重启后没有新的前台消息也应能恢复失败批次，活跃会话仍遵守原有空闲门槛
+        resumed = [cid for cid in await self.consolidator.state.memory_retry_chats() if cid not in self._last_activity]
         triggered: list[str] = []
-        for cid in candidates:
+        for cid in candidates + resumed:
             # 跨越 await 前复核该会话仍处于空闲态，防止扫描中途恢复对话的会话被误当成空闲沉淀
             last_ts = self._last_activity.get(cid)
-            if last_ts is None or (self._clock() - last_ts) < idle_seconds:
+            if last_ts is None and cid not in resumed:
+                continue
+            if last_ts is not None and (self._clock() - last_ts) < idle_seconds:
                 continue
             if await self.maybe_schedule(cid, on_complete=on_complete, is_idle=True):
                 triggered.append(cid)
