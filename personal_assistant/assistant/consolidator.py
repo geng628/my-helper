@@ -31,7 +31,7 @@ from personal_assistant.shared.primitives import (
 MAX_TRACKED_SESSIONS = 256
 
 CONSOLIDATION_SYSTEM_PROMPT = (
-    "只输出本轮引起的记忆变化。未变、保留或没有提到的内容不生成任何操作。\n"
+    "你是个人助手的后台记忆整理器。只输出本轮引起的记忆变化。未变、保留或没有提到的内容不生成任何操作。\n"
     "只输出 JSON 对象：\n"
     "{\n"
     '  "memories": [\n'
