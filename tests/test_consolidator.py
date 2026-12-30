@@ -455,7 +455,7 @@ async def test_consolidator_executes_op_merge_end_to_end_and_prompt_declares_mer
         await state.close()
 
 
-# 测试 op=merge 沉淀后同样触发 prune_consolidated_raw_facts 清理裸原话幽灵，且 written_texts 与 text/new 优先级一致
+# 跨主题合并只允许按精确引用清除原始副本，其他消息的原话保持可查。
 async def test_consolidator_op_merge_prunes_consolidated_raw_facts_ghost(tmp_path: Path) -> None:
     state = await StateStore.open(tmp_path / "data" / "state" / "chat.sqlite3")
     memory = MemoryStore(tmp_path / "data")
@@ -491,7 +491,10 @@ async def test_consolidator_op_merge_prunes_consolidated_raw_facts_ghost(tmp_pat
                                         "new": "不应优先使用的备用字段。",
                                     }
                                 ],
-                            }
+                            },
+                            {"topic": "facts", "operations": [
+                                {"op": "remove", "target": memory_target(memory.read_topic_snapshots(), f"(msg#{m3})")}
+                            ]},
                         ],
                     },
                     ensure_ascii=False,

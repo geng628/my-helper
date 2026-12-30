@@ -9,7 +9,6 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 
 from personal_assistant.shared.primitives import parse_iso_date, reject_symlink, today_shanghai
-from personal_assistant.shared.text_search import tokenize_text
 
 UNTIL_PATTERN = re.compile(r"\(until:\s*(\d{4}-\d{2}-\d{2})\)")
 _TRAILING_UNTIL_PATTERN = re.compile(r"\(until:\s*(\d{4}-\d{2}-\d{2})\)\s*$")
@@ -566,12 +565,7 @@ def archive_expired_topics(
     return archived_counts
 
 
-# 复用双语分词器提取文本核心词元集合，用于判断裸原话是否已被规范化沉淀吸收
-def _overlap_tokens(text: str) -> set[str]:
-    return set(tokenize_text(text, for_query=False))
-
-
-# 清理 facts.md 中已被本次沉淀规范化的原始 (msg#...) 裸原话，防止临时事实留存永不过期的幽灵副本
+# 名称相同不能证明整句已被吸收。改写或跨主题迁移须显式引用原条目，兜底仅清理全文相同的副本
 def prune_raw_facts_for_batch(
     memory_dir: Path,
     batch_msg_ids: set[int],
@@ -583,12 +577,7 @@ def prune_raw_facts_for_batch(
     facts_path = memory_dir / "facts.md"
     if not batch_msg_ids or not written_texts or not facts_path.is_file():
         return 0
-    written_tokens: set[str] = set()
-    for text in written_texts:
-        written_tokens.update(_overlap_tokens(text))
-    if not written_tokens:
-        return 0
-
+    written = set(written_texts)
     lines = facts_path.read_text(encoding="utf-8").splitlines()
     kept: list[str] = []
     removed: list[str] = []
@@ -601,11 +590,7 @@ def prune_raw_facts_for_batch(
             kept.append(line)
             continue
         raw_body = line[match.end() :].strip()
-        raw_tokens = _overlap_tokens(raw_body)
-        shared = raw_tokens & written_tokens
-        # 只有原始句与本次写入的规范化记忆有明显语义重合时才移除，绝不误删无关原话
-        overlap_ratio = (len(shared) / len(raw_tokens)) if raw_tokens else 0.0
-        if len(shared) >= 2 and overlap_ratio >= 0.25:
+        if raw_body in written:
             removed.append(line)
         else:
             kept.append(line)

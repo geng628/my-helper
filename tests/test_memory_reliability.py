@@ -288,3 +288,20 @@ def test_replaying_retired_add_does_not_resurrect_it(tmp_path):
     assert m.apply_memory_operations("projects", "项目", "决定", [add], today=DAY, source_raw_ids=[1]) is None
     assert "上次决定" not in m.read_topic_snapshots()
     assert m.apply_memory_operations("projects", "项目", "决定", [add], today=DAY, source_raw_ids=[4])
+
+
+async def test_dedupe_requires_one_complete_statement_not_shared_project_words(tmp_path):
+    st = await StateStore.open(tmp_path / "db")
+    m = MemoryStore(tmp_path)
+    try:
+        port = "极光网关的端口是 9091。"
+        city = "极光网关的部署地点是东京。"
+        for text in (port, city):
+            mid, _ = await st.append_turn("s", text, "好")
+            m.remember_user_statement(text, message_id=mid)
+        c = MemoryConsolidator(st, m, ScriptedModelClient([_reply({"op":"add", "text":port})]))
+        await c.consolidate_once("s", today=DAY, force=True)
+        assert city in m.facts_file.read_text()
+        assert port not in m.facts_file.read_text() and port in (m.memory_dir / "projects.md").read_text()
+    finally:
+        await st.close()

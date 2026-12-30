@@ -262,7 +262,7 @@ async def test_consolidator_cleans_up_raw_remember_fact_ghost_without_losing_unr
         await state.append_message("ghost-1", "user", "今天就先到这里。")
         await state.append_message("ghost-1", "assistant", "好的。")
 
-        # 刻意模拟模型只输出 add（忘了 replace 旧裸行）的最坏情况，验证程序兜底清理幽灵副本
+        # 日期规范化后原话不再逐字相同，必须以引用指明要替换的是哪一条。
         llm = CapturingLLM(
             [
                 json.dumps(
@@ -274,8 +274,9 @@ async def test_consolidator_cleans_up_raw_remember_fact_ghost_without_losing_unr
                                 "index_summary": "临时日程与事实",
                                 "operations": [
                                     {
-                                        "op": "add",
-                                        "text": "2026-11-20 下午两点参加版本发布演练会。",
+                                        "op": "replace",
+                                        "target": memory_target(memory.read_topic_snapshots(), f"(msg#{m3})"),
+                                        "new": "2026-11-20 下午两点参加版本发布演练会。",
                                         "until": "2026-11-20",
                                     }
                                 ],
