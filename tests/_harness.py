@@ -326,7 +326,12 @@ class MockOpenAISSEServer:
         await self._host.aclose()
 
 
+def memory_targets(snapshot: str, text: str = "") -> list[str]:
+    """从模型实际能读到的 JSON 记录中按正文选择，避免正文里的伪引用串台。"""
+    rows = (json.loads(line) for line in snapshot.splitlines() if line.startswith('{"target":'))
+    return [row["target"] for row in rows if text in row["text"]]
+
+
 def memory_target(snapshot: str, text: str) -> str:
-    """脚本模型和写入测试都必须从真实快照选择唯一条目。"""
-    line, = [line for line in snapshot.splitlines() if line.startswith("target=") and text in line]
-    return line.split()[0].removeprefix("target=")
+    ref, = memory_targets(snapshot, text)
+    return ref

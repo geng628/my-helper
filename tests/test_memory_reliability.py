@@ -1,5 +1,4 @@
 import json
-import re
 from datetime import date
 from pathlib import Path
 
@@ -10,6 +9,7 @@ from personal_assistant.assistant.db import StateStore
 from personal_assistant.assistant.memory import MemoryStore
 from personal_assistant.assistant.memory_lifecycle import parse_memory_bullet
 from tests._fakes import ScriptedModelClient
+from tests._harness import memory_targets
 
 DAY = date(2026, 12, 30)
 
@@ -39,7 +39,7 @@ def test_legacy_reference_survives_reorder_and_versioned_edits(tmp_path):
     path = m.memory_dir / "projects.md"
     legacy = ["- 极光端口 9091", "- 极光部署在东京"]
     path.write_text("\n".join(legacy) + "\n")
-    refs = re.findall(r"target=(\S+)", m.read_topic_snapshots())
+    refs = memory_targets(m.read_topic_snapshots())
     assert len(set(refs)) == 2 and path.read_text().splitlines() == legacy
     path.write_text("\n".join(reversed(legacy)) + "\n")
     _apply(m, {"op": "replace", "target": refs[0], "new": "极光端口 9092"})
@@ -50,7 +50,7 @@ def test_legacy_reference_survives_reorder_and_versioned_edits(tmp_path):
     with pytest.raises(ValueError):
         _apply(m, {"op": "remove", "target": refs[0]})
     assert path.read_text() == active
-    ref2 = re.findall(r"target=(\S+)", m.read_topic_snapshots())[-1]
+    ref2 = memory_targets(m.read_topic_snapshots())[-1]
     _apply(m, {"op": "merge", "target": ref2, "text": "开启 TLS"})
     merged = parse_memory_bullet(path.read_text().splitlines()[-1])
     assert merged.entry_id == newest.entry_id and merged.version == 3 and "开启 TLS" in merged.body
@@ -139,7 +139,7 @@ async def test_concurrent_hand_edit_cannot_be_replaced_from_stale_snapshot(tmp_p
     try:
         await st.append_turn("s", "修订", "好")
         def reply(ctx):
-            ref, = re.findall(r"target=(\S+)", ctx.messages[0].content)
+            ref, = memory_targets(ctx.messages[0].content)
             path.write_text(path.read_text().replace("旧值", "已手改"))
             return _reply({"op":"replace","target":ref,"new":"模型改动"})
         with pytest.raises(ValueError, match="快照"):
@@ -185,12 +185,13 @@ def test_duplicate_identity_and_replayed_add_do_not_fork_a_version(tmp_path):
     m.apply_memory_operations("projects", "项目", "端口", [add], today=DAY, source_raw_ids=[10])
     path = m.memory_dir / "projects.md"
     old_line = path.read_text().splitlines()[-1]
-    ref, = re.findall(r"target=(\S+)", m.read_topic_snapshots())
+    ref, = memory_targets(m.read_topic_snapshots())
     _apply(m, {"op": "replace", "target": ref, "new": "端口 2"})
     revised = path.read_text()
     assert m.apply_memory_operations("projects", "项目", "端口", [add], today=DAY, source_raw_ids=[10]) is None
     assert path.read_text() == revised
     path.write_text(revised + old_line + "\n")
+    assert m.read_topic_snapshots() == ""
     with pytest.raises(ValueError):
         _apply(m, {"op": "remove", "target": ref})
     assert path.read_text() == revised + old_line + "\n"
@@ -201,7 +202,7 @@ def test_archive_retry_writes_one_retirement(tmp_path, monkeypatch):
 
     m = MemoryStore(tmp_path)
     _apply(m, {"op": "add", "text": "端口 1"})
-    ref, = re.findall(r"target=(\S+)", m.read_topic_snapshots())
+    ref, = memory_targets(m.read_topic_snapshots())
     change = {"op": "replace", "target": ref, "new": "端口 2"}
     write = module.atomic_write_text
 
@@ -266,7 +267,7 @@ async def test_merge_raw_fact_is_not_pruned_as_raw_after_commit(tmp_path):
     try:
         mid, _ = await st.append_turn("s", "极光服务", "好")
         m.remember_user_statement("极光服务", message_id=mid)
-        ref, = re.findall(r"target=(\S+)", m.read_topic_snapshots())
+        ref, = memory_targets(m.read_topic_snapshots())
         raw = json.dumps({"memories":[{"topic":"facts","operations":[
             {"op":"merge", "target":ref, "text":"极光服务在东京部署。"}]}]})
         result = await MemoryConsolidator(st, m, ScriptedModelClient([raw])).consolidate_once("s", force=True)
@@ -283,7 +284,7 @@ def test_replaying_retired_add_does_not_resurrect_it(tmp_path):
     m = MemoryStore(tmp_path)
     add = {"op": "add", "text": "上次决定"}
     m.apply_memory_operations("projects", "项目", "决定", [add], today=DAY, source_raw_ids=[1])
-    ref, = re.findall(r"target=(\S+)", m.read_topic_snapshots())
+    ref, = memory_targets(m.read_topic_snapshots())
     _apply(m, {"op":"remove", "target":ref})
     assert m.apply_memory_operations("projects", "项目", "决定", [add], today=DAY, source_raw_ids=[1]) is None
     assert "上次决定" not in m.read_topic_snapshots()
@@ -311,7 +312,7 @@ async def test_dedupe_requires_one_complete_statement_not_shared_project_words(t
 async def test_remove_must_quote_user_evidence_even_with_valid_reference(tmp_path, quote):
     m = MemoryStore(tmp_path)
     _apply(m, {"op": "add", "text": "地点在东京。"})
-    ref, = re.findall(r"target=(\S+)", m.read_topic_snapshots())
+    ref, = memory_targets(m.read_topic_snapshots())
     st = await StateStore.open(tmp_path / "db")
     try:
         await st.append_turn("s", "地点保持不变。", "这是助手说的话")
@@ -325,3 +326,22 @@ async def test_remove_must_quote_user_evidence_even_with_valid_reference(tmp_pat
         assert (await st.get_consolidation_cursor("s"))["consolidated_until_id"] == 0
     finally:
         await st.close()
+
+
+def test_snapshot_separates_reference_from_quoted_text_and_bounds_visibility(tmp_path):
+    m = MemoryStore(tmp_path)
+    text = '代号 "冬季"（示例 {"target":"伪引用"}）'
+    _apply(m, {"op": "add", "text": text, "until": "2027-01-01"})
+    snapshot = m.read_topic_snapshots()
+    line = (m.memory_dir / "projects.md").read_text().splitlines()[-1]
+    ref = f"projects.md@v1#{parse_memory_bullet(line).entry_id}"
+    visible = {}
+    assert m.read_topic_snapshots(len(snapshot), visible=visible) == snapshot
+    assert visible == {ref: line}
+    row = json.loads(snapshot.splitlines()[-1])
+    assert row == {"target": ref, "text": text, "date": DAY.isoformat(), "until": "2027-01-01"}
+    hidden = {}
+    assert ref not in m.read_topic_snapshots(len(snapshot) - 1, visible=hidden)
+    assert hidden == {}
+    with pytest.raises(ValueError, match="目标"):
+        _apply(m, {"op": "replace", "target": f"{ref} {line}", "new": "误改"})

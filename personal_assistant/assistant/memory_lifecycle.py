@@ -1,6 +1,7 @@
 """记忆生命周期模块：负责有效期判断、主题冲突替换（add/merge/replace/remove）与过期归档。"""
 from __future__ import annotations
 
+import json
 import re
 import uuid
 from collections.abc import Callable, Iterable
@@ -274,17 +275,23 @@ def read_topic_snapshots(memory_dir: Path, max_total_chars: int = 6000, *, visib
         if path.name == "MEMORY.md" or path.name.startswith(".") or path.is_symlink() or not path.is_file():
             continue
         raw = path.read_text(encoding="utf-8").splitlines()
-        targets = _targets(path.stem, raw)
+        targets = {ref: rows[0] for ref, rows in _targets(path.stem, raw).items() if len(rows) == 1}
         if not targets:
             continue
         header = f"### data/memory/{path.name}"
-        used += len(header) + 2
+        used += len(header) + int(bool(chunks))
         chunks.append(header)
-        for ref, indices in targets.items():
-            if len(indices) != 1:
-                continue
-            line = raw[indices[0]]
-            rendered = f"target={ref} {_ID_SUFFIX.sub('', line)}"
+        for ref, index in targets.items():
+            line = raw[index]
+            # 正文可以自带引号或伪引用，不能让模型靠空格猜引用的边界。
+            env = parse_memory_bullet(line)
+            assert env is not None
+            row = {"target": ref, "text": env.body}
+            if env.effective_at:
+                row["date"] = env.effective_at
+            if env.until:
+                row["until"] = env.until
+            rendered = json.dumps(row, ensure_ascii=False, separators=(",", ":"))
             if used + len(rendered) + 1 > max_total_chars:
                 return "\n".join(chunks + ["…（已截断）"])[:max_total_chars]
             if visible is not None:
