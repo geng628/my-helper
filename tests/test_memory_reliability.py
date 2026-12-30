@@ -232,3 +232,59 @@ async def test_empty_and_unchanged_are_successful_not_failed_batches(tmp_path):
         assert not await st.memory_reviews() and not await st.memory_retry_chats()
     finally:
         await st.close()
+
+
+@pytest.mark.parametrize("fails_again", [False, True])
+async def test_resumed_idle_keeps_following_messages_schedulable(tmp_path, fails_again):
+    from personal_assistant.assistant.consolidator import BackgroundConsolidator
+    now = [500.0]
+    st = await StateStore.open(tmp_path / "s.db")
+    m = MemoryStore(tmp_path)
+    try:
+        first, last = await st.append_turn("s", "前一批", "好")
+        await st.record_memory_failure("s", first, last, "缺失引用")
+        await st.record_memory_failure("s", first, last, "缺失引用")
+        await st.append_turn("s", "后一批", "好")
+        llm = ScriptedModelClient(["invalid" if fails_again else '{"memories":[]}',
+                                   _reply({"op": "add", "text": "后一批"})])
+        bg = BackgroundConsolidator(MemoryConsolidator(st, m, llm), clock=lambda: now[0])
+        for _ in range(2):
+            assert await bg.schedule_idle() == ["s"]
+            await bg.wait()
+            now[0] += 900
+        assert not await st.unconsolidated_messages("s")
+        assert len(await st.memory_reviews()) == int(fails_again)
+        assert "后一批" in (m.memory_dir / "projects.md").read_text()
+        await bg.aclose()
+    finally:
+        await st.close()
+
+
+async def test_merge_raw_fact_is_not_pruned_as_raw_after_commit(tmp_path):
+    st = await StateStore.open(tmp_path / "s.db")
+    m = MemoryStore(tmp_path)
+    try:
+        mid, _ = await st.append_turn("s", "极光服务", "好")
+        m.remember_user_statement("极光服务", message_id=mid)
+        ref, = re.findall(r"target=(\S+)", m.read_topic_snapshots())
+        raw = json.dumps({"memories":[{"topic":"facts","operations":[
+            {"op":"merge", "target":ref, "text":"极光服务在东京部署。"}]}]})
+        result = await MemoryConsolidator(st, m, ScriptedModelClient([raw])).consolidate_once("s", force=True)
+        assert result.saved_files == ("data/memory/facts.md",)
+        line, = [l for l in m.facts_file.read_text().splitlines() if l.startswith("- ")]
+        env = parse_memory_bullet(line)
+        assert env.entry_id and env.version == 2 and env.source_raw_ids == (1, 2)
+        assert "东京" in env.body and "(msg#" not in env.body
+    finally:
+        await st.close()
+
+
+def test_replaying_retired_add_does_not_resurrect_it(tmp_path):
+    m = MemoryStore(tmp_path)
+    add = {"op": "add", "text": "上次决定"}
+    m.apply_memory_operations("projects", "项目", "决定", [add], today=DAY, source_raw_ids=[1])
+    ref, = re.findall(r"target=(\S+)", m.read_topic_snapshots())
+    _apply(m, {"op":"remove", "target":ref})
+    assert m.apply_memory_operations("projects", "项目", "决定", [add], today=DAY, source_raw_ids=[1]) is None
+    assert "上次决定" not in m.read_topic_snapshots()
+    assert m.apply_memory_operations("projects", "项目", "决定", [add], today=DAY, source_raw_ids=[4])

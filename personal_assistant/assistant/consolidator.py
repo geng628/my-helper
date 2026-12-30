@@ -391,6 +391,9 @@ class BackgroundConsolidator:
             if last_ts is not None and (self._clock() - last_ts) < idle_seconds:
                 continue
             if await self.maybe_schedule(cid, on_complete=on_complete, is_idle=True):
+                # 恢复首批后仍可能有积压，纳入原有有界活跃表以便下轮继续
+                if cid not in self._last_activity:
+                    self.touch_session(cid)
                 triggered.append(cid)
         return triggered
 

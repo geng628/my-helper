@@ -17,8 +17,7 @@ _ID_SUFFIX = re.compile(r" \(id: ([a-p]{20})\)$")
 VERSION_PATTERN = re.compile(r"\[v(\d+)\]")
 SUPERSEDES_PATTERN = re.compile(r"\(supersedes:\s*([^)]+)\)")
 SRC_PATTERN = re.compile(r"\(src:\s*([^)]+)\)")
-_RAW_FACT = re.compile(r"^- \[[^\]]+\] \(msg#\d+\) ")
-MSG_TAG_PATTERN = re.compile(r"\(msg#(\d+)\)")
+_RAW_FACT = re.compile(r"^- \[[^\]]+\] \(msg#(\d+)\) ")
 _DATE_PREFIX_PATTERN = re.compile(r"\[(\d{4}-\d{2}-\d{2})(?:\s+\d{2}:\d{2})?\]")
 ECHOED_PREFIX_PATTERN = re.compile(
     r"^(?:-\s+)?(?:\[\d{4}-\d{2}-\d{2}(?:\s+\d{2}:\d{2})?\]\s*|\[v\d+\]\s*|\(until:\s*\d{4}-\d{2}-\d{2}\)\s*|\(supersedes:\s*[^)]+\)\s*|\(src:\s*[^)]+\)\s*|-\s+)*"
@@ -251,6 +250,9 @@ def _merge_memory_bullet(
         | {x for x in source_raw_ids if isinstance(x, int) and not isinstance(x, bool) and x > 0}
     )
     old_body = old_env.body if old_env else clean_memory_body(existing_line)
+    if raw := _RAW_FACT.match(existing_line):
+        old_body = existing_line[raw.end():].strip()
+        merged_raw_ids = sorted(set(merged_raw_ids) | {int(raw[1])})
     clean_addition = clean_memory_body(addition)
     sep = "；" if re.search(r"[\u4e00-\u9fff]", old_body + clean_addition) else "; "
     merged_body = f"{old_body.rstrip('。；;.')}{sep}{clean_addition}" if old_body else clean_addition
@@ -338,6 +340,18 @@ def _append_superseded_records(
     return _append_to_monthly_archive(archive_dir, ref_day, entries, write_fn=write_fn)
 
 
+# 同源重放不能复活已移除的事实。只读账本的结构化退休引用，不用旧正文推断身份
+def _retired_ids(archive_dir: Path, slug: str) -> set[str]:
+    prefix = re.compile(rf"^- \[superseded [0-9-]+ \| from: {re.escape(slug)}\.md@v\d+#([a-p]{{20}})\] ")
+    retired: set[str] = set()
+    reject_symlink(archive_dir)
+    for path in archive_dir.glob("????-??.md"):
+        reject_symlink(path)
+        with path.open(encoding="utf-8") as file:
+            retired.update(hit[1] for line in file if (hit := prefix.match(line)))
+    return retired
+
+
 # 先在内存完成整批校验，所有主题计划都有效后才按顺序提交
 def prepare_topic_operations(
     memory_dir: Path,
@@ -384,6 +398,7 @@ def prepare_topic_operations(
 
     targets = _targets(slug, lines)
     identities = {ref.split("#")[1] for ref in targets}
+    retired: set[str] | None = None
     touched: set[str] = set()
     for item in operations:
         if not isinstance(item, dict) or "old" in item:
@@ -413,6 +428,11 @@ def prepare_topic_operations(
             identity = _entry_id(slug, seed)
             if identity in identities:
                 continue
+            if raw_ids and archive_dir is not None:
+                if retired is None:
+                    retired = _retired_ids(archive_dir, slug)
+                if identity in retired:
+                    continue
             identities.add(identity)
             lines.append(format_memory_bullet(
                 body, ref_day, until_day, entry_id=identity, source_raw_ids=raw_ids,
@@ -576,7 +596,7 @@ def prune_raw_facts_for_batch(
         if _is_inflight_turn_line(line):
             kept.append(line)
             continue
-        match = MSG_TAG_PATTERN.search(line)
+        match = _RAW_FACT.match(line)
         if not match or int(match.group(1)) not in batch_msg_ids:
             kept.append(line)
             continue
