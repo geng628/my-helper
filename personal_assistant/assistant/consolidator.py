@@ -31,7 +31,7 @@ from personal_assistant.shared.primitives import (
 MAX_TRACKED_SESSIONS = 256
 
 CONSOLIDATION_SYSTEM_PROMPT = (
-    "你是个人助手的后台记忆整理器。根据快照和原始对话整理。\n"
+    "只输出本轮引起的记忆变化。未变、保留或没有提到的内容不生成任何操作。\n"
     "只输出 JSON 对象：\n"
     "{\n"
     '  "memories": [\n'
@@ -43,7 +43,7 @@ CONSOLIDATION_SYSTEM_PROMPT = (
     '        {"op": "add", "text": "明确的新事实"},\n'
     '        {"op": "merge", "target": "原样复制", "text": "互补细节"},\n'
     '        {"op": "replace", "target": "原样复制", "new": "更新后的完整陈述"},\n'
-    '        {"op": "remove", "target": "原样复制"}\n'
+    '        {"op": "remove", "target": "原样复制", "evidence": "逐字引用要求作废的用户原话"}\n'
     "      ]\n"
     "    }\n"
     "  ]\n"
@@ -51,12 +51,13 @@ CONSOLIDATION_SYSTEM_PROMPT = (
     "主题名用小写英文、数字、连字符，每个只出现一次。修改必须复制同主题 target= 后完整引用，含版本和 ID。每个目标只操作一次。"
     "禁止按关键词改写或把找不到的纠错目标当新增。找不到目标用 {\"op\":\"unresolved\"} 标记待核对。"
     "同批首次提及后又修正时，仅添加最新值。\n"
+    "操作类型按需选择，不要照抄模板。若只取消一项，仅对该项执行 remove，不能再添加或合并该事项。\n"
     "严格要求：\n"
-    "1. 严禁编造对话中未明确出现的信息；纯寒暄或致谢只返回 {\"memories\":[]}，不要修改或删除任何旧记忆；优先完整记录用户自身的事实、决策、偏好及具体专有名词（人名、书名、作品、地点、数值）；助手给出的具体推荐或结论仅用一句话提炼关键实体与结论，不抄录长段通用科普或教程。\n"
+    "1. 严禁编造。纯寒暄或致谢只返回 {\"memories\":[]}；优先完整记录用户自身的事实、决策、偏好及具体专有名词（人名、书名、作品、地点、数值）；助手给出的具体推荐或结论仅用一句话提炼关键实体与结论，不抄录长段通用科普或教程。\n"
     "2. 仅当同一属性/决策的旧值被新值推翻时，用 op=replace 替换旧条目，且 new 只写当前最新有效状态，严禁括号附带或复述“从旧值改为/原方案已放弃”等废弃信息；同一活动/主题补充互补细节（如目标值与实际值、进球与助攻）优先用 op=merge 追加保留旧维度；新增的独立事件或累加记录一律用 op=add 保留；只有用户明确取消、作废或要求忘记时用 op=remove，其他未提及的旧条目必须保留，不另写“已取消”冗余句。\n"
     "3. 若 facts.md 中已有带 (msg#...) 标记的原始记录对应本次整理内容，必须用 op=replace 原地规范化（或迁至其他主题后对 facts.md 执行 op=remove），绝不同时保留原始裸句与规范化副本。\n"
-    "4. 条目开头的 [YYYY-MM-DD] 仅为记录日期；相对时间，均须结合【当前日期】换算为精确绝对日期（YYYY-MM-DD）写入正文，不要模糊成“某月初/某月”；仅对有明确未来截止日的临时日程/待办填写 until（YYYY-MM-DD），过往事件与永久偏好不要填 until。\n"
-    "5. 严禁把助手自身当前的权限限制、命令白名单、工具缺失或拒绝对抗经历（如“坚持只叫某称呼/拒绝用户要求”）写入记忆；此类动态状态或旧自限/拒绝条目用 op=remove 清理。"
+    "4. 条目开头的 [YYYY-MM-DD] 仅为记录日期；相对时间，均须结合【当前日期】换算为精确绝对日期（YYYY-MM-DD）写入正文，不要模糊成“某月初/某月”；仅对有明确未来截止日的临时日程填 until（YYYY-MM-DD），过往事件与永久偏好不要填 until。\n"
+    "5. 严禁把助手自身当前的权限限制、命令白名单、工具缺失或拒绝对抗经历写入记忆。"
 )
 
 
@@ -248,6 +249,16 @@ class MemoryConsolidator:
             raw_memories = parsed.get("memories")
             if not isinstance(raw_memories, list):
                 raise MemoryPlanError("模型未返回有效的 memories 列表")
+            # 引用只证明条目存在。移除还需能追溯到本批用户的原话，不采信助手杜撰的授权。
+            statements = [str(msg["content"]) for msg in batch if msg.get("role") == "user"]
+            for entry in raw_memories:
+                if not isinstance(entry, dict) or not isinstance(entry.get("operations"), list):
+                    continue
+                for op in entry["operations"]:
+                    if isinstance(op, dict) and op.get("op") == "remove":
+                        quote = op.get("evidence")
+                        if not isinstance(quote, str) or not quote.strip() or not any(quote in text for text in statements):
+                            raise MemoryPlanError("移除操作缺少本批用户原话")
             saved_files = self.memory.apply_memory_batch(
                 raw_memories, today=ref_day, applied_texts=applied_texts,
                 source_raw_ids=source_raw_ids, visible=visible,

@@ -305,3 +305,23 @@ async def test_dedupe_requires_one_complete_statement_not_shared_project_words(t
         assert port not in m.facts_file.read_text() and port in (m.memory_dir / "projects.md").read_text()
     finally:
         await st.close()
+
+
+@pytest.mark.parametrize("quote", [None, "这是助手说的话", "我并没有说过要删除"])
+async def test_remove_must_quote_user_evidence_even_with_valid_reference(tmp_path, quote):
+    m = MemoryStore(tmp_path)
+    _apply(m, {"op": "add", "text": "地点在东京。"})
+    ref, = re.findall(r"target=(\S+)", m.read_topic_snapshots())
+    st = await StateStore.open(tmp_path / "db")
+    try:
+        await st.append_turn("s", "地点保持不变。", "这是助手说的话")
+        op = {"op": "remove", "target": ref}
+        if quote:
+            op["evidence"] = quote
+        c = MemoryConsolidator(st, m, ScriptedModelClient([_reply(op)]))
+        with pytest.raises(ValueError, match="用户原话"):
+            await c.consolidate_once("s", force=True)
+        assert "东京" in m.read_topic_snapshots()
+        assert (await st.get_consolidation_cursor("s"))["consolidated_until_id"] == 0
+    finally:
+        await st.close()

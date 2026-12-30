@@ -493,7 +493,8 @@ async def test_consolidator_op_merge_prunes_consolidated_raw_facts_ghost(tmp_pat
                                 ],
                             },
                             {"topic": "facts", "operations": [
-                                {"op": "remove", "target": memory_target(memory.read_topic_snapshots(), f"(msg#{m3})")}
+                                {"op": "remove", "target": memory_target(memory.read_topic_snapshots(), f"(msg#{m3})"),
+                                 "evidence": "我的马拉松目标成绩是 4:10:00。"}
                             ]},
                         ],
                     },
@@ -623,7 +624,7 @@ async def test_consolidator_batch_cap_today_fn_turn_tag_protection_and_backoff(t
             policy=ConsolidationPolicy(max_unconsolidated_messages=4, keep_recent_messages=0, min_batch_messages=4),
             today_fn=lambda: logical_day,
         )
-        with pytest.raises(ValueError, match="无效操作"):
+        with pytest.raises(ValueError, match="用户原话"):
             await cons_day.consolidate_once("s-turn-protect")
         assert "2025-03-14 买了新键盘。" not in memory.facts_file.read_text()
         cons_day.llm = ControlledLLM([json.dumps({"memories": [{"topic": "facts", "operations": [
