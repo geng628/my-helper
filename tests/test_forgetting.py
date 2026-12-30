@@ -1,4 +1,5 @@
 """固定整理提案，让读写链路回归测试完全不依赖推理服务。"""
+import inspect
 import json
 from datetime import date
 from pathlib import Path
@@ -34,6 +35,17 @@ async def make_app(path):
         llm=ScriptedModelClient([]), auto_compact=False, auto_consolidate=False, today_fn=lambda: DAY)
 
 
+async def close_app(app):
+    # 临时数据库不会被下一次会话复用，不应让它的连接留在共享 LRU 中。
+    handler = next(t.handler for t in app.tools if t.name == "search_chat_history")
+    module = inspect.getmodule(handler)
+    await app.aclose()
+    app.memory.retriever.close()
+    index = module._HISTORY_INDICES.pop(app.state.db_path.resolve(), None)
+    if index is not None:
+        index.close()
+
+
 async def forget(app):
     await app.state.append_turn("change", QUOTE, "明白。")
     return await MemoryConsolidator(app.state, app.memory, ScriptedModelClient([plan()])).consolidate_once(
@@ -58,7 +70,7 @@ async def test_exact_forget_filters_memory_copies_preserves_other_project_and_re
         assert "7310" not in ctx.system_prompt
         assert FACT not in m.search_markdown("青石", root="data/memory/archive")
     finally:
-        await app.aclose()
+        await close_app(app)
     m = MemoryStore(tmp_path)
     assert FACT not in m.read_topic_snapshots() and KEEP in m.read_topic_snapshots()
     assert OTHER in m.read_topic_snapshots()
@@ -93,7 +105,7 @@ async def test_history_summary_background_and_reconsolidation_cannot_supply_old_
         await MemoryConsolidator(app.state, app.memory, client).consolidate_once("a", force=True)
         assert "7310" not in str(client.contexts[0])
     finally:
-        await app.aclose()
+        await close_app(app)
 
 
 @pytest.mark.parametrize("old,quote,said", [
@@ -150,7 +162,7 @@ async def test_inflight_tool_result_and_old_write_cannot_restore_forgotten_fact(
         assert FACT not in (app.memory.memory_dir / "projects.md").read_text()
         assert FACT not in (tmp_path / "state/forgotten.json").read_text()
     finally:
-        await app.aclose()
+        await close_app(app)
 
 
 @pytest.mark.parametrize("prefix", ["", "请记住", "请忘掉"])
@@ -168,7 +180,7 @@ async def test_history_reindexes_after_forget_and_new_session(tmp_path, prefix):
         await app.start_new_session("old")
         assert "未找到" in await lookup()
     finally:
-        await app.aclose()
+        await close_app(app)
 
 
 async def test_other_name_with_same_suffix_is_not_the_forgotten_subject(tmp_path):
@@ -179,7 +191,7 @@ async def test_other_name_with_same_suffix_is_not_the_forgotten_subject(tmp_path
         assert "新" + FACT in app.memory.read_topic_snapshots()
         assert "新" + FACT in MemoryStore(tmp_path).read_topic_snapshots()
     finally:
-        await app.aclose()
+        await close_app(app)
 
 
 async def test_explicit_forget_cannot_be_downgraded_to_archival_by_model(tmp_path):
@@ -203,7 +215,7 @@ async def test_ambiguous_later_reversal_is_not_authorization(tmp_path):
             await MemoryConsolidator(app.state, app.memory, ScriptedModelClient([plan()])).consolidate_once("s", force=True)
         assert FACT in app.memory.read_topic_snapshots()
     finally:
-        await app.aclose()
+        await close_app(app)
 
 
 async def test_rejects_request_when_another_user_edited_the_row(tmp_path):
@@ -219,7 +231,7 @@ async def test_rejects_request_when_another_user_edited_the_row(tmp_path):
             await MemoryConsolidator(app.state, app.memory, ScriptedModelClient(delayed)).consolidate_once("s", force=True)
         assert FACT in file.read_text() and not app.memory.forgotten.revision
     finally:
-        await app.aclose()
+        await close_app(app)
 
 
 @pytest.mark.parametrize("old,quote", [
@@ -271,4 +283,4 @@ async def test_forget_regression_cases_without_inference(tmp_path, name, port, c
         assert city in m.search_markdown(name)
         assert not list(m.archive_dir.glob("*.md"))
     finally:
-        await app.aclose()
+        await close_app(app)
