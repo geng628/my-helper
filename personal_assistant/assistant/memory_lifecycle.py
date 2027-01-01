@@ -20,6 +20,7 @@ _DATE_PREFIX_PATTERN = re.compile(r"\[(\d{4}-\d{2}-\d{2})(?:\s+\d{2}:\d{2})?\]")
 ECHOED_PREFIX_PATTERN = re.compile(
     r"^(?:-\s+)?(?:\[\d{4}-\d{2}-\d{2}(?:\s+\d{2}:\d{2})?\]\s*|\[v\d+\]\s*|\(until:\s*\d{4}-\d{2}-\d{2}\)\s*|\(supersedes:\s*[^)]+\)\s*|\(src:\s*[^)]+\)\s*|-\s+)*"
 )
+_SNAPSHOT_TRUNCATED = "…（已截断）"
 RESERVED_MEMORY_TOPICS = frozenset({"memory", "audit", "rules", "archive"})
 ARCHIVE_INDEX_PATH = "data/memory/archive"
 ARCHIVE_INDEX_LINE = (
@@ -268,18 +269,18 @@ def read_topic_snapshots(memory_dir: Path, max_total_chars: int = 6000) -> str:
         if used + len(block) > max_total_chars:
             remain = max_total_chars - used
             if remain > 120:
-                chunks.append(block[:remain] + "\n…（已截断）")
+                chunks.append(block[:remain] + "\n" + _SNAPSHOT_TRUNCATED)
             break
         chunks.append(block)
         used += len(block) + 2
     return "\n\n".join(chunks)
 
 
-# 只投影写入器生成的行首字段。保留未识别或被截断的前缀，避免把正文当作元数据。
+# 结构化条目只记日期。原话带时分，其开头的版本号和来源标签也可能是用户正文。
 _RAW_SPAN = r"[1-9]\d*(?:-[1-9]\d*)?"
 _CONSOLIDATION_HEADER = re.compile(
-    rf"^(?P<stamp>- {_DATE_PREFIX_PATTERN.pattern}) {VERSION_PATTERN.pattern}"
-    rf"(?P<expiry> {UNTIL_PATTERN.pattern})?"
+    r"^(?P<stamp>- \[\d{4}-\d{2}-\d{2}\]) "
+    rf"{VERSION_PATTERN.pattern}(?P<expiry> {UNTIL_PATTERN.pattern})?"
     r"(?: \(supersedes: [a-z0-9_-]+\.md@v\d+\))?"
     rf"(?: \(src: raw#{_RAW_SPAN}(?:,{_RAW_SPAN})*\))?"
     r"(?= (?!\((?:src|supersedes|until):)\S)"
@@ -288,10 +289,12 @@ _CONSOLIDATION_HEADER = re.compile(
 
 # 先按存储原文做在途过滤与长度裁剪，节省的空间不回填后续内容。
 def compact_consolidation_snapshot(snapshot: str) -> str:
-    return "\n".join(
-        _CONSOLIDATION_HEADER.sub(r"\g<stamp>\g<expiry>", line, count=1)
-        for line in snapshot.split("\n")
-    )
+    lines = snapshot.split("\n")
+    # 截断前的最后一行可能只剩半个标记，原样保留。
+    end = len(lines) - 2 if lines[-1] == _SNAPSHOT_TRUNCATED else len(lines)
+    for i in range(end):
+        lines[i] = _CONSOLIDATION_HEADER.sub(r"\g<stamp>\g<expiry>", lines[i], count=1)
+    return "\n".join(lines)
 
 
 # 将一批归档或软退休记录以统一表头单次追加写入 archive/YYYY-MM.md，返回规范相对路径

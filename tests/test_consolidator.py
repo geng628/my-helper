@@ -389,6 +389,7 @@ def test_prompt_and_consolidation_hygiene_guardrails() -> None:
     assert "建议/推荐/规划" in SYSTEM_PROMPT
 
     assert len(CONSOLIDATION_SYSTEM_PROMPT.encode("utf-8")) <= 1600
+    assert "不另写取消记录" in CONSOLIDATION_SYSTEM_PROMPT
     assert "只写当前最新有效状态" in CONSOLIDATION_SYSTEM_PROMPT
     assert "一律用 op=add 保留" in CONSOLIDATION_SYSTEM_PROMPT
     assert "精确绝对日期" in CONSOLIDATION_SYSTEM_PROMPT
@@ -414,6 +415,23 @@ def test_compact_consolidation_snapshot(before, after):
     from personal_assistant.assistant.memory_lifecycle import compact_consolidation_snapshot
 
     assert compact_consolidation_snapshot(before) == (before if after is None else after)
+
+
+def test_consolidation_keeps_literal_user_prefix_and_partial_line(tmp_path):
+    from personal_assistant.assistant.memory_lifecycle import compact_consolidation_snapshot
+
+    mem = MemoryStore(tmp_path / "data")
+    literal = "[v1] (src: raw#22) 是我在学的语法"
+    mem.remember_user_statement(literal)
+    original = mem.read_topic_snapshots()
+    assert literal in original and compact_consolidation_snapshot(original) == original
+
+    header = "- [2026-01-02] [v2] (supersedes: tasks.md@v1) (src"
+    mem.facts_file.write_text("- [2026-01-01] [v1] " + "甲" * 130 + f"\n{header}: raw#1-4) 正文")
+    full = mem.read_topic_snapshots()
+    partial = mem.read_topic_snapshots(full.index(header) + len(header))
+    assert partial.endswith(header + "\n…（已截断）")
+    assert compact_consolidation_snapshot(partial) == partial.replace("[v1] ", "", 1)
 
 
 async def test_consolidator_compacts_only_the_visible_payload(tmp_path):
