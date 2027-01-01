@@ -59,7 +59,7 @@ def test_memory_upsert_replace_remove_and_reserved_topics(tmp_path: Path) -> Non
         "极光项目配置与进展",
         [
             {"op": "replace", "old": "端口定为 9091", "new": "极光后端端口改为 9092。"},
-            {"op": "replace", "old": "不存在的旧描述", "new": "极光前端暂定命令行交互。"},
+            {"op": "add", "text": "极光前端暂定命令行交互。"},
         ],
         today=day2,
     )
@@ -384,7 +384,7 @@ def test_replace_and_remove_soft_retire_with_superseded_chain_and_fts5_traceabil
         "facts",
         "事实备忘",
         "通用事实",
-        [{"op": "remove", "old": "(msg#42)"}],
+        [{"op": "remove", "old": "我偏好深色主题。"}],
         today=day2,
     )
     assert "(msg#42)" not in archive_file.read_text(encoding="utf-8")
@@ -464,7 +464,7 @@ def test_merge_operation_enriches_existing_line_without_losing_old_facts_or_reti
     assert not (memory.memory_dir / "archive").exists()
 
 
-# 测试多次 merge 剥离尾部标点后的幂等去重、子句边界保护、HH:MM 与无日期行回退，以及多命中首条与过期跳过
+# 测试多次 merge 剥离尾部标点后的幂等去重、子句边界保护、HH:MM 与无日期行回退，以及唯一命中与过期跳过
 def test_merge_multi_merge_idempotency_and_edge_cases(tmp_path: Path) -> None:
     memory = MemoryStore(tmp_path / "data")
     day1 = date(2023, 5, 21)
@@ -612,7 +612,7 @@ def test_merge_multi_merge_idempotency_and_edge_cases(tmp_path: Path) -> None:
     assert "- [2023-05-21] [v2] (until: 2023-05-27) 参加技术分享；地点在 3 楼。" in events_lines
     assert "- [2023-05-24] [v2] (until: 2023-05-27) 临时备忘；补充细节。" in events_lines
 
-    # 4. 多条命中时只丰富首条 matched_indices[0]，以及已过期 until < ref_day 时跳过 merge
+    # 4. 关键词只命中晨跑时不改动力量训练，以及已过期 until < ref_day 时跳过 merge
     memory.apply_memory_operations(
         "training",
         "训练记录",
@@ -627,7 +627,7 @@ def test_merge_multi_merge_idempotency_and_edge_cases(tmp_path: Path) -> None:
         "training",
         "训练记录",
         "日常训练",
-        [{"op": "merge", "old": "训练", "text": "配速 5 分 30 秒。"}],
+        [{"op": "merge", "old": "晨跑训练", "text": "配速 5 分 30 秒。"}],
         today=day2,
     )
     training_text = (memory.memory_dir / "training.md").read_text(encoding="utf-8")
