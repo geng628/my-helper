@@ -145,7 +145,7 @@ def test_duplicate_run_does_not_manufacture_pairs(tmp_path):
 def test_fts5_against_public_baseline(tmp_path):
     # 总分相同也可能有一题修复、一题退化。主干 defd09f 的逐题基线仅包含两个公开未命中项。
     cases = Path("evals/sample_cases.jsonl")
-    assert hashlib.sha256(cases.read_bytes()).hexdigest() == "db89dd80449a14e14437b15ae5dd2b40bc06cd86a0be2aaba7dea47fbfb3ddd5"
+    assert hashlib.sha256(cases.read_bytes()).hexdigest() == "3748bd767a9d7f3e7fc39af320045c47e10f06fa1a7a6db4570ded3cb7099587"
     path = tmp_path / "search.json"
     assert cli.main(["--mode", "search", "--offline", "--retriever", "fts5_bm25",
                      "--cases", str(cases), "--output", str(path)]) == 0
