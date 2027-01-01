@@ -204,13 +204,16 @@ async def judge_answer_async(
         raw_content = msg.text
         try:
             parsed = parse_json_object(raw_content)
-            correct = bool(parsed.get("correct"))
+            correct = parsed.get("correct")
+            if not isinstance(correct, bool):
+                raise ValueError("Judge 的 correct 必须为布尔值")
             reason = str(parsed.get("reason") or "").strip() or "LLM judge verdict"
             return {"mode": "llm_judge", "correct": correct, "reason": reason}
         except (ValueError, json.JSONDecodeError) as error:
             return {
                 "mode": "llm_judge",
                 "correct": False,
+                "parse_error": True,
                 "reason": f"Judge 输出解析失败：{error} ({raw_content[:120]})",
             }
 
@@ -271,6 +274,35 @@ def _contains_keyword(text: str, keyword: str) -> bool:
     return keyword.lower() in text.lower()
 
 
+# 仅消除格式差异，不能把 1 200、12,00 或更长数字的后半截错当成正确答案。
+def normalize_answer(text: str) -> str:
+    clean = re.sub(r"(?<!\d)(?<!\d,)\d{1,3}(?:,\d{3})+(?!\d|,\d)",
+                   lambda m: m[0].replace(",", ""), text)
+    return re.sub(r"(?<=\d)[ \t]+(?=[年月日点])|(?<=[年月])[ \t]+(?=\d)", "", clean)
+
+
+# 实时测评和离线重评共用词面断言。文件断言独立检查原文，不对数据库值清洗。
+def answer_failures(step: dict[str, object], reply: str) -> list[str]:
+    clean = normalize_answer(reply)
+    reasons: list[str] = []
+    for kw in step.get("must_include") or []:
+        token = str(kw)
+        if not _contains_keyword(clean, normalize_answer(token)):
+            reasons.append(f"must_include 缺失：{token!r}")
+
+    must_include_any = step.get("must_include_any")
+    if isinstance(must_include_any, list) and must_include_any:
+        if not any(_contains_keyword(clean, normalize_answer(str(kw))) for kw in must_include_any):
+            reasons.append(f"must_include_any 未命中任何词：{must_include_any}")
+
+    for bad in step.get("must_not_include") or []:
+        token = str(bad)
+        if _contains_keyword(clean, normalize_answer(token)):
+            reasons.append(f"must_not_include 违规出现：{token!r}")
+
+    return reasons
+
+
 # 异步校验单步 ask 的回复内容、工具调用、磁盘记忆文件、缓存命中阈值与可选 Judge 评判
 async def _check_ask_assertions(
     app: AssistantApp,
@@ -288,20 +320,7 @@ async def _check_ask_assertions(
         if not any(str(t) in called_tools for t in expect_tools_any):
             reasons.append(f"expect_tools_any 未命中：期望其一 {expect_tools_any}，实际 {called_tools}")
 
-    for kw in step.get("must_include") or []:
-        token = str(kw)
-        if not _contains_keyword(reply, token):
-            reasons.append(f"must_include 缺失：{token!r}")
-
-    must_include_any = step.get("must_include_any")
-    if isinstance(must_include_any, list) and must_include_any:
-        if not any(_contains_keyword(reply, str(kw)) for kw in must_include_any):
-            reasons.append(f"must_include_any 未命中任何词：{must_include_any}")
-
-    for bad in step.get("must_not_include") or []:
-        token = str(bad)
-        if _contains_keyword(reply, token):
-            reasons.append(f"must_not_include 违规出现：{token!r}")
+    reasons.extend(answer_failures(step, reply))
 
     for fc in step.get("file_checks") or []:
         if not isinstance(fc, dict):
@@ -439,6 +458,9 @@ async def _execute_steps(
             finally:
                 app.consolidator.llm = orig_cons_llm
             await app.reset_session_prompt(chat_id)
+            expected_count = raw_step.get("expected_messages")
+            if isinstance(expected_count, int) and (c_res is None or c_res.consolidated_messages != expected_count):
+                raise ValueError(f"step#{idx} 未完整整理本段公开历史，期望 {expected_count} 条")
             if c_res is None:
                 reasons.append(f"step#{idx} consolidate 未触发（请检查消息数与 policy 阈值）")
             step_logs.append(
@@ -625,6 +647,8 @@ async def _build_shared_setup(
     summary: dict[str, object] = {
         "shared_group": group_id,
         "steps_executed": len(step_logs),
+        "consolidated_messages": sum(int((s.get("result") or {}).get("consolidated_messages", 0))
+                                     for s in step_logs if s["action"] == "consolidate"),
         "errors": reasons,
         "latency_ms": elapsed_ms,
         "cache": cache_summary,
@@ -906,6 +930,7 @@ async def _evaluate_memory_async(
     summary["cache"] = summarize_records(all_cache_records)
     report: dict[str, object] = {
         "mode": "memory",
+        "model": getattr(llm, "model", None) or type(llm).__name__,
         "git_commit": git_commit or current_git_commit(),
         "timestamp": datetime.now(UTC).isoformat(),
         "judge": judge_meta,

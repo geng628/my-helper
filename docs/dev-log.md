@@ -28,16 +28,16 @@
 
 ## 三、近 5 个里程碑
 
-1. **[QQ 邮箱重要未读提醒](qqmail.md)（#235）**
+1. **[离线重评与分层统计](offline-rescore.md)（#242）**
+   - 分开统计答案、工具与流程，公开题库核对长会话输入。
+2. **[QQ 邮箱重要未读提醒](qqmail.md)（#235）**
    - 独立只读 IMAP 巡检，仅发往绑定的飞书私聊。回环测试覆盖后加星、去重、失败重试和换绑，实际邮箱需本机授权。
-2. **个性化早报（#221）**
+3. **个性化早报（#221）**
    - 飞书、Telegram 私聊用 `/brief on` 订阅、`/brief` 查询、`/brief off` 关闭。仅按公开主题搜索，与定时提醒共用持久回执，提交后取消也不重复写入历史，[无工具筛选](../personal_assistant/assistant/morning_brief.py)限制到已抓取的原文。默认关闭，未做真人推送验证。
-3. **零 SDK 原生飞书 WebSocket 长连接通道（[ADR 0006](decisions/0006-feishu-long-connection-channel.md)）**：
+4. **零 SDK 原生飞书 WebSocket 长连接通道（[ADR 0006](decisions/0006-feishu-long-connection-channel.md)）**：
    - 新增 `feishu_{config,pbbp2,ws,client,events}.py` 与 `FeishuChannel` / [feishu_bot.py](../scripts/feishu_bot.py)（零新增运行依赖），纯标准库实现 RFC 6455 与 `pbbp2` 帧、极速 ACK、`allowed_open_id` 白名单与附件收发，接入 `web_chat.py`、`files_policy.py` 与回环测试。
-4. **离线确定性 Harness 护栏评测（`evals --mode harness --offline`）**：
+5. **离线确定性 Harness 护栏评测（`evals --mode harness --offline`）**：
    - 新增 [evals/harness_eval.py](../evals/harness_eval.py) 覆盖 4 类 16 场景（`16/16 = 100.0%`）并接入 `check.py` 门禁。
-5. **启动期本地插件叠加（`tools.local.json`）与隔离元数据**：
-   - `ToolMetadata` 新增 `blocks_exec_in_turn` / `allow_in_background`；`ToolsConfig.load` 启动期单次叠加（拒软链/越界/保留键）。
 - 后台推送按通道确认次数限额，避免历史写入失败后超额发送（#226）。
 
 - [Gmail 只读提醒（#223）](gmail.md) 仅发往绑定私聊，邮件不进入模型。用 `/gmail check` 验证授权。

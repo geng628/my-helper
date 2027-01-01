@@ -157,6 +157,8 @@ model claude_deep {
 
 ### 离线演示与评测命令
 
+已有测试记录可用 [rescore 离线重评](docs/offline-rescore.md)，单独统计答案与工程检查，不会调用模型。
+
 ```bash
 # 一键全量确定性体检（单遍 pytest-cov >=85% + 离线检索 >=90% + Harness 护栏 100% + 静态/配置/断链/安全门禁）
 uv run python scripts/check.py

@@ -398,3 +398,9 @@
   - 静态守卫：5 树 AST 中文 `#` 注释缺失 **`0`**（125 个文件），4 树 `# type: ignore` 为 **`0`**（73 个文件），TOML/JSON/4 YAML/9 bash/docker-compose 全部合法，9 篇受管 Markdown 相对链接断链 **`0`**，`git diff --check` 零告警；
   - 实模评测口径：本次仅新增只读会话查询接口与重写前端网页界面，未改动检索算法、记忆沉淀或系统提示词前缀，沿用既有实模基线。
 - **已知边界与下一步**：侧栏当前默认展示网页端及非 `telegram:` 会话；Telegram 手机端双向消息仍在 Telegram 客户端与值班日志中查阅，后续可按需增加多通道筛选开关。
+
+
+## 本地插件叠加
+
+5. **启动期本地插件叠加（`tools.local.json`）与隔离元数据**：
+   - `ToolMetadata` 新增 `blocks_exec_in_turn` / `allow_in_background`；`ToolsConfig.load` 启动期单次叠加（拒软链/越界/保留键）。

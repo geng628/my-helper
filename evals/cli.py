@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import asyncio
 import json
 import os
@@ -16,6 +17,7 @@ from evals.agent_eval import evaluate_agent
 from evals.common import load_cases, resolve_eval_paths, safe_write_report
 from evals.harness_eval import evaluate_harness
 from evals.memory_eval import evaluate_memory, load_scenarios
+from evals.rescore import paired_scores, rescore, score_records
 from evals.proactive_eval import evaluate_proactive
 from evals.public_benchmarks import prepare_public_datasets
 from evals.search_eval import evaluate_search
@@ -120,15 +122,20 @@ def _resolve_bench_locomo_paths(
 
 # 解析命令行参数、执行对应模式评测或公开数据集下载，输出汇总并按需保存 JSON 报告
 def main(argv: list[str] | None = None) -> int:
-    load_dotenv()
     parser = argparse.ArgumentParser(
         description="My Helper 评测运行器（search 离线检索 / agent 单轮 / memory 多轮记忆 / proactive 主动行为 / harness 护栏与上下文韧性 / download 下载公开基准 / bench 系统量化基准）"
     )
     parser.add_argument(
         "--mode",
-        choices=["search", "agent", "memory", "proactive", "harness", "download", "bench"],
+        choices=["search", "agent", "memory", "proactive", "harness", "download", "bench", "rescore"],
         default="search",
     )
+    parser.add_argument("--compare-report", type=Path, help="可选的同题库第二份历史报告，仅按题号配对")
+    parser.add_argument("--report", type=Path, help="rescore 模式的原始 memory 评测报告")
+    parser.add_argument("--locomo-f1", action="store_true", help="离线计算 LoCoMo 分类分数（需本地 NLTK）")
+    parser.add_argument("--lme-labels", type=Path, help="读取已有 LongMemEval 官方格式判分日志")
+    parser.add_argument("--export-lme", type=Path, help="导出供 LongMemEval 官方脚本使用的原回答 JSONL")
+    parser.add_argument("--longmemeval-split", choices=["oracle", "s", "m"], default="oracle")
     parser.add_argument("--data-dir", default="evals/sample_data", help="评测数据目录（含 memory/、workspace/）")
     parser.add_argument(
         "--cases",
@@ -140,8 +147,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--retriever", default="auto", help="search 模式检索后端：auto（按 tools.json）/ linear / 插件名如 fts5_bm25")
     parser.add_argument("--category", default=None, help="仅运行指定 category 分类的案例/场景")
     parser.add_argument("--max-cases", type=int, default=None, help="最多运行的案例/场景条数（便于抽样快测）")
-    parser.add_argument("--no-judge", action="store_true", help="memory 模式关闭 LLM-as-a-Judge，改用离线词面兜底评分")
-    parser.add_argument("--offline", action="store_true", help="proactive/harness 模式启用零网络离线确定性评测（不调用真实模型）")
+    parser.add_argument("--no-judge", action="store_true", help="仅关闭裁判，memory 的作答和整理仍会调用模型")
+    parser.add_argument("--offline", action="store_true", help="离线执行。历史报告用 rescore，禁止与实模或下载模式混用")
     parser.add_argument("--model", default=None, help="agent/memory/proactive 模式指定待测模型（models.dsl 档案名、预设名如 reasoner 或模型 ID）")
     parser.add_argument("--watch-model", default=None, help="proactive 模式指定值班模型（缺省按 models.dsl 的 watch 角色或复用待测模型）")
     parser.add_argument("--consolidator-model", default=None, help="memory 模式指定后台沉淀专用模型（缺省按 models.dsl 的 consolidator 或复用待测模型）")
@@ -222,11 +229,41 @@ def main(argv: list[str] | None = None) -> int:
     if args.fail_under is not None and not (0.0 <= args.fail_under <= 1.0):
         raise ValueError("--fail-under 必须在 0.0 到 1.0 之间。")
 
+    # 必须在读取 .env 和模型配置之前返回。历史重评不能因参数写错意外启动实模。
+    if args.mode == "rescore":
+        if not args.report or not args.cases:
+            raise ValueError("rescore 需要 --report 和 --cases")
+        if args.fail_under is not None or args.max_cases is not None or args.category:
+            raise ValueError("rescore 保留全部场景，不能筛题或使用单一通过率门槛")
+        out = Path(args.output) if args.output else None
+        if out and (out.exists() or (args.export_lme and out.resolve() == args.export_lme.resolve())):
+            raise ValueError("重评输出必须是独立的新文件")
+        if args.compare_report and (args.export_lme or args.lme_labels):
+            raise ValueError("导出或导入外部标签请逐份执行，避免混用两份回答")
+        scored = rescore(Path(args.cases), args.report, locomo_f1=args.locomo_f1,
+                         lme_labels=args.lme_labels, export_lme=args.export_lme)
+        if args.compare_report:
+            other = rescore(Path(args.cases), args.compare_report, locomo_f1=args.locomo_f1)
+            paired = paired_scores(scored, other)
+            scored["comparison"] = {"other": other, "paired": paired}
+            print(json.dumps(paired, ensure_ascii=False, indent=2))
+        if out:
+            out.parent.mkdir(parents=True, exist_ok=True)
+            with out.open("x", encoding="utf-8") as fh:
+                json.dump(scored, fh, ensure_ascii=False, indent=2)
+        print(json.dumps(scored["summary"], ensure_ascii=False, indent=2))
+        return 0
+    if args.report or args.compare_report or args.lme_labels or args.export_lme or args.locomo_f1:
+        raise ValueError("历史报告选项只适用于 --mode rescore")
+    if args.offline and (args.mode in {"memory", "agent", "download"} or args.live_kv_ablation):
+        raise ValueError("该模式可能访问网络。重评请用 --mode rescore")
+    load_dotenv()
     if args.mode == "download":
         summary = prepare_public_datasets(
             Path(args.out_dir),
             dataset=args.dataset,
             longmemeval_limit=args.longmemeval_limit,
+            longmemeval_split=args.longmemeval_split,
             locomo_search_limit=args.locomo_search_limit,
             locomo_memory_limit=args.locomo_memory_limit,
             locomo_max_sessions=args.locomo_max_sessions,
@@ -338,6 +375,7 @@ def main(argv: list[str] | None = None) -> int:
                 tools_config=loaded_cfg,
             )
         else:
+            input_hash = hashlib.sha256(cases_path.read_bytes()).hexdigest()
             scenarios = _filter_items(load_scenarios(cases_path), category=args.category, max_cases=args.max_cases)
             tools_cfg_path, loaded_cfg = _load_tools_config(cfg_path)
             llm = _build_eval_llm(loaded_cfg, tools_cfg_path, args.model)
@@ -384,6 +422,9 @@ def main(argv: list[str] | None = None) -> int:
                 on_progress=_report_progress,
                 on_setup_done=_report_setup_done,
             )
+            report["input_sha256"] = input_hash
+            report["answer_matching"] = "numeric-format-v1"
+            report["summary"]["layers"] = score_records(scenarios, report)["summary"]
     finally:
         for invoker in llms_to_close:
             asyncio.run(invoker.aclose())
