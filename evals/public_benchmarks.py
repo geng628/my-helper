@@ -132,7 +132,7 @@ def convert_longmemeval_item(item: dict[str, object]) -> dict[str, object]:
     if not qid or not question or not answer:
         raise ValueError(f"LongMemEval 样本缺少必要字段：{qid!r}")
 
-    is_abstention = qid.endswith("_abs")
+    is_abstention = "_abs" in qid
     qtype = str(item.get("question_type") or "unknown").strip()
     category = "abstention" if is_abstention else qtype
     question_dt = parse_longmemeval_datetime(str(item.get("question_date") or ""))
@@ -165,7 +165,7 @@ def convert_longmemeval_item(item: dict[str, object]) -> dict[str, object]:
             continue
         chat_id = f"lme-s{order_idx}"
         day_iso = sess_dt.date().isoformat()
-        steps.append({"action": "seed_history", "chat_id": chat_id, "messages": clean_msgs})
+        steps.append({"action": "seed_history", "chat_id": chat_id, "today": day_iso, "messages": clean_msgs})
         steps.append({"action": "consolidate", "chat_id": chat_id, "today": day_iso,
                       "expected_messages": len(clean_msgs)})
 
@@ -175,7 +175,6 @@ def convert_longmemeval_item(item: dict[str, object]) -> dict[str, object]:
             "chat_id": "eval-query",
             "today": question_dt.date().isoformat(),
             "message": question,
-            "expect_tools_any": ["search_markdown", "read_markdown", "list_files"],
             "expected_answer": answer,
             "is_abstention": is_abstention,
         }
@@ -358,7 +357,7 @@ def convert_locomo_for_memory(
             if not msgs:
                 continue
             chat_id = f"locomo-s{sess_num}"
-            session_steps.append({"action": "seed_history", "chat_id": chat_id, "messages": msgs})
+            session_steps.append({"action": "seed_history", "chat_id": chat_id, "today": day_iso, "messages": msgs})
             session_steps.append({"action": "consolidate", "chat_id": chat_id, "today": day_iso,
                                   "expected_messages": len(msgs)})
 
@@ -417,7 +416,6 @@ def convert_locomo_for_memory(
                             "chat_id": "eval-query",
                             "today": eval_day,
                             "message": question,
-                            "expect_tools_any": ["search_markdown", "read_markdown", "list_files"],
                             "expected_answer": expected_answer,
                             "is_abstention": is_abs,
                         },

@@ -28,6 +28,9 @@ from personal_assistant.assistant.common import parse_json_object
 from personal_assistant.assistant.compactor import CompactionPolicy
 from personal_assistant.assistant.consolidator import ConsolidationPolicy
 from personal_assistant.shared.primitives import today_shanghai
+from evals.longmemeval import (
+    FINGERPRINT as LME_FINGERPRINT, TASKS as LME_TASKS, VERSION as LME_VERSION, grade as grade_lme,
+)
 from evals.common import current_git_commit, parse_optional_date, resolve_eval_tools_config
 
 ProgressCallback = Callable[[int, int, dict[str, object]], None]
@@ -312,6 +315,7 @@ async def _check_ask_assertions(
     step: dict[str, object],
     result: dict[str, object],
     *,
+    lme_task: str | None = None,
     judge_llm: ModelInvoker | None = None,
 ) -> tuple[list[str], dict[str, object] | None]:
     reasons: list[str] = []
@@ -363,13 +367,15 @@ async def _check_ask_assertions(
     expected_answer = str(step.get("expected_answer") or "").strip()
     if expected_answer:
         is_abstention = bool(step.get("is_abstention", False))
-        judge_detail = await judge_answer_async(
-            judge_llm,
-            str(step.get("message") or ""),
-            expected_answer,
-            reply,
-            is_abstention=is_abstention,
-        )
+        question = str(step.get("message") or "")
+        if lme_task and judge_llm is not None and not isinstance(judge_llm, NoopModelClient):
+            judge_detail = await grade_lme(
+                judge_llm, lme_task, question, expected_answer, reply, is_abstention
+            )
+        else:
+            judge_detail = await judge_answer_async(
+                judge_llm, question, expected_answer, reply, is_abstention=is_abstention
+            )
         if not judge_detail["correct"]:
             reasons.append(f"judge 判定未通过（{judge_detail['mode']}）：{judge_detail['reason']}")
 
@@ -404,6 +410,7 @@ async def _execute_steps(
     clock_day: list[date | None],
     current_today: Callable[[], date],
     *,
+    lme_task: str | None = None,
     judge_llm: ModelInvoker | None = None,
 ) -> tuple[list[dict[str, object]], list[str]]:
     step_logs: list[dict[str, object]] = []
@@ -437,6 +444,7 @@ async def _execute_steps(
                     "action": "seed_history",
                     "chat_id": chat_id,
                     "seeded_messages": seeded,
+                    "seed_day": seed_day.isoformat() if seed_day else None,
                 }
             )
         elif action == "chat":
@@ -526,7 +534,7 @@ async def _execute_steps(
         elif action == "ask":
             res = await app.chat(str(raw_step.get("message") or ""), chat_id=chat_id)
             step_reasons, judge_detail = await _check_ask_assertions(
-                app, raw_step, res, judge_llm=judge_llm
+                app, raw_step, res, lme_task=lme_task, judge_llm=judge_llm
             )
             reasons.extend(f"step#{idx} {r}" for r in step_reasons)
             entry: dict[str, object] = {
@@ -604,7 +612,8 @@ async def _run_eval_session(
                     today=parse_optional_date(seed.get("today")),
                 )
         step_logs, reasons = await _execute_steps(
-            app, steps, clock_day, current_today, judge_llm=judge_llm
+            app, steps, clock_day, current_today, judge_llm=judge_llm,
+            lme_task=str(spec["question_type"]) if spec.get("source") == "longmemeval" else None,
         )
         records = list(app.cache_monitor.records)
         cache_summary = app.cache_monitor.summary()
@@ -807,6 +816,18 @@ async def _evaluate_memory_async(
     if isinstance(workers, bool) or not isinstance(workers, int) or workers < 1:
         raise ValueError("workers 必须为 >= 1 的整数。")
 
+    # 旧转换仅给整理步骤设置日期。拒绝直接重跑，避免把当前日或上一段日期写入历史库。
+    sources = {s.get("source") for s in scenarios}
+    for sc in scenarios:
+        if sc.get("source") not in {"longmemeval", "locomo"}:
+            continue
+        setup = sc.get("shared_setup") or {}
+        for step in (*setup.get("steps", []), *sc["steps"]):
+            if step.get("action") == "seed_history" and not step.get("today"):
+                raise ValueError("公开场景缺少历史日期，请从原始数据重新转换。旧报告仍可离线重评。")
+        if sc.get("source") == "longmemeval" and sc.get("question_type") not in LME_TASKS:
+            raise ValueError("未知 LongMemEval 原始题型")
+
     cfg_path, project_root, loaded_cfg, owns_cfg = resolve_eval_tools_config(
         config_path, tools_config
     )
@@ -925,6 +946,10 @@ async def _evaluate_memory_async(
         "prompt_version": JUDGE_PROMPT_VERSION if use_judge else None,
         "prompt_sha256": JUDGE_PROMPT_SHA256 if use_judge else None,
     }
+    if use_judge and "longmemeval" in sources:
+        judge_meta.update(prompt_version=LME_VERSION, prompt_sha256=LME_FINGERPRINT)
+        if len(sources) > 1:
+            judge_meta.update(other_prompt_version=JUDGE_PROMPT_VERSION, other_prompt_sha256=JUDGE_PROMPT_SHA256)
     summary = _aggregate_scenario_records(per_scenario)
     summary["mean_latency_ms"] = round(mean(latencies), 3) if latencies else 0.0
     summary["by_category"] = {

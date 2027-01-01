@@ -12,8 +12,10 @@ from statistics import mean
 from typing import Any
 
 from evals.common import current_git_commit
+from evals.longmemeval import TASKS
 from evals.memory_eval import answer_failures, load_scenarios
 
+_RETRIEVAL = {"search_chat_history", "search_markdown", "read_markdown", "list_files"}
 _KEYWORDS = ("must_include", "must_include_any", "must_not_include")
 # 旧版只有带步骤编号的断言文本。只替换可从回答重算的检查，未知失败一律保留。
 _LEXICAL = re.compile(r"^step#(\d+) must_(?:include(?:_any)?|not_include) ")
@@ -74,7 +76,7 @@ def _summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "failed_setups": len({r["shared_group"] for r in rows if r["status"] == "setup_failed"}),
         "shared_groups": len({r["shared_group"] for r in rows if r["shared_group"]}),
         "delivery": _rate(rows, "delivery"),
-        **{key: _rate(rows, key) for key in ("original", "normalized", "answer", "tools", "files", "lme_label")},
+        **{key: _rate(rows, key) for key in ("original", "normalized", "answer", "tools", "retrieval", "files", "lme_label")},
         "locomo_qa": {"scored": len(locomo), "mean": mean(locomo) if locomo else None},
     }
 
@@ -102,6 +104,9 @@ def _score(
     row: dict[str, Any] = dict(id=ident, category=category, shared_group=group,
                                status="missing", original=None, normalized=None, answer=None,
                                files=None, tools=None, locomo_qa=None, lme_label=None, asks=[])
+    if spec.get("source") == "longmemeval":
+        row["question_type"] = spec.get("question_type")
+        row["is_abstention"] = any(t.get("is_abstention") for t in spec["steps"])
     if not record:
         return row
     if record.get("category", category) != category or record.get("shared_group") != group:
@@ -118,6 +123,9 @@ def _score(
     observed = [s for s in record["steps"] if s["action"] == "ask"]
     if [s.get("step") for s in observed] != list(expected):
         raise ValueError(f"{ident} 提问步号不一致")
+    # 回查聊天记录和检索文件都属于检索行为；只观察是否发起调用，不能推断命中。
+    if observed and all(isinstance(step.get("tool_calls"), list) for step in observed):
+        row["retrieval"] = any(_RETRIEVAL.intersection(step["tool_calls"]) for step in observed)
     lexical_steps = set()
     for logged in observed:
         idx = logged["step"]
@@ -219,6 +227,17 @@ def rescore(
     }
 
 
+# 拒答是原始六类的子集。按原题型求宏平均，不能把拒答再加为第七类或跳过未判项。
+def _longmemeval(rows: list[dict[str, Any]], field: str) -> dict[str, Any]:
+    overall = _rate(rows, field)
+    groups = {t: _rate([r for r in rows if r["question_type"] == t], field) for t in TASKS}
+    complete = overall["scored"] == len(rows) and all(r["question_type"] in TASKS for r in rows)
+    rates = [g["rate"] for g in groups.values()]
+    return dict(metric=field, overall=overall, by_type=groups,
+                task_average=mean(rates) if complete and None not in rates else None,
+                abstention=_rate([r for r in rows if r["is_abstention"]], field))
+
+
 # 对实时和历史报告使用同一个 ID 对齐、缺失处理和分层统计过程。
 def score_records(
     scenarios: list[dict[str, Any]], raw: dict[str, Any], *, locomo_f1: bool = False,
@@ -247,11 +266,15 @@ def score_records(
         with export_lme.open("x", encoding="utf-8") as fh:
             for key, text in hypotheses.items():
                 print(json.dumps({"question_id": key, "hypothesis": text}, ensure_ascii=False), file=fh)
+    summary = _summary(rows)
+    lme = [r for r in rows if "question_type" in r]
+    if lme:
+        summary["longmemeval"] = _longmemeval(lme, "lme_label" if lme_labels else "answer")
     return {
         "sources": sorted({str(s.get("source", "custom")) for s in scenarios}),
         "splits": sorted({str(s.get("split", "unknown")) for s in scenarios}),
         "source_judge": raw.get("judge"), "label_models": sorted({x["autoeval_label"]["model"] for x in labels.values()}),
-        "summary": _summary(rows), "scenarios": rows,
+        "summary": summary, "scenarios": rows,
         "by_category": {c: _summary([r for r in rows if r["category"] == c])
                         for c in sorted({r["category"] for r in rows})},
     }

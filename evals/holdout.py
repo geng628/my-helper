@@ -87,7 +87,7 @@ def freeze_holdout(pool: Path, excluded: list[Path], out: Path, quota: int, seed
             raise ValueError(f"{category} 没有足够的独立样本，不能用旧题或重复题填充")
 
     data = "".join(json.dumps(s, ensure_ascii=False, sort_keys=True) + "\n" for s in chosen).encode()
-    manifest = dict(version="lme-oracle-v1", seed=seed, pool_size=len(indexed), excluded_ids=len(seen),
+    manifest = dict(version="lme-oracle-v2", seed=seed, pool_size=len(indexed), excluded_ids=len(seen),
                     pool_sha256=hashlib.sha256(raw).hexdigest(),
                     excluded_sha256=sorted(hashlib.sha256(p.read_bytes()).hexdigest() for p in excluded),
                     input_sha256=hashlib.sha256(data).hexdigest(), total=len(chosen),
