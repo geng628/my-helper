@@ -16,6 +16,8 @@ from personal_assistant.assistant.memory import MemoryStore
 from evals.agent_eval import evaluate_agent
 from evals.common import load_cases, resolve_eval_paths, safe_write_report
 from evals.harness_eval import evaluate_harness
+from evals.holdout import freeze_holdout
+from evals.regression import compare_plan, regression
 from evals.memory_eval import evaluate_memory, load_scenarios
 from evals.rescore import paired_scores, rescore, score_records
 from evals.proactive_eval import evaluate_proactive
@@ -127,9 +129,16 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--mode",
-        choices=["search", "agent", "memory", "proactive", "harness", "download", "bench", "rescore"],
+        choices=["search", "agent", "memory", "proactive", "harness", "download", "bench", "rescore", "holdout", "regression"],
         default="search",
     )
+    parser.add_argument("--exclude-cases", type=Path, action="append", help="holdout 排除的旧题库，可重复")
+    parser.add_argument("--per-category", type=int, help="holdout 每类题数（默认 15）")
+    parser.add_argument("--pair", nargs=2, type=Path, action="append", metavar=("BASE", "CANDIDATE"),
+                        help="regression 每轮的基线和候选报告，按轮次重复提供")
+    parser.add_argument("--plan", type=Path, help="按本地 JSON 清单批量回归并做 Holm 校正")
+    parser.add_argument("--metric", choices=("answer", "delivery"), help="回归主指标（默认 delivery）")
+    parser.add_argument("--archive", type=Path, help="用于核验旧报告的归档清单")
     parser.add_argument("--compare-report", type=Path, help="可选的同题库第二份历史报告，仅按题号配对")
     parser.add_argument("--report", type=Path, help="rescore 模式的原始 memory 评测报告")
     parser.add_argument("--locomo-f1", action="store_true", help="离线计算 LoCoMo 分类分数（需本地 NLTK）")
@@ -165,7 +174,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--locomo-memory-limit", type=int, default=25, help="LoCoMo 多轮记忆抽样题数（0 表示全量）")
     parser.add_argument("--locomo-max-sessions", type=int, default=0, help="LoCoMo 每段对话最多保留的会话数（0 表示保留完整全部会话）")
     parser.add_argument("--locomo-max-convs", type=int, default=0, help="LoCoMo 多轮记忆最多导出的对话段数（0 表示全部对话）")
-    parser.add_argument("--seed", type=int, default=42, help="download/bench 模式随机种子")
+    parser.add_argument("--seed", type=int, default=42, help="抽样和回归分析的随机种子")
     parser.add_argument("--force", action="store_true", help="download 模式强制重新下载原始 JSON")
     # 以下参数专用于 --mode bench 系统量化基准评测
     parser.add_argument(
@@ -230,6 +239,36 @@ def main(argv: list[str] | None = None) -> int:
         raise ValueError("--fail-under 必须在 0.0 到 1.0 之间。")
 
     # 必须在读取 .env 和模型配置之前返回。历史重评不能因参数写错意外启动实模。
+    if (args.exclude_cases or args.per_category is not None) and args.mode != "holdout":
+        raise ValueError("留出集选项只适用于 holdout")
+    if (args.pair or args.archive or args.metric or args.plan) and args.mode != "regression":
+        raise ValueError("配对回归选项只适用于 regression")
+    if args.mode in {"holdout", "regression"}:
+        if not args.output or not (args.cases or args.plan):
+            raise ValueError("需提供 --cases 或 --plan 和独立的 --output")
+        if args.plan and (args.cases or args.pair or args.archive):
+            raise ValueError("批量计划不能与单组数据混用")
+        if (args.category or args.max_cases is not None or args.fail_under is not None or args.report
+                or args.compare_report or args.lme_labels or args.export_lme or args.locomo_f1):
+            raise ValueError("不支持筛题、单侧阈值或混用重评参数")
+        out = Path(args.output)
+        if args.mode == "holdout":
+            quota = 15 if args.per_category is None else args.per_category
+            manifest = freeze_holdout(Path(args.cases), args.exclude_cases, out, quota, args.seed)
+            print(json.dumps(manifest, indent=2))
+            return 0
+        metric = args.metric or "delivery"
+        if args.plan:
+            comparison = compare_plan(args.plan, metric, args.seed)
+        elif args.pair:
+            comparison = regression(Path(args.cases), args.pair, metric, args.seed, args.archive)
+        else:
+            raise ValueError("regression 至少需要一轮 --pair 基线 候选")
+        out.parent.mkdir(parents=True, exist_ok=True)
+        with out.open("x", encoding="utf-8") as fh:
+            json.dump(comparison, fh, ensure_ascii=False, indent=2)
+        print(json.dumps({k: v for k, v in comparison.items() if k not in {"changes", "reports", "comparisons"}}, indent=2))
+        return {"regression": 1, "insufficient": 2}.get(comparison["decision"], 0)
     if args.mode == "rescore":
         if not args.report or not args.cases:
             raise ValueError("rescore 需要 --report 和 --cases")

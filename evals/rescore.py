@@ -212,7 +212,8 @@ def rescore(
     scores = score_records(scenarios, raw, locomo_f1=locomo_f1, lme_labels=lme_labels, export_lme=export_lme)
     return {
         "mode": "rescore", "scorer": "offline-v1", "git_commit": current_git_commit(),
-        "source_commit": raw.get("git_commit"), "source_sha256": hashlib.sha256(report.read_bytes()).hexdigest(),
+        "source_model": raw.get("model"), "source_commit": raw.get("git_commit"),
+        "source_sha256": hashlib.sha256(report.read_bytes()).hexdigest(),
         "input_sha256": fingerprint, "input_verified": bool(raw.get("input_sha256")),
         **scores,
     }
