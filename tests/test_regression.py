@@ -53,12 +53,14 @@ def test_holdout_never_backfills_or_ignores_bad_history(tmp_path, pool):
     assert not (tmp_path / "out").exists()
 
 
-def compare(tmp_path, rounds, *, shared=False, change=None, legacy=False):
+def compare(tmp_path, rounds, *, shared=None, change=None, legacy=False):
     keys = [str(i) for i in range(len(rounds[0]))]
     specs = [case(key, must_include=["yes"]) for key in keys]
     if shared:
         for s in specs:
-            s.update(shared_group="one", shared_setup={"steps": []})
+            messages = [{"role": "user", "content": "shared evidence" if shared == "history" else s["id"]}]
+            s.update(shared_group=s["id"] if shared == "history" else "one",
+                     shared_setup={"steps": [dict(action="seed_history", messages=messages)]})
     cases, out = tmp_path / "cases.jsonl", tmp_path / "comparison.json"
     cases.write_text("".join(json.dumps(s) + "\n" for s in specs))
     digest = hashlib.sha256(cases.read_bytes()).hexdigest()
@@ -71,7 +73,7 @@ def compare(tmp_path, rounds, *, shared=False, change=None, legacy=False):
             for key, d in zip(keys, deltas, strict=True):
                 row = result(key, "no" if d == (1 if not side else -1) else "yes")
                 if shared:
-                    row["shared_group"] = "one"
+                    row["shared_group"] = key if shared == "history" else "one"
                 rows.append(row)
             report = dict(mode="memory", model="runner", git_commit=commit, input_sha256=digest,
                           timestamp=n, scenarios=rows[::-1] if side else rows, judge={"enabled": False})
@@ -113,8 +115,9 @@ def test_non_regression_and_exact_mixed_weights(tmp_path, deltas, p_value):
     assert r["decision"] == ("improvement" if p_value < .05 else "inconclusive")
 
 
-def test_shared_dialogue_not_independent_trials(tmp_path):
-    rc, r = compare(tmp_path, [[-1] * 20], shared=True)
+@pytest.mark.parametrize("shared", ["name", "history"])
+def test_shared_dialogue_not_independent_trials(tmp_path, shared):
+    rc, r = compare(tmp_path, [[-1] * 20], shared=shared)
     assert rc == 2 and r["units"] == 1
     assert r["decision"] == "insufficient" and r["p_value"] is r["ci95"] is None
 

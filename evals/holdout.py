@@ -27,7 +27,9 @@ def evidence_keys(scenario: dict[str, Any]) -> set[tuple[str, str]]:
         keys.add(("family", _canonical(qid).removeprefix("gpt4_").removesuffix("_abs")))
         for sid in scenario.get("answer_session_ids", []):
             keys.add(("session", _canonical(sid).removeprefix("gpt4_").removesuffix("_abs")))
-    for step in scenario["steps"]:
+    # 不同组名可能只是同一段准备历史的别名，按证据内容合并。
+    setup = scenario.get("shared_setup") or {}
+    for step in (*setup.get("steps", []), *scenario["steps"]):
         if step["action"] == "seed_history" and step.get("messages"):
             messages = [(m["role"], _canonical(m["content"])) for m in step["messages"]]
             keys.add(("history", json.dumps(messages, ensure_ascii=False)))
