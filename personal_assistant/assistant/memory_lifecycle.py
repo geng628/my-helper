@@ -275,6 +275,25 @@ def read_topic_snapshots(memory_dir: Path, max_total_chars: int = 6000) -> str:
     return "\n\n".join(chunks)
 
 
+# 只投影写入器生成的行首字段。保留未识别或被截断的前缀，避免把正文当作元数据。
+_RAW_SPAN = r"[1-9]\d*(?:-[1-9]\d*)?"
+_CONSOLIDATION_HEADER = re.compile(
+    rf"^(?P<stamp>- {_DATE_PREFIX_PATTERN.pattern}) {VERSION_PATTERN.pattern}"
+    rf"(?P<expiry> {UNTIL_PATTERN.pattern})?"
+    r"(?: \(supersedes: [a-z0-9_-]+\.md@v\d+\))?"
+    rf"(?: \(src: raw#{_RAW_SPAN}(?:,{_RAW_SPAN})*\))?"
+    r"(?= (?!\((?:src|supersedes|until):)\S)"
+)
+
+
+# 先按存储原文做在途过滤与长度裁剪，节省的空间不回填后续内容。
+def compact_consolidation_snapshot(snapshot: str) -> str:
+    return "\n".join(
+        _CONSOLIDATION_HEADER.sub(r"\g<stamp>\g<expiry>", line, count=1)
+        for line in snapshot.split("\n")
+    )
+
+
 # 将一批归档或软退休记录以统一表头单次追加写入 archive/YYYY-MM.md，返回规范相对路径
 def _append_to_monthly_archive(
     archive_dir: Path,

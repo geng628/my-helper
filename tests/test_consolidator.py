@@ -388,12 +388,57 @@ def test_prompt_and_consolidation_hygiene_guardrails() -> None:
     assert "不要编造未观测到的结果" in SYSTEM_PROMPT
     assert "建议/推荐/规划" in SYSTEM_PROMPT
 
+    assert len(CONSOLIDATION_SYSTEM_PROMPT.encode("utf-8")) <= 1600
     assert "只写当前最新有效状态" in CONSOLIDATION_SYSTEM_PROMPT
     assert "一律用 op=add 保留" in CONSOLIDATION_SYSTEM_PROMPT
     assert "精确绝对日期" in CONSOLIDATION_SYSTEM_PROMPT
     assert "专有名词" in CONSOLIDATION_SYSTEM_PROMPT
     assert "优先完整记录用户自身的事实" in CONSOLIDATION_SYSTEM_PROMPT
     assert "不抄录长段通用科普或教程" in CONSOLIDATION_SYSTEM_PROMPT
+
+
+# 仅识别写入器的行首结构，正文里的类标签、旧版和不完整的元数据保持原样。
+@pytest.mark.parametrize(("before", "after"), [
+    ("- [2026-06-01] [v1] (src: raw#1-3,7,9-12) 茶 (src: raw#8) [v2] (supersedes: x.md@v1)",
+     "- [2026-06-01] 茶 (src: raw#8) [v2] (supersedes: x.md@v1)"),
+    ("- [2026-06-01] [v2] (supersedes: a.md@v1) (msg#13) 两  空格",
+     "- [2026-06-01] (msg#13) 两  空格"),
+    ("- [2026-06-01] [v1] (until: 2027-02-01) 已确认", "- [2026-06-01] (until: 2027-02-01) 已确认"),
+    ("- [2026-06-01] (msg#9) 我说 [v3] (src: raw#55)", None),
+    ("- [2026-06-01] [v1] (src: raw#12-3", None),
+    ("- [2026-06-01] [v1] (src: 用户原话) 保留", None),
+    ("- [2026-06-01] [v1] (src: raw#1-3-5) 非标准区间", None),
+    ("- 普通笔记里的 [v1] (src: raw#1-4)", None),
+])
+def test_compact_consolidation_snapshot(before, after):
+    from personal_assistant.assistant.memory_lifecycle import compact_consolidation_snapshot
+
+    assert compact_consolidation_snapshot(before) == (before if after is None else after)
+
+
+async def test_consolidator_compacts_only_the_visible_payload(tmp_path):
+    from tests._fakes import ScriptedModelClient
+
+    memory = MemoryStore(tmp_path / "data")
+    path = memory.memory_dir / "trip.md"
+    header = "- [2026-05-30] [v3] (until: 2027-02-01) (supersedes: trip.md@v2) (src: raw#1-4,9)"
+    path.write_text(f"# 旅行\n{header} 去杭州\n- (turn#1) 在途内容\n" + "行" * 6000 + "隐藏尾部")
+    raw = memory.read_topic_snapshots()
+    assert raw.endswith("…（已截断）") and header in raw and "在途内容" not in raw
+    before = path.read_bytes()
+    state = await StateStore.open(tmp_path / "state.db")
+    try:
+        await state.append_turn("s", "正文 (src: raw#33) [v4]", "收到")
+        model = ScriptedModelClient(['{"memories":[]}'])
+        runner = MemoryConsolidator(state, memory, model, policy=ConsolidationPolicy(
+            max_unconsolidated_messages=2, keep_recent_messages=0, min_batch_messages=2))
+        await runner.consolidate_once("s", today=date(2026, 6, 1))
+        msg = model.contexts[0].messages[0].content
+        assert raw.replace(header, "- [2026-05-30] (until: 2027-02-01)") in msg
+        assert "正文 (src: raw#33) [v4]" in msg and "隐藏尾部" not in msg and "在途内容" not in msg
+        assert path.read_bytes() == before and memory.read_topic_snapshots() == raw
+    finally:
+        await state.close()
 
 
 # 测试 CONSOLIDATION_SYSTEM_PROMPT 正式声明 op=merge 且沉淀器端到端无损合并互补维度，不覆盖也不触发 archive
