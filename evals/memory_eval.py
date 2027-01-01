@@ -28,6 +28,9 @@ from personal_assistant.assistant.common import parse_json_object
 from personal_assistant.assistant.compactor import CompactionPolicy
 from personal_assistant.assistant.consolidator import ConsolidationPolicy
 from personal_assistant.shared.primitives import today_shanghai
+from evals.longmemeval import (
+    FINGERPRINT as LME_FINGERPRINT, TASKS as LME_TASKS, VERSION as LME_VERSION, grade as grade_lme,
+)
 from evals.common import current_git_commit, parse_optional_date, resolve_eval_tools_config
 
 ProgressCallback = Callable[[int, int, dict[str, object]], None]
@@ -204,13 +207,16 @@ async def judge_answer_async(
         raw_content = msg.text
         try:
             parsed = parse_json_object(raw_content)
-            correct = bool(parsed.get("correct"))
+            correct = parsed.get("correct")
+            if not isinstance(correct, bool):
+                raise ValueError("Judge 的 correct 必须为布尔值")
             reason = str(parsed.get("reason") or "").strip() or "LLM judge verdict"
             return {"mode": "llm_judge", "correct": correct, "reason": reason}
         except (ValueError, json.JSONDecodeError) as error:
             return {
                 "mode": "llm_judge",
                 "correct": False,
+                "parse_error": True,
                 "reason": f"Judge 输出解析失败：{error} ({raw_content[:120]})",
             }
 
@@ -268,7 +274,39 @@ def _contains_keyword(text: str, keyword: str) -> bool:
         else:
             boundary = "[A-Za-z0-9]"
         return bool(re.search(rf"(?<!{boundary}){re.escape(keyword)}(?!{boundary})", text, re.IGNORECASE))
-    return keyword.lower() in text.lower()
+    # “3点”和“13 点”规范化后仍是不同答案，金额、日期和编号同理。
+    left = r"(?<!\d)" if keyword[0].isdecimal() else ""
+    right = r"(?!\d)" if keyword[-1].isdecimal() else ""
+    return re.search(left + re.escape(keyword) + right, text, re.IGNORECASE) is not None
+
+
+# 仅消除格式差异，不能把 1 200、12,00 或更长数字的后半截错当成正确答案。
+def normalize_answer(text: str) -> str:
+    clean = re.sub(r"(?<!\d)(?<!\d,)\d{1,3}(?:,\d{3})+(?!\d|,\d)",
+                   lambda m: m[0].replace(",", ""), text)
+    return re.sub(r"(?<=\d)[ \t]+(?=[年月日点])|(?<=[年月])[ \t]+(?=\d)", "", clean)
+
+
+# 实时测评和离线重评共用词面断言。文件断言独立检查原文，不对数据库值清洗。
+def answer_failures(step: dict[str, object], reply: str) -> list[str]:
+    clean = normalize_answer(reply)
+    reasons: list[str] = []
+    for kw in step.get("must_include") or []:
+        token = str(kw)
+        if not _contains_keyword(clean, normalize_answer(token)):
+            reasons.append(f"must_include 缺失：{token!r}")
+
+    must_include_any = step.get("must_include_any")
+    if isinstance(must_include_any, list) and must_include_any:
+        if not any(_contains_keyword(clean, normalize_answer(str(kw))) for kw in must_include_any):
+            reasons.append(f"must_include_any 未命中任何词：{must_include_any}")
+
+    for bad in step.get("must_not_include") or []:
+        token = str(bad)
+        if _contains_keyword(clean, normalize_answer(token)):
+            reasons.append(f"must_not_include 违规出现：{token!r}")
+
+    return reasons
 
 
 # 异步校验单步 ask 的回复内容、工具调用、磁盘记忆文件、缓存命中阈值与可选 Judge 评判
@@ -277,6 +315,7 @@ async def _check_ask_assertions(
     step: dict[str, object],
     result: dict[str, object],
     *,
+    lme_task: str | None = None,
     judge_llm: ModelInvoker | None = None,
 ) -> tuple[list[str], dict[str, object] | None]:
     reasons: list[str] = []
@@ -288,20 +327,7 @@ async def _check_ask_assertions(
         if not any(str(t) in called_tools for t in expect_tools_any):
             reasons.append(f"expect_tools_any 未命中：期望其一 {expect_tools_any}，实际 {called_tools}")
 
-    for kw in step.get("must_include") or []:
-        token = str(kw)
-        if not _contains_keyword(reply, token):
-            reasons.append(f"must_include 缺失：{token!r}")
-
-    must_include_any = step.get("must_include_any")
-    if isinstance(must_include_any, list) and must_include_any:
-        if not any(_contains_keyword(reply, str(kw)) for kw in must_include_any):
-            reasons.append(f"must_include_any 未命中任何词：{must_include_any}")
-
-    for bad in step.get("must_not_include") or []:
-        token = str(bad)
-        if _contains_keyword(reply, token):
-            reasons.append(f"must_not_include 违规出现：{token!r}")
+    reasons.extend(answer_failures(step, reply))
 
     for fc in step.get("file_checks") or []:
         if not isinstance(fc, dict):
@@ -341,13 +367,15 @@ async def _check_ask_assertions(
     expected_answer = str(step.get("expected_answer") or "").strip()
     if expected_answer:
         is_abstention = bool(step.get("is_abstention", False))
-        judge_detail = await judge_answer_async(
-            judge_llm,
-            str(step.get("message") or ""),
-            expected_answer,
-            reply,
-            is_abstention=is_abstention,
-        )
+        question = str(step.get("message") or "")
+        if lme_task and judge_llm is not None and not isinstance(judge_llm, NoopModelClient):
+            judge_detail = await grade_lme(
+                judge_llm, lme_task, question, expected_answer, reply, is_abstention
+            )
+        else:
+            judge_detail = await judge_answer_async(
+                judge_llm, question, expected_answer, reply, is_abstention=is_abstention
+            )
         if not judge_detail["correct"]:
             reasons.append(f"judge 判定未通过（{judge_detail['mode']}）：{judge_detail['reason']}")
 
@@ -382,6 +410,7 @@ async def _execute_steps(
     clock_day: list[date | None],
     current_today: Callable[[], date],
     *,
+    lme_task: str | None = None,
     judge_llm: ModelInvoker | None = None,
 ) -> tuple[list[dict[str, object]], list[str]]:
     step_logs: list[dict[str, object]] = []
@@ -415,6 +444,7 @@ async def _execute_steps(
                     "action": "seed_history",
                     "chat_id": chat_id,
                     "seeded_messages": seeded,
+                    "seed_day": seed_day.isoformat() if seed_day else None,
                 }
             )
         elif action == "chat":
@@ -439,6 +469,9 @@ async def _execute_steps(
             finally:
                 app.consolidator.llm = orig_cons_llm
             await app.reset_session_prompt(chat_id)
+            expected_count = raw_step.get("expected_messages")
+            if isinstance(expected_count, int) and (c_res is None or c_res.consolidated_messages != expected_count):
+                raise ValueError(f"step#{idx} 未完整整理本段公开历史，期望 {expected_count} 条")
             if c_res is None:
                 reasons.append(f"step#{idx} consolidate 未触发（请检查消息数与 policy 阈值）")
             step_logs.append(
@@ -501,7 +534,7 @@ async def _execute_steps(
         elif action == "ask":
             res = await app.chat(str(raw_step.get("message") or ""), chat_id=chat_id)
             step_reasons, judge_detail = await _check_ask_assertions(
-                app, raw_step, res, judge_llm=judge_llm
+                app, raw_step, res, lme_task=lme_task, judge_llm=judge_llm
             )
             reasons.extend(f"step#{idx} {r}" for r in step_reasons)
             entry: dict[str, object] = {
@@ -579,7 +612,8 @@ async def _run_eval_session(
                     today=parse_optional_date(seed.get("today")),
                 )
         step_logs, reasons = await _execute_steps(
-            app, steps, clock_day, current_today, judge_llm=judge_llm
+            app, steps, clock_day, current_today, judge_llm=judge_llm,
+            lme_task=str(spec["question_type"]) if spec.get("source") == "longmemeval" else None,
         )
         records = list(app.cache_monitor.records)
         cache_summary = app.cache_monitor.summary()
@@ -625,6 +659,8 @@ async def _build_shared_setup(
     summary: dict[str, object] = {
         "shared_group": group_id,
         "steps_executed": len(step_logs),
+        "consolidated_messages": sum(int((s.get("result") or {}).get("consolidated_messages", 0))
+                                     for s in step_logs if s["action"] == "consolidate"),
         "errors": reasons,
         "latency_ms": elapsed_ms,
         "cache": cache_summary,
@@ -780,6 +816,18 @@ async def _evaluate_memory_async(
     if isinstance(workers, bool) or not isinstance(workers, int) or workers < 1:
         raise ValueError("workers 必须为 >= 1 的整数。")
 
+    # 旧转换仅给整理步骤设置日期。拒绝直接重跑，避免把当前日或上一段日期写入历史库。
+    sources = {s.get("source") for s in scenarios}
+    for sc in scenarios:
+        if sc.get("source") not in {"longmemeval", "locomo"}:
+            continue
+        setup = sc.get("shared_setup") or {}
+        for step in (*setup.get("steps", []), *sc["steps"]):
+            if step.get("action") == "seed_history" and not step.get("today"):
+                raise ValueError("公开场景缺少历史日期，请从原始数据重新转换。旧报告仍可离线重评。")
+        if sc.get("source") == "longmemeval" and sc.get("question_type") not in LME_TASKS:
+            raise ValueError("未知 LongMemEval 原始题型")
+
     cfg_path, project_root, loaded_cfg, owns_cfg = resolve_eval_tools_config(
         config_path, tools_config
     )
@@ -898,6 +946,10 @@ async def _evaluate_memory_async(
         "prompt_version": JUDGE_PROMPT_VERSION if use_judge else None,
         "prompt_sha256": JUDGE_PROMPT_SHA256 if use_judge else None,
     }
+    if use_judge and "longmemeval" in sources:
+        judge_meta.update(prompt_version=LME_VERSION, prompt_sha256=LME_FINGERPRINT)
+        if len(sources) > 1:
+            judge_meta.update(other_prompt_version=JUDGE_PROMPT_VERSION, other_prompt_sha256=JUDGE_PROMPT_SHA256)
     summary = _aggregate_scenario_records(per_scenario)
     summary["mean_latency_ms"] = round(mean(latencies), 3) if latencies else 0.0
     summary["by_category"] = {
@@ -906,6 +958,7 @@ async def _evaluate_memory_async(
     summary["cache"] = summarize_records(all_cache_records)
     report: dict[str, object] = {
         "mode": "memory",
+        "model": getattr(llm, "model", None) or type(llm).__name__,
         "git_commit": git_commit or current_git_commit(),
         "timestamp": datetime.now(UTC).isoformat(),
         "judge": judge_meta,

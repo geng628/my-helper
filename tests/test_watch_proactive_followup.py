@@ -450,7 +450,7 @@ async def test_watchman_prompts_and_deterministic_audit_trail_in_day_log(tmp_pat
     env_text = format_user_envelope(
         "今天 Python 异步怎么写？",
         today=date(2026, 12, 9),
-        watch_notes_pointer="- [2026-12-09] 教务系统开放选课",
+        watch_notes_pointer="- [2026-12-09] 社区活动开放报名",
     )
     assert "不是本轮对话的议程" in env_text
     assert "先直接回应用户当前消息" in env_text

@@ -117,6 +117,13 @@ def stratified_sample(
     return selected
 
 
+# 每段公开会话只安排一次整理，批容量需覆盖整段。只更改评测输入，不改助手默认策略。
+def _session_policy(steps: list[dict[str, object]]) -> dict[str, int]:
+    longest = max((len(s["messages"]) for s in steps if s["action"] == "seed_history"), default=0)
+    return {"max_unconsolidated_messages": 1, "keep_recent_messages": 0,
+            "min_batch_messages": 1, "max_batch_messages": max(24, longest)}
+
+
 # 将单条 LongMemEval 样本转换为 memory_eval 可直接运行的端到端多轮场景
 def convert_longmemeval_item(item: dict[str, object]) -> dict[str, object]:
     qid = str(item.get("question_id") or "").strip()
@@ -125,7 +132,7 @@ def convert_longmemeval_item(item: dict[str, object]) -> dict[str, object]:
     if not qid or not question or not answer:
         raise ValueError(f"LongMemEval 样本缺少必要字段：{qid!r}")
 
-    is_abstention = qid.endswith("_abs")
+    is_abstention = "_abs" in qid
     qtype = str(item.get("question_type") or "unknown").strip()
     category = "abstention" if is_abstention else qtype
     question_dt = parse_longmemeval_datetime(str(item.get("question_date") or ""))
@@ -158,8 +165,9 @@ def convert_longmemeval_item(item: dict[str, object]) -> dict[str, object]:
             continue
         chat_id = f"lme-s{order_idx}"
         day_iso = sess_dt.date().isoformat()
-        steps.append({"action": "seed_history", "chat_id": chat_id, "messages": clean_msgs})
-        steps.append({"action": "consolidate", "chat_id": chat_id, "today": day_iso})
+        steps.append({"action": "seed_history", "chat_id": chat_id, "today": day_iso, "messages": clean_msgs})
+        steps.append({"action": "consolidate", "chat_id": chat_id, "today": day_iso,
+                      "expected_messages": len(clean_msgs)})
 
     steps.append(
         {
@@ -167,7 +175,6 @@ def convert_longmemeval_item(item: dict[str, object]) -> dict[str, object]:
             "chat_id": "eval-query",
             "today": question_dt.date().isoformat(),
             "message": question,
-            "expect_tools_any": ["search_markdown", "read_markdown", "list_files"],
             "expected_answer": answer,
             "is_abstention": is_abstention,
         }
@@ -176,14 +183,12 @@ def convert_longmemeval_item(item: dict[str, object]) -> dict[str, object]:
     return {
         "id": f"lme-{qid}",
         "source": "longmemeval",
+        "question_id": qid,
+        "answer_session_ids": item.get("answer_session_ids", []),
         "category": category,
         "question_type": qtype,
         "description": f"LongMemEval ({category}): {question[:80]}",
-        "policy": {
-            "max_unconsolidated_messages": 1,
-            "keep_recent_messages": 0,
-            "min_batch_messages": 1,
-        },
+        "policy": _session_policy(steps),
         "steps": steps,
     }
 
@@ -352,18 +357,15 @@ def convert_locomo_for_memory(
             if not msgs:
                 continue
             chat_id = f"locomo-s{sess_num}"
-            session_steps.append({"action": "seed_history", "chat_id": chat_id, "messages": msgs})
-            session_steps.append({"action": "consolidate", "chat_id": chat_id, "today": day_iso})
+            session_steps.append({"action": "seed_history", "chat_id": chat_id, "today": day_iso, "messages": msgs})
+            session_steps.append({"action": "consolidate", "chat_id": chat_id, "today": day_iso,
+                                  "expected_messages": len(msgs)})
 
         if not session_steps:
             continue
         eval_day = (last_day or date(2023, 6, 1)).isoformat()
         group_id = f"locomo-{sample_id}"
-        shared_policy: dict[str, object] = {
-            "max_unconsolidated_messages": 1,
-            "keep_recent_messages": 0,
-            "min_batch_messages": 1,
-        }
+        shared_policy = _session_policy(session_steps)
         shared_setup: dict[str, object] = {
             "record_type": "shared_setup",
             "shared_group": group_id,
@@ -402,6 +404,7 @@ def convert_locomo_for_memory(
                 {
                     "id": f"locomo-{sample_id}-q{qa_idx:03d}",
                     "source": "locomo",
+                    "evidence": evidence_ids,
                     "shared_group": group_id,
                     "shared_setup": shared_setup,
                     "category": category,
@@ -413,7 +416,6 @@ def convert_locomo_for_memory(
                             "chat_id": "eval-query",
                             "today": eval_day,
                             "message": question,
-                            "expect_tools_any": ["search_markdown", "read_markdown", "list_files"],
                             "expected_answer": expected_answer,
                             "is_abstention": is_abs,
                         },
@@ -484,6 +486,7 @@ def prepare_public_datasets(
     *,
     dataset: str = "all",
     longmemeval_limit: int = 35,
+    longmemeval_split: str = "oracle",
     locomo_search_limit: int = 200,
     locomo_memory_limit: int = 25,
     locomo_max_sessions: int = 0,
@@ -497,15 +500,21 @@ def prepare_public_datasets(
     result: dict[str, dict[str, object]] = {}
 
     if dataset in {"longmemeval", "all"}:
-        raw_lme = download_dataset(
-            LONGMEMEVAL_ORACLE_URL, raw_dir / "longmemeval_oracle.json", force=force
-        )
+        if longmemeval_split not in ("oracle", "s", "m"):
+            raise ValueError("LongMemEval 版本必须为 oracle、s 或 m")
+        stem = "longmemeval_oracle" if longmemeval_split == "oracle" else f"longmemeval_{longmemeval_split}_cleaned"
+        url = LONGMEMEVAL_ORACLE_URL.rsplit("/", 1)[0] + f"/{stem}.json"
+        raw_lme = download_dataset(url, raw_dir / f"{stem}.json", force=force)
         raw_items = json.loads(raw_lme.read_text(encoding="utf-8"))
         limit = None if longmemeval_limit == 0 else longmemeval_limit
         scenarios = convert_longmemeval_dataset(raw_items, limit=limit, seed=seed)
-        lme_out = resolved_out / "longmemeval_scenarios.jsonl"
+        for scenario in scenarios:
+            scenario["split"] = longmemeval_split
+        prefix = "longmemeval" if longmemeval_split == "oracle" else stem
+        lme_out = resolved_out / f"{prefix}_scenarios.jsonl"
         write_jsonl(lme_out, scenarios)
         result["longmemeval"] = {
+            "split": longmemeval_split,
             "source_total": len(raw_items),
             "exported": len(scenarios),
             "path": str(lme_out),

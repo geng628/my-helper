@@ -28,7 +28,7 @@
 {"id":"temp-active-resume-prep","category":"temporal","query":"简历项目架构图与公开评测基线汇报材料","today":"2026-11-20","answerable":true,"expected_sources":[{"path":"data/memory/schedule.md","quote":"准备简历项目架构图与公开评测基线汇报材料"}],"expected_tools":["search_markdown"]}
 {"id":"temp-active-compliance","category":"temporal","query":"年度安全合规自查问卷","today":"2026-11-20","answerable":true,"expected_sources":[{"path":"data/memory/schedule.md","quote":"完成年度安全合规自查问卷填写"}],"expected_tools":["search_markdown"]}
 {"id":"temp-expired-migration-review","category":"temporal","query":"旧版单机部署迁移评审会","today":"2026-11-20","answerable":false,"expected_sources":[],"expected_tools":["search_markdown"]}
-{"id":"temp-expired-campus-booth","category":"temporal","query":"秋季校园宣讲会技术摊位值班","today":"2026-11-20","answerable":false,"expected_sources":[],"expected_tools":["search_markdown"]}
+{"id":"temp-expired-expo-booth","category":"temporal","query":"秋季行业博览会技术摊位值班","today":"2026-11-20","answerable":false,"expected_sources":[],"expected_tools":["search_markdown"]}
 {"id":"temp-expired-october-audit","category":"temporal","query":"十月月度云资源成本审计表","today":"2026-11-20","answerable":false,"expected_sources":[],"expected_tools":["search_markdown"]}
 {"id":"neg-ood-quantum","category":"negative","query":"量子纠错码的表面码阈值是多少","answerable":false,"expected_sources":[],"expected_tools":["search_markdown"]}
 {"id":"neg-ood-mars","category":"negative","query":"火星殖民基地液氧燃料推进剂预算","answerable":false,"expected_sources":[],"expected_tools":["search_markdown"]}

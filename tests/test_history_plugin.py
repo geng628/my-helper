@@ -490,7 +490,7 @@ async def test_history_single_topic_two_thirds_recall_score_nonzero_and_negative
                 await state.append_message(
                     "be-topic",
                     "assistant",
-                    "I recommend NodeSchool, Udacity, and Coursera for back-end learning.",
+                    "I recommend NodeGuide, Udacity, and Coursera for back-end learning.",
                 )
                 continue
             await state.append_message(
@@ -513,7 +513,7 @@ async def test_history_single_topic_two_thirds_recall_score_nonzero_and_negative
 
     # msg #8（Ruby, Python, PHP）仅命中 back + end（2/3 = 0.67 覆盖率且 IDF<=0），与 msg #10 均须召回
     both_recalled = await execute_search_chat_history(db_path, "recommend back-end", limit=5)
-    assert "NodeSchool" in both_recalled
+    assert "NodeGuide" in both_recalled
     assert "Ruby, Python, or PHP" in both_recalled
 
     # 验证直接调用 _HistoryFTSIndex.search() 在 IDF<=0 时分数 > 0.0 且高覆盖命中严格排在低覆盖前
