@@ -5,6 +5,7 @@
 ## 一、主干基线与入口索引
 
 - 暂存事实仅同轮可读，重启补写须确认正式条目后才清待办（#227）。
+- 记忆修改有歧义时跳过并审计（#237）。
 
 - **当前主线**：[使用与架构入口](../README.md)（#247）。异步事件循环与会话队列（[ADR 0003](decisions/0003-single-thread-async-event-driven-architecture.md)）、容器沙箱（[ADR 0004](decisions/0004-single-mode-sandbox-shell.md)）、回合轨迹与用量账本（#192）、主动值班（#195）、Web 工作台（[ADR 0005](decisions/0005-zero-build-modular-web-ui.md)）。
 - **核心文档**：[AGENTS.md](../AGENTS.md)（`<= 5 KB`）｜[non-goals.md](non-goals.md)（`<= 3 KB`）｜[architecture.md](architecture.md)（`<= 12 KB`）｜[ADR 目录](decisions/README.md)（[0001](decisions/0001-docker-sandbox-full-shell.md)–[0006](decisions/0006-feishu-long-connection-channel.md)）
@@ -16,7 +17,7 @@
 
 | 维度 | 口径与规模 | 实测结果 |
 | --- | --- | --- |
-| 全量测试与门禁 | 单遍 `pytest-cov`（含 4 条 Playwright E2E + Node ESM 单测）+ `check.py` | **`737 passed`**、语句覆盖率 **`91.54%`**（门禁 `>= 85%`）、体检 **13/13 全绿**（4 树注释 0 缺失、0 `type: ignore`、棘轮 `7`、0 断链） |
+| 全量测试与门禁 | 单遍 `pytest-cov`（含 4 条 Playwright E2E + Node ESM 单测）+ `check.py` | **`765 passed`**、语句覆盖率 **`91.54–91.55%`**（门禁 `>= 85%`）、体检 **13/13 全绿**（4 树注释 0 缺失、0 `type: ignore`、棘轮 `7`、0 断链） |
 | Harness 护栏离线评测 | `evals --mode harness --offline --fail-under 1.0`（4 类×4 题 = 16 场景） | 总通过率 **`100.0%`**（`16/16`：防注入/SSRF、权限/Inode 隔离、折叠/降级/KV 冻结、自愈/取消/脱敏各 `4/4`） |
 | 主动值班离线评测 | `evals --mode proactive --offline`（18 题：9 主动召回 + 9 克制与安全） | 总通过率 **`100.0%`**（`18/18`，召回 `100%`、克制与防注入 `100%`） |
 | 检索准确率与扩展消融 | 仓内 40 题 / `LoCoMo` 200 题 / `100~5000` 篇高干扰双语（`avg_df~19%`） | 仓内 `fts5` **`95.0%`**（负例 `100%`）；`LoCoMo` **`60.5%`**（Recall **`73.8%`**，MRR `0.690`，单跳/时序 **`94%`**，较 `linear` **`+32.0pp`**）；5,000 篇 Top-5 **`100%`** vs `10%`（P95 **`450.6ms`**，**1.83×**） |

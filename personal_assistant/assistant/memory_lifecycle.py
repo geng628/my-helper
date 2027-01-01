@@ -179,16 +179,23 @@ def _is_inflight_turn_line(line: str) -> bool:
     return "(turn#" in line.lower()
 
 
-# 按关键词定位主题文件中匹配的已提交列表条目行号（跳过在途未提交的 turn# 暂存行）
-def _find_matching_indices(lines: list[str], old_key: str) -> list[int]:
+# 正文相等优先，重复的完整正文仍要交给调用方判为歧义。
+def _find_matching_indices(lines: list[str], old_key: str, *, today: date | None = None) -> list[int]:
     if not old_key or _is_inflight_turn_line(old_key):
         return []
     lowered = old_key.lower()
-    return [
-        idx
-        for idx, line in enumerate(lines)
-        if line.lstrip().startswith("- ") and not _is_inflight_turn_line(line) and lowered in line.lower()
-    ]
+    exact, partial = [], []
+    for idx, line in enumerate(lines):
+        if not line.lstrip().startswith("- ") or _is_inflight_turn_line(line) or is_line_expired(line, today):
+            continue
+        body = clean_memory_body(line).lower()
+        if tag := MSG_TAG_PATTERN.match(body):
+            body = body[tag.end():].lstrip()
+        if not VERSION_PATTERN.search(ECHOED_PREFIX_PATTERN.match(line.lstrip())[0]):
+            body = _TRAILING_UNTIL_PATTERN.sub("", body).rstrip()
+        if lowered in body:
+            (exact if body == lowered else partial).append(idx)
+    return exact or partial
 
 
 # 判断操作关键词是否命中尚未提交的 (turn#...) 暂存行，避免后台沉淀误改或触发回退新增
@@ -365,6 +372,18 @@ def apply_topic_operations(
         op = str(op_entry.get("op") or "add").strip().lower()
         until_day = parse_iso_date(op_entry.get("until"))
 
+        # 每项都用本批最新的行重算目标，歧义不能走零命中的新增分支，也不能中断整批。
+        if op in {"merge", "replace", "remove"}:
+            fallback = op_entry.get("text") if op == "remove" else ""
+            raw_key = str(op_entry.get("old") or fallback or "")
+            old_key = clean_memory_body(raw_key)
+            matched_indices = _find_matching_indices(lines, old_key, today=ref_day)
+            if len(matched_indices) > 1 or (not matched_indices and op != "merge"):
+                reason = "歧义" if matched_indices else "未命中"
+                audit_fn(action=f"skip_{op}", actor="consolidator", target=rel_path,
+                         old_value=raw_key, new_value=f"{reason}，跳过本项（匹配 {len(matched_indices)} 条）")
+                continue
+
         if op == "add":
             body = clean_memory_body(str(op_entry.get("text") or op_entry.get("new") or ""))
             if not body or _is_inflight_turn_line(body):
@@ -380,13 +399,11 @@ def apply_topic_operations(
             changed = True
 
         elif op == "merge":
-            old_key = clean_memory_body(str(op_entry.get("old") or ""))
             addition = clean_memory_body(str(op_entry.get("text") or op_entry.get("new") or ""))
             if not addition or _is_inflight_turn_line(addition):
                 continue
             if until_day is not None and until_day < ref_day:
                 continue
-            matched_indices = _find_matching_indices(lines, old_key)
             if matched_indices:
                 idx = matched_indices[0]
                 existing_line = lines[idx]
@@ -418,14 +435,10 @@ def apply_topic_operations(
                 changed = True
 
         elif op == "replace":
-            old_key = clean_memory_body(str(op_entry.get("old") or ""))
             new_body = clean_memory_body(str(op_entry.get("new") or op_entry.get("text") or ""))
             if not new_body or _is_inflight_turn_line(new_body):
                 continue
-            if until_day is not None and until_day < ref_day:
-                continue
-            matched_indices = _find_matching_indices(lines, old_key)
-            if matched_indices:
+            if until_day is None or until_day >= ref_day:
                 first_idx = matched_indices[0]
                 old_env = parse_memory_bullet(lines[first_idx])
                 old_ver = old_env.version if old_env else 1
@@ -440,38 +453,17 @@ def apply_topic_operations(
                     source_raw_ids=raw_ids,
                 )
                 to_ver = f"{slug}.md@v{new_ver}"
-                for idx in matched_indices:
-                    line_env = parse_memory_bullet(lines[idx])
-                    from_ver = f"{slug}.md@v{line_env.version if line_env else 1}"
-                    removed_log.append(lines[idx])
-                    superseded_records.append((from_ver, lines[idx], to_ver))
+                removed_log.append(lines[first_idx])
+                superseded_records.append((sup_ref, lines[first_idx], to_ver))
                 lines[first_idx] = formatted
-                for idx in reversed(matched_indices[1:]):
-                    lines.pop(idx)
-                added_log.append(new_body)
-                changed = True
-            elif _targets_inflight_turn(lines, old_key):
-                continue
-            elif not any(
-                not _is_inflight_turn_line(existing_line) and new_body in existing_line
-                for existing_line in lines
-            ):
-                lines.append(
-                    format_memory_bullet(
-                        new_body, ref_day, until_day, version=1, source_raw_ids=raw_ids
-                    )
-                )
                 added_log.append(new_body)
                 changed = True
 
         elif op == "remove":
-            old_key = clean_memory_body(str(op_entry.get("old") or op_entry.get("text") or ""))
-            matched_set = set(_find_matching_indices(lines, old_key))
-            if not matched_set:
-                continue
+            target_idx = matched_indices[0]
             kept: list[str] = []
             for idx, line in enumerate(lines):
-                if idx in matched_set:
+                if idx == target_idx:
                     line_env = parse_memory_bullet(line)
                     from_ver = f"{slug}.md@v{line_env.version if line_env else 1}"
                     removed_log.append(line)
