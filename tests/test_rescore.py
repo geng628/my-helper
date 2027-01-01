@@ -259,3 +259,29 @@ def test_no_unbound_label_or_invalid_judge(tmp_path):
     labels.write_text(json.dumps({"question_id":"2","hypothesis":"a","autoeval_label":{"label":True,"model":"fixed"}}))
     with pytest.raises(ValueError):
         rescore(cases, report, lme_labels=labels)
+
+
+@pytest.mark.parametrize(("reply", "key"), [
+    ("下午 13 点", "3点"), ("2026 年 11 月 25 日", "1月25日"),
+    ("112,000元", "12000元"), ("编码 73101", "编码 7310"),
+])
+def test_mixed_numeric_keys_do_not_match_parts_of_longer_numbers(reply, key):
+    from evals.memory_eval import answer_failures
+    assert answer_failures({"must_include": [key]}, reply)
+    assert not answer_failures({"must_not_include": [key]}, reply)
+
+
+def test_invalid_judge_does_not_erase_observed_tool_or_file_checks(tmp_path):
+    spec = case(expected_answer="sample", expect_tools_any=["read"], file_checks=[{"path": "memory"}])
+    record = result(judge=False, why=["judge 判定未通过", "expect_tools_any 未命中"])
+    record["steps"][0]["judge"]["parse_error"] = True
+    s = replay(tmp_path, [spec], [record])["summary"]
+    assert s["answer"]["scored"] == 0
+    assert s["tools"]["scored"] == 1 and s["tools"]["passed"] == 0
+    assert s["files"]["scored"] == s["files"]["passed"] == 1
+
+
+def test_missing_shared_group_cannot_be_inferred_from_input(tmp_path):
+    spec = dict(case(must_include=["yes"]), shared_group="A", shared_setup={"steps":[{"action":"seed_history"}]})
+    with pytest.raises(ValueError, match="共享组"):
+        replay(tmp_path, [spec], [result()])

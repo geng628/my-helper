@@ -104,7 +104,7 @@ def _score(
                                files=None, tools=None, locomo_qa=None, lme_label=None, asks=[])
     if not record:
         return row
-    if record.get("category", category) != category or record.get("shared_group", group) != group:
+    if record.get("category", category) != category or record.get("shared_group") != group:
         raise ValueError(f"{ident} 的题型或共享组不匹配")
     if not isinstance(record.get("passed"), bool) or not isinstance(record.get("steps"), list):
         raise ValueError(f"{ident} 缺少有效结果")
@@ -146,7 +146,7 @@ def _score(
                                 tools=tool_ok, files=file_ok))
         if not text.strip():
             row["status"] = "empty_reply"
-            return row
+            continue
         if spec.get("source") == "locomo" and locomo_f1:
             row["locomo_qa"] = locomo_score(category, text, step["expected_answer"])
         if spec.get("source") == "longmemeval":
@@ -166,11 +166,16 @@ def _score(
         ("files", lambda s: bool(s.get("file_checks"))),
     ):
         values = [a[field] for a in row["asks"] if applicable(expected[a["step"]])]
+        if field == "answer" and row["status"] == "empty_reply":
+            continue
         if values:
             if None in values:
-                row["status"] = "insufficient_record"
-                return row
-            row[field] = all(values)
+                if row["status"] == "answered":
+                    row["status"] = "insufficient_record"
+            else:
+                row[field] = all(values)
+    if row["status"] != "answered":
+        return row
 
     # 除已重算的词面约束外，原文件、工具、运行与缓存失败都必须保留。
     other = any(not (m := _LEXICAL.match(r)) or int(m[1]) not in lexical_steps for r in reasons)

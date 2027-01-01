@@ -271,7 +271,10 @@ def _contains_keyword(text: str, keyword: str) -> bool:
         else:
             boundary = "[A-Za-z0-9]"
         return bool(re.search(rf"(?<!{boundary}){re.escape(keyword)}(?!{boundary})", text, re.IGNORECASE))
-    return keyword.lower() in text.lower()
+    # “3点”和“13 点”规范化后仍是不同答案，金额、日期和编号同理。
+    left = r"(?<!\d)" if keyword[0].isdecimal() else ""
+    right = r"(?!\d)" if keyword[-1].isdecimal() else ""
+    return re.search(left + re.escape(keyword) + right, text, re.IGNORECASE) is not None
 
 
 # 仅消除格式差异，不能把 1 200、12,00 或更长数字的后半截错当成正确答案。
