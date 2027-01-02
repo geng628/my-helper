@@ -203,11 +203,13 @@ class MemoryConsolidator:
             for op in entry["operations"]:
                 if not isinstance(op, dict):
                     continue
-                if str(op.get("op", "")).strip().lower() == "remove" and self.memory.is_forget_request(last):
-                    op["op"] = "forget"
+                op_name = str(op.get("op") or "").strip().lower()
+                if op_name == "remove" and self.memory.is_forget_request(last):
+                    op_name = "forget"
                     op["evidence"] = last
-                if op.get("op") != "forget":
+                if op_name != "forget":
                     continue
+                op["op"] = "forget"
                 old = op.get("old")
                 if not last or op.get("evidence") != last or not isinstance(old, str):
                     raise ValueError("遗忘需要最新用户明确要求的完整原话")
@@ -289,7 +291,10 @@ class MemoryConsolidator:
             raw_ops = entry.get("operations")
             if not isinstance(raw_ops, list):
                 continue
-            ops = [op for op in raw_ops if isinstance(op, dict) and op.get("op") != "forget"]
+            ops = [
+                op for op in raw_ops
+                if isinstance(op, dict) and str(op.get("op") or "").strip().lower() != "forget"
+            ]
             if not ops:
                 continue
             try:

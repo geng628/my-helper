@@ -180,6 +180,18 @@ def _is_inflight_turn_line(line: str) -> bool:
     return "(turn#" in line.lower()
 
 
+# 提取记忆列表行的纯正文，统一剥离元数据前缀、行首 (msg#...) 及无版本号历史行尾部 until 标签
+def extract_memory_body(line: str) -> str:
+    body = clean_memory_body(line)
+    if tag := MSG_TAG_PATTERN.match(body):
+        body = body[tag.end():].lstrip()
+    prefix_match = ECHOED_PREFIX_PATTERN.match(line.lstrip())
+    prefix = prefix_match.group(0) if prefix_match else ""
+    if not VERSION_PATTERN.search(prefix):
+        body = _TRAILING_UNTIL_PATTERN.sub("", body).rstrip()
+    return body
+
+
 # 正文相等优先，重复的完整正文仍要交给调用方判为歧义。
 def _find_matching_indices(lines: list[str], old_key: str, *, today: date | None = None) -> list[int]:
     if not old_key or _is_inflight_turn_line(old_key):
@@ -189,11 +201,7 @@ def _find_matching_indices(lines: list[str], old_key: str, *, today: date | None
     for idx, line in enumerate(lines):
         if not line.lstrip().startswith("- ") or _is_inflight_turn_line(line) or is_line_expired(line, today):
             continue
-        body = clean_memory_body(line).lower()
-        if tag := MSG_TAG_PATTERN.match(body):
-            body = body[tag.end():].lstrip()
-        if not VERSION_PATTERN.search(ECHOED_PREFIX_PATTERN.match(line.lstrip())[0]):
-            body = _TRAILING_UNTIL_PATTERN.sub("", body).rstrip()
+        body = extract_memory_body(line).lower()
         if lowered in body:
             (exact if body == lowered else partial).append(idx)
     return exact or partial

@@ -22,7 +22,7 @@ from personal_assistant.shared.primitives import atomic_write_text, now_shanghai
 from personal_assistant.shared.files_policy import FilesPolicy, is_sensitive_segment
 from personal_assistant.assistant.linear_search import extract_linear_terms, score_markdown_file
 from personal_assistant.assistant.memory_lifecycle import (
-    RESERVED_MEMORY_TOPICS, apply_topic_operations, archive_expired_topics, parse_memory_bullet,
+    RESERVED_MEMORY_TOPICS, apply_topic_operations, archive_expired_topics, extract_memory_body,
     delete_rule_file, extract_rule_statement,
     prune_raw_facts_for_batch, read_topic_snapshots as _read_topic_snapshots, save_rule_file,
 )
@@ -261,9 +261,8 @@ class MemoryStore:
         matches = []
         lines = path.read_text(encoding="utf-8").splitlines() if path.is_file() else []
         for line in lines:
-            env = parse_memory_bullet(line)
-            if env and "(turn#" not in line.lower():
-                body = _FACT_TAG.sub("", line) if _FACT_TAG.match(line) else env.body
+            if line.lstrip().startswith("- ") and "(turn#" not in line.lower():
+                body = extract_memory_body(line)
                 authorized = body == old if exact else assignment.match(body) is not None
                 if authorized:
                     matches.append((line, body))

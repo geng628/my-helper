@@ -284,3 +284,65 @@ async def test_forget_regression_cases_without_inference(tmp_path, name, port, c
         assert not list(m.archive_dir.glob("*.md"))
     finally:
         await close_app(app)
+
+
+@pytest.mark.parametrize(("op", "quote"), [
+    ("FORGET", QUOTE),
+    (" Forget ", f"请忘掉{FACT}"),
+])
+async def test_forget_legacy_trailing_until_and_case_insensitive_op(tmp_path, op, quote):
+    m = MemoryStore(tmp_path)
+    path = m.memory_dir / "projects.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        f"# 项目\n- [2026-05-01] {FACT} (until: 2026-12-01)\n- [2026-05-01] [v1] {KEEP}\n",
+        encoding="utf-8",
+    )
+    async with await StateStore.open(tmp_path / "db") as st:
+        await st.append_turn("s", quote, "明白。")
+        result = await MemoryConsolidator(
+            st, m, ScriptedModelClient([plan(FACT, quote, op=op)])
+        ).consolidate_once("s", today=DAY, force=True)
+    assert result is not None and result.saved_files == ("data/memory/projects.md",)
+    assert FACT not in path.read_text(encoding="utf-8") and FACT not in m.read_topic_snapshots()
+    assert KEEP in m.read_topic_snapshots() and not list(m.archive_dir.glob("*.md"))
+    assert m.forgotten.mask(FACT) != FACT
+
+
+async def test_uppercase_forget_without_valid_evidence_is_rejected(tmp_path):
+    m = MemoryStore(tmp_path)
+    seed(m, FACT, KEEP)
+    path = m.memory_dir / "projects.md"
+    before = path.read_bytes()
+    async with await StateStore.open(tmp_path / "db") as st:
+        await st.append_turn("s", "你好", "你好。")
+        with pytest.raises(ValueError):
+            await MemoryConsolidator(
+                st, m, ScriptedModelClient([plan(FACT, QUOTE, op=" FORGET ")])
+            ).consolidate_once("s", today=DAY, force=True)
+        assert (await st.get_consolidation_cursor("s"))["consolidated_until_id"] == 0
+    assert path.read_bytes() == before and not m.forgotten.revision
+
+
+@pytest.mark.parametrize("copy_line", [
+    f"- [2026-05-01 12:00] (msg#7310) {FACT}",
+    f"- [2026-05-01] {FACT} (until: 2026-12-01)",
+])
+@pytest.mark.parametrize("quote", [QUOTE, f"请忘掉{FACT}"])
+async def test_forget_rejects_cross_format_duplicate_bodies(tmp_path, copy_line, quote):
+    m = MemoryStore(tmp_path)
+    path = m.memory_dir / "projects.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        f"# 项目\n{copy_line}\n- [2026-05-02] [v1] {FACT}\n- [2026-05-02] [v1] {KEEP}\n",
+        encoding="utf-8",
+    )
+    before = path.read_bytes()
+    async with await StateStore.open(tmp_path / "db") as st:
+        await st.append_turn("s", quote, "明白。")
+        with pytest.raises(ValueError):
+            await MemoryConsolidator(
+                st, m, ScriptedModelClient([plan(FACT, quote)])
+            ).consolidate_once("s", today=DAY, force=True)
+        assert (await st.get_consolidation_cursor("s"))["consolidated_until_id"] == 0
+    assert path.read_bytes() == before and not m.forgotten.revision
