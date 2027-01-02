@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
 
-from personal_assistant.shared.forgetting import ForgottenFacts
+from personal_assistant.shared.forgetting import REDACTED, ForgottenFacts
 from personal_assistant.shared.primitives import parse_iso_date, reject_symlink, today_shanghai
 from personal_assistant.shared.text_search import tokenize_text
 
@@ -22,6 +22,10 @@ ECHOED_PREFIX_PATTERN = re.compile(
     r"^(?:-\s+)?(?:\[\d{4}-\d{2}-\d{2}(?:\s+\d{2}:\d{2})?\]\s*|\[v\d+\]\s*|\(until:\s*\d{4}-\d{2}-\d{2}\)\s*|\(supersedes:\s*[^)]+\)\s*|\(src:\s*[^)]+\)\s*|-\s+)*"
 )
 RESERVED_MEMORY_TOPICS = frozenset({"memory", "audit", "rules", "archive"})
+CORE_MEMORY_PRIORITY_TOPICS: tuple[str, ...] = ("profile", "preferences", "persona", "user")
+_CORE_MEMORY_TRUNCATION_HINT = (
+    "（核心记忆视图已按长度或条数截断；完整细节请按需调用 search_markdown 或 read_markdown 查阅 data/memory/。）"
+)
 ARCHIVE_INDEX_PATH = "data/memory/archive"
 ARCHIVE_INDEX_LINE = (
     "- [历史归档与变更账本](data/memory/archive) — "
@@ -261,6 +265,100 @@ def _merge_memory_bullet(
         supersedes=merged_supersedes,
         source_raw_ids=merged_raw_ids,
     )
+
+
+# 计算核心记忆主题文件的选材排序键：高价值画像/偏好主题优先，其余主题按字典序跟进
+def _core_topic_sort_key(path: Path) -> tuple[int, int, str]:
+    stem = path.stem.lower()
+    if stem in CORE_MEMORY_PRIORITY_TOPICS:
+        return (0, CORE_MEMORY_PRIORITY_TOPICS.index(stem), path.name)
+    return (1, 0, path.name)
+
+
+# 读取限长核心记忆只读视图：按稳定高价值主题优先选材，排除索引/归档/规则/隐藏/裸备忘/暂存与带 until 的临时日程条目，复用 extract_memory_body 剥离日期元数据并过滤已遗忘条目
+def read_core_memory_view(
+    memory_dir: Path,
+    *,
+    today: date | None = None,
+    max_chars: int = 1800,
+    max_items_per_topic: int = 8,
+    forgotten: ForgottenFacts | None = None,
+) -> str:
+    if not memory_dir.is_dir() or max_chars <= 0 or max_items_per_topic <= 0:
+        return ""
+    ref_day = today or today_shanghai()
+    topics: list[tuple[str, list[str]]] = []
+    truncated = False
+    candidates = sorted(memory_dir.glob("*.md"), key=_core_topic_sort_key)
+    for path in candidates:
+        if (
+            path.name == "MEMORY.md"
+            or path.name.lower() == "facts.md"
+            or path.stem.lower() in RESERVED_MEMORY_TOPICS
+            or path.name.startswith(".")
+            or path.is_symlink()
+            or not path.is_file()
+        ):
+            continue
+        try:
+            raw_text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        items: list[str] = []
+        for raw_line in raw_text.splitlines():
+            stripped = raw_line.lstrip()
+            if not stripped.startswith("- "):
+                continue
+            if _is_inflight_turn_line(stripped) or extract_until_date(stripped) or is_line_expired(stripped, today=ref_day):
+                continue
+            body = extract_memory_body(stripped)
+            if not body:
+                continue
+            masked = forgotten.mask(body) if forgotten is not None else body
+            if not masked or not masked.replace(REDACTED, "").strip(" 。.；;，,：:！!？?"):
+                continue
+            items.append(f"- {masked}")
+        if not items:
+            continue
+        if len(items) > max_items_per_topic:
+            items = items[:max_items_per_topic]
+            truncated = True
+        topics.append((f"### data/memory/{path.name}", items))
+    if not topics:
+        return ""
+    full_text = "\n\n".join(f"{header}\n" + "\n".join(items) for header, items in topics)
+    if not truncated and len(full_text) <= max_chars:
+        return full_text
+    hint = _CORE_MEMORY_TRUNCATION_HINT
+    budget = max_chars - len(hint) - 1
+    if budget <= 0:
+        return hint[:max_chars]
+    sections: list[str] = []
+    used = 0
+    for header, items in topics:
+        sep = 2 if sections else 0
+        first_line = items[0]
+        min_block = f"{header}\n{first_line}"
+        if used + sep + len(min_block) > budget:
+            if not sections:
+                avail = budget - len(header) - 1
+                if avail > 1:
+                    sections.append(f"{header}\n{first_line[:avail - 1]}…")
+            break
+        chosen = [first_line]
+        block_len = len(min_block)
+        for item in items[1:]:
+            if used + sep + block_len + 1 + len(item) > budget:
+                break
+            chosen.append(item)
+            block_len += 1 + len(item)
+        sections.append(f"{header}\n" + "\n".join(chosen))
+        used += sep + block_len
+        if len(chosen) < len(items):
+            break
+    if not sections:
+        return hint[:max_chars]
+    return "\n\n".join(sections) + f"\n{hint}"
 
 
 # 读取全部活跃主题记忆文件快照（排除 MEMORY.md、archive/ 与未提交的 turn# 暂存行），供沉淀器读旧改旧消冲突

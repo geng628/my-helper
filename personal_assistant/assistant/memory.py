@@ -24,7 +24,8 @@ from personal_assistant.assistant.linear_search import extract_linear_terms, sco
 from personal_assistant.assistant.memory_lifecycle import (
     RESERVED_MEMORY_TOPICS, apply_topic_operations, archive_expired_topics, extract_memory_body,
     delete_rule_file, extract_rule_statement,
-    prune_raw_facts_for_batch, read_topic_snapshots as _read_topic_snapshots, save_rule_file,
+    prune_raw_facts_for_batch, read_core_memory_view as _read_core_memory_view,
+    read_topic_snapshots as _read_topic_snapshots, save_rule_file,
 )
 
 MAX_SEARCH_FILE_BYTES = 1024 * 1024
@@ -219,6 +220,22 @@ class MemoryStore:
     @staticmethod
     def _rule_statement(rule: Path) -> str:
         return extract_rule_statement(rule)
+
+    # 读取限长核心记忆只读视图（按高价值主题优先选材、剥离日期元数据、按注入日期过滤过期项并联动遗忘遮蔽）
+    def read_core_memory_view(
+        self,
+        *,
+        today: date | None = None,
+        max_chars: int = 1800,
+        max_items_per_topic: int = 8,
+    ) -> str:
+        return _read_core_memory_view(
+            self.memory_dir,
+            today=today,
+            max_chars=max_chars,
+            max_items_per_topic=max_items_per_topic,
+            forgotten=self.forgotten,
+        )
 
     # 读取全部活跃主题记忆文件快照（排除 MEMORY.md 与 archive/），供沉淀器读旧改旧消冲突
     def read_topic_snapshots(

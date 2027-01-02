@@ -105,7 +105,8 @@ async def test_exact_forget_filters_memory_copies_preserves_other_project_and_re
         assert FACT in chat_client.contexts[-1].system_prompt
         assert (await forget(app)).saved_files == ("data/memory/projects.md", )
         await app.chat("配置", chat_id="warm")
-        assert "7310" not in strip_timestamps(chat_client.contexts[-1].system_prompt)
+        sys_after = strip_timestamps(chat_client.contexts[-1].system_prompt)
+        assert FACT not in sys_after and "青石服务的网关端口" not in sys_after and OTHER in sys_after
         assert FACT not in m.search_markdown("青石", root="data/memory/archive")
     finally:
         await close_app(app)

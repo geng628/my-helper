@@ -361,6 +361,7 @@ class ContextAssembler:
         max_turn_context_chars: int = DEFAULT_FOLD_TRIGGER_CHARS,
         max_sessions: int | None = None,
         clock: Callable[[], float] | None = None,
+        today_fn: Callable[[], date] | None = None,
         tool_catalog: ToolPresentationCatalog | None = None,
         runtime_identity_provider: Callable[[], str] | None = None,
     ) -> None:
@@ -375,6 +376,7 @@ class ContextAssembler:
             require_positive_int(max_sessions, "max_sessions") if max_sessions is not None else None
         )
         self._clock: Callable[[], float] = clock or time.monotonic
+        self._today_fn: Callable[[], date] = today_fn or today_shanghai
         self.tool_catalog = tool_catalog
         self._runtime_identity_provider = runtime_identity_provider
         self._session_prompts: dict[str, tuple[str, float]] = {}
@@ -404,6 +406,7 @@ class ContextAssembler:
             tool_names=registry.names,
             tool_snippets=snippets or None,
             runtime_identity=identity or None,
+            today=self._today_fn(),
         )
 
     # 获取指定会话冻结的系统提示词：热聊期（空闲 < TTL）死锁复用，空闲超时后零代价刷新最新记忆索引
@@ -424,14 +427,20 @@ class ContextAssembler:
         self._session_prompts[chat_id] = (prompt, now)
         return self._memory.forgotten.mask(prompt)
 
-    # 主动重置指定会话（或全部会话）冻结的系统提示词、历史切块边界与便签回放快照，用于沉淀改写索引或手动刷新
-    def reset_session(self, chat_id: str | None = None) -> None:
+    # 仅清除指定会话（或全部会话）冻结的系统提示词缓存，严格保留历史切块游标与值班便签回放映射
+    def invalidate_session_prompt(self, chat_id: str | None = None) -> None:
         if chat_id is None:
             self._session_prompts.clear()
+        else:
+            self._session_prompts.pop(chat_id, None)
+
+    # 主动重置指定会话（或全部会话）冻结的系统提示词、历史切块边界与便签回放快照，用于手动刷新或新会话
+    def reset_session(self, chat_id: str | None = None) -> None:
+        self.invalidate_session_prompt(chat_id)
+        if chat_id is None:
             self._history_trim_floors.clear()
             self._turn_watch_notes.clear()
         else:
-            self._session_prompts.pop(chat_id, None)
             self._history_trim_floors.pop(chat_id, None)
             self._turn_watch_notes.pop(chat_id, None)
 
@@ -446,7 +455,7 @@ class ContextAssembler:
             return {}
         archived = self._memory.archive_expired_memories(today=today)
         if archived:
-            self._session_prompts.clear()
+            self.invalidate_session_prompt()
         self._last_archive_day = max(self._last_archive_day, today_str)
         return archived
 
