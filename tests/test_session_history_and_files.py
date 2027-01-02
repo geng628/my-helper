@@ -21,12 +21,13 @@ from personal_assistant.ai import (
     ToolCallEnd,
     ToolCallStart,
 )
-from personal_assistant.assistant.app import AssistantApp, _build_persisted_turn_trace, build_app
+from personal_assistant.assistant.app import AssistantApp, build_app
 from personal_assistant.assistant.attachments import OutboundFile
 from personal_assistant.assistant.channels.web import WebChannel, is_local_owner_chat_id
 from personal_assistant.assistant.db import StateStore
 from personal_assistant.assistant.events import SecretRedactor
 from personal_assistant.assistant.runtime import AssistantRuntime
+from personal_assistant.assistant.turn_trace import _build_persisted_turn_trace
 
 
 # 触发真实 send_file 工具调用两次（文本文件 + 图片）后输出正文的双步流式桩模型
