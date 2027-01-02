@@ -23,11 +23,9 @@ from personal_assistant.ai import (
 )
 from personal_assistant.assistant.app import AssistantApp
 from personal_assistant.assistant.attachments import MAX_ATTACHMENT_BYTES
-from personal_assistant.assistant.channels.telegram import (
-    TelegramChannel,
-    parse_telegram_incoming_message,
-)
+from personal_assistant.assistant.channels.telegram import TelegramChannel
 from personal_assistant.assistant.channels.telegram_config import TelegramStoredConfig
+from personal_assistant.assistant.channels.telegram_media import parse_telegram_incoming_message
 from personal_assistant.assistant.runtime import AssistantRuntime
 from personal_assistant.assistant.telegram_client import (
     TELEGRAM_MAX_PHOTO_BYTES,

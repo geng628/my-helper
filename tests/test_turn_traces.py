@@ -27,7 +27,8 @@ from personal_assistant.ai import (
     ToolResultMessage,
 )
 from personal_assistant.assistant.app import AssistantApp
-from personal_assistant.assistant.channels.telegram import TelegramChannel, TelegramStoredConfig
+from personal_assistant.assistant.channels.telegram import TelegramChannel
+from personal_assistant.assistant.channels.telegram_config import TelegramStoredConfig
 from personal_assistant.assistant.db import StateStore
 from personal_assistant.assistant.events import SecretRedactor
 from personal_assistant.assistant.turn_trace import _build_persisted_turn_trace
