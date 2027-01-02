@@ -120,15 +120,27 @@ def _parse_optional_int(raw: object, label: str) -> int | None:
 
 # 记忆、文件与运行时自省内核工具集提供方（ToolsetProvider 子类）：以 ToolDefinition 为单一真相源构建内置工具
 class MemoryToolsetProvider(ToolsetProvider):
-    # 绑定当前实例的 MemoryStore 与可选脱敏运行时状态快照回调（支持同步或异步）
+    # 绑定当前实例的 MemoryStore、可选脱敏运行时状态快照回调及规则变更刷新回调
     def __init__(
         self,
         memory: Any,
         *,
         runtime_status: Callable[[], Mapping[str, object] | Awaitable[Mapping[str, object]]] | None = None,
+        on_rules_changed: Callable[[], None] | None = None,
     ) -> None:
         self.memory = memory
         self._runtime_status = runtime_status
+        self._on_rules_changed = on_rules_changed
+
+    # 故障开放派发规则变更同步回调（普通异常绝不影响已落盘的行为规则文件）
+    def _notify_rules_changed(self) -> None:
+        callback = self._on_rules_changed
+        if callback is None:
+            return
+        try:
+            callback()
+        except Exception:  # noqa: BLE001
+            return
 
     # 产出内置工具的完整 Layer 3 ToolDefinition 声明（含展示标签、参数预处理与静态指引）
     def definitions(self) -> list[ToolDefinition]:
@@ -237,6 +249,7 @@ class MemoryToolsetProvider(ToolsetProvider):
                     if not clean_replace:
                         raise ValueError("规则内容不能为空（如需删除已有规则，请填写 replace_file）。")
                     deleted = ctx.memory.delete_rule(clean_replace, source="agent")
+                    self._notify_rules_changed()
                     return f"已删除行为规则：data/memory/rules/{deleted.name}"
                 path = ctx.memory.save_rule(
                     clean_stmt,
@@ -245,6 +258,7 @@ class MemoryToolsetProvider(ToolsetProvider):
                 )
             except ValueError as error:
                 return ToolExecutionResult(content=f"错误：{error}", is_error=True)
+            self._notify_rules_changed()
             if clean_replace:
                 return f"已更新行为规则：data/memory/rules/{path.name}"
             return f"已保存行为规则：data/memory/rules/{path.name}"

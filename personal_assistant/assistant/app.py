@@ -318,6 +318,7 @@ class AssistantApp:
         self._memory_provider = MemoryToolsetProvider(
             self.memory,
             runtime_status=self.runtime_status_snapshot,
+            on_rules_changed=self._on_rules_changed,
         )
         self._scheduler_provider = SchedulerToolsetProvider(
             self.schedule_store,
@@ -339,6 +340,7 @@ class AssistantApp:
             prompt_cache_ttl_seconds=validated_ttl,
             max_turn_context_chars=validated_fold_chars,
             clock=self._clock,
+            today_fn=self._today,
             tool_catalog=self._tool_catalog,
             runtime_identity_provider=self.runtime_identity,
         )
@@ -663,7 +665,11 @@ class AssistantApp:
             self.compactor.llm = bundle.bg_llm
         if not self._custom_watch_llm and bundle.watch_llm is not None:
             self.watch_llm = bundle.watch_llm
-        self.context_assembler.reset_session()
+        self.context_assembler.invalidate_session_prompt()
+
+    # 行为规则通过 save_rule 变更后，仅清除冻结系统提示词缓存并保留历史切块与便签状态
+    def _on_rules_changed(self) -> None:
+        self.context_assembler.invalidate_session_prompt()
 
     # 纯异步非侵入模型连通性测试：基于 asyncio.wait_for 限时探测，零线程定时器、零写盘、零改动运行中 self.llm、全链路脱敏
     async def test_model_connection(
@@ -1138,10 +1144,13 @@ class AssistantApp:
     async def _build_brief(self, job: ScheduledJob, now: datetime) -> str:
         if isinstance(unwrap_invoker(self.llm), NoopModelClient):
             raise LLMNotConfigured("早报需要先配置模型。")
+        core_view = self.memory.read_core_memory_view(today=now.date(), max_chars=1000)
+        index_view = self.memory.read_memory_index()
+        interests = "\n\n".join(part for part in (core_view, index_view) if part)
         return await build_brief(
             job, now, state=self.state, tools=self._tool_registry,
             llm=self.cache_monitor.wrap(self.llm, session_key="bg:brief"),
-            interests=self.memory.read_memory_index(),
+            interests=interests,
         )
 
     # 构造绑定当前应用存储、无锁忙态检查、异步主动投影与后台回合能力的定时调度引擎
