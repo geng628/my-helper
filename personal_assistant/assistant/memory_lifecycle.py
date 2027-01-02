@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
 
+from personal_assistant.shared.forgetting import ForgottenFacts
 from personal_assistant.shared.primitives import parse_iso_date, reject_symlink, today_shanghai
 from personal_assistant.shared.text_search import tokenize_text
 
@@ -179,6 +180,18 @@ def _is_inflight_turn_line(line: str) -> bool:
     return "(turn#" in line.lower()
 
 
+# 提取记忆列表行的纯正文，统一剥离元数据前缀、行首 (msg#...) 及无版本号历史行尾部 until 标签
+def extract_memory_body(line: str) -> str:
+    body = clean_memory_body(line)
+    if tag := MSG_TAG_PATTERN.match(body):
+        body = body[tag.end():].lstrip()
+    prefix_match = ECHOED_PREFIX_PATTERN.match(line.lstrip())
+    prefix = prefix_match.group(0) if prefix_match else ""
+    if not VERSION_PATTERN.search(prefix):
+        body = _TRAILING_UNTIL_PATTERN.sub("", body).rstrip()
+    return body
+
+
 # 正文相等优先，重复的完整正文仍要交给调用方判为歧义。
 def _find_matching_indices(lines: list[str], old_key: str, *, today: date | None = None) -> list[int]:
     if not old_key or _is_inflight_turn_line(old_key):
@@ -188,11 +201,7 @@ def _find_matching_indices(lines: list[str], old_key: str, *, today: date | None
     for idx, line in enumerate(lines):
         if not line.lstrip().startswith("- ") or _is_inflight_turn_line(line) or is_line_expired(line, today):
             continue
-        body = clean_memory_body(line).lower()
-        if tag := MSG_TAG_PATTERN.match(body):
-            body = body[tag.end():].lstrip()
-        if not VERSION_PATTERN.search(ECHOED_PREFIX_PATTERN.match(line.lstrip())[0]):
-            body = _TRAILING_UNTIL_PATTERN.sub("", body).rstrip()
+        body = extract_memory_body(line).lower()
         if lowered in body:
             (exact if body == lowered else partial).append(idx)
     return exact or partial
@@ -255,25 +264,33 @@ def _merge_memory_bullet(
 
 
 # 读取全部活跃主题记忆文件快照（排除 MEMORY.md、archive/ 与未提交的 turn# 暂存行），供沉淀器读旧改旧消冲突
-def read_topic_snapshots(memory_dir: Path, max_total_chars: int = 6000) -> str:
+def read_topic_snapshots(
+    memory_dir: Path, max_total_chars: int = 6000, *, forgotten: ForgottenFacts,
+    visible: set[tuple[str, str]] | None = None,
+) -> str:
     if not memory_dir.is_dir():
         return ""
     chunks: list[str] = []
     used = 0
     for path in sorted(memory_dir.glob("*.md")):
-        if path.name == "MEMORY.md" or path.name.startswith(".") or not path.is_file():
+        if path.name == "MEMORY.md" or path.name.startswith(".") or path.is_symlink() or not path.is_file():
             continue
         try:
             raw_text = path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             continue
-        visible_lines = [ln for ln in raw_text.splitlines() if not _is_inflight_turn_line(ln)]
+        visible_lines = [forgotten.mask(ln) for ln in raw_text.splitlines() if not _is_inflight_turn_line(ln)]
         if not any(ln.strip() and not ln.lstrip().startswith("#") for ln in visible_lines):
             continue
         content = "\n".join(visible_lines).strip()
         block = f"### data/memory/{path.name}\n{content}"
+        remain = max_total_chars - used
+        if visible is not None:
+            complete = block
+            if len(block) > remain:
+                complete = block[:remain].rpartition("\n")[0] if remain > 120 else ""
+            visible.update((path.stem, line) for line in complete.splitlines() if line.lstrip().startswith("- "))
         if used + len(block) > max_total_chars:
-            remain = max_total_chars - used
             if remain > 120:
                 chunks.append(block[:remain] + "\n…（已截断）")
             break

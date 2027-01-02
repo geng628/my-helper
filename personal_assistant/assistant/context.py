@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import time
+from dataclasses import replace
 from collections.abc import Callable, Mapping, Sequence
 from datetime import date, datetime
 from typing import TYPE_CHECKING
@@ -257,7 +258,9 @@ class TurnContextProjector:
         keep_tail_messages: int = DEFAULT_FOLD_KEEP_TAIL_MESSAGES,
         min_result_chars: int = DEFAULT_FOLD_MIN_RESULT_CHARS,
         preview_chars: int = DEFAULT_FOLD_PREVIEW_CHARS,
+        project_text: Callable[[str], str] = str,
     ) -> None:
+        self._project_text = project_text
         self._trigger_chars = require_positive_int(trigger_chars, "trigger_chars")
         self._next_trigger_chars = self._trigger_chars
         self._keep_tail_messages = _require_non_negative_int(keep_tail_messages, "keep_tail_messages")
@@ -294,8 +297,22 @@ class TurnContextProjector:
 
     # 按粘性边界与动态滞回水位投影当前轮 Context：不改写原始 history，无实际折叠不推边界，折叠后抬高下次触发水位防每步抖动
     def __call__(self, context: Context) -> Context:
+        # 工具执行期间可能刚完成遗忘，必须在投影和长输出折叠之前重新核对。
+        system = self._project_text(context.system_prompt)
         msgs = list(context.messages)
-        mutated = False
+        mutated = system != context.system_prompt
+        for i, msg in enumerate(msgs):
+            if isinstance(msg, (ToolResultMessage, UserMessage)):
+                content = self._project_text(msg.content)
+                if content != msg.content:
+                    msgs[i] = replace(msg, content=content)
+                    mutated = True
+            elif isinstance(msg, AssistantMessage):
+                blocks = tuple(replace(b, text=self._project_text(b.text)) if isinstance(b, TextBlock)
+                               else b for b in msg.blocks)
+                if blocks != msg.blocks:
+                    msgs[i] = replace(msg, blocks=blocks)
+                    mutated = True
         locked = min(self._folded_until, len(msgs))
         for idx in range(locked):
             item = msgs[idx]
@@ -327,7 +344,7 @@ class TurnContextProjector:
         if not mutated:
             return context
         return Context(
-            system_prompt=context.system_prompt,
+            system_prompt=system,
             messages=tuple(msgs),
             tools=context.tools,
         )
@@ -405,7 +422,7 @@ class ContextAssembler:
         while len(self._session_prompts) >= cap:
             self._session_prompts.pop(next(iter(self._session_prompts)))
         self._session_prompts[chat_id] = (prompt, now)
-        return prompt
+        return self._memory.forgotten.mask(prompt)
 
     # 主动重置指定会话（或全部会话）冻结的系统提示词、历史切块边界与便签回放快照，用于沉淀改写索引或手动刷新
     def reset_session(self, chat_id: str | None = None) -> None:
@@ -571,4 +588,4 @@ class ContextAssembler:
 
     # 为单轮 ReAct 循环构造独立非破坏性轮内上下文投影器
     def create_turn_projector(self) -> TurnContextProjector:
-        return TurnContextProjector(trigger_chars=self.max_turn_context_chars)
+        return TurnContextProjector(trigger_chars=self.max_turn_context_chars, project_text=self._memory.forgotten.mask)
