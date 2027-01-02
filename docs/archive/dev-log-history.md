@@ -404,3 +404,15 @@
 
 5. **启动期本地插件叠加（`tools.local.json`）与隔离元数据**：
    - `ToolMetadata` 新增 `blocks_exec_in_turn` / `allow_in_background`；`ToolsConfig.load` 启动期单次叠加（拒软链/越界/保留键）。
+## 阶段性里程碑与稳定性修补归档（#221–#237）
+
+- **个性化早报（#221）**：飞书、Telegram 私聊支持 `/brief on` 订阅、`/brief` 查询、`/brief off` 关闭；仅按公开主题搜索，与定时提醒共用持久回执，提交后取消也不重复写入历史，[无工具筛选](../../personal_assistant/assistant/morning_brief.py)限制到已抓取原文。
+- **零 SDK 原生飞书 WebSocket 长连接通道（[ADR 0006](../decisions/0006-feishu-long-connection-channel.md)）**：新增 `feishu_{config,pbbp2,ws,client,events}.py` 与 `FeishuChannel` / [feishu_bot.py](../../scripts/feishu_bot.py)（零新增运行依赖），纯标准库实现 RFC 6455 与 `pbbp2` 帧、极速 ACK、`allowed_open_id` 白名单与附件收发。
+- **离线确定性 Harness 护栏评测（`evals --mode harness --offline`）**：新增 [evals/harness_eval.py](../../evals/harness_eval.py) 覆盖 4 类 16 场景（`16/16 = 100.0%`）并接入 `check.py` 门禁。
+- **稳定性与持久化修补（#224–#228、#237）**：
+  - 唤醒后先保存待看与游标，首次写入和恢复共用批次标记，避免回滚失败后重复追加（#224）；
+  - 定时通知用到期键去重，补记历史时保留首次送达时间，避免漏掉下一周期（#225）；
+  - 后台推送按通道确认次数限额，避免历史写入失败后超额发送（#226）；
+  - 暂存事实仅同轮可读，重启补写须确认正式条目后才清待办（#227）；
+  - 总线入站队列满时按请求号通知通道，避免调用方无限等待（#228）；
+  - 记忆修改仅改唯一命中正文，有歧义或未命中时跳过并逐项审计（#237 / #246）。

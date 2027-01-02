@@ -1,25 +1,40 @@
 """Layer 3 统一观察事件存储与透明 Markdown 状态工作区（PRO-002 / PRO-004 / PRO-005 / PRO-006）。"""
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
-import unicodedata
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from urllib.parse import urlsplit
 
-from personal_assistant.assistant.memory_lifecycle import extract_until_date
-from personal_assistant.assistant.schedule_store import (
-    parse_shanghai_datetime,
-    to_shanghai_datetime,
+from personal_assistant.assistant import watch_docs as _docs
+from personal_assistant.assistant.schedule_store import parse_shanghai_datetime, to_shanghai_datetime
+from personal_assistant.assistant.watch_docs import (
+    CHECKBACK_TAG,
+    MAX_CHECKBACK_HORIZON_DAYS,
+    MAX_CHECKBACK_ITEM_CHARS,
+    MAX_CHECKBACK_REASON_CHARS,
+    MAX_EVENT_SOURCE_CHARS,
+    MAX_EVENT_TITLE_CHARS,
+    MAX_EVENT_URL_CHARS,
+    MAX_FEED_NAME_CHARS,
+    MAX_FEEDS_BYTES,
+    MAX_FEEDS_COUNT,
+    MAX_NOTE_ITEM_CHARS,
+    MAX_NOTES_BYTES,
+    MAX_WATCH_INSTRUCTIONS_BYTES,
+    MAX_WATCH_ITEM_CHARS,
+    TENTATIVE_TAG,
+    DueWatchItem,
+    FeedConfig,
+    InboxItemDraft,
+    inbox_exact_match_keys,
+    normalize_event_url,
+    parse_canonical_iso_date,
 )
-from personal_assistant.shared.net_http import validate_public_url_syntax
 from personal_assistant.shared.primitives import (
-    SHANGHAI_TZ,
     atomic_write_text,
     now_shanghai,
     parse_iso_date,
@@ -28,46 +43,11 @@ from personal_assistant.shared.primitives import (
 
 DEFAULT_EVENT_RETENTION_DAYS = 14
 DEFAULT_INBOX_RETENTION_DAYS = 14
-MAX_EVENT_SOURCE_CHARS = 120
-MAX_EVENT_TITLE_CHARS = 300
 MAX_EVENT_TEXT_CHARS = 4000
 MAX_EVENT_KEY_CHARS = 256
 MAX_EVENT_STATE_CHARS = 256
-MAX_EVENT_URL_CHARS = 2048
-MAX_WATCH_INSTRUCTIONS_BYTES = 64 * 1024
-MAX_NOTES_BYTES = 32 * 1024
-MAX_FEEDS_BYTES = 64 * 1024
-MAX_FEEDS_COUNT = 100
-MAX_FEED_NAME_CHARS = 80
-MAX_WATCH_ITEM_CHARS = 1000
-MAX_NOTE_ITEM_CHARS = 1000
-MAX_CHECKBACK_HORIZON_DAYS = 30
-MAX_CHECKBACK_ITEM_CHARS = 300
-MAX_CHECKBACK_REASON_CHARS = 200
-CHECKBACK_TAG = "[回看]"
-TENTATIVE_TAG = "[试探]"
 
-_INBOX_DATE_RE = re.compile(r"^-\s*\[(\d{4}-\d{2}-\d{2})(?:\s+\d{2}:\d{2})?\]", re.ASCII)
 _EVENT_FILE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})\.jsonl$", re.ASCII)
-_CANONICAL_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$", re.ASCII)
-_WATCH_UNTIL_RE = re.compile(r"\(until:\s*(\d{4}-\d{2}-\d{2})\)", re.IGNORECASE)
-_WATCH_AT_TOKEN_RE = re.compile(r"\(at:\s*([^)]*)\)", re.IGNORECASE)
-_WATCH_AT_VALUE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})(?:(?:[\s]+|T)(\d{1,2}):(\d{2}))?$", re.ASCII)
-_CHECKBACK_AT_VALUE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})\s+(\d{1,2}):(\d{2})$", re.ASCII)
-_WATCH_ONCE_RE = re.compile(r"\(once\)", re.IGNORECASE)
-_CHECKBACK_META_FRAGMENT_RE = re.compile(r"(?i)\(\s*(?:at|until)\s*:|\(\s*once\b")
-_NOTE_DATE_PREFIX_RE = re.compile(r"^\[\d{4}-\d{2}-\d{2}(?:\s+\d{2}:\d{2})?\]\s*", re.ASCII)
-_EXPLICIT_INDEX_RE = re.compile(r"^#(\d+)$", re.ASCII)
-_CHECKBACK_FENCE_TAG_RE = re.compile(
-    r"(?i)[<\uff1c]([\s/\uff0f]*)(system[-\u2010-\u2015\u2212\uff0d]reminder"
-    r"|watch[-\u2010-\u2015\u2212\uff0d]notes"
-    r"|watch[-\u2010-\u2015\u2212\uff0d]instructions"
-    r"|untrusted[-\u2010-\u2015\u2212\uff0d]events)\b"
-    r"(?:((?:\s+[A-Za-z_:][A-Za-z0-9_.:-]*(?:\s*=\s*(?:\"[^\"<\uff1c]*\"|'[^'<\uff1c]*'|[^\s<>\uff1c\uff1e\"']+))?)*[\s/\uff0f]*)[>\uff1e]|([/\uff0f]*)[>\uff1e]?)"
-)
-_WATCH_STARTER = "# 嘱托清单（WATCH.md）\n\n<!-- 每条建议附带到期日，如：- 留意某论文更新 (until: 2026-12-31) -->\n"
-_INBOX_STARTER = "# 待看列表（inbox.md）\n"
-_NOTES_STARTER = "# 值班便签（notes.md）\n"
 
 __all__ = [
     "CHECKBACK_TAG",
@@ -92,17 +72,6 @@ __all__ = [
 ]
 
 
-# 严格校验标准 YYYY-MM-DD 自然日字符串（拒绝 20261205、周历或含时间后缀，确保字典序比较与键名精确一致）
-def parse_canonical_iso_date(raw: object) -> date | None:
-    if not isinstance(raw, str) or _CANONICAL_ISO_DATE_RE.fullmatch(raw) is None:
-        return None
-    try:
-        parsed = date.fromisoformat(raw)
-    except ValueError:
-        return None
-    return parsed if parsed.isoformat() == raw else None
-
-
 # 将可选 date/datetime 统一归一化为北京时间 date，防止误传 datetime 产出带时间后缀的键
 def _coerce_day(day: date | None, default_now_fn: Callable[[], datetime]) -> date:
     if day is None:
@@ -110,335 +79,6 @@ def _coerce_day(day: date | None, default_now_fn: Callable[[], datetime]) -> dat
     if isinstance(day, datetime):
         return to_shanghai_datetime(day).date()
     return day
-
-
-# 待写入 inbox.md 的单条待看条目草稿（供单次批处理与原子回滚共用）
-@dataclass(frozen=True)
-class InboxItemDraft:
-    title: str
-    detail: str = ""
-    source: str = ""
-    url: str = ""
-
-
-# WATCH.md 中已解析出的单条到期定时嘱托记录（跨小节通用，stable_key 与行号无关以防插行漂移）
-@dataclass(frozen=True)
-class DueWatchItem:
-    line_no: int
-    raw_line: str
-    text: str
-    due_at: datetime
-    is_once: bool
-    stable_key: str
-
-
-# sources/feeds.json 中的单条 RSS/Atom 订阅源配置（保留可选 enabled 与 max_items 字段）
-@dataclass(frozen=True)
-class FeedConfig:
-    name: str
-    url: str
-    enabled: bool = True
-    max_items: int = 10
-
-    # 转换为适合 feeds.json 落盘与接口展示的精简字典表示
-    def to_dict(self) -> dict[str, object]:
-        payload: dict[str, object] = {"name": self.name, "url": self.url}
-        if not self.enabled:
-            payload["enabled"] = False
-        if self.max_items != 10:
-            payload["max_items"] = self.max_items
-        return payload
-
-
-# 从 WATCH.md 列表行中提取任意位置的 (until: YYYY-MM-DD) 截止自然日（支持与 (at: ...) / (once) 任意顺序混排）
-def _extract_watch_until_date(line: str) -> date | None:
-    match = _WATCH_UNTIL_RE.search(line)
-    raw = match.group(1) if match is not None else extract_until_date(line)
-    return parse_canonical_iso_date(raw) if raw else None
-
-
-# 严格解析 (at: ...) 内部时间串（支持 YYYY-MM-DD HH:MM 或默认当日 09:00 北京时间的 YYYY-MM-DD），非法返回 None
-def _parse_watch_at_value(raw: str) -> tuple[datetime, str] | None:
-    clean = str(raw or "").strip()
-    if not clean:
-        return None
-    match = _WATCH_AT_VALUE_RE.fullmatch(clean)
-    if match is None:
-        return None
-    day_obj = parse_canonical_iso_date(match.group(1))
-    if day_obj is None:
-        return None
-    if match.group(2) is None:
-        return (
-            datetime(day_obj.year, day_obj.month, day_obj.day, 9, 0, 0, tzinfo=SHANGHAI_TZ),
-            day_obj.isoformat(),
-        )
-    hour = int(match.group(2))
-    minute = int(match.group(3))
-    if not (0 <= hour <= 23 and 0 <= minute <= 59):
-        return None
-    return (
-        datetime(day_obj.year, day_obj.month, day_obj.day, hour, minute, 0, tzinfo=SHANGHAI_TZ),
-        f"{day_obj.isoformat()} {hour:02d}:{minute:02d}",
-    )
-
-
-# 从 WATCH.md 列表行安全提取 (at: ...) 定时触发时刻（畸形时间静默忽略绝不崩溃）
-def _extract_watch_at_datetime(line: str) -> datetime | None:
-    match = _WATCH_AT_TOKEN_RE.search(line)
-    if match is None:
-        return None
-    parsed = _parse_watch_at_value(match.group(1))
-    return parsed[0] if parsed is not None else None
-
-
-# 剥离列表前缀与 (at: ...)/(until: ...)/(once) 元数据标签，提取干净嘱托正文
-def _clean_watch_bullet_text(line: str) -> str:
-    stripped = line.lstrip()
-    body = stripped[2:].strip() if stripped.startswith(("- ", "* ")) else stripped
-    without_meta = _WATCH_AT_TOKEN_RE.sub("", body)
-    without_meta = _WATCH_UNTIL_RE.sub("", without_meta)
-    without_meta = _WATCH_ONCE_RE.sub("", without_meta)
-    cleaned = " ".join(without_meta.split())
-    return cleaned or " ".join(body.split())
-
-
-# 计算与行号无关的到期嘱托稳定去重与归档键（避免上方插行导致重复提醒或归档错行）
-def _watch_due_stable_key(due_at: datetime, text: str, *, is_once: bool) -> str:
-    kind = "once" if is_once else "repeat"
-    digest = hashlib.sha256(f"{due_at.isoformat()}|{text}|{kind}".encode("utf-8")).hexdigest()[:12]
-    return f"watch-due:{due_at.strftime('%Y-%m-%dT%H:%M')}:{digest}"
-
-
-# 检查字符串是否包含禁止的控制符（C0/DEL/C1）或 Unicode 换行分隔符（\u2028/\u2029）
-def _has_forbidden_line_control(raw: str) -> bool:
-    return any(
-        ord(ch) < 32
-        or ord(ch) == 127
-        or unicodedata.category(ch) == "Cc"
-        or ch in ("\u2028", "\u2029")
-        for ch in raw
-    )
-
-
-# 校验并规范化单行非空 Markdown 条目正文（禁止换行与控制字符，剥离意外前导列表符号）
-def _normalize_single_line_text(raw: object, *, field_name: str, max_chars: int) -> str:
-    if not isinstance(raw, str):
-        raise ValueError(f"{field_name}必须是字符串。")
-    if _has_forbidden_line_control(raw):
-        raise ValueError(f"{field_name}必须为单行文本，不能包含换行或控制字符。")
-    cleaned = " ".join(raw.split())
-    if cleaned.startswith(("- ", "* ")):
-        cleaned = cleaned[2:].strip()
-    if not cleaned:
-        raise ValueError(f"{field_name}不能为空。")
-    if len(cleaned) > max_chars:
-        raise ValueError(f"{field_name}长度超过上限（最多 {max_chars} 字符）。")
-    return cleaned
-
-
-# 规范化订阅 URL 用于大小写无关的协议/主机去重比对
-def _normalize_feed_url_key(url: str) -> str:
-    parts = urlsplit(url.strip())
-    scheme = parts.scheme.lower()
-    netloc = parts.netloc.lower()
-    path = parts.path
-    query = f"?{parts.query}" if parts.query else ""
-    frag = f"#{parts.fragment}" if parts.fragment else ""
-    return f"{scheme}://{netloc}{path}{query}{frag}"
-
-
-# 遍历 Markdown 文本中所有围栏代码块之外的 - / * 列表项，返回 (0-based 行索引, 原文行) 列表
-def _iter_markdown_bullets(lines: Sequence[str]) -> list[tuple[int, str]]:
-    bullets: list[tuple[int, str]] = []
-    in_fence = False
-    for idx, line in enumerate(lines):
-        stripped = line.lstrip()
-        if stripped.startswith(("```", "~~~")):
-            in_fence = not in_fence
-            continue
-        if not in_fence and stripped.startswith(("- ", "* ")) and stripped[2:].strip():
-            bullets.append((idx, line))
-    return bullets
-
-
-# 剥离列表符号与 [YYYY-MM-DD] 日期前缀，提取 notes.md 便签纯净正文
-def _clean_note_bullet_text(line: str) -> str:
-    stripped = line.lstrip()
-    body = stripped[2:].strip() if stripped.startswith(("- ", "* ")) else stripped
-    return _NOTE_DATE_PREFIX_RE.sub("", body).strip()
-
-
-# 严格校验后台回看时间（仅接受完整 YYYY-MM-DD HH:MM 北京时间，拒绝 C0/C1/Cf 控制符、Unicode 换行、缺省时刻与非法日历）
-def _parse_strict_checkback_at(raw: object) -> tuple[datetime, str]:
-    if not isinstance(raw, str):
-        raise ValueError("回看时间 at 必须是 YYYY-MM-DD HH:MM 字符串。")
-    if _has_forbidden_line_control(raw) or any(unicodedata.category(ch) == "Cf" for ch in raw):
-        raise ValueError("回看时间 at 不能包含换行、控制字符或不可见格式符。")
-    clean = raw.strip()
-    match = _CHECKBACK_AT_VALUE_RE.fullmatch(clean)
-    if match is None:
-        raise ValueError(f"回看时间 at 格式无效（必须为 YYYY-MM-DD HH:MM）：{raw!r}")
-    day_obj = parse_canonical_iso_date(match.group(1))
-    if day_obj is None:
-        raise ValueError(f"回看时间 at 日期无效：{raw!r}")
-    hour = int(match.group(2))
-    minute = int(match.group(3))
-    if not (0 <= hour <= 23 and 0 <= minute <= 59):
-        raise ValueError(f"回看时间 at 时刻超出 00:00~23:59：{raw!r}")
-    return (
-        datetime(day_obj.year, day_obj.month, day_obj.day, hour, minute, 0, tzinfo=SHANGHAI_TZ),
-        f"{day_obj.isoformat()} {hour:02d}:{minute:02d}",
-    )
-
-
-# 消毒后台回看条目正文与原因：拒绝控制字符与 Unicode 换行、剥离零宽格式符、中和四类围栏标签并禁止已闭合或未闭合元数据片段
-def _sanitize_checkback_text(raw: object, *, field_name: str, max_chars: int, allow_empty: bool = False) -> str:
-    if not isinstance(raw, str):
-        raise ValueError(f"{field_name}必须是字符串。")
-    if _has_forbidden_line_control(raw):
-        raise ValueError(f"{field_name}必须为单行文本，不能包含换行或控制字符。")
-    no_cf = "".join(ch for ch in raw if unicodedata.category(ch) != "Cf")
-
-    # 将四类潜在逃逸围栏标签统一改写为方括号惰性文本
-    def _neutralize_tag(match: re.Match[str]) -> str:
-        slashes = "".join("/" for ch in match.group(1) if ch in "/\uff0f")
-        tag_name = re.sub(r"[-\u2010-\u2015\u2212\uff0d]", "-", match.group(2).lower())
-        attrs = match.group(3) if match.group(3) is not None else (match.group(4) or "")
-        attrs = attrs.replace("\uff0f", "/")
-        return f"[{slashes}{tag_name}{attrs}]"
-
-    safe = _CHECKBACK_FENCE_TAG_RE.sub(_neutralize_tag, no_cf)
-    cleaned = " ".join(safe.split())
-    if cleaned.startswith(("- ", "* ")):
-        cleaned = cleaned[2:].strip()
-    if not cleaned:
-        if allow_empty:
-            return ""
-        raise ValueError(f"{field_name}不能为空。")
-    if (
-        _CHECKBACK_META_FRAGMENT_RE.search(cleaned) is not None
-        or _WATCH_AT_TOKEN_RE.search(cleaned) is not None
-        or _WATCH_UNTIL_RE.search(cleaned) is not None
-        or _WATCH_ONCE_RE.search(cleaned) is not None
-    ):
-        raise ValueError(f"{field_name}不能内嵌 (at: ...)/(until: ...)/(once) 元数据片段。")
-    if len(cleaned) > max_chars:
-        raise ValueError(f"{field_name}长度超过上限（最多 {max_chars} 字符）。")
-    return cleaned
-
-
-# 判断 WATCH.md 单条列表行是否允许被后台回合拆掉（仅放行 [试探] 项或已到期/过期的 [回看] 项，严禁删用户常驻嘱托）
-def _is_retirable_watch_bullet(line: str, *, ref_now: datetime) -> bool:
-    stripped = line.lstrip()
-    if not stripped.startswith(("- ", "* ")):
-        return False
-    body = stripped[2:].strip()
-    if body.startswith(TENTATIVE_TAG):
-        return True
-    if body.startswith(CHECKBACK_TAG):
-        due_at = _extract_watch_at_datetime(line)
-        until_day = _extract_watch_until_date(line)
-        if due_at is not None and due_at <= ref_now:
-            return True
-        if until_day is not None and until_day < ref_now.date():
-            return True
-    return False
-
-
-# 计算单条列表行在精确删除匹配中对应的全部规范化小写键集合（供删改与前端消歧单源复用）
-def _bullet_exact_match_keys(line: str, body_extractor: Callable[[str], str]) -> frozenset[str]:
-    keys: set[str] = set()
-    stripped = line.strip()
-    if stripped:
-        keys.add(stripped.casefold())
-    l_stripped = line.lstrip()
-    if l_stripped.startswith(("- ", "* ")):
-        after_bullet = l_stripped[2:].strip()
-        if after_bullet:
-            keys.add(after_bullet.casefold())
-    body = body_extractor(line)
-    if body:
-        keys.add(body.casefold())
-    return frozenset(keys)
-
-
-# 计算 inbox.md 单条列表行参与精确匹配的小写键集合（供 Web 接口构造零碰撞 resolve_query）
-def inbox_exact_match_keys(line: str) -> frozenset[str]:
-    return _bullet_exact_match_keys(line, _clean_note_bullet_text)
-
-
-# 按 1-based 编号、精确匹配或正文唯一子串定位待删除列表项（未命中、越界编号或命中多条歧义均显式报错拒绝误删）
-def _select_bullet_to_remove(
-    bullets: Sequence[tuple[int, str]],
-    query: str,
-    *,
-    label: str,
-    body_extractor: Callable[[str], str],
-) -> tuple[int, str]:
-    if not isinstance(query, str) or not query.strip():
-        raise ValueError(f"删除{label}时必须提供 1-based 编号或非空关键词。")
-    clean_query = query.strip()
-    if not bullets:
-        raise ValueError(f"当前没有可删除的{label}。")
-
-    explicit_match = _EXPLICIT_INDEX_RE.fullmatch(clean_query)
-    if explicit_match is not None:
-        num = int(explicit_match.group(1))
-        if 1 <= num <= len(bullets):
-            return bullets[num - 1]
-        raise ValueError(f"{label}编号 #{num} 超出范围（当前共 {len(bullets)} 条）。")
-
-    if clean_query.isascii() and clean_query.isdigit():
-        num = int(clean_query)
-        if num == 0:
-            raise ValueError(f"{label}编号必须从 1 开始（当前共 {len(bullets)} 条）。")
-        if 1 <= num <= len(bullets):
-            return bullets[num - 1]
-        if len(clean_query) <= 2:
-            raise ValueError(f"{label}编号 {num} 超出范围（当前共 {len(bullets)} 条）。")
-
-    q_lower = clean_query.casefold()
-    entries_with_body = [(idx, line, body_extractor(line)) for idx, line in bullets]
-    exact_matches = [
-        (idx, line)
-        for idx, line, _ in entries_with_body
-        if q_lower in _bullet_exact_match_keys(line, body_extractor)
-    ]
-    if len(exact_matches) == 1:
-        return exact_matches[0]
-
-    sub_matches = [
-        (idx, line)
-        for idx, line, body in entries_with_body
-        if body and q_lower in body.casefold()
-    ]
-    if not sub_matches:
-        raise ValueError(f"未找到匹配的{label}：{clean_query!r}（当前共 {len(bullets)} 条）。")
-    if len(sub_matches) > 1:
-        raise ValueError(
-            f"关键词 {clean_query!r} 匹配到 {len(sub_matches)} 条{label}，存在歧义，"
-            f"请提供更精确的关键词或 1-based 编号（1..{len(bullets)}）。"
-        )
-    return sub_matches[0]
-
-
-# 将单条待看草稿规范化并格式化为标准 inbox.md 列表行
-def _format_inbox_line(item: InboxItemDraft, *, ref_now: datetime) -> str:
-    clean_title = " ".join(str(item.title or "").split())[:MAX_EVENT_TITLE_CHARS]
-    if not clean_title:
-        raise ValueError("待看条目标题不能为空。")
-    clean_detail = " ".join(str(item.detail or "").split())[:600]
-    clean_source = " ".join(str(item.source or "").split())[:MAX_EVENT_SOURCE_CHARS]
-    clean_url = normalize_event_url(str(item.url or ""))
-    stamp = ref_now.strftime("%Y-%m-%d %H:%M")
-    prefix = f"- [{stamp}]" + (f" [{clean_source}]" if clean_source else "")
-    line = f"{prefix} {clean_title}"
-    if clean_detail:
-        line += f" — {clean_detail}"
-    if clean_url:
-        line += f" ({clean_url})"
-    return line
 
 
 # 观察状态文件或事件日志损坏异常（严格遵循 fail-loud，绝不将损坏伪装成空集）
@@ -474,15 +114,8 @@ class WatchEvent:
     # 转换为适合 JSONL 落盘的纯字典表示
     def to_dict(self) -> dict[str, object]:
         return {
-            "seq": self.seq,
-            "id": self.id,
-            "source": self.source,
-            "at": self.at,
-            "title": self.title,
-            "text": self.text,
-            "url": self.url,
-            "state": self.state,
-            "key": self.key,
+            "seq": self.seq, "id": self.id, "source": self.source, "at": self.at,
+            "title": self.title, "text": self.text, "url": self.url, "state": self.state, "key": self.key,
         }
 
 
@@ -497,24 +130,6 @@ class _WatchState:
     daily_wakes: dict[str, int] = field(default_factory=dict)
     last_daily_review_date: str = ""
     pending_inbox: tuple[str, ...] = ()
-
-
-# 按纯 LF（\n）切分 JSONL 文本，避免 str.splitlines() 将合法 JSON 字符串内的 \u2028/\u2029/\x85 撕断
-def _split_jsonl_lines(text: str) -> list[str]:
-    return [line.rstrip("\r") for line in text.split("\n")]
-
-
-# 校验并规范化可选事件 URL（仅允许空串或合法 http/https 单行链接）
-def normalize_event_url(raw: str) -> str:
-    clean = raw.strip()
-    if not clean:
-        return ""
-    if len(clean) > MAX_EVENT_URL_CHARS or any(ch.isspace() or ord(ch) < 32 for ch in clean):
-        raise ValueError(f"事件 url 格式非法：{raw!r}")
-    lower = clean.lower()
-    if not (lower.startswith("http://") or lower.startswith("https://")):
-        raise ValueError(f"事件 url 仅允许 http/https 协议：{raw!r}")
-    return clean
 
 
 # 校验单条磁盘 JSON 对象中的字符串字段，显式拒绝 bool/int/list/dict/None 等非字符串值
@@ -539,6 +154,14 @@ def _require_int(raw: dict[str, object], key: str, ctx: str, *, min_value: int =
     val = raw[key]
     if isinstance(val, bool) or not isinstance(val, int) or val < min_value:
         raise WatchStoreError(f"观察数据损坏（{ctx}）：字段 {key!r} 必须为 >= {min_value} 的整数，收到 {val!r}。")
+    return val
+
+
+# 校验可选 JSON 对象映射字段（缺省为空字典，非 dict 立即 fail-loud）
+def _require_dict(raw: dict[str, object], key: str, ctx: str) -> dict[object, object]:
+    val = raw.get(key, {})
+    if not isinstance(val, dict):
+        raise WatchStoreError(f"观察状态文件损坏（{ctx}）：{key} 必须为对象。")
     return val
 
 
@@ -569,13 +192,8 @@ def _validate_draft(draft: WatchEventDraft, *, default_now: datetime) -> dict[st
         else to_shanghai_datetime(default_now)
     )
     return {
-        "source": source,
-        "title": title,
-        "text": text,
-        "url": url,
-        "state": state,
-        "key": key,
-        "at": at_dt.isoformat(),
+        "source": source, "title": title, "text": text, "url": url,
+        "state": state, "key": key, "at": at_dt.isoformat(),
     }
 
 
@@ -602,15 +220,8 @@ def _parse_event_line(raw_line: str, *, ctx: str) -> WatchEvent:
     except ValueError as exc:
         raise WatchStoreError(f"事件日志损坏（{ctx}）：{exc}") from exc
     return WatchEvent(
-        seq=seq,
-        id=ev_id,
-        source=source,
-        at=canonical_at,
-        title=title,
-        text=text,
-        url=canonical_url,
-        state=state,
-        key=key,
+        seq=seq, id=ev_id, source=source, at=canonical_at, title=title,
+        text=text, url=canonical_url, state=state, key=key,
     )
 
 
@@ -618,10 +229,7 @@ def _parse_event_line(raw_line: str, *, ctx: str) -> WatchEvent:
 class WatchStore:
     # 绑定数据根目录与逻辑时钟，启动时严格校验 watch_state.json 并自动对账恢复已落盘的崩溃尾部事件
     def __init__(
-        self,
-        data_root: Path | str,
-        *,
-        now_fn: Callable[[], datetime] | None = None,
+        self, data_root: Path | str, *, now_fn: Callable[[], datetime] | None = None,
         event_retention_days: int = DEFAULT_EVENT_RETENTION_DAYS,
         inbox_retention_days: int = DEFAULT_INBOX_RETENTION_DAYS,
     ) -> None:
@@ -672,9 +280,9 @@ class WatchStore:
             self._assert_safe_watch_path(directory)
             directory.mkdir(parents=True, exist_ok=True)
         for path, starter in (
-            (self.watch_file, _WATCH_STARTER),
-            (self.inbox_file, _INBOX_STARTER),
-            (self.notes_file, _NOTES_STARTER),
+            (self.watch_file, _docs.WATCH_STARTER),
+            (self.inbox_file, _docs.INBOX_STARTER),
+            (self.notes_file, _docs.NOTES_STARTER),
         ):
             self._assert_safe_watch_path(path)
             if not path.exists():
@@ -704,41 +312,29 @@ class WatchStore:
         if cursor >= next_seq:
             raise WatchStoreError(f"观察状态文件损坏（{ctx}）：event_cursor({cursor}) 必须小于 next_event_seq({next_seq})。")
 
-        raw_states = decoded.get("last_state_by_source", {})
-        if not isinstance(raw_states, dict):
-            raise WatchStoreError(f"观察状态文件损坏（{ctx}）：last_state_by_source 必须为对象。")
         states: dict[str, str] = {}
-        for k, v in raw_states.items():
+        for k, v in _require_dict(decoded, "last_state_by_source", ctx).items():
             if not isinstance(k, str) or not isinstance(v, str) or not k.strip():
                 raise WatchStoreError(f"观察状态文件损坏（{ctx}）：last_state_by_source 键值必须为字符串。")
             states[k] = v
 
-        raw_seen = decoded.get("seen_keys", {})
-        if not isinstance(raw_seen, dict):
-            raise WatchStoreError(f"观察状态文件损坏（{ctx}）：seen_keys 必须为对象。")
         seen: dict[str, str] = {}
-        for k, v in raw_seen.items():
+        for k, v in _require_dict(decoded, "seen_keys", ctx).items():
             if not isinstance(k, str) or parse_canonical_iso_date(v) is None:
                 raise WatchStoreError(f"观察状态文件损坏（{ctx}）：seen_keys[{k!r}] 日期非法：{v!r}。")
-            seen[k] = v
+            seen[k] = str(v)
 
-        raw_offsets = decoded.get("jsonl_offsets", {})
-        if not isinstance(raw_offsets, dict):
-            raise WatchStoreError(f"观察状态文件损坏（{ctx}）：jsonl_offsets 必须为对象。")
         offsets: dict[str, tuple[int, int]] = {}
-        for fname, entry in raw_offsets.items():
+        for fname, entry in _require_dict(decoded, "jsonl_offsets", ctx).items():
             if not isinstance(fname, str) or not fname.strip() or not isinstance(entry, dict):
                 raise WatchStoreError(f"观察状态文件损坏（{ctx}）：jsonl_offsets[{fname!r}] 格式非法。")
             off = _require_int(entry, "offset", f"{ctx}.jsonl_offsets[{fname}]", min_value=0)
             ino = _require_int(entry, "inode", f"{ctx}.jsonl_offsets[{fname}]", min_value=0)
             offsets[fname] = (off, ino)
 
-        raw_wakes = decoded.get("daily_wakes", {})
-        if not isinstance(raw_wakes, dict):
-            raise WatchStoreError(f"观察状态文件损坏（{ctx}）：daily_wakes 必须为对象。")
         wakes: dict[str, int] = {}
-        for day_k, cnt in raw_wakes.items():
-            if parse_canonical_iso_date(day_k) is None:
+        for day_k, cnt in _require_dict(decoded, "daily_wakes", ctx).items():
+            if not isinstance(day_k, str) or parse_canonical_iso_date(day_k) is None:
                 raise WatchStoreError(f"观察状态文件损坏（{ctx}）：daily_wakes 日期键非法：{day_k!r}。")
             if isinstance(cnt, bool) or not isinstance(cnt, int) or cnt < 0:
                 raise WatchStoreError(f"观察状态文件损坏（{ctx}）：daily_wakes[{day_k!r}] 必须为非负整数：{cnt!r}。")
@@ -759,13 +355,8 @@ class WatchStore:
             raise WatchStoreError(f"观察状态文件损坏（{ctx}）：last_daily_review_date 日期非法：{clean_review_day!r}。")
 
         return _WatchState(
-            next_event_seq=next_seq,
-            event_cursor=cursor,
-            last_state_by_source=states,
-            seen_keys=seen,
-            jsonl_offsets=offsets,
-            daily_wakes=wakes,
-            last_daily_review_date=clean_review_day,
+            next_event_seq=next_seq, event_cursor=cursor, last_state_by_source=states, seen_keys=seen,
+            jsonl_offsets=offsets, daily_wakes=wakes, last_daily_review_date=clean_review_day,
             pending_inbox=tuple(pending),
         )
 
@@ -779,11 +370,10 @@ class WatchStore:
         except (OSError, UnicodeDecodeError) as exc:
             raise WatchStoreError(f"无法读取事件日志（{path}）：{exc}") from exc
         events: list[WatchEvent] = []
-        for idx, raw_line in enumerate(_split_jsonl_lines(raw_text), 1):
+        for idx, raw_line in enumerate(_docs.split_lf_lines(raw_text), 1):
             clean = raw_line.strip()
-            if not clean:
-                continue
-            events.append(_parse_event_line(clean, ctx=f"{path}:{idx}"))
+            if clean:
+                events.append(_parse_event_line(clean, ctx=f"{path}:{idx}"))
         return events
 
     # 读取并严格校验 events/*.jsonl 全部事件（重复 seq 或非目录/符号链接均 fail-loud），返回 (day_str, WatchEvent) 升序列表
@@ -850,13 +440,9 @@ class WatchStore:
                 cand_seen[_dedupe_key(ev.source, ev.key)] = day_str
             if ev.state:
                 cand_states[ev.source] = ev.state
-        candidate = replace(
-            self._state,
-            next_event_seq=max_seq + 1,
-            last_state_by_source=cand_states,
-            seen_keys=cand_seen,
+        self._commit_state_locked(
+            replace(self._state, next_event_seq=max_seq + 1, last_state_by_source=cand_states, seen_keys=cand_seen)
         )
-        self._commit_state_locked(candidate)
 
     # 候选提交观察状态：先原子写入 watch_state.json，成功后再替换内存中的 _state
     def _commit_state_locked(self, candidate: _WatchState) -> None:
@@ -881,22 +467,20 @@ class WatchStore:
     # 剔除早于保留期截止日的 seen_keys 副本，避免长期常驻后状态文件无限膨胀
     def _prune_seen_keys_map(self, seen_keys: dict[str, str], *, ref_day: date) -> dict[str, str]:
         cutoff = ref_day - timedelta(days=self.event_retention_days)
-        kept: dict[str, str] = {}
-        for comp_key, day_str in seen_keys.items():
-            parsed = parse_iso_date(day_str)
-            if parsed is not None and parsed >= cutoff:
-                kept[comp_key] = day_str
-        return kept
+        return {
+            comp_key: day_str
+            for comp_key, day_str in seen_keys.items()
+            if (parsed := parse_iso_date(day_str)) is not None and parsed >= cutoff
+        }
 
     # 剔除早于保留期截止日的 daily_wakes 历史计数，保持连续性状态文件体量有界
     def _prune_daily_wakes_map(self, daily_wakes: dict[str, int], *, ref_day: date) -> dict[str, int]:
         cutoff = ref_day - timedelta(days=self.event_retention_days)
-        kept: dict[str, int] = {}
-        for day_str, cnt in daily_wakes.items():
-            parsed = parse_iso_date(day_str)
-            if parsed is not None and parsed >= cutoff:
-                kept[day_str] = cnt
-        return kept
+        return {
+            day_str: cnt
+            for day_str, cnt in daily_wakes.items()
+            if (parsed := parse_iso_date(day_str)) is not None and parsed >= cutoff
+        }
 
     # 返回指定自然日（默认今日北京时间）已经消耗的值班唤醒次数
     def get_daily_wake_count(self, day: date | None = None) -> int:
@@ -918,23 +502,16 @@ class WatchStore:
         if not pending:
             return
         self._assert_safe_watch_path(self.inbox_file)
-        previous = self.inbox_file.read_text(encoding="utf-8") if self.inbox_file.exists() else _INBOX_STARTER
-        marker = f"<!-- watch-inbox:{self.event_cursor} -->"
-        suffix = "\n".join((marker, *pending)) + "\n"
-        if marker not in previous.splitlines():
-            atomic_write_text(self.inbox_file, previous.rstrip("\n") + "\n" + suffix)
+        previous = self.inbox_file.read_text(encoding="utf-8") if self.inbox_file.exists() else _docs.INBOX_STARTER
+        updated = _docs.build_pending_inbox_flush_text(previous, cursor=self.event_cursor, pending=pending)
+        if updated is not None:
+            atomic_write_text(self.inbox_file, updated)
         self._commit_state_locked(replace(self._state, pending_inbox=()))
 
     # 原子提交单批值班结算：同步批量追加 inbox.md、推进 event_cursor 与当日唤醒计数，状态提交失败自动回滚 inbox.md
     def commit_watch_batch(
-        self,
-        *,
-        cursor_seq: int,
-        wake_day: date | None = None,
-        wake_increment: int = 0,
-        inbox_items: Sequence[InboxItemDraft] = (),
-        defer_inbox: bool = False,
-        now: datetime | None = None,
+        self, *, cursor_seq: int, wake_day: date | None = None, wake_increment: int = 0,
+        inbox_items: Sequence[InboxItemDraft] = (), defer_inbox: bool = False, now: datetime | None = None,
     ) -> tuple[int, int]:
         if isinstance(cursor_seq, bool) or not isinstance(cursor_seq, int) or cursor_seq < 0:
             raise ValueError(f"cursor_seq 必须为非负整数：{cursor_seq!r}")
@@ -944,7 +521,7 @@ class WatchStore:
         ref_day = _coerce_day(wake_day, lambda: ref_now)
         day_str = ref_day.isoformat()
         self.flush_pending_inbox()
-        formatted_lines = [_format_inbox_line(item, ref_now=ref_now) for item in inbox_items]
+        formatted_lines = [_docs.format_inbox_line(item, ref_now=ref_now) for item in inbox_items]
         if cursor_seq < self._state.event_cursor:
             raise ValueError(f"event_cursor 不允许回退：{cursor_seq} < {self._state.event_cursor}")
         if cursor_seq >= self._state.next_event_seq:
@@ -959,30 +536,21 @@ class WatchStore:
 
         if defer_inbox:
             self._commit_state_locked(replace(
-                self._state, event_cursor=cursor_seq, daily_wakes=pruned_wakes,
-                pending_inbox=tuple(formatted_lines),
+                self._state, event_cursor=cursor_seq, daily_wakes=pruned_wakes, pending_inbox=tuple(formatted_lines),
             ))
             return cursor_seq, new_count
 
-        had_inbox = False
-        prev_inbox = ""
-        wrote_inbox = False
+        had_inbox, prev_inbox, wrote_inbox = False, "", False
         if formatted_lines:
             self._assert_safe_watch_path(self.inbox_file)
             had_inbox = self.inbox_file.exists()
             prev_inbox = self.inbox_file.read_text(encoding="utf-8") if had_inbox else ""
-            base_text = prev_inbox if had_inbox else _INBOX_STARTER
-            body = base_text.rstrip("\n") + "\n" + "\n".join(formatted_lines) + "\n"
-            atomic_write_text(self.inbox_file, body)
+            base_text = prev_inbox if had_inbox else _docs.INBOX_STARTER
+            atomic_write_text(self.inbox_file, _docs.append_inbox_lines_text(base_text, formatted_lines))
             wrote_inbox = True
         try:
             if state_changed:
-                candidate = replace(
-                    self._state,
-                    event_cursor=cursor_seq,
-                    daily_wakes=pruned_wakes,
-                )
-                self._commit_state_locked(candidate)
+                self._commit_state_locked(replace(self._state, event_cursor=cursor_seq, daily_wakes=pruned_wakes))
         except BaseException:
             if wrote_inbox:
                 try:
@@ -1025,28 +593,18 @@ class WatchStore:
     # 返回一致的只读状态摘要（供 /status 使用；若事件日志损坏则汇报 error 字段而不拖垮服务）
     def status_summary(self) -> dict[str, object]:
         today_str = to_shanghai_datetime(self._now_fn()).date().isoformat()
-        cursor = self._state.event_cursor
-        next_seq = self._state.next_event_seq
-        today_wakes = self._state.daily_wakes.get(today_str, 0)
-        last_review = self._state.last_daily_review_date
+        base: dict[str, object] = {
+            "event_cursor": self._state.event_cursor,
+            "next_event_seq": self._state.next_event_seq,
+            "today_wakes": self._state.daily_wakes.get(today_str, 0),
+            "last_daily_review_date": self._state.last_daily_review_date,
+        }
         try:
             all_events = self._scan_all_events_locked()
         except WatchStoreError as exc:
-            return {
-                "event_cursor": cursor,
-                "next_event_seq": next_seq,
-                "today_wakes": today_wakes,
-                "last_daily_review_date": last_review,
-                "error": str(exc),
-            }
-        unconsumed = sum(1 for _, ev in all_events if ev.seq > cursor)
-        return {
-            "event_cursor": cursor,
-            "next_event_seq": next_seq,
-            "unconsumed_events": unconsumed,
-            "today_wakes": today_wakes,
-            "last_daily_review_date": last_review,
-        }
+            return {**base, "error": str(exc)}
+        cursor = self._state.event_cursor
+        return {**base, "unconsumed_events": sum(1 for _, ev in all_events if ev.seq > cursor)}
 
     # 提交单条事件草稿，若被 (source, key) 去重或 state 未变抑制则返回 None
     def emit(self, draft: WatchEventDraft, *, now: datetime | None = None) -> WatchEvent | None:
@@ -1055,10 +613,7 @@ class WatchStore:
 
     # 批量提交事件草稿：完成去重/状态抑制、追加当日 JSONL 并候选提交 watch_state.json（失败自动截断回滚）
     def emit_many(
-        self,
-        drafts: Sequence[WatchEventDraft],
-        *,
-        now: datetime | None = None,
+        self, drafts: Sequence[WatchEventDraft], *, now: datetime | None = None,
         jsonl_offset: tuple[str, int, int] | None = None,
     ) -> list[WatchEvent]:
         if jsonl_offset is not None:
@@ -1079,25 +634,14 @@ class WatchStore:
         accepted: list[WatchEvent] = []
 
         for item in validated:
-            src = item["source"]
-            key = item["key"]
-            state_val = item["state"]
-            if key:
-                comp = _dedupe_key(src, key)
-                if comp in cand_seen:
-                    continue
+            src, key, state_val = item["source"], item["key"], item["state"]
+            if key and _dedupe_key(src, key) in cand_seen:
+                continue
             if state_val and cand_states.get(src) == state_val:
                 continue
             ev = WatchEvent(
-                seq=next_seq,
-                id=f"evt-{next_seq:06d}",
-                source=src,
-                at=item["at"],
-                title=item["title"],
-                text=item["text"],
-                url=item["url"],
-                state=state_val,
-                key=key,
+                seq=next_seq, id=f"evt-{next_seq:06d}", source=src, at=item["at"],
+                title=item["title"], text=item["text"], url=item["url"], state=state_val, key=key,
             )
             next_seq += 1
             if key:
@@ -1119,11 +663,8 @@ class WatchStore:
         prev_size = day_path.stat().st_size if existed else 0
         blob = "".join(json.dumps(ev.to_dict(), ensure_ascii=False) + "\n" for ev in accepted)
         candidate = replace(
-            self._state,
-            next_event_seq=next_seq,
-            last_state_by_source=cand_states,
-            seen_keys=cand_seen,
-            jsonl_offsets=cand_offsets,
+            self._state, next_event_seq=next_seq, last_state_by_source=cand_states,
+            seen_keys=cand_seen, jsonl_offsets=cand_offsets,
         )
         try:
             with day_path.open("a", encoding="utf-8") as fh:
@@ -1150,8 +691,7 @@ class WatchStore:
     def read_unconsumed_events(self, *, limit: int = 100) -> list[WatchEvent]:
         max_items = require_positive_int(limit, "limit")
         cursor = self._state.event_cursor
-        all_events = self._scan_all_events_locked()
-        return [ev for _, ev in all_events if ev.seq > cursor][:max_items]
+        return [ev for _, ev in self._scan_all_events_locked() if ev.seq > cursor][:max_items]
 
     # 校验 JSONL 文件名与 (offset, inode) 参数合法性
     @staticmethod
@@ -1194,28 +734,42 @@ class WatchStore:
         except (OSError, UnicodeDecodeError) as exc:
             raise WatchStoreError(f"无法读取观察文件（{path}）：{exc}") from exc
 
+    # 校验文本、防软链与字节上限后经 atomic_write_text 原子覆盖写入 Markdown 工作区文档
+    def _write_markdown_file(self, path: Path, content: str, *, doc_name: str, max_bytes: int) -> str:
+        normalized = _docs.normalize_markdown_doc(content, doc_name=doc_name, max_bytes=max_bytes)
+        self._assert_safe_watch_path(self.watch_dir)
+        self.watch_dir.mkdir(parents=True, exist_ok=True)
+        self._assert_safe_watch_path(path)
+        if path.exists() and not path.is_file():
+            raise WatchStoreError(f"{doc_name} 不是普通文件：{path}")
+        atomic_write_text(path, normalized)
+        return normalized
+
+    # 将本次归档行先原子追加到月度归档文件、再原子覆写保留行至 WATCH.md（均经 watch_store.atomic_write_text 落盘）
+    def _write_archive_and_watch(
+        self, *, archive_path: Path, header_title: str, ref_day: date, archived: Sequence[str], kept: Sequence[str],
+    ) -> int:
+        self._assert_safe_watch_path(self.archive_dir)
+        self._assert_safe_watch_path(archive_path)
+        if archive_path.exists() and not archive_path.is_file():
+            raise WatchStoreError(f"归档路径不是普通文件：{archive_path}")
+        existing_archive = archive_path.read_text(encoding="utf-8") if archive_path.exists() else None
+        archive_text = _docs.format_archive_document(
+            existing_archive, header_title=header_title, ref_day=ref_day, archived_lines=archived
+        )
+        atomic_write_text(archive_path, archive_text)
+        atomic_write_text(self.watch_file, "\n".join(kept).rstrip("\n") + "\n")
+        return len(archived)
+
     # 读取 WATCH.md 嘱托正文
     def read_watch_instructions(self) -> str:
         return self._read_markdown_file(self.watch_file)
 
     # 校验防软链与 64KB 大小上限后原子覆盖写入 WATCH.md 嘱托正文
     def write_watch_instructions(self, content: str) -> str:
-        if not isinstance(content, str):
-            raise ValueError("WATCH.md 内容必须是字符串。")
-        if "\x00" in content:
-            raise ValueError("WATCH.md 内容不能包含 NUL 字符。")
-        normalized = content.replace("\r\n", "\n").replace("\r", "\n")
-        if normalized and not normalized.endswith("\n"):
-            normalized += "\n"
-        if len(normalized.encode("utf-8")) > MAX_WATCH_INSTRUCTIONS_BYTES:
-            raise ValueError(f"WATCH.md 内容大小超过上限（{MAX_WATCH_INSTRUCTIONS_BYTES} 字节）。")
-        self._assert_safe_watch_path(self.watch_dir)
-        self.watch_dir.mkdir(parents=True, exist_ok=True)
-        self._assert_safe_watch_path(self.watch_file)
-        if self.watch_file.exists() and not self.watch_file.is_file():
-            raise WatchStoreError(f"WATCH.md 不是普通文件：{self.watch_file}")
-        atomic_write_text(self.watch_file, normalized)
-        return normalized
+        return self._write_markdown_file(
+            self.watch_file, content, doc_name="WATCH.md", max_bytes=MAX_WATCH_INSTRUCTIONS_BYTES
+        )
 
     # 读取 inbox.md 待看正文
     def read_inbox(self) -> str:
@@ -1223,10 +777,7 @@ class WatchStore:
 
     # 统计 inbox.md 中当前待看条目的数量（仅计以 '- ' 开头的有效列表项，防软链）
     def pending_inbox_count(self) -> int:
-        text = self._read_markdown_file(self.inbox_file)
-        if not text:
-            return 0
-        return sum(1 for ln in _split_jsonl_lines(text) if ln.lstrip().startswith("- "))
+        return _docs.count_inbox_items(self._read_markdown_file(self.inbox_file))
 
     # 读取 notes.md 便签正文
     def read_notes(self) -> str:
@@ -1234,318 +785,101 @@ class WatchStore:
 
     # 校验防软链与 32KB 上限后原子覆盖写入 notes.md 值班便签正文
     def write_notes(self, content: str) -> str:
-        if not isinstance(content, str):
-            raise ValueError("notes.md 内容必须是字符串。")
-        if "\x00" in content:
-            raise ValueError("notes.md 内容不能包含 NUL 字符。")
-        normalized = content.replace("\r\n", "\n").replace("\r", "\n")
-        if normalized and not normalized.endswith("\n"):
-            normalized += "\n"
-        if len(normalized.encode("utf-8")) > MAX_NOTES_BYTES:
-            raise ValueError(f"notes.md 内容大小超过上限（{MAX_NOTES_BYTES} 字节）。")
-        self._assert_safe_watch_path(self.watch_dir)
-        self.watch_dir.mkdir(parents=True, exist_ok=True)
-        self._assert_safe_watch_path(self.notes_file)
-        if self.notes_file.exists() and not self.notes_file.is_file():
-            raise WatchStoreError(f"notes.md 不是普通文件：{self.notes_file}")
-        atomic_write_text(self.notes_file, normalized)
-        return normalized
+        return self._write_markdown_file(
+            self.notes_file, content, doc_name="notes.md", max_bytes=MAX_NOTES_BYTES
+        )
 
     # 返回 WATCH.md 中全部有效（非代码块）嘱托列表行
     def list_watch_items(self) -> list[str]:
-        text = self.read_watch_instructions()
-        if not text:
-            return []
-        return [line.strip() for _, line in _iter_markdown_bullets(_split_jsonl_lines(text))]
+        return _docs.extract_markdown_bullet_lines(self.read_watch_instructions())
 
     # 扫描 WATCH.md 任意小节下已到点的 (at: YYYY-MM-DD[ HH:MM]) 嘱托（排除已过 until 日期、畸形时间与代码块）
     def find_due_watches(self, now: datetime | None = None) -> list[DueWatchItem]:
         ref_now = to_shanghai_datetime(now if now is not None else self._now_fn())
-        ref_day = ref_now.date()
-        self._assert_safe_watch_path(self.watch_file)
-        if not self.watch_file.exists():
-            return []
-        if not self.watch_file.is_file():
-            raise WatchStoreError(f"WATCH.md 不是普通文件：{self.watch_file}")
-        lines = _split_jsonl_lines(self.watch_file.read_text(encoding="utf-8"))
-        due_items: list[DueWatchItem] = []
-        for idx, line in _iter_markdown_bullets(lines):
-            until_day = _extract_watch_until_date(line)
-            if until_day is not None and until_day < ref_day:
-                continue
-            due_at = _extract_watch_at_datetime(line)
-            if due_at is None or due_at > ref_now:
-                continue
-            is_once = _WATCH_ONCE_RE.search(line) is not None
-            clean_text = _clean_watch_bullet_text(line)
-            stable_key = _watch_due_stable_key(due_at, clean_text, is_once=is_once)
-            due_items.append(
-                DueWatchItem(
-                    line_no=idx + 1,
-                    raw_line=line,
-                    text=clean_text,
-                    due_at=due_at,
-                    is_once=is_once,
-                    stable_key=stable_key,
-                )
-            )
-        return due_items
+        text = self._read_markdown_file(self.watch_file)
+        return _docs.find_due_watch_items(text, ref_now=ref_now) if text else []
 
     # 将已成功消费触发的 (once) 嘱托行原子移入 archive/watch-YYYY-MM.md（仅归档明确带 (once) 的匹配行，其余原文不动）
-    def archive_once_watches(
-        self,
-        keys_or_lines: Sequence[str],
-        *,
-        today: date | None = None,
-    ) -> int:
-        targets = {str(item).strip() for item in keys_or_lines if isinstance(item, str) and item.strip()}
+    def archive_once_watches(self, keys_or_lines: Sequence[str], *, today: date | None = None) -> int:
+        targets = [str(item).strip() for item in keys_or_lines if isinstance(item, str) and item.strip()]
         if not targets:
             return 0
         ref_day = _coerce_day(today, self._now_fn)
-        self._assert_safe_watch_path(self.watch_file)
-        if not self.watch_file.exists():
+        text = self._read_markdown_file(self.watch_file)
+        if not text:
             return 0
-        if not self.watch_file.is_file():
-            raise WatchStoreError(f"WATCH.md 不是普通文件：{self.watch_file}")
-        lines = _split_jsonl_lines(self.watch_file.read_text(encoding="utf-8"))
-        kept: list[str] = []
-        archived: list[str] = []
-        in_fence = False
-        for line in lines:
-            stripped = line.lstrip()
-            if stripped.startswith(("```", "~~~")):
-                in_fence = not in_fence
-                kept.append(line)
-                continue
-            matched = False
-            if not in_fence and stripped.startswith(("- ", "* ")) and _WATCH_ONCE_RE.search(line) is not None:
-                if line.strip() in targets:
-                    matched = True
-                else:
-                    due_at = _extract_watch_at_datetime(line)
-                    if due_at is not None:
-                        key = _watch_due_stable_key(due_at, _clean_watch_bullet_text(line), is_once=True)
-                        matched = key in targets
-            if matched:
-                archived.append(line)
-            else:
-                kept.append(line)
+        kept, archived = _docs.partition_once_watches_to_archive(text, targets)
         if not archived:
             return 0
-        archive_path = self.archive_dir / f"watch-{ref_day.strftime('%Y-%m')}.md"
-        self._assert_safe_watch_path(self.archive_dir)
-        self._assert_safe_watch_path(archive_path)
-        if archive_path.exists() and not archive_path.is_file():
-            raise WatchStoreError(f"归档路径不是普通文件：{archive_path}")
-        existing_archive = (
-            archive_path.read_text(encoding="utf-8")
-            if archive_path.exists()
-            else f"# 一次性嘱托归档（{ref_day.strftime('%Y-%m')}）\n"
+        return self._write_archive_and_watch(
+            archive_path=self.archive_dir / f"watch-{ref_day.strftime('%Y-%m')}.md",
+            header_title="一次性嘱托归档", ref_day=ref_day, archived=archived, kept=kept,
         )
-        archived_block = f"\n## 归档于 {ref_day.isoformat()}\n" + "\n".join(archived) + "\n"
-        atomic_write_text(archive_path, existing_archive.rstrip("\n") + "\n" + archived_block)
-        atomic_write_text(self.watch_file, "\n".join(kept).rstrip("\n") + "\n")
-        return len(archived)
 
     # 校验格式与大小上限后向 WATCH.md 追加一条嘱托（支持 until/at/once 参数，精确重复保持幂等不复写）
-    def add_watch_item(
-        self,
-        item: str,
-        *,
-        until: str = "",
-        at: str = "",
-        once: bool = False,
-    ) -> str:
-        clean_item = _normalize_single_line_text(item, field_name="嘱托内容", max_chars=MAX_WATCH_ITEM_CHARS)
-        if not isinstance(once, bool):
-            raise ValueError("once 必须是布尔值。")
-        clean_until = str(until or "").strip()
-        if clean_until:
-            parsed_until = parse_canonical_iso_date(clean_until)
-            if parsed_until is None:
-                raise ValueError(f"until 日期格式无效（需为 YYYY-MM-DD）：{until!r}")
-            clean_until = parsed_until.isoformat()
-            if _WATCH_UNTIL_RE.search(clean_item) is not None:
-                raise ValueError("嘱托正文已包含 (until: ...) 标签，请勿重复传入 until 参数。")
-        clean_at = str(at or "").strip()
-        if clean_at:
-            parsed_at = _parse_watch_at_value(clean_at)
-            if parsed_at is None:
-                raise ValueError(f"at 时间格式无效（需为 YYYY-MM-DD HH:MM 或 YYYY-MM-DD）：{at!r}")
-            clean_at = parsed_at[1]
-            if _WATCH_AT_TOKEN_RE.search(clean_item) is not None:
-                raise ValueError("嘱托正文已包含 (at: ...) 标签，请勿重复传入 at 参数。")
-
-        parts = [f"- {clean_item}"]
-        if clean_at:
-            parts.append(f"(at: {clean_at})")
-        if clean_until:
-            parts.append(f"(until: {clean_until})")
-        if once and _WATCH_ONCE_RE.search(clean_item) is None:
-            parts.append("(once)")
-        bullet_line = " ".join(parts)
-
-        existing = self.read_watch_instructions()
-        base_text = existing if existing.strip() else _WATCH_STARTER
-        existing_bullets = [line.strip() for _, line in _iter_markdown_bullets(_split_jsonl_lines(base_text))]
-        if bullet_line in existing_bullets:
-            return bullet_line
-        updated = base_text.rstrip("\n") + "\n" + bullet_line + "\n"
-        self.write_watch_instructions(updated)
+    def add_watch_item(self, item: str, *, until: str = "", at: str = "", once: bool = False) -> str:
+        bullet_line = _docs.format_watch_item_line(item, until=until, at=at, once=once)
+        updated, changed = _docs.append_watch_item_text(self.read_watch_instructions(), bullet_line)
+        if changed:
+            self.write_watch_instructions(updated)
         return bullet_line
 
     # 按 1-based 编号或唯一子串从 WATCH.md 删除单条嘱托并原子落盘（歧义或未找到则报错）
     def remove_watch_item(self, query: str) -> str:
-        existing = self.read_watch_instructions()
-        lines = _split_jsonl_lines(existing) if existing else []
-        bullets = _iter_markdown_bullets(lines)
-        target_idx, target_line = _select_bullet_to_remove(
-            bullets,
-            query,
-            label="嘱托条目",
-            body_extractor=_clean_watch_bullet_text,
-        )
-        kept = [line for idx, line in enumerate(lines) if idx != target_idx]
-        updated = "\n".join(kept).rstrip("\n") + "\n" if kept else _WATCH_STARTER
+        updated, removed_line = _docs.remove_watch_bullet_text(self.read_watch_instructions(), query)
         self.write_watch_instructions(updated)
-        return target_line.strip()
+        return removed_line
 
     # 供后台唤醒/每日复盘使用的受限未来回看写入：严格未来时间窗口（<=max_horizon_days）、单行围栏消毒、强制 [回看] + (once) 且绝不覆盖用户既有嘱托
     def add_checkback_watch(
-        self,
-        item: str,
-        *,
-        at: str,
-        reason: str = "",
-        now: datetime | None = None,
+        self, item: str, *, at: str, reason: str = "", now: datetime | None = None,
         max_horizon_days: int = MAX_CHECKBACK_HORIZON_DAYS,
     ) -> str:
-        horizon = require_positive_int(max_horizon_days, "max_horizon_days")
         ref_now = to_shanghai_datetime(now if now is not None else self._now_fn())
-        due_at, canonical_at = _parse_strict_checkback_at(at)
-        if due_at <= ref_now:
-            raise ValueError(
-                f"回看时间 at（{canonical_at}）必须晚于当前时间（{ref_now.strftime('%Y-%m-%d %H:%M')}）。"
-            )
-        max_due = ref_now + timedelta(days=horizon)
-        if due_at > max_due:
-            raise ValueError(f"回看时间 at（{canonical_at}）超出允许的未来 {horizon} 天上限。")
-        clean_item = _sanitize_checkback_text(item, field_name="回看事项", max_chars=MAX_CHECKBACK_ITEM_CHARS)
-        while clean_item.startswith(CHECKBACK_TAG):
-            clean_item = clean_item[len(CHECKBACK_TAG) :].strip()
-        if not clean_item:
-            raise ValueError("回看事项不能为空。")
-        clean_reason = _sanitize_checkback_text(
-            reason,
-            field_name="回看原因",
-            max_chars=MAX_CHECKBACK_REASON_CHARS,
-            allow_empty=True,
+        tagged_body, canonical_at = _docs.build_checkback_watch_args(
+            item, at=at, reason=reason, ref_now=ref_now, max_horizon_days=max_horizon_days
         )
-        tagged_body = (
-            f"{CHECKBACK_TAG} {clean_item}（原因：{clean_reason}）"
-            if clean_reason
-            else f"{CHECKBACK_TAG} {clean_item}"
-        )
-        candidate_line = f"- {tagged_body} (at: {canonical_at}) (once)"
-        if (
-            _extract_watch_at_datetime(candidate_line) != due_at
-            or _WATCH_ONCE_RE.search(candidate_line) is None
-        ):
-            raise ValueError("回看条目格式校验未通过：无法唯一解析预定触发时间或 (once) 标记。")
         return self.add_watch_item(tagged_body, at=canonical_at, once=True)
 
     # 供后台回合受限拆掉 [试探] 项或已到期/过期的 [回看] 项：按全表索引定位后再校验标签，严禁误删用户常驻嘱托
     def retire_tentative_watch(self, query: str, *, now: datetime | None = None) -> str:
         ref_now = to_shanghai_datetime(now if now is not None else self._now_fn())
-        existing = self.read_watch_instructions()
-        lines = _split_jsonl_lines(existing) if existing else []
-        bullets = _iter_markdown_bullets(lines)
-        target_idx, target_line = _select_bullet_to_remove(
-            bullets,
-            query,
-            label="嘱托条目",
-            body_extractor=_clean_watch_bullet_text,
+        updated, removed_line = _docs.retire_tentative_watch_text(
+            self.read_watch_instructions(), query, ref_now=ref_now
         )
-        if not _is_retirable_watch_bullet(target_line, ref_now=ref_now):
-            stripped_body = target_line.lstrip()[2:].strip()
-            if stripped_body.startswith(CHECKBACK_TAG):
-                raise ValueError(
-                    "安全拦截：该 `[回看]` 条目尚未到期，不能提前拆掉；仅允许拆掉 `[试探]` 条目或已到期/过期的 `[回看]` 条目。"
-                )
-            raise ValueError(
-                "安全拦截：后台回合只能拆掉 `[试探]` 条目或已到期/过期的 `[回看]` 条目，禁止删除用户常驻嘱托。"
-            )
-        kept = [line for idx, line in enumerate(lines) if idx != target_idx]
-        updated = "\n".join(kept).rstrip("\n") + "\n" if kept else _WATCH_STARTER
         self.write_watch_instructions(updated)
-        return target_line.strip()
+        return removed_line
 
     # 返回 notes.md 中全部有效（非代码块）便签列表行
     def list_notes(self) -> list[str]:
-        text = self.read_notes()
-        if not text:
-            return []
-        return [line.strip() for _, line in _iter_markdown_bullets(_split_jsonl_lines(text))]
+        return _docs.extract_markdown_bullet_lines(self.read_notes())
 
     # 向 notes.md 追加一条规范化单行便签（自动附北京时间日期前缀、正文去重并受 32KB 上限保护）
     def add_note(self, text: str, *, now: datetime | None = None) -> str:
-        clean_text = _normalize_single_line_text(text, field_name="便签内容", max_chars=MAX_NOTE_ITEM_CHARS)
+        clean_text = _docs.normalize_single_line_text(text, field_name="便签内容", max_chars=MAX_NOTE_ITEM_CHARS)
         ref_day = to_shanghai_datetime(now if now is not None else self._now_fn()).date()
-        bullet_line = f"- [{ref_day.isoformat()}] {clean_text}"
-
-        existing = self.read_notes()
-        base_text = existing if existing.strip() else _NOTES_STARTER
-        for _, raw_line in _iter_markdown_bullets(_split_jsonl_lines(base_text)):
-            if _clean_note_bullet_text(raw_line) == clean_text:
-                return raw_line.strip()
-        updated = base_text.rstrip("\n") + "\n" + bullet_line + "\n"
-        self.write_notes(updated)
-        return bullet_line
+        updated, result_line, changed = _docs.append_note_text(self.read_notes(), clean_text, ref_day=ref_day)
+        if changed:
+            self.write_notes(updated)
+        return result_line
 
     # 按 1-based 编号或唯一子串从 notes.md 删除单条便签并原子落盘（歧义或未找到则报错）
     def remove_note(self, query: str) -> str:
-        existing = self.read_notes()
-        lines = _split_jsonl_lines(existing) if existing else []
-        bullets = _iter_markdown_bullets(lines)
-        target_idx, target_line = _select_bullet_to_remove(
-            bullets,
-            query,
-            label="值班便签",
-            body_extractor=_clean_note_bullet_text,
-        )
-        kept = [line for idx, line in enumerate(lines) if idx != target_idx]
-        updated = "\n".join(kept).rstrip("\n") + "\n" if kept else _NOTES_STARTER
+        updated, removed_line = _docs.remove_note_bullet_text(self.read_notes(), query)
         self.write_notes(updated)
-        return target_line.strip()
+        return removed_line
 
     # 清空 notes.md 中全部便签条目并重置为标准标题头，返回清理条数
     def clear_notes(self) -> int:
         count = len(self.list_notes())
-        self.write_notes(_NOTES_STARTER)
+        self.write_notes(_docs.NOTES_STARTER)
         return count
 
     # 生成供主对话轻量指针注入的近期便签紧凑摘要（无真实列表项时返回空串，绝不放大上下文）
     def notes_pointer_summary(self, max_items: int = 5, max_chars: int = 400) -> str:
         item_limit = require_positive_int(max_items, "max_items")
         char_limit = require_positive_int(max_chars, "max_chars")
-        bullets = self.list_notes()
-        if not bullets:
-            return ""
-        selected = bullets[-item_limit:]
-        omitted = len(bullets) - len(selected)
-        lines: list[str] = []
-        if omitted > 0:
-            lines.append(f"（仅显示最近 {len(selected)}/{len(bullets)} 条，完整见 notes.md）")
-        for raw_bullet in selected:
-            clean_line = " ".join(raw_bullet.strip().split())
-            if clean_line:
-                lines.append(clean_line)
-        summary = "\n".join(lines).strip()
-        if len(summary) <= char_limit:
-            return summary
-        if char_limit <= 1:
-            return summary[:char_limit]
-        return summary[: char_limit - 1].rstrip() + "…"
+        return _docs.format_notes_pointer_summary(self.list_notes(), max_items=item_limit, max_chars=char_limit)
 
     # 读取并严格校验 sources/feeds.json 中的原始订阅项列表（不存在返回空，软链或损坏 JSON 严格 fail-loud）
     def _load_feeds_raw(self) -> list[dict[str, object]]:
@@ -1559,43 +893,14 @@ class WatchStore:
             raw_bytes = self.feeds_file.read_bytes()
         except OSError as exc:
             raise WatchStoreError(f"无法读取 feeds.json（{self.feeds_file}）：{exc}") from exc
-        if len(raw_bytes) > MAX_FEEDS_BYTES:
-            raise WatchStoreError(f"feeds.json 大小超过上限（{MAX_FEEDS_BYTES} 字节）。")
         try:
-            decoded = json.loads(raw_bytes.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise WatchStoreError(f"feeds.json 格式损坏（{self.feeds_file}）：{exc}") from exc
-        if not isinstance(decoded, dict) or not isinstance(decoded.get("feeds"), list):
-            raise WatchStoreError("feeds.json 格式损坏：顶层必须包含 feeds 数组。")
-        raw_entries: list[dict[str, object]] = []
-        for idx, entry in enumerate(decoded["feeds"]):
-            if not isinstance(entry, dict):
-                raise WatchStoreError(f"feeds.json 损坏：feeds[{idx}] 必须为对象。")
-            name = entry.get("name")
-            url = entry.get("url")
-            if (
-                not isinstance(name, str)
-                or not name.strip()
-                or any(ord(ch) < 32 or ord(ch) == 127 for ch in name)
-                or not isinstance(url, str)
-                or not url.strip()
-                or any(ord(ch) < 32 or ord(ch) == 127 for ch in url)
-            ):
-                raise WatchStoreError(f"feeds.json 损坏：feeds[{idx}] 缺少有效 name 或 url。")
-            enabled = entry.get("enabled", True)
-            if not isinstance(enabled, bool):
-                raise WatchStoreError(f"feeds.json 损坏：feeds[{idx}].enabled 必须为布尔值。")
-            max_items = entry.get("max_items", 10)
-            if isinstance(max_items, bool) or not isinstance(max_items, int) or not (1 <= max_items <= 50):
-                raise WatchStoreError(f"feeds.json 损坏：feeds[{idx}].max_items 必须为 1..50 整数。")
-            raw_entries.append(dict(entry))
-        return raw_entries
+            return _docs.parse_feeds_json_bytes(raw_bytes, ctx=str(self.feeds_file))
+        except ValueError as exc:
+            raise WatchStoreError(str(exc)) from exc
 
     # 校验路径安全与大小上限后以 0644 权限原子落盘 sources/feeds.json
     def _write_feeds_raw(self, entries: Sequence[dict[str, object]]) -> None:
-        serialized = json.dumps({"feeds": list(entries)}, ensure_ascii=False, indent=2) + "\n"
-        if len(serialized.encode("utf-8")) > MAX_FEEDS_BYTES:
-            raise ValueError(f"feeds.json 内容大小超过上限（{MAX_FEEDS_BYTES} 字节）。")
+        serialized = _docs.serialize_feeds_entries(entries)
         self._assert_safe_watch_path(self.sources_dir)
         self.sources_dir.mkdir(parents=True, exist_ok=True)
         self._assert_safe_watch_path(self.feeds_file)
@@ -1605,74 +910,22 @@ class WatchStore:
 
     # 解析并返回 sources/feeds.json 中的全部 RSS/Atom 订阅源配置列表
     def list_feeds(self) -> list[FeedConfig]:
-        entries = self._load_feeds_raw()
-        result: list[FeedConfig] = []
-        for entry in entries:
-            raw_enabled = entry.get("enabled", True)
-            raw_max = entry.get("max_items", 10)
-            result.append(
-                FeedConfig(
-                    name=str(entry["name"]).strip(),
-                    url=str(entry["url"]).strip(),
-                    enabled=raw_enabled if isinstance(raw_enabled, bool) else True,
-                    max_items=raw_max if isinstance(raw_max, int) and not isinstance(raw_max, bool) else 10,
-                )
-            )
-        return result
+        return _docs.entries_to_feed_configs(self._load_feeds_raw())
 
     # 校验名称、离线 SSRF/凭据 URL 合法性与去重后原子新增一条 RSS 订阅源至 sources/feeds.json
     def add_feed(self, name: str, url: str) -> FeedConfig:
-        clean_name = _normalize_single_line_text(name, field_name="订阅源名称", max_chars=MAX_FEED_NAME_CHARS)
-        if not isinstance(url, str) or not url.strip():
-            raise ValueError("订阅源 URL 不能为空。")
-        clean_url = normalize_event_url(url)
-        clean_url = validate_public_url_syntax(clean_url, allow_credentials=False)
-        entries = self._load_feeds_raw()
-        if len(entries) >= MAX_FEEDS_COUNT:
-            raise ValueError(f"RSS 订阅源数量已达上限（最多 {MAX_FEEDS_COUNT} 条）。")
-        name_key = clean_name.casefold()
-        url_key = _normalize_feed_url_key(clean_url)
-        for entry in entries:
-            if str(entry["name"]).strip().casefold() == name_key:
-                raise ValueError(f"订阅源名称已存在：{clean_name!r}")
-            if _normalize_feed_url_key(str(entry["url"])) == url_key:
-                raise ValueError(f"订阅源 URL 已存在：{clean_url!r}")
-        entries.append({"name": clean_name, "url": clean_url})
-        self._write_feeds_raw(entries)
-        return FeedConfig(name=clean_name, url=clean_url)
+        clean_name, clean_url = _docs.validate_new_feed(name, url)
+        updated, config = _docs.append_feed_entry(self._load_feeds_raw(), clean_name=clean_name, clean_url=clean_url)
+        self._write_feeds_raw(updated)
+        return config
 
     # 按名称（忽略大小写）或 URL 从 sources/feeds.json 移除匹配订阅源并原子落盘
     def remove_feed(self, name_or_url: str) -> FeedConfig:
         if not isinstance(name_or_url, str) or not name_or_url.strip():
             raise ValueError("删除订阅源时必须提供名称或 URL。")
-        query = name_or_url.strip()
-        query_name_key = query.casefold()
-        query_url_key = _normalize_feed_url_key(query) if "://" in query else ""
-        entries = self._load_feeds_raw()
-        kept: list[dict[str, object]] = []
-        removed: dict[str, object] | None = None
-        for entry in entries:
-            e_name = str(entry["name"]).strip()
-            e_url = str(entry["url"]).strip()
-            if removed is None and (
-                e_name.casefold() == query_name_key
-                or e_url == query
-                or (query_url_key and _normalize_feed_url_key(e_url) == query_url_key)
-            ):
-                removed = entry
-                continue
-            kept.append(entry)
-        if removed is None:
-            raise ValueError(f"未找到匹配的 RSS 订阅源：{query!r}")
+        kept, removed_cfg = _docs.remove_feed_entry(self._load_feeds_raw(), name_or_url.strip())
         self._write_feeds_raw(kept)
-        raw_enabled = removed.get("enabled", True)
-        raw_max = removed.get("max_items", 10)
-        return FeedConfig(
-            name=str(removed["name"]).strip(),
-            url=str(removed["url"]).strip(),
-            enabled=raw_enabled if isinstance(raw_enabled, bool) else True,
-            max_items=raw_max if isinstance(raw_max, int) and not isinstance(raw_max, bool) else 10,
-        )
+        return removed_cfg
 
     # 读取指定日期（默认当日）的值班流水日志 log/YYYY-MM-DD.md（先校验日志目录非软链且为目录）
     def read_day_log(self, day: date | None = None) -> str:
@@ -1684,111 +937,53 @@ class WatchStore:
 
     # 返回 inbox.md 中全部有效（非代码块）待看列表行
     def list_inbox_items(self) -> list[str]:
-        text = self.read_inbox()
-        if not text:
-            return []
-        return [line.strip() for _, line in _iter_markdown_bullets(_split_jsonl_lines(text))]
+        return _docs.extract_markdown_bullet_lines(self.read_inbox())
 
     # 按 1-based 编号或唯一子串从 inbox.md 移除已处理/放下的单条待看并原子落盘（歧义、越界或软链均拒绝）
     def remove_inbox_item(self, query: str) -> str:
-        self._assert_safe_watch_path(self.inbox_file)
-        if self.inbox_file.exists() and not self.inbox_file.is_file():
-            raise WatchStoreError(f"inbox.md 不是普通文件：{self.inbox_file}")
-        existing = self.read_inbox()
-        lines = _split_jsonl_lines(existing) if existing else []
-        bullets = _iter_markdown_bullets(lines)
-        target_idx, target_line = _select_bullet_to_remove(
-            bullets,
-            query,
-            label="待看条目",
-            body_extractor=_clean_note_bullet_text,
-        )
-        kept = [line for idx, line in enumerate(lines) if idx != target_idx]
-        updated = "\n".join(kept).rstrip("\n") + "\n" if kept else _INBOX_STARTER
+        updated, removed_line = _docs.remove_inbox_bullet_text(self._read_markdown_file(self.inbox_file), query)
         self._assert_safe_watch_path(self.watch_dir)
         self.watch_dir.mkdir(parents=True, exist_ok=True)
         self._assert_safe_watch_path(self.inbox_file)
         atomic_write_text(self.inbox_file, updated)
-        return target_line.strip()
+        return removed_line
 
     # 向 inbox.md 追加一条带时间戳的待看条目（超上限唤醒或暂缓事项落盘于此，供 /inbox 查阅）
     def append_inbox(
-        self,
-        title: str,
-        *,
-        detail: str = "",
-        source: str = "",
-        url: str = "",
-        now: datetime | None = None,
+        self, title: str, *, detail: str = "", source: str = "", url: str = "", now: datetime | None = None
     ) -> str:
         ref_now = to_shanghai_datetime(now if now is not None else self._now_fn())
-        line = _format_inbox_line(
-            InboxItemDraft(title=title, detail=detail, source=source, url=url),
-            ref_now=ref_now,
-        )
+        line = _docs.format_inbox_line(InboxItemDraft(title=title, detail=detail, source=source, url=url), ref_now=ref_now)
         self._assert_safe_watch_path(self.inbox_file)
-        existing = self.inbox_file.read_text(encoding="utf-8") if self.inbox_file.exists() else _INBOX_STARTER
-        body = existing.rstrip("\n") + "\n" + line + "\n"
-        atomic_write_text(self.inbox_file, body)
+        existing = self.inbox_file.read_text(encoding="utf-8") if self.inbox_file.exists() else _docs.INBOX_STARTER
+        atomic_write_text(self.inbox_file, _docs.append_inbox_lines_text(existing, (line,)))
         return line
 
     # 自动清理 inbox.md 中超过保留期（默认 14 天）的历史待看条目，返回移除条数（PRO-006）
     def prune_expired_inbox(self, *, today: date | None = None) -> int:
         ref_day = today if today is not None else to_shanghai_datetime(self._now_fn()).date()
         cutoff = ref_day - timedelta(days=self.inbox_retention_days)
-        self._assert_safe_watch_path(self.inbox_file)
-        if not self.inbox_file.exists():
+        text = self._read_markdown_file(self.inbox_file)
+        if not text:
             return 0
-        lines = _split_jsonl_lines(self.inbox_file.read_text(encoding="utf-8"))
-        kept: list[str] = []
-        removed = 0
-        for line in lines:
-            match = _INBOX_DATE_RE.match(line.strip())
-            if match is not None:
-                item_day = parse_iso_date(match.group(1))
-                if item_day is not None and item_day < cutoff:
-                    removed += 1
-                    continue
-            kept.append(line)
+        updated, removed = _docs.prune_expired_inbox_text(text, cutoff=cutoff)
         if removed > 0:
-            atomic_write_text(self.inbox_file, "\n".join(kept).rstrip("\n") + "\n")
+            atomic_write_text(self.inbox_file, updated)
         return removed
 
     # 将 WATCH.md 中已过期的列表项嘱托（跳过标题与代码块，仅处理 - / * 列表项）归档至 archive/YYYY-MM.md（PRO-006）
     def archive_expired_watches(self, *, today: date | None = None) -> int:
         ref_day = today if today is not None else to_shanghai_datetime(self._now_fn()).date()
-        self._assert_safe_watch_path(self.watch_file)
-        if not self.watch_file.exists():
+        text = self._read_markdown_file(self.watch_file)
+        if not text:
             return 0
-        lines = _split_jsonl_lines(self.watch_file.read_text(encoding="utf-8"))
-        kept: list[str] = []
-        expired: list[str] = []
-        in_fence = False
-        for line in lines:
-            stripped = line.lstrip()
-            if stripped.startswith(("```", "~~~")):
-                in_fence = not in_fence
-                kept.append(line)
-                continue
-            if not in_fence and stripped.startswith(("- ", "* ")):
-                until_day = _extract_watch_until_date(line)
-                if until_day is not None and until_day < ref_day:
-                    expired.append(line)
-                    continue
-            kept.append(line)
+        kept, expired = _docs.partition_expired_watches(text, ref_day=ref_day)
         if not expired:
             return 0
-        archive_path = self.archive_dir / f"{ref_day.strftime('%Y-%m')}.md"
-        self._assert_safe_watch_path(archive_path)
-        existing_archive = (
-            archive_path.read_text(encoding="utf-8")
-            if archive_path.exists()
-            else f"# 过期嘱托归档（{ref_day.strftime('%Y-%m')}）\n"
+        return self._write_archive_and_watch(
+            archive_path=self.archive_dir / f"{ref_day.strftime('%Y-%m')}.md",
+            header_title="过期嘱托归档", ref_day=ref_day, archived=expired, kept=kept,
         )
-        archived_block = f"\n## 归档于 {ref_day.isoformat()}\n" + "\n".join(expired) + "\n"
-        atomic_write_text(archive_path, existing_archive.rstrip("\n") + "\n" + archived_block)
-        atomic_write_text(self.watch_file, "\n".join(kept).rstrip("\n") + "\n")
-        return len(expired)
 
     # 向当日 watch/log/YYYY-MM-DD.md 追加一条可读值班判断记录（PRO-005）
     def append_log(self, entry: str, *, now: datetime | None = None) -> Path:
@@ -1796,13 +991,11 @@ class WatchStore:
         if not clean:
             raise ValueError("值班日志记录不能为空。")
         ref_now = to_shanghai_datetime(now if now is not None else self._now_fn())
-        day_str = ref_now.date().isoformat()
-        hm_str = ref_now.strftime("%H:%M:%S")
+        day_str, hm_str = ref_now.date().isoformat(), ref_now.strftime("%H:%M:%S")
         log_path = self.log_dir / f"{day_str}.md"
         self._assert_safe_watch_path(log_path)
-        existing = log_path.read_text(encoding="utf-8") if log_path.exists() else f"# 值班日志（{day_str}）\n"
-        block = f"\n## {hm_str}\n{clean}\n"
-        atomic_write_text(log_path, existing.rstrip("\n") + "\n" + block)
+        existing = log_path.read_text(encoding="utf-8") if log_path.exists() else None
+        atomic_write_text(log_path, _docs.format_day_log_append(existing, clean, day_str=day_str, hm_str=hm_str))
         return log_path
 
     # 滚动清理早于保留期的按日事件日志文件与过期 seen_keys，返回删除的文件数量
