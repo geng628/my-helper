@@ -26,10 +26,11 @@ from personal_assistant.ai import (
     ToolCallStart,
     ToolResultMessage,
 )
-from personal_assistant.assistant.app import AssistantApp, _build_persisted_turn_trace
+from personal_assistant.assistant.app import AssistantApp
 from personal_assistant.assistant.channels.telegram import TelegramChannel, TelegramStoredConfig
 from personal_assistant.assistant.db import StateStore
 from personal_assistant.assistant.events import SecretRedactor
+from personal_assistant.assistant.turn_trace import _build_persisted_turn_trace
 
 
 # 用于验证工具轨迹落盘与跨轮零工具注入的确定性双步流式桩模型
