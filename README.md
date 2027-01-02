@@ -192,12 +192,12 @@ flowchart TB
 
 ## 测试与评测
 
-[主干 CI](https://github.com/geng628/my-helper/actions/workflows/test.yml?query=branch%3Amain) 会运行测试、覆盖率检查、离线检索和容器验证。下表记录[记忆唯一命中检查（#246）](https://github.com/geng628/my-helper/pull/246)的验证结果。
+[主干 CI](https://github.com/geng628/my-helper/actions/workflows/test.yml?query=branch%3Amain) 会运行测试、覆盖率检查、离线检索和容器验证。下表记录[主干重构与明确遗忘合入后（#253）](https://github.com/geng628/my-helper/pull/253)的验证结果。
 
 | 检查项 | 结果 |
 | --- | --- |
-| [GitHub Actions](https://github.com/geng628/my-helper/pull/246/checks) | 764 项通过，1 项可选词干测试跳过，语句覆盖率 91.55% |
-| [本地完整环境](docs/dev-log.md) | 765 项通过，含可选词干测试，语句覆盖率 91.54–91.55% |
+| [GitHub Actions](https://github.com/geng628/my-helper/pull/253/checks) | 803 项通过（含 4 项浏览器场景），1 项可选词干测试跳过，语句覆盖率 91.64% |
+| [本地无浏览器检查](docs/dev-log.md) | 799 项通过，5 项跳过（4 项浏览器场景与 1 项可选词干测试），语句覆盖率 91.64% |
 | 仓内检索 | FTS5 命中 38/40，门槛 90% |
 | 离线行为 | 工具与上下文护栏 16/16，主动值班 18/18 |
 
