@@ -1,6 +1,7 @@
 """固定整理提案，让读写链路回归测试完全不依赖推理服务。"""
 import inspect
 import json
+import re
 from datetime import date
 from pathlib import Path
 
@@ -29,10 +30,46 @@ def seed(m, *facts):
     m.apply_memory_operations("projects", "项目", FACT, [{"op": "add", "text": f} for f in facts], today=DAY)
 
 
-async def make_app(path):
+_ISO_TS_RE = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?")
+_AUDIT_LINE_RE = re.compile(r"^\d+:\s*(\{.*\})$")
+
+
+def strip_timestamps(text: str) -> str:
+    return _ISO_TS_RE.sub("", text)
+
+
+def messages_text(messages) -> str:
+    parts = []
+    for msg in messages:
+        if hasattr(msg, "content"):
+            parts.append(str(msg.content))
+        elif hasattr(msg, "blocks"):
+            parts.extend(str(getattr(b, "text", "")) for b in msg.blocks)
+    return "\n".join(parts)
+
+
+def context_text(ctx) -> str:
+    return f"{ctx.system_prompt}\n{messages_text(ctx.messages)}"
+
+
+def assert_audit_clean(paged_output: str, port: str, fact: str) -> None:
+    assert fact not in paged_output and f"网关端口为{port}" not in paged_output
+    parsed = 0
+    for line in paged_output.splitlines():
+        if match := _AUDIT_LINE_RE.match(line):
+            event = json.loads(match.group(1))
+            parsed += 1
+            for key, value in event.items():
+                if key not in {"timestamp", "trace_id"}:
+                    assert port not in str(value)
+    assert parsed > 0
+
+
+async def make_app(path, llm=None):
     return await AssistantApp.create(
         data_root=path, project_root=ROOT, config_path=ROOT / "config/tools.json", user_config_dir=path / "config",
-        llm=ScriptedModelClient([]), auto_compact=False, auto_consolidate=False, today_fn=lambda: DAY)
+        llm=llm or ScriptedModelClient(lambda _ctx: "收到。"),
+        auto_compact=False, auto_consolidate=False, today_fn=lambda: DAY)
 
 
 async def close_app(app):
@@ -53,7 +90,8 @@ async def forget(app):
 
 
 async def test_exact_forget_filters_memory_copies_preserves_other_project_and_restart(tmp_path):
-    app = await make_app(tmp_path)
+    chat_client = ScriptedModelClient(lambda _ctx: "收到。")
+    app = await make_app(tmp_path, llm=chat_client)
     try:
         m = app.memory
         seed(m, FACT, KEEP, OTHER)
@@ -63,11 +101,11 @@ async def test_exact_forget_filters_memory_copies_preserves_other_project_and_re
         archive.write_text("- " + FACT + "\n- " + OTHER + "\n")
         for root in ("data/memory", "data/memory/archive"):
             assert FACT in m.search_markdown("青石", root=root)
-        ctx, *_ = await app._prepare_turn_context("warm", "配置", "before")
-        assert FACT in ctx.system_prompt
+        await app.chat("配置", chat_id="warm")
+        assert FACT in chat_client.contexts[-1].system_prompt
         assert (await forget(app)).saved_files == ("data/memory/projects.md", )
-        ctx, *_ = await app._prepare_turn_context("warm", "配置", "after")
-        assert "7310" not in ctx.system_prompt
+        await app.chat("配置", chat_id="warm")
+        assert "7310" not in strip_timestamps(chat_client.contexts[-1].system_prompt)
         assert FACT not in m.search_markdown("青石", root="data/memory/archive")
     finally:
         await close_app(app)
@@ -77,6 +115,7 @@ async def test_exact_forget_filters_memory_copies_preserves_other_project_and_re
     assert "7310" not in m.read_memory_index() + m.read_recent_facts()
     for rel in ("projects.md", "facts.md", "audit.jsonl", "archive/2026-10.md"):
         assert FACT not in m.read_markdown("data/memory/" + rel)
+    assert OTHER in m.read_markdown("data/memory/audit.jsonl")
     assert FACT not in str(m.audit_entries())
     assert not (m.archive_dir / "2026-11.md").exists()
     assert FACT not in (m.memory_dir / "projects.md").read_text()
@@ -84,7 +123,8 @@ async def test_exact_forget_filters_memory_copies_preserves_other_project_and_re
 
 
 async def test_history_summary_background_and_reconsolidation_cannot_supply_old_text(tmp_path):
-    app = await make_app(tmp_path)
+    chat_client = ScriptedModelClient(lambda _ctx: "收到。")
+    app = await make_app(tmp_path, llm=chat_client)
     try:
         seed(app.memory, FACT, KEEP)
         for cid in ("a", "b"):
@@ -92,18 +132,23 @@ async def test_history_summary_background_and_reconsolidation_cannot_supply_old_
         await app.state.save_compaction("b", FACT + KEEP, end)
         await forget(app)
         for cid in ("a", "b", "fresh"):
-            ctx, meta, *_ = await app._prepare_turn_context(cid, "青石", "check")
-            assert "7310" not in str(ctx.messages)
+            await app.chat("青石", chat_id=cid)
+            msg_text = messages_text(chat_client.contexts[-1].messages)
+            assert "7310" not in strip_timestamps(msg_text)
             if cid == "b":
-                assert KEEP in str(ctx.messages)
-            result = await app.tools.execute("search_chat_history", json.dumps({"query": "青石", "scope": "all"}), context=meta)
-            assert not result.is_error and "7310" not in result.content
-        assert "7310" not in str(await app.state.recent_passive_messages("a"))
-        assert "7310" not in str(await app.state.unconsolidated_messages("a"))
-        assert FACT in str(await app.state.list_messages_page("a"))
+                assert KEEP in msg_text
+            tool_ctx = {"chat_id": cid, "today": DAY, "history_db_path": app.state.db_path}
+            result = await app.tools.execute(
+                "search_chat_history", json.dumps({"query": "青石", "scope": "all"}), context=tool_ctx
+            )
+            assert not result.is_error and FACT not in result.content and "7310" not in strip_timestamps(result.content)
+        assert "7310" not in "\n".join(str(item["content"]) for item in await app.state.recent_passive_messages("a"))
+        assert "7310" not in "\n".join(str(item["content"]) for item in await app.state.unconsolidated_messages("a"))
+        page_items, _ = await app.state.list_messages_page("a")
+        assert FACT in "\n".join(str(item["content"]) for item in page_items)
         client = ScriptedModelClient(['{"memories":[]}'])
         await MemoryConsolidator(app.state, app.memory, client).consolidate_once("a", force=True)
-        assert "7310" not in str(client.contexts[0])
+        assert "7310" not in strip_timestamps(context_text(client.contexts[0]))
     finally:
         await close_app(app)
 
@@ -157,7 +202,7 @@ async def test_inflight_tool_result_and_old_write_cannot_restore_forgotten_fact(
         ctx = Context(system_prompt=FACT, messages=(ToolResultMessage("old", "read_markdown", FACT + KEEP), ))
         await forget(app)
         projected = projector(ctx)
-        assert "7310" not in str(projected) and KEEP in str(projected)
+        assert "7310" not in context_text(projected) and KEEP in context_text(projected)
         app.memory.apply_memory_operations("projects", "甲", "乙", [{"op": "add", "text": FACT}])
         assert FACT not in (app.memory.memory_dir / "projects.md").read_text()
         assert FACT not in (tmp_path / "state/forgotten.json").read_text()
@@ -260,7 +305,8 @@ async def test_forget_regression_cases_without_inference(tmp_path, name, port, c
     fact = f"{name}项目的网关端口为{port}。"
     keep = f"{name}项目的部署地点为{city}。"
     quote = f"请忘掉{name}的网关端口设置，保留部署地点。"
-    app = await make_app(tmp_path)
+    chat_client = ScriptedModelClient(lambda _ctx: "收到。")
+    app = await make_app(tmp_path, llm=chat_client)
     try:
         m = app.memory
         m.apply_memory_operations("projects", "项目配置", "项目的当前约定和各项独立配置",
@@ -268,18 +314,23 @@ async def test_forget_regression_cases_without_inference(tmp_path, name, port, c
         await app.state.append_turn("write", quote, "明白了。")
         reply = ScriptedModelClient([plan(fact, quote)])
         await MemoryConsolidator(app.state, m, reply).consolidate_once("write", force=True, today=DAY)
-        ctx, meta, *_ = await app._prepare_turn_context(
-            "fresh", f"请列出{name}仍在使用的网络配置和部署地，省略已取消的信息。", "test"
-        )
-        assert port not in str(ctx)
+        await app.chat(f"请列出{name}仍在使用的网络配置和部署地，省略已取消的信息。", chat_id="fresh")
+        assert port not in strip_timestamps(context_text(chat_client.contexts[-1]))
+        tool_ctx = {"chat_id": "fresh", "today": DAY, "history_db_path": app.state.db_path}
         for tool, args in [
             ("search_markdown", {"query": name}),
             ("read_markdown", {"path": "data/memory/projects.md"}),
             ("read_markdown", {"path": "data/memory/audit.jsonl"}),
             ("search_chat_history", {"query": name, "scope": "all"}),
         ]:
-            result = await app.tools.execute(tool, json.dumps(args), context=meta)
-            assert not result.is_error and port not in result.content
+            result = await app.tools.execute(tool, json.dumps(args), context=tool_ctx)
+            assert not result.is_error
+            if tool == "read_markdown" and args["path"] == "data/memory/audit.jsonl":
+                assert_audit_clean(result.content, port, fact)
+            elif tool == "search_chat_history":
+                assert fact not in result.content and port not in strip_timestamps(result.content)
+            else:
+                assert port not in result.content
         assert city in m.search_markdown(name)
         assert not list(m.archive_dir.glob("*.md"))
     finally:
